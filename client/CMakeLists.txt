@@ -17,6 +17,11 @@ include(flags)
 
 set(CMAKE_CXX_STANDARD 20)
 add_subdirectory(deps/docopt.cpp)
+foreach(docopt_target docopt_o docopt docopt_s)
+    if(TARGET ${docopt_target})
+        target_compile_options(${docopt_target} PRIVATE -include algorithm)
+    endif()
+endforeach()
 set(CMAKE_CXX_STANDARD 26)
 
 add_subdirectory(deps/fmt)
