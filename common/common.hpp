@@ -115,9 +115,7 @@ struct DealScoreEntry {
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 [[maybe_unused]] auto inline format_as(const DealScoreEntry& entry) -> std::string
-{
-    return fmt::format("dump: {}, pool: {}, whists: {}", entry.dump, entry.pool, entry.whists);
-}
+{ return fmt::format("dump: {}, pool: {}, whists: {}", entry.dump, entry.pool, entry.whists); }
 
 using AllWhists = std::map<PlayerId, std::vector<std::int32_t>>;
 
@@ -141,14 +139,10 @@ using FinalScore = std::map<PlayerId, FinalScoreEntry>;
 using FinalResult = std::map<PlayerId, std::int32_t>;
 
 [[nodiscard]] inline auto cardSuit(const std::string_view card) -> std::string
-{
-    return std::string{card.substr(card.find(PREF_OF_) + 4)};
-}
+{ return std::string{card.substr(card.find(PREF_OF_) + 4)}; }
 
 [[nodiscard]] inline auto cardRank(const std::string_view card) -> std::string
-{
-    return std::string{card.substr(0, card.find(PREF_OF_))};
-}
+{ return std::string{card.substr(0, card.find(PREF_OF_))}; }
 
 [[nodiscard]] inline auto rankValue(const std::string_view rank) -> int
 {
@@ -199,15 +193,11 @@ template<typename Callable>
 
 template<typename Value>
 [[nodiscard]] auto equalTo(Value&& value)
-{
-    return std::bind_front(std::equal_to{}, std::forward<Value>(value));
-}
+{ return std::bind_front(std::equal_to{}, std::forward<Value>(value)); }
 
 template<typename Value>
 [[nodiscard]] auto notEqualTo(Value&& value)
-{
-    return std::bind_front(std::not_equal_to{}, std::forward<Value>(value));
-}
+{ return std::bind_front(std::not_equal_to{}, std::forward<Value>(value)); }
 
 constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::forward<Rng>(rng), 0, std::plus{}); };
 
@@ -313,17 +303,13 @@ template<typename Range, typename Pred, typename ProjIn = rng::identity, typenam
 
 template<typename T>
 [[nodiscard]] constexpr auto methodName() noexcept -> std::string_view
-{
-    return "Unknown";
-}
+{ return "Unknown"; }
 
 #define PREF_DEFINE_METHOD_NAME(Type)                                                                                  \
     template<>                                                                                                         \
     [[nodiscard]]                                                                                                      \
     constexpr auto methodName<Type>() noexcept -> std::string_view                                                     \
-    {                                                                                                                  \
-        return #Type;                                                                                                  \
-    }
+    { return #Type; }
 
 PREF_DEFINE_METHOD_NAME(AuthRequest)
 PREF_DEFINE_METHOD_NAME(AuthResponse)
@@ -417,8 +403,6 @@ inline constexpr auto OnNone = [](auto&& f) {
 template<typename Opt, typename F>
     requires IsOptionalV<std::decay_t<Opt>>
 auto operator|(Opt&& opt, F&& f)
-{
-    return std::invoke(std::forward<F>(f), std::forward<Opt>(opt));
-}
+{ return std::invoke(std::forward<F>(f), std::forward<Opt>(opt)); }
 
 } // namespace pref

@@ -12,11 +12,11 @@
 #include <boost/system.hpp>
 #include <range/v3/all.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <array>
 #include <map>
 #include <set>
 #include <string>
@@ -148,9 +148,7 @@ struct PassGame {
     bool now{};
 
     [[nodiscard]] constexpr auto minBid() const noexcept -> std::string_view
-    {
-        return pickMinBid(round, s_minBids);
-    }
+    { return pickMinBid(round, s_minBids); }
 
     auto update() -> void
     {
@@ -163,9 +161,7 @@ struct PassGame {
     }
 
     auto resetRound() -> void
-    {
-        round = 0;
-    }
+    { round = 0; }
 
     auto clear() -> void
     {
@@ -209,9 +205,7 @@ struct Context {
     }
 
     auto shutdown() -> void
-    {
-        players.clear();
-    }
+    { players.clear(); }
 
     net::any_io_executor ex;
     GameStage stage = GameStage::UNKNOWN;
@@ -259,9 +253,7 @@ inline constexpr auto ThreePlayerTablePermutations = std::array<SeatingPermutati
 }};
 
 [[nodiscard]] constexpr auto threePlayerTablePermutation(const std::size_t gameIndex) noexcept -> SeatingPermutation
-{
-    return ThreePlayerTablePermutations[gameIndex % std::size(ThreePlayerTablePermutations)];
-}
+{ return ThreePlayerTablePermutations[gameIndex % std::size(ThreePlayerTablePermutations)]; }
 
 struct Beat {
     std::string_view candidate;

@@ -22,8 +22,8 @@
 #include <boost/beast/websocket/ssl.hpp>
 #endif // PREF_SSL
 
-#include <cassert>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <iterator>
@@ -48,9 +48,7 @@ using tcp = net::ip::tcp;
 namespace boost::system {
 // NOLINTNEXTLINE(readability-identifier-naming)
 [[maybe_unused]] inline auto format_as(const error_code& error) -> std::string
-{
-    return error.message();
-}
+{ return error.message(); }
 } // namespace boost::system
 
 namespace pref {
@@ -136,9 +134,7 @@ inline constexpr auto Detached = [](const std::string_view func) {
 
 template<typename Rep, typename Period>
 auto sleepFor(const std::chrono::duration<Rep, Period> duration, net::any_io_executor ex) -> task<>
-{
-    co_await SteadyTimer{ex, duration}.async_wait();
-}
+{ co_await SteadyTimer{ex, duration}.async_wait(); }
 
 inline auto sendToOne(const ChannelPtr& ch, std::string payload) -> task<>
 {

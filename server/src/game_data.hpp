@@ -82,14 +82,10 @@ template<typename GameDataT>
 }
 
 [[nodiscard]] inline auto userPlayerId(const GameData& data, const PlayerNameView playerName)
-{
-    return pref::find_value(data.users(), playerName, &User::player_name, &User::player_id);
-}
+{ return pref::find_value(data.users(), playerName, &User::player_name, &User::player_id); }
 
 [[nodiscard]] inline auto playerPasswordHash(const GameData& data, const PlayerNameView playerName)
-{
-    return pref::find_value(data.users(), playerName, &User::player_name, &User::password);
-}
+{ return pref::find_value(data.users(), playerName, &User::player_name, &User::password); }
 
 [[nodiscard]] inline auto verifyPlayerIdAndAuthToken(
     const GameData& data, const PlayerIdView playerId, const std::string_view authToken) -> bool
@@ -155,7 +151,11 @@ inline auto addOrUpdateGameDeal(
     for (const auto& card : discardedCards) { deal->add_discarded_cards(card); }
 }
 
-template<typename PlayerChoicesRange, typename PlayerTricksRange, typename PlayerScoresRange, typename TrickHistoryRange>
+template<
+    typename PlayerChoicesRange,
+    typename PlayerTricksRange,
+    typename PlayerScoresRange,
+    typename TrickHistoryRange>
 inline auto addOrUpdateGameDealResult(
     GameData& gameData,
     const std::int32_t gameId,

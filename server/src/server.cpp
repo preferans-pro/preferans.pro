@@ -115,16 +115,18 @@ auto setNextDealTurn() -> void
     auto finishedTrick = DealTrickEntry{};
     finishedTrick.plays.reserve(std::size(ctx().trick) + (std::empty(ctx().talon.current) ? 0 : 1));
     for (const auto& playedCard : ctx().trick) {
-        finishedTrick.plays.push_back(DealTrickCardEntry{
-            .playerId = playedCard.playerId,
-            .card = playedCard.name,
-        });
+        finishedTrick.plays.push_back(
+            DealTrickCardEntry{
+                .playerId = playedCard.playerId,
+                .card = playedCard.name,
+            });
     }
     if (not std::empty(ctx().talon.current)) {
-        finishedTrick.plays.push_back(DealTrickCardEntry{
-            .playerId = {},
-            .card = ctx().talon.current,
-        });
+        finishedTrick.plays.push_back(
+            DealTrickCardEntry{
+                .playerId = {},
+                .card = ctx().talon.current,
+            });
     }
     const auto winnerId = decideTrickWinner(ctx().trick, ctx().trump);
     finishedTrick.winnerPlayerId = winnerId;
@@ -219,9 +221,7 @@ auto setNextDealTurn() -> void
 }
 
 [[nodiscard]] auto findPasserIds() -> std::vector<Player::Id>
-{
-    return players() | rv::filter(equalTo(PREF_PASS), &Player::bid) | rv::transform(&Player::id) | rng::to_vector;
-}
+{ return players() | rv::filter(equalTo(PREF_PASS), &Player::bid) | rv::transform(&Player::id) | rng::to_vector; }
 
 [[nodiscard]] constexpr auto isMiserOrTenGame(const Player& declarer) noexcept -> bool
 {
@@ -264,9 +264,7 @@ auto restartTrustCheckDecision(const Player::IdView secondDefenderId) -> task<>
 }
 
 [[nodiscard]] auto isNewPlayer(const Player::IdView playerId) -> bool
-{
-    return std::empty(playerId) or not ctx().players.contains(playerId);
-}
+{ return std::empty(playerId) or not ctx().players.contains(playerId); }
 
 auto joinPlayer(const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session) -> void
 {
@@ -335,9 +333,7 @@ auto addCardToHand(const Player::IdView playerId, const CardName& card) -> void
 } // clang-format on
 
 [[nodiscard]] auto playerByWhistingChoice(Context::Players& players, const WhistingChoice choice) -> Player&
-{
-    return playerItByWhistingChoice(players, choice)->second;
-}
+{ return playerItByWhistingChoice(players, choice)->second; }
 
 auto openCardsAndLetAnotherWhisterPlay() -> task<>
 {
@@ -507,15 +503,11 @@ auto disconnected(Player::Id playerId) -> task<>
 
 using TrickComparator = std::function<bool(int, int)>;
 [[nodiscard]] constexpr auto compareTricks(const ContractLevel level) -> TrickComparator
-{
-    return level == ContractLevel::Miser ? TrickComparator{std::less_equal{}} : TrickComparator{std::greater_equal{}};
-}
+{ return level == ContractLevel::Miser ? TrickComparator{std::less_equal{}} : TrickComparator{std::greater_equal{}}; }
 
 template<std::ranges::input_range Range, typename Pred>
 [[nodiscard]] auto allPoolsSatisfy(const Range& pools, Pred pred) -> bool
-{
-    return rng::all_of(pools, pred);
-}
+{ return rng::all_of(pools, pred); }
 
 struct DistributedPoolScore {
     std::map<Player::Id, std::int32_t> pools;
@@ -532,8 +524,9 @@ auto distributePoolValue(
     assert(currentPool.contains(std::string{scorePlayerId}) and "score player exists");
     assert(value >= 0 and "distributed pool score is non-negative");
     assert(rng::all_of(opponentIds, [&](const Player::Id& opponentId) { return opponentId != scorePlayerId; }));
-    assert(allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
-           and "pool score must not exceed score target");
+    assert(
+        allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
+        and "pool score must not exceed score target");
 
     auto result = DistributedPoolScore{};
     auto remaining = value;
@@ -545,10 +538,9 @@ auto distributePoolValue(
             continue;
         }
 
-        const auto recipientIt = rng::max_element(
-            opponentIds,
-            std::less<>{},
-            [&](const Player::Id& playerId) { return currentPool.at(playerId) < ScoreTarget ? currentPool.at(playerId) : -1; });
+        const auto recipientIt = rng::max_element(opponentIds, std::less<>{}, [&](const Player::Id& playerId) {
+            return currentPool.at(playerId) < ScoreTarget ? currentPool.at(playerId) : -1;
+        });
         if (recipientIt == std::end(opponentIds) or currentPool.at(*recipientIt) >= ScoreTarget) { break; }
 
         ++result.pools[*recipientIt];
@@ -558,8 +550,9 @@ auto distributePoolValue(
     }
 
     result.dump = -remaining;
-    assert(allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
-           and "pool score must not exceed score target");
+    assert(
+        allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
+        and "pool score must not exceed score target");
     return result;
 }
 
@@ -606,7 +599,9 @@ auto updateScoreSheetForDeal(const bool isDownThreeTricks) -> ScoreSheet
         const auto players = pref::players();
         const auto minTricksTaken = rng::min(players | rv::transform(&Player::tricksTaken));
         auto currentPool = players
-            | rv::transform([&](const Player& player) { return std::pair{player.id, sum(ctx().scoreSheet[player.id].pool)}; })
+            | rv::transform([&](const Player& player) {
+                               return std::pair{player.id, sum(ctx().scoreSheet[player.id].pool)};
+                           })
             | rng::to<std::map<Player::Id, std::int32_t>>;
         for (const auto& player : players) {
             assert(ctx().passGame.now);
@@ -637,21 +632,24 @@ auto updateScoreSheetForDeal(const bool isDownThreeTricks) -> ScoreSheet
 
 auto dealFinished(const bool isDownThreeTricks) -> task<bool>
 {
-    const auto declarerId = findDeclarerId().transform([](const Player::Id& id) { return std::string{id}; }).value_or("");
+    const auto declarerId
+        = findDeclarerId().transform([](const Player::Id& id) { return std::string{id}; }).value_or("");
     const auto contract = std::empty(declarerId) ? std::string{} : ctx().players.at(declarerId).bid;
-    const auto decisions = players() | rv::transform([&](const Player& player) {
-        auto choice = std::string{};
-        if (not declarerId.empty() and player.id == declarerId) {
-            choice = contract;
-        } else if (not std::empty(player.whistingChoice)) {
-            choice = player.whistingChoice;
-        } else if (not std::empty(player.bid)) {
-            choice = player.bid;
-        }
-        return std::pair{player.id, choice};
-    }) | rng::to_vector;
-    const auto tricks
-        = players() | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
+    const auto decisions = players()
+        | rv::transform([&](const Player& player) {
+                               auto choice = std::string{};
+                               if (not declarerId.empty() and player.id == declarerId) {
+                                   choice = contract;
+                               } else if (not std::empty(player.whistingChoice)) {
+                                   choice = player.whistingChoice;
+                               } else if (not std::empty(player.bid)) {
+                                   choice = player.bid;
+                               }
+                               return std::pair{player.id, choice};
+                           })
+        | rng::to_vector;
+    const auto tricks = players()
+        | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
         | rng::to_vector;
     addOrUpdateGameDeal(
         ctx().gameData,
@@ -700,13 +698,7 @@ auto dealFinished(const bool isDownThreeTricks) -> task<bool>
         addOrUpdateUserGame(
             ctx().gameData,
             playerId,
-            makeUserGame(
-                ctx().gameId,
-                ctx().gameDuration,
-                totalPool,
-                totalDump,
-                totalWhists,
-                totalMmr));
+            makeUserGame(ctx().gameId, ctx().gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
     addOrUpdateGameDealResult(
         ctx().gameData,
@@ -774,14 +766,10 @@ auto startGame() -> task<>
 }
 
 [[nodiscard]] auto toServerAuthToken(const std::string_view authToken) -> std::string
-{
-    return hashToken(hex2bytes(authToken));
-}
+{ return hashToken(hex2bytes(authToken)); }
 
 [[nodiscard]] auto generateClientAuthToken() -> std::string
-{
-    return bytes2hex(generateToken());
-}
+{ return bytes2hex(generateToken()); }
 
 auto handleLoginRequest(const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
 {
@@ -1334,9 +1322,7 @@ Player::Player(Id aId, Name aName, PlayerSession::Id aSessionId, const ChannelPt
 }
 
 auto Context::whoseTurnId() const -> Player::IdView
-{
-    return whoseTurnPlayerId;
-}
+{ return whoseTurnPlayerId; }
 
 auto Context::player(const Player::IdView playerId) const -> Player&
 {
@@ -1345,19 +1331,13 @@ auto Context::player(const Player::IdView playerId) const -> Player&
 }
 
 auto Context::playerName(const Player::IdView playerId) const -> Player::NameView
-{
-    return player(playerId).name;
-}
+{ return player(playerId).name; }
 
 auto Context::areWhistersPass() -> bool
-{
-    return 2 == countWhistingChoice(WhistingChoice::Pass);
-}
+{ return 2 == countWhistingChoice(WhistingChoice::Pass); }
 
 auto Context::areWhistersWhist() -> bool
-{
-    return 2 == countWhistingChoice(WhistingChoice::Whist);
-}
+{ return 2 == countWhistingChoice(WhistingChoice::Whist); }
 
 auto Context::areWhistersPassAndWhist() -> bool
 {
@@ -1372,14 +1352,10 @@ auto Context::isHalfWhistAfterPass() -> bool
 }
 
 auto Context::isPassAfterHalfWhist() -> bool
-{
-    return 1 == countWhistingChoice(WhistingChoice::PassPass);
-}
+{ return 1 == countWhistingChoice(WhistingChoice::PassPass); }
 
 auto Context::isWhistAfterHalfWhist() -> bool
-{
-    return 1 == countWhistingChoice(WhistingChoice::PassWhist);
-}
+{ return 1 == countWhistingChoice(WhistingChoice::PassWhist); }
 
 auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
 {
@@ -1447,8 +1423,9 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
         {w1.id, totalPool(w1.id)},
         {w2.id, totalPool(w2.id)},
     };
-    assert(allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
-           and "pool score must not exceed score target");
+    assert(
+        allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
+        and "pool score must not exceed score target");
 
     const auto deficit = [](auto req, auto got) { return std::max(0, req - got); };
     const auto addWhists = [](DealScoreEntry& entry, const Player::IdView playerId, const int amount) {
@@ -1487,8 +1464,9 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
             return whisterScore;
         }
         if (w.choice == WhistingChoice::Whist) {
-            const auto effectiveTricksTaken =
-                rng::any_of(whisters, equalTo(WhistingChoice::Pass), &Whister::choice) ? whistersTakenTricks : w.tricksTaken;
+            const auto effectiveTricksTaken = rng::any_of(whisters, equalTo(WhistingChoice::Pass), &Whister::choice)
+                ? whistersTakenTricks
+                : w.tricksTaken;
             addWhists(whisterScore, declarer.id, effectiveTricksTaken * contractPrice);
             if (deficit(twoWhistersReqTricks, whistersTakenTricks) > 0) {
                 const auto reqTricks = rng::all_of(whisters, equalTo(WhistingChoice::Whist), &Whister::choice)
@@ -1500,7 +1478,8 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
             addWhists(
                 whisterScore,
                 declarer.id,
-                static_cast<std::int32_t>(0.5f * static_cast<float>(twoWhistersReqTricks) * static_cast<float>(contractPrice)));
+                static_cast<std::int32_t>(
+                    0.5f * static_cast<float>(twoWhistersReqTricks) * static_cast<float>(contractPrice)));
         }
         addWhists(whisterScore, declarer.id, declarerFailedTricks * contractPrice);
         return whisterScore;
@@ -1518,8 +1497,9 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
     result.at(w2.id).dump = w2Score.dump;
     result.at(w2.id).whists = w2Score.whists;
 
-    assert(allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
-           and "pool score must not exceed score target");
+    assert(
+        allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
+        and "pool score must not exceed score target");
     return result;
 }
 

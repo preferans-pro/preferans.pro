@@ -32,9 +32,7 @@ namespace pref {
 using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int, CardsNames>;
 
 [[nodiscard]] inline auto players() -> decltype(auto)
-{
-    return ctx().players | rv::values;
-}
+{ return ctx().players | rv::values; }
 
 [[nodiscard]] inline auto findDeclarerId()
 {
@@ -69,14 +67,10 @@ inline auto sendToAll(std::string payload) -> task<>
 }
 
 inline auto forwardToOne(const Player::IdView playerId, const Message& msg) -> task<>
-{
-    return sendToOne(ctx().player(playerId).conn.ch, msg.SerializeAsString());
-}
+{ return sendToOne(ctx().player(playerId).conn.ch, msg.SerializeAsString()); }
 
 inline auto forwardToAll(const Message& msg) -> task<>
-{
-    return sendToAll(msg.SerializeAsString());
-}
+{ return sendToAll(msg.SerializeAsString()); }
 
 inline auto sendToAllExcept(std::string payload, const Player::IdView excludedId) -> task<>
 {
@@ -88,9 +82,7 @@ inline auto sendToAllExcept(std::string payload, const Player::IdView excludedId
 }
 
 inline auto forwardToAllExcept(const Message& msg, const Player::IdView excludedId) -> task<>
-{
-    return sendToAllExcept(msg.SerializeAsString(), excludedId);
-}
+{ return sendToAllExcept(msg.SerializeAsString(), excludedId); }
 
 inline auto sendLoginResponse(
     const ChannelPtr& ch, std::string error, const Player::IdView playerId = {}, std::string authToken = {}) -> task<>
@@ -100,30 +92,20 @@ inline auto sendLoginResponse(
 }
 
 inline auto sendAuthResponse(const ChannelPtr& ch, std::string error, const Player::NameView playerName = {}) -> task<>
-{
-    co_await sendToOne(ch, makeAuthResponse(ctx().stage, playerName, playersIdents(), std::move(error)));
-}
+{ co_await sendToOne(ch, makeAuthResponse(ctx().stage, playerName, playersIdents(), std::move(error))); }
 
 inline auto sendPlayerJoined(const PlayerSession& session) -> task<>
-{
-    return sendToAllExcept(makePlayerJoined(session.playerName, session.playerId), session.playerId);
-}
+{ return sendToAllExcept(makePlayerJoined(session.playerName, session.playerId), session.playerId); }
 
 inline auto sendPlayerLeft(Player::Id playerId) -> task<>
-{
-    return sendToAll(makePlayerLeft(std::move(playerId)));
-}
+{ return sendToAll(makePlayerLeft(std::move(playerId))); }
 
 inline auto sendReadyCheckToOne(const ChannelPtr& ch, const Player::IdView playerId, const ReadyCheckState state)
     -> task<>
-{
-    co_await sendToOne(ch, makeReadyCheck(playerId, state));
-}
+{ co_await sendToOne(ch, makeReadyCheck(playerId, state)); }
 
 inline auto sendForehand() -> task<>
-{
-    return sendToAll(makeForehand(ctx().forehandId));
-}
+{ return sendToAll(makeForehand(ctx().forehandId)); }
 
 inline auto sendTableOrder() -> task<>
 {
@@ -138,14 +120,10 @@ inline auto sendTableOrderToOne(const ChannelPtr& ch) -> task<>
 }
 
 inline auto sendDealCardsExcept(const Player::IdView playerId, const Hand& hand) -> task<>
-{
-    return sendToAllExcept(makeDealCards(playerId, hand | rng::to_vector), playerId);
-}
+{ return sendToAllExcept(makeDealCards(playerId, hand | rng::to_vector), playerId); }
 
 inline auto sendDealCardsFor(const ChannelPtr& ch, const Player::IdView playerId, const Hand& hand) -> task<>
-{
-    co_await sendToOne(ch, makeDealCards(playerId, hand | rng::to_vector));
-}
+{ co_await sendToOne(ch, makeDealCards(playerId, hand | rng::to_vector)); }
 
 inline auto sendPlayerTurn(const PlayerTurnData& playerTurn) -> task<>
 {
@@ -154,52 +132,34 @@ inline auto sendPlayerTurn(const PlayerTurnData& playerTurn) -> task<>
 }
 
 inline auto sendBiddingToOne(const ChannelPtr& ch, const Player::IdView playerId, const std::string_view bid) -> task<>
-{
-    return sendToOne(ch, makeBidding(playerId, bid));
-}
+{ return sendToOne(ch, makeBidding(playerId, bid)); }
 
 inline auto sendBidding(const Player::IdView playerId, const std::string_view bid) -> task<>
-{
-    return sendToAllExcept(makeBidding(playerId, bid), playerId);
-}
+{ return sendToAllExcept(makeBidding(playerId, bid), playerId); }
 
 inline auto sendWhistingToOne(const ChannelPtr& ch, const Player::IdView playerId, const std::string_view choice)
     -> task<>
-{
-    return sendToOne(ch, makeWhisting(playerId, choice));
-}
+{ return sendToOne(ch, makeWhisting(playerId, choice)); }
 
 inline auto sendHowToPlayToOne(const ChannelPtr& ch, const Player::IdView playerId, const std::string_view choice)
     -> task<>
-{
-    return sendToOne(ch, makeHowToPlay(playerId, choice));
-}
+{ return sendToOne(ch, makeHowToPlay(playerId, choice)); }
 
 inline auto sendWhisting(const Player::IdView playerId, const std::string_view choice) -> task<>
-{
-    return sendToAll(makeWhisting(playerId, choice));
-}
+{ return sendToAll(makeWhisting(playerId, choice)); }
 
 inline auto sendHowToPlay(const Player::IdView playerId, const std::string_view choice) -> task<>
-{
-    return sendToAll(makeHowToPlay(playerId, choice));
-}
+{ return sendToAll(makeHowToPlay(playerId, choice)); }
 
 inline auto sendOpenWhistPlayToOne(
     const ChannelPtr& ch, const Player::IdView activeWhisterId, const Player::IdView passiveWhisterId) -> task<>
-{
-    return sendToOne(ch, makeOpenWhistPlay(activeWhisterId, passiveWhisterId));
-}
+{ return sendToOne(ch, makeOpenWhistPlay(activeWhisterId, passiveWhisterId)); }
 
 inline auto sendOpenWhistPlay(const Player::IdView activeWhisterId, const Player::IdView passiveWhisterId) -> task<>
-{
-    return sendToAll(makeOpenWhistPlay(activeWhisterId, passiveWhisterId));
-}
+{ return sendToAll(makeOpenWhistPlay(activeWhisterId, passiveWhisterId)); }
 
 inline auto sendOpenTalonToOne(const ChannelPtr& ch) -> task<>
-{
-    return sendToOne(ch, makeOpenTalon(ctx().talon.current));
-}
+{ return sendToOne(ch, makeOpenTalon(ctx().talon.current)); }
 
 inline auto sendOpenTalon() -> task<>
 {
@@ -263,22 +223,15 @@ inline auto sendTrickFinished() -> task<>
 }
 
 inline auto sendDealFinished(
-    const std::map<PlayerId, std::int32_t>& lastDealMmr,
-    const ScoreSheet& lastDealScoreSheet,
-    const bool isGameOver) -> task<>
-{
-    return sendToAll(makeDealFinished(ctx().scoreSheet, lastDealMmr, lastDealScoreSheet, isGameOver));
-}
+    const std::map<PlayerId, std::int32_t>& lastDealMmr, const ScoreSheet& lastDealScoreSheet, const bool isGameOver)
+    -> task<>
+{ return sendToAll(makeDealFinished(ctx().scoreSheet, lastDealMmr, lastDealScoreSheet, isGameOver)); }
 
 inline auto sendPingPong(const Message& msg, const ChannelPtr& ch) -> task<>
-{
-    co_await sendToOne(ch, msg.SerializeAsString());
-}
+{ co_await sendToOne(ch, msg.SerializeAsString()); }
 
 inline auto sendUserGames(const Player& player) -> task<>
-{
-    co_await sendToOne(player.conn.ch, makeUserGames(ctx().gameData, player.id));
-}
+{ co_await sendToOne(player.conn.ch, makeUserGames(ctx().gameData, player.id)); }
 
 inline auto sendUserGames() -> task<>
 {

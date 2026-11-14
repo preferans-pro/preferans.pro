@@ -55,19 +55,13 @@ concept CharSequence = CompatibleCharByte<std::uint8_t>
 }
 
 [[nodiscard]] inline auto bytes2hex(const std::string_view bytes) -> std::string
-{
-    return Botan::hex_encode(toBytes(bytes), false);
-}
+{ return Botan::hex_encode(toBytes(bytes), false); }
 
 [[nodiscard]] inline auto hashPassword(const std::string_view password) -> std::string
-{
-    return Botan::argon2_generate_pwhash(std::data(password), std::size(password), Botan::system_rng(), 1, 65536, 2);
-}
+{ return Botan::argon2_generate_pwhash(std::data(password), std::size(password), Botan::system_rng(), 1, 65536, 2); }
 
 [[nodiscard]] inline auto verifyPassword(const std::string_view password, const std::string_view hash) -> bool
-{
-    return Botan::argon2_check_pwhash(std::data(password), std::size(password), hash);
-}
+{ return Botan::argon2_check_pwhash(std::data(password), std::size(password), hash); }
 
 [[nodiscard]] inline auto generateToken() -> std::string
 {

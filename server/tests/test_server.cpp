@@ -21,16 +21,12 @@
 template<>
 struct Catch::StringMaker<pref::DealScoreEntry> {
     static auto convert(const pref::DealScoreEntry& entry) -> std::string
-    {
-        return fmt::format("{}", entry);
-    }
+    { return fmt::format("{}", entry); }
 };
 template<>
 struct Catch::StringMaker<std::map<pref::Player::Id, pref::DealScoreEntry>> {
     static auto convert(const std::map<pref::Player::Id, pref::DealScoreEntry>& scoreEntry) -> std::string
-    {
-        return fmt::format("{}", scoreEntry);
-    }
+    { return fmt::format("{}", scoreEntry); }
 };
 
 namespace pref {
@@ -351,9 +347,7 @@ TEST_CASE("calculateFinalResult")
     }
 
     SECTION("empty")
-    {
-        REQUIRE_NOTHROW(calculateFinalResult({}));
-    }
+    { REQUIRE_NOTHROW(calculateFinalResult({})); }
 }
 
 TEST_CASE("makeFinalScore")
@@ -433,9 +427,7 @@ TEST_CASE("makeFinalScore")
     }
 
     SECTION("empty")
-    {
-        REQUIRE(std::empty(makeFinalScore({})));
-    }
+    { REQUIRE(std::empty(makeFinalScore({}))); }
 }
 
 TEST_CASE("auth")

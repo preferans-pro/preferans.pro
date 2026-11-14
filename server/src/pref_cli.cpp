@@ -98,9 +98,9 @@ auto showGame(const GameData& data, const std::int32_t gameId) -> void
 {
     constexpr auto RedSuitAnsi = "\x1b[38;2;255;85;85m";
     constexpr auto AnsiReset = "\x1b[0m";
-    const auto userNamesById = data.users() | rv::transform([](const User& user) {
-        return std::pair{user.player_id(), user.player_name()};
-    }) | rng::to<std::map<std::string, std::string>>;
+    const auto userNamesById = data.users()
+        | rv::transform([](const User& user) { return std::pair{user.player_id(), user.player_name()}; })
+        | rng::to<std::map<std::string, std::string>>;
     const auto cardCell = [RedSuitAnsi, AnsiReset](const std::string_view card) -> std::string {
         const auto rank = cardRank(card);
         const auto suit = cardSuit(card);
@@ -170,8 +170,8 @@ auto showGame(const GameData& data, const std::int32_t gameId) -> void
         const auto talonCells = talonSorted | rv::transform(cardCell) | rng::to_vector;
         const auto talonText = fmt::format("{}", fmt::join(talonCells, " "));
 
-        auto hands
-            = deal.hands() | rv::transform([](const auto& entry) { return std::pair{entry.first, entry.second}; })
+        auto hands = deal.hands()
+            | rv::transform([](const auto& entry) { return std::pair{entry.first, entry.second}; })
             | rng::to_vector;
         rng::sort(hands, std::less{}, &decltype(hands)::value_type::first);
         auto maxNameLen = std::size_t{5};
@@ -179,7 +179,8 @@ auto showGame(const GameData& data, const std::int32_t gameId) -> void
         auto maxChoiceLen = std::size_t{0};
         auto maxDpwLen = std::size_t{0};
         auto maxMmrLen = std::size_t{0};
-        auto rows = std::vector<std::tuple<std::string, std::string, std::string, std::int32_t, std::string, std::string>>{};
+        auto rows
+            = std::vector<std::tuple<std::string, std::string, std::string, std::int32_t, std::string, std::string>>{};
         for (const auto& [playerId, cards] : hands) {
             const auto nameIt = userNamesById.find(playerId);
             const auto& playerName = nameIt != std::end(userNamesById) ? nameIt->second : playerId;

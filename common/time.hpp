@@ -12,9 +12,7 @@
 namespace pref {
 
 [[nodiscard]] inline auto toDateSysSec(const std::int64_t sec) -> date::sys_seconds
-{
-    return date::sys_seconds{std::chrono::seconds{sec}};
-}
+{ return date::sys_seconds{std::chrono::seconds{sec}}; }
 
 [[nodiscard]] inline auto toLocalTime(const std::int64_t timeSinceEpochInSec) -> std::int64_t
 {
@@ -25,24 +23,16 @@ namespace pref {
 }
 
 [[nodiscard]] inline auto localTimeSinceEpochInSec() -> std::int64_t
-{
-    return toLocalTime(date::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count());
-}
+{ return toLocalTime(date::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count()); }
 
 [[nodiscard]] inline auto durationInSec(const std::int64_t start) -> std::int32_t
-{
-    return static_cast<std::int32_t>(localTimeSinceEpochInSec() - start);
-}
+{ return static_cast<std::int32_t>(localTimeSinceEpochInSec() - start); }
 
 [[nodiscard]] inline auto formatDate(const std::int64_t sec) -> std::string
-{
-    return date::format("%m/%d/%Y", toDateSysSec(sec));
-}
+{ return date::format("%m/%d/%Y", toDateSysSec(sec)); }
 
 [[nodiscard]] inline auto formatTime(const std::int64_t sec) -> std::string
-{
-    return date::format("%I:%M %p", toDateSysSec(sec));
-}
+{ return date::format("%I:%M %p", toDateSysSec(sec)); }
 
 [[nodiscard]] inline auto formatDuration(const std::int32_t sec) -> std::string
 {
