@@ -77,6 +77,17 @@ is mutual and can only be managed with `pref-cli`.
 ./<build>/bin/pref-cli ./server/data/game.dat remove --friend <id> <friend-id>
 ```
 
+### Seasons
+
+The rating (MMR) is counted per season. Starting a new season finishes the current one and everyone begins
+from zero MMR again. The winner of a finished season gets a star next to the name, the runner-up gets half a star.
+
+```
+./<build>/bin/pref-cli ./server/data/game.dat add --season     # finish the current season, start a new one
+./<build>/bin/pref-cli ./server/data/game.dat show --seasons   # seasons with their standings and stars
+./<build>/bin/pref-cli ./server/data/game.dat remove --season  # undo: merge the latest season into the previous one
+```
+
 ### Run
 
 ```

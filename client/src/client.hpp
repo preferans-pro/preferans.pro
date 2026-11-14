@@ -277,6 +277,7 @@ enum class GameLang : std::size_t {
     PREF_X(NineWTAnd10, "9WT and 10", "9БП и 10", "9БП и 10")                                                          \
     PREF_X(No, "No", "Ні", "Нет")                                                                                      \
     PREF_X(NoMoreForMe, "No more for me", "Більше не беру", "Моих больше нет")                                         \
+    PREF_X(NoSeasonAwards, "No season wins or runner-up finishes", "Немає перемог чи других місць у сезоні", "Нет побед и вторых мест в сезоне") \
     PREF_X(None, "", "", "")                                                                                           \
     PREF_X(Normal, "Normal", "Звичайна", "Обычная")                                                                    \
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \
@@ -301,6 +302,9 @@ enum class GameLang : std::size_t {
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
     PREF_X(Reveals, "Reveals", "Відкривається", "Открывается")                                                         \
+    PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
+    PREF_X(SeasonRunnerUp, "Season {}: runner-up", "Сезон {}: друге місце", "Сезон {}: второе место")                  \
+    PREF_X(SeasonWinner, "Season {}: winner", "Сезон {}: переможець", "Сезон {}: победитель")                          \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(Settings, "SETTINGS", "НАЛАШТУВАННЯ", "НАСТРОЙКИ")                                                          \
     PREF_X(SevenPlayed, "7 (played)", "7 (зіграною)", "7 (сыгранной)")                                                 \

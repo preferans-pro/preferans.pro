@@ -51,11 +51,15 @@
     }
     .user-header {
       display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
       gap: 8px;
       min-height: 32px;
       margin-bottom: 8px;
     }
+    .user-header .player-analysis-inline { display: contents !important; }
+    .user-header .player-analysis-inline > button { flex: 0 0 auto; }
+    .user-header .analysis-row { flex: 0 0 100%; min-width: 0; }
     .user-header h2 {
       display: flex;
       align-items: center;
@@ -636,6 +640,92 @@
       cursor: pointer;
     }
     .compare-toggle:hover { border-color: var(--accent); }
+    .season-select {
+      width: 100%;
+      /* The sidebar is narrow: a small custom arrow instead of the native one and a compact font
+         leave enough room for the longest label, "ALL SEASONS" */
+      padding: 6px 15px 6px 5px;
+      border: 1px solid var(--table-border);
+      border-radius: 8px;
+      appearance: none;
+      -webkit-appearance: none;
+      background: var(--table-bg-alt) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23f8f8f2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 5px center / 8px auto;
+      color: var(--text);
+      font: inherit;
+      font-weight: 700;
+      font-size: 11px;
+      text-transform: uppercase;
+      text-align: center;
+      text-align-last: center;
+      cursor: pointer;
+    }
+    .season-select:hover,
+    .season-select:focus-visible { border-color: var(--accent); outline: none; }
+    .season-select[hidden],
+    .season-range[hidden] { display: none; }
+    /* The same look as the other secondary notes, e.g., "No games" */
+    .season-range {
+      color: var(--muted);
+      font-size: 11px;
+      font-style: italic;
+      line-height: 1.25;
+      text-align: center;
+    }
+    /* The sidebar is narrow: a line may break between the dates and the duration, but not inside them */
+    .season-range span { white-space: nowrap; }
+    .season-chip {
+      flex: none;
+      align-self: center;
+      padding: 2px 8px;
+      border: 1px solid var(--table-border);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .compare-title .season-chip { margin-left: 8px; vertical-align: middle; }
+    /* A badge with the number of stars, e.g., "★ 2½". The colors are the ones of the badge in the game
+       with the Dracula color scheme: yellowish text and rim on the background color. */
+    .stars {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      margin-left: 6px;
+      padding: 1px 7px 1px 5px;
+      border: 1px solid var(--orange);
+      border-radius: 999px;
+      background: var(--bg);
+      color: var(--orange);
+      font-size: max(11px, 0.72em);
+      font-weight: 700;
+      line-height: 1.3;
+      white-space: nowrap;
+      vertical-align: middle;
+      /* The same cursor wherever the badge is, never the text selection one */
+      cursor: pointer;
+    }
+    /* Next to the title, not inside it: the title has a tooltip and a click action of its own */
+    .user-header .stars {
+      flex: none;
+      align-self: center;
+      margin-left: 0;
+      font-size: 13px;
+    }
+    .star {
+      flex: none;
+      width: 1em;
+      height: 1em;
+      fill: currentColor;
+    }
+    /* The sidebar is narrow: the badge always goes under the name */
+    .list-item .name .stars {
+      display: flex;
+      width: fit-content;
+      margin: 4px 0 0;
+    }
     .compare-toggle.is-active {
       border-color: var(--accent);
       background: rgba(139, 233, 253, 0.12);
@@ -787,6 +877,8 @@
         <span class="app-title-sub">PREFBUFF</span>
       </h1>
       <div class="compare-controls">
+        <select id="season-select" class="season-select" aria-label="Season" title="Season" hidden></select>
+        <div id="season-range" class="season-range" hidden></div>
         <button id="compare-toggle" class="compare-toggle" type="button">Overview</button>
       </div>
       <div id="users"></div>
@@ -801,8 +893,13 @@
   <button id="scroll-top-button" class="scroll-top-button" type="button" aria-label="Scroll to top" title="Scroll to top" hidden>⬆</button>
 
   <script>
+    const CURRENT_SEASON = "current";
+    const ALL_SEASONS = "all";
     const state = {
       users: [],
+      seasons: [],
+      // CURRENT_SEASON follows the newest season, ALL_SEASONS is the whole history, a number is a finished season
+      selectedSeason: CURRENT_SEASON,
       selectedUserId: null,
       selectedGameId: null,
       selectedGameDisplayId: null,
@@ -1154,6 +1251,108 @@
       return user?.player_name || state.playerNames[playerId] || playerId;
     }
 
+    function currentSeason() {
+      return state.seasons.find(s => s.current) || null;
+    }
+
+    function selectedSeasonInfo() {
+      if (state.selectedSeason === ALL_SEASONS) return null;
+      if (state.selectedSeason === CURRENT_SEASON) return currentSeason();
+      return state.seasons.find(s => s.id === state.selectedSeason) || null;
+    }
+
+    // Resolves CURRENT_SEASON to the season number, so that cached stats do not outlive a season.
+    function seasonKey() {
+      if (state.selectedSeason === ALL_SEASONS) return ALL_SEASONS;
+      const season = selectedSeasonInfo();
+      return season ? String(season.id) : CURRENT_SEASON;
+    }
+
+    function seasonQuery() {
+      return state.selectedSeason === CURRENT_SEASON ? "" : `?season=${encodeURIComponent(state.selectedSeason)}`;
+    }
+
+    function hasSeveralSeasons() {
+      return state.seasons.length > 1;
+    }
+
+    function seasonLabel() {
+      if (state.selectedSeason === ALL_SEASONS) return "All seasons";
+      const season = selectedSeasonInfo();
+      return season ? `Season ${season.id}` : "";
+    }
+
+    function seasonChipHtml() {
+      return hasSeveralSeasons() ? `<span class="season-chip">${esc(seasonLabel())}</span>` : "";
+    }
+
+    function formatSeasonDate(epochSec) {
+      if (!epochSec) return "";
+      // Stored as local wall-clock seconds, like the game timestamps: format in UTC.
+      return new Date(Number(epochSec) * 1000).toLocaleDateString("en-US", {
+        timeZone: "UTC",
+        month: "short",
+        day: "numeric",
+        year: "numeric"
+      });
+    }
+
+    const SEC_PER_DAY = 86400;
+    const DAYS_PER_MONTH = 365.25 / 12;
+
+    // How long a season lasted, both its first and last days included: "4 days", "2.6 months".
+    // The same as formatSeasonDuration() in server/src/game_data.hpp.
+    function formatSeasonDuration(startSec, endSec) {
+      const days = Math.max(0, Math.floor(endSec / SEC_PER_DAY) - Math.floor(startSec / SEC_PER_DAY)) + 1;
+      if (days < DAYS_PER_MONTH) return `${days} ${days === 1 ? "day" : "days"}`;
+      const tenths = Math.round((days / DAYS_PER_MONTH) * 10);
+      if (tenths % 10 === 0) return `${tenths / 10} ${tenths === 10 ? "month" : "months"}`;
+      return `${(tenths / 10).toFixed(1)} months`;
+    }
+
+    // The game timestamps are local wall-clock seconds: the same clock for the present moment.
+    function localNowSec() {
+      return Date.now() / 1000 - new Date().getTimezoneOffset() * 60;
+    }
+
+    // From the first game of the season to its last one and how long that is, e.g.,
+    // "Feb 6, 2026 – Apr 25, 2026 (2.6 months)"; the current season lasts until now.
+    // Nothing for a season without games. The parts are never broken across lines.
+    function seasonRangeParts(season) {
+      if (!season || !season.started) return [];
+      const started = formatSeasonDate(season.started);
+      if (season.current) return [`since ${started}`, `(${formatSeasonDuration(season.started, localNowSec())})`];
+      const lastGame = season.ended || season.started;
+      const ended = formatSeasonDate(lastGame);
+      const duration = `(${formatSeasonDuration(season.started, lastGame)})`;
+      return started === ended ? [started, duration] : [`${started} –`, ended, duration];
+    }
+
+    function normalizeSelectedSeason(value) {
+      if (value === CURRENT_SEASON || value === ALL_SEASONS) return value;
+      const id = Number(value);
+      return Number.isInteger(id) && id > 0 ? id : CURRENT_SEASON;
+    }
+
+    const STAR_SVG = `<svg class="star" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg>`;
+
+    // A badge with the number of stars, like in the game: "★ 2½" is two and a half stars, "★ ½" is half a star.
+    // A star for each season won, half a star for each season finished second.
+    function starsHtml(user) {
+      const halfStars = Number(user?.half_stars || 0);
+      if (!Number.isInteger(halfStars) || halfStars < 0) return "";
+      if (halfStars === 0) {
+        return `<span class="stars" role="img" aria-label="No season wins or runner-up finishes" data-tip="No season wins or runner-up finishes">${STAR_SVG}<span>0</span></span>`;
+      }
+      const awards = (Array.isArray(user?.awards) ? user.awards : [])
+        .map(a => `Season ${Number(a.season)}: ${Number(a.place) === 1 ? "winner" : "runner-up"}`)
+        .join("\n");
+      const stars = Math.floor(halfStars / 2);
+      const count = `${stars > 0 ? stars : (halfStars === 0 ? "0" : "")}${halfStars % 2 ? "½" : ""}`;
+      const label = `${halfStars / 2} ${halfStars === 2 ? "star" : "stars"}`;
+      return `<span class="stars" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${STAR_SVG}<span>${count}</span></span>`;
+    }
+
     function normalizeContract(contract) {
       const text = String(contract ?? "").trim();
       return (text === "" || text === "-") ? "Pass" : text;
@@ -1221,6 +1420,7 @@
       try {
         localStorage.setItem(VIEW_STATE_KEY, JSON.stringify({
           selectedUserId: state.selectedUserId,
+          selectedSeason: state.selectedSeason,
           selectedGameId: state.selectedGameId,
           scoreSortKey: state.scoreSortKey,
           scoreSortDir: state.scoreSortDir,
@@ -1239,6 +1439,7 @@
         if (!raw) return;
         const parsed = JSON.parse(raw);
         state.selectedUserId = parsed?.selectedUserId ?? null;
+        state.selectedSeason = normalizeSelectedSeason(parsed?.selectedSeason);
         state.selectedGameId = Number.isInteger(parsed?.selectedGameId) ? parsed.selectedGameId : null;
         state.scoreSortKey = parsed?.scoreSortKey || "game";
         state.scoreSortDir = (parsed?.scoreSortDir === "asc" || parsed?.scoreSortDir === "desc") ? parsed.scoreSortDir : "desc";
@@ -1259,6 +1460,7 @@
         if (!selectedUserId) return { selectedUserFromUrl: false, selectLatestGame: false };
         const selectLatestGame = url.searchParams.get("selectLatestGame") === "1";
         state.selectedUserId = selectedUserId;
+        state.selectedSeason = CURRENT_SEASON; // the game links to what it shows: the current season
         state.selectedGameId = null;
         state.selectedGameDisplayId = null;
         url.searchParams.delete("selectedUserId");
@@ -1618,14 +1820,20 @@
       };
     }
 
+    function handStatsKey() {
+      return `${seasonKey()}:${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}`;
+    }
+
     async function loadHandStatsIfNeeded() {
       if (!state.selectedUserId) return;
-      const cacheKey = `${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}`;
+      const cacheKey = handStatsKey();
       if (state.handStatsCacheKey === cacheKey || state.handStatsLoading) return;
       state.handStatsLoading = true;
       state.handStatsError = "";
       renderMain();
       const userIdAtRequestStart = state.selectedUserId;
+      const seasonAtRequestStart = seasonKey();
+      const seasonQueryAtRequestStart = seasonQuery();
       try {
         const fetchWithTimeout = (path, ms) => new Promise(resolve => {
           let done = false;
@@ -1636,7 +1844,7 @@
         const allGameDetails = await Promise.all(
           state.games.map(g => fetchWithTimeout(`api/games/${g.id}`, 15000))
         );
-        if (state.selectedUserId !== userIdAtRequestStart) return;
+        if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
         const valid = allGameDetails.filter(Boolean);
         state.handStats = computeHandStatsForPlayer(state.selectedUserId, valid);
         const allPlayerIds = new Set();
@@ -1648,8 +1856,9 @@
         const visibleIds = new Set(state.users.map(u => u.player_id));
         const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId && visibleIds.has(pid));
         const opponentGamesLists = await Promise.all(
-          opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games`, 15000))
+          opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtRequestStart}`, 15000))
         );
+        if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
         state.opponentHandStats = {};
         opponentIds.forEach((pid, i) => {
           const opponentUser = state.users.find(u => u.player_id === pid);
@@ -1703,11 +1912,18 @@
       }
     }
 
+    // The analysis describes the selected season only, so every season has its own.
+    function analysisKeyFor(userId) {
+      return `${seasonKey()}:${userId}`;
+    }
+
     async function generatePlayerAnalysis() {
       const userId = state.selectedUserId;
       if (!userId || !state.handStats) return;
       const user = state.users.find(u => u.player_id === userId);
-      state.analysisLoadingFor = userId;
+      const season = seasonKey();
+      const analysisKey = analysisKeyFor(userId);
+      state.analysisLoadingFor = analysisKey;
       state.analysisErrorFor = null;
       state.analysisError = "";
       renderMain();
@@ -1758,6 +1974,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             player_id: userId,
+            season,
             player_name: user?.player_name || userId,
             stats: stripStats(state.handStats),
             gameTotals: stripTotals(buildTotals(state.games)),
@@ -1766,12 +1983,12 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-        state.analysisByUser[userId] = String(data?.text || "").trim();
+        state.analysisByUser[analysisKey] = String(data?.text || "").trim();
       } catch (err) {
-        state.analysisErrorFor = userId;
+        state.analysisErrorFor = analysisKey;
         state.analysisError = String(err?.message || err || "Failed to generate analysis.");
       } finally {
-        if (state.analysisLoadingFor === userId) state.analysisLoadingFor = null;
+        if (state.analysisLoadingFor === analysisKey) state.analysisLoadingFor = null;
         renderMain();
       }
     }
@@ -1790,30 +2007,89 @@
       renderMain();
     }
 
+    let seasonSelectSignature = "";
+
+    function renderSeasonSelect() {
+      const selectEl = document.getElementById("season-select");
+      const rangeEl = document.getElementById("season-range");
+      if (!selectEl || !rangeEl) return;
+      const visible = !state.signedOut && hasSeveralSeasons();
+      selectEl.hidden = !visible;
+      // Rebuild the options only when the seasons change: a rebuild closes an open dropdown.
+      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",");
+      if (signature !== seasonSelectSignature) {
+        seasonSelectSignature = signature;
+        const newestFirst = [...state.seasons].reverse();
+        selectEl.innerHTML = newestFirst.map(s =>
+          `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">Season ${Number(s.id)}</option>`
+        ).join("") + `<option value="${ALL_SEASONS}">All seasons</option>`;
+      }
+      selectEl.value = String(state.selectedSeason);
+      const rangeParts = visible ? seasonRangeParts(selectedSeasonInfo()) : [];
+      rangeEl.innerHTML = rangeParts.map(part => `<span>${esc(part)}</span>`).join(" ");
+      rangeEl.hidden = rangeParts.length === 0;
+    }
+
+    async function selectSeason(value) {
+      const season = normalizeSelectedSeason(value);
+      if (season === state.selectedSeason) return;
+      state.selectedSeason = season;
+      state.selectedGameId = null;
+      state.selectedGameDisplayId = null;
+      state.gameDetails = null;
+      state.gameDetailsMessage = "";
+      state.activeHandFilter = "";
+      state.games = [];
+      state.opponentHandStats = {};
+      state.comparisonData = null;
+      state.comparisonError = "";
+      state.comparisonCacheKey = "";
+      resetHandStats();
+      saveViewState();
+      try {
+        await loadUsers();
+        if (state.selectedUserId && state.users.some(u => u.player_id === state.selectedUserId)) {
+          await loadGames();
+        }
+      } catch (err) {
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          return;
+        }
+        throw err;
+      }
+      render();
+      loadHandStatsIfNeeded().catch(() => {});
+    }
+
     function renderUsers() {
+      renderSeasonSelect();
       const usersEl = document.getElementById("users");
       const compareToggle = document.getElementById("compare-toggle");
       if (compareToggle) {
         compareToggle.classList.toggle("is-active", state.comparisonMode);
         compareToggle.textContent = "Overview";
       }
+      // The hovered element is about to be replaced and will never report that the mouse left it
+      if (usersEl.querySelector("[data-tip]:hover")) hideStatTooltip();
       usersEl.innerHTML = state.users.map(u => {
         const mmrText = String(u.total_mmr);
         if (state.comparisonMode) {
           return `
           <div class="list-item" data-user-id="${esc(u.player_id)}">
-            <div class="name">${esc(u.player_name)}</div>
+            <div class="name">${esc(u.player_name)}${starsHtml(u)}</div>
             <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
           </div>
           `;
         }
         return `
         <div class="list-item ${u.player_id === state.selectedUserId ? "active" : ""}" data-user-id="${esc(u.player_id)}">
-          <div class="name">${esc(u.player_name)}</div>
+          <div class="name">${esc(u.player_name)}${starsHtml(u)}</div>
           <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
         </div>
         `;
       }).join("");
+      wireStatTooltips(usersEl);
       usersEl.querySelectorAll("[data-user-id]").forEach(el => {
         el.addEventListener("click", async (e) => {
           if (state.comparisonMode) {
@@ -2347,6 +2623,16 @@
       statTooltipEl.style.display = "none";
     }
 
+    // Shows the tooltip of every [data-tip] element under the root as soon as it is hovered.
+    function wireStatTooltips(root) {
+      root.querySelectorAll("[data-tip]").forEach(el => {
+        if (el.classList.contains("trend-panel")) return; // has a tooltip of its own
+        el.addEventListener("mouseenter", e => showStatTooltip(el.dataset.tip || "", e));
+        el.addEventListener("mousemove", moveStatTooltip);
+        el.addEventListener("mouseleave", hideStatTooltip);
+      });
+    }
+
     function showTrendTooltip(e) {
       const panel = e.currentTarget;
       const values = String(panel.dataset.mmrValues || "")
@@ -2434,6 +2720,10 @@
       return `${total} • <span class="score-good">${positive}</span> • <span class="score-bad">${negative}</span> • <span class="${scoreClass(formatSignedInteger(totalMmr))}">${formatSignedInteger(totalMmr)}</span><span class="mmr-suffix"> MMR</span>`;
     }
 
+    function comparisonKey(ids) {
+      return `cmp:${seasonKey()}:${[...ids].sort().join(",")}:${lastDataVersion || 0}`;
+    }
+
     async function loadComparisonIfNeeded() {
       const ids = state.users.map(u => u.player_id);
       state.comparisonSelectedUserIds = [...ids];
@@ -2442,12 +2732,17 @@
         state.comparisonCacheKey = "";
         return;
       }
-      const cacheKey = `cmp:${[...ids].sort().join(",")}:${lastDataVersion || 0}`;
+      const cacheKey = comparisonKey(ids);
       if (state.comparisonCacheKey === cacheKey || state.comparisonLoading) return;
       state.comparisonLoading = true;
       state.comparisonError = "";
       renderMain();
       const idsAtStart = ids.join("|");
+      const seasonAtStart = seasonKey();
+      const seasonQueryAtStart = seasonQuery();
+      const isStale = () => !state.comparisonMode
+        || state.users.map(u => u.player_id).join("|") !== idsAtStart
+        || seasonKey() !== seasonAtStart;
       try {
         const fetchWithTimeout = (path, ms) => new Promise(resolve => {
           let done = false;
@@ -2456,9 +2751,9 @@
                    .catch(() => { if (!done) { done = true; clearTimeout(timer); resolve(null); } });
         });
         const gamesLists = await Promise.all(
-          ids.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games`, 15000))
+          ids.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtStart}`, 15000))
         );
-        if (!state.comparisonMode || state.users.map(u => u.player_id).join("|") !== idsAtStart) return;
+        if (isStale()) return;
         const uniqueGameIds = new Set();
         gamesLists.forEach(list => {
           (Array.isArray(list) ? list : []).forEach(g => uniqueGameIds.add(Number(g.id)));
@@ -2466,7 +2761,7 @@
         const details = await Promise.all(
           [...uniqueGameIds].map(id => fetchWithTimeout(`api/games/${id}`, 15000))
         );
-        if (!state.comparisonMode || state.users.map(u => u.player_id).join("|") !== idsAtStart) return;
+        if (isStale()) return;
         const validDetails = details.filter(Boolean);
         const byUser = {};
         ids.forEach((pid, i) => {
@@ -2485,7 +2780,7 @@
         state.comparisonError = String(err?.message || err || "Failed to load group view.");
       } finally {
         state.comparisonLoading = false;
-        if (state.comparisonMode && state.users.map(u => u.player_id).join("|") === idsAtStart) renderMain();
+        if (state.comparisonMode) renderMain();
       }
     }
 
@@ -2644,8 +2939,8 @@
       });
       const rows = comparisonRowDefs();
       const headerCells = orderedIds.map(pid => {
-        const name = data.byUser[pid]?.user?.player_name || pid;
-        return `<th>${esc(name)}</th>`;
+        const user = data.byUser[pid]?.user;
+        return `<th>${esc(user?.player_name || pid)}${starsHtml(user)}</th>`;
       }).join("");
       const bodyRows = rows.map(row => {
         if (row.section) {
@@ -2668,7 +2963,7 @@
       }).join("");
       content.innerHTML = `
         <div class="compare-title-row">
-          <h2 class="compare-title">Overview</h2>
+          <h2 class="compare-title">Overview${seasonChipHtml()}</h2>
           <button type="button" class="compare-close compare-floating-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
         </div>
         <div class="compare-table-outer">
@@ -2689,11 +2984,7 @@
       content.querySelectorAll("[data-action='compare-exit']").forEach(el => {
         el.addEventListener("click", () => exitComparisonMode());
       });
-      content.querySelectorAll("[data-tip]").forEach(el => {
-        el.addEventListener("mouseenter", e => showStatTooltip(el.dataset.tip || "", e));
-        el.addEventListener("mousemove", moveStatTooltip);
-        el.addEventListener("mouseleave", hideStatTooltip);
-      });
+      wireStatTooltips(content);
     }
 
     function updateOverviewFloatingButton() {
@@ -2720,7 +3011,7 @@
         const overviewIds = state.users.map(u => u.player_id);
         if (overviewIds.length >= 2
             && !state.comparisonLoading
-            && state.comparisonCacheKey !== `cmp:${[...overviewIds].sort().join(",")}:${lastDataVersion || 0}`) {
+            && state.comparisonCacheKey !== comparisonKey(overviewIds)) {
           loadComparisonIfNeeded().catch(() => {});
         }
         if (mainEl) mainEl.scrollTop = prevMainScrollTop;
@@ -2742,28 +3033,27 @@
       const totals = buildTotals(state.games);
       const trendWidth = Math.max(320, Math.round((content.clientWidth || mainEl?.clientWidth || 560) - 4));
       const trend = buildMmrTrendSvg(state.games, trendWidth);
-      const handStatsCacheKey = `${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}`;
-      if (!state.handStatsLoading && state.games.length > 0 && state.handStatsCacheKey !== handStatsCacheKey) {
+      if (!state.handStatsLoading && state.games.length > 0 && state.handStatsCacheKey !== handStatsKey()) {
         loadHandStatsIfNeeded().catch(() => {});
       }
 
       const analysisInline = (state.handStats && state.handStats.handsCount > 0) ? (() => {
-        const userId = state.selectedUserId;
-        const analysisText = state.analysisByUser[userId];
-        const isLoading = state.analysisLoadingFor === userId;
-        const hasError = state.analysisErrorFor === userId;
+        const analysisKey = analysisKeyFor(state.selectedUserId);
+        const analysisText = state.analysisByUser[analysisKey];
+        const isLoading = state.analysisLoadingFor === analysisKey;
+        const hasError = state.analysisErrorFor === analysisKey;
         if (!analysisText && !isLoading && !hasError) {
           queueMicrotask(() => { generatePlayerAnalysis().catch(() => {}); });
         }
         if (hasError) return "";
         const collapsed = state.analysisCollapsed;
         const aiBadge = `<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;margin-right:4px;" title="Generated by a large language model from this player's statistics.">AI</span>`;
-        const inner = collapsed ? `<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">AI</span>` : (analysisText ? `${aiBadge}<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">Generating player analysis with AI...</span>` : ""));
-        return `<div class="player-analysis-inline" style="flex:1;min-width:0;display:flex;align-items:baseline;gap:6px;line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? "Show" : "Hide"} analysis" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}</button><div style="flex:1;min-width:0;">${inner}</div></div>`;
+        const inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">Generating player analysis with AI...</span>` : ""));
+        return `<div class="player-analysis-inline" style="line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? "Show" : "Hide"} analysis" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">AI</span></button>${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}</div>`;
       })() : "";
       const gamesTable = `
         <div class="games-block">
-          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="Toggle sidebar" title="Toggle sidebar">☰</button><h2 class="clearable" data-action="clear-main-selection" title="Clear selected game and stat filters">${esc(user.player_name)}</h2>${analysisInline}</div>
+          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="Toggle sidebar" title="Toggle sidebar">☰</button><h2 class="clearable" data-action="clear-main-selection" title="Clear selected game and stat filters">${esc(user.player_name)}</h2>${starsHtml(user)}${seasonChipHtml()}${analysisInline}</div>
           <div class="summary-cards">
             <div class="summary-card" data-tip="Total number of games.">
               <div class="summary-label">Games</div>
@@ -2970,12 +3260,7 @@
       if (filteredWrap) filteredWrap.scrollTop = prevFilteredScrollTop;
       if (mainEl) mainEl.scrollTop = prevMainScrollTop;
       syncSelectedGameIntoView(content);
-      content.querySelectorAll("[data-tip]").forEach(el => {
-        if (el.classList.contains("trend-panel")) return;
-        el.addEventListener("mouseenter", e => showStatTooltip(el.dataset.tip || "", e));
-        el.addEventListener("mousemove", moveStatTooltip);
-        el.addEventListener("mouseleave", hideStatTooltip);
-      });
+      wireStatTooltips(content);
       content.querySelectorAll(".trend-panel").forEach(el => {
         el.addEventListener("mouseenter", showTrendTooltip);
         el.addEventListener("mousemove", showTrendTooltip);
@@ -3218,12 +3503,21 @@
       renderMain();
     }
 
+    async function loadSeasons() {
+      const seasons = await api("api/seasons");
+      state.seasons = Array.isArray(seasons) ? seasons : [];
+      // A finished season stays selected, unless it is gone (e.g., removed with pref-cli).
+      const isKnown = typeof state.selectedSeason !== "number"
+        || state.seasons.some(s => s.id === state.selectedSeason && !s.current);
+      if (!isKnown || !hasSeveralSeasons()) state.selectedSeason = CURRENT_SEASON;
+    }
+
     async function loadUsers() {
-      state.users = await api("api/users");
+      state.users = await api(`api/users${seasonQuery()}`);
     }
 
     async function loadGames() {
-      state.games = await api(`api/users/${encodeURIComponent(state.selectedUserId)}/games`);
+      state.games = await api(`api/users/${encodeURIComponent(state.selectedUserId)}/games${seasonQuery()}`);
     }
 
     async function refreshData() {
@@ -3236,6 +3530,7 @@
         }
         if (currentVersion !== null) lastDataVersion = currentVersion;
         try {
+          await loadSeasons();
           await loadUsers();
         } catch (err) {
           if (!isUnauthorized(err)) throw err;
@@ -3357,8 +3652,15 @@
             updateScrollTopButton();
           });
         });
+        const seasonSelect = document.getElementById("season-select");
+        if (seasonSelect) {
+          seasonSelect.addEventListener("change", () => {
+            selectSeason(seasonSelect.value).catch(() => {});
+          });
+        }
         loadViewState();
         const urlSelection = applySelectedUserIdFromUrl();
+        await loadSeasons();
         await loadUsers();
         if (state.selectedUserId && state.users.some(u => u.player_id === state.selectedUserId)) {
           await loadGames();

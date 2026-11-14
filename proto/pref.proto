@@ -278,9 +278,18 @@ message User {
   int32 version = 100;
 }
 
+// A rating period. A season owns the games with IDs in [first_game_id, the next season's first_game_id).
+message Season {
+  int32 id = 1; // 1-based season number
+  int64 started = 2; // same clock as UserGame.timestamp
+  int32 first_game_id = 3;
+}
+
 message GameData {
   repeated User users = 1;
   repeated Game games = 2;
+  // Ordered, the last one is the current season. Empty means everything belongs to the implicit season #1.
+  repeated Season seasons = 3;
   int32 version = 100;
 }
 
@@ -288,8 +297,20 @@ message UserGames {
   repeated UserGame games = 1;
 }
 
+// A finished season awards its winner (place 1) with a star and its runner-up (place 2) with half a star.
+message SeasonAward {
+  int32 season = 1;
+  int32 place = 2;
+}
+
+message SeasonAwards {
+  repeated SeasonAward awards = 1;
+}
+
 message Ladder {
-  map<string /*player_id*/, int32 /*total_mmr*/> mmr = 1;
+  map<string /*player_id*/, int32 /*current_season_mmr*/> mmr = 1;
+  map<string /*player_id*/, SeasonAwards> awards = 2; // of the finished seasons
+  int32 season = 3; // current season number
 }
 
 

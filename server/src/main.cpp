@@ -71,6 +71,7 @@ auto main(const int argc, const char* const argv[]) -> int
             PREF_W("game data is not provided");
         }
         ctx.gameId = pref::lastGameId(ctx.gameData);
+        PREF_I("season: {}, lastGameId: {}", pref::currentSeasonId(ctx.gameData), ctx.gameId);
 #ifdef PREF_SSL
         auto accept = pref::createAcceptor(
             pref::loadCertificate(

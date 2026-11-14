@@ -43,6 +43,8 @@ inline constexpr std::string_view DiamondSign = PREF_DIAMOND;
 
 #define PREF_ARROW_RIGHT "▶"
 #define PREF_FOREHAND_SIGN "\xF0\x9F\x83\x8F"
+#define PREF_STAR "★"
+#define PREF_HALF "½"
 
 #define PREF_SIX "6"
 #define PREF_SEVEN "7"
@@ -200,6 +202,31 @@ template<typename Value>
 { return std::bind_front(std::not_equal_to{}, std::forward<Value>(value)); }
 
 constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::forward<Rng>(rng), 0, std::plus{}); };
+
+inline constexpr auto WinnerPlace = std::int32_t{1};
+inline constexpr auto RunnerUpPlace = std::int32_t{2};
+inline constexpr auto WinnerHalfStars = std::int32_t{2};
+inline constexpr auto RunnerUpHalfStars = std::int32_t{1};
+
+// A star is two half-stars: the winner of a season gets a star, the runner-up gets half a star
+[[nodiscard]] constexpr auto halfStarsForPlace(const std::int32_t place) noexcept -> std::int32_t
+{ return place == WinnerPlace ? WinnerHalfStars : (place == RunnerUpPlace ? RunnerUpHalfStars : 0); }
+
+[[nodiscard]] inline auto totalHalfStars(const SeasonAwards& awards) -> std::int32_t
+{
+    return rng::accumulate(
+        awards.awards(), 0, std::plus{}, [](const SeasonAward& award) { return halfStarsForPlace(award.place()); });
+}
+
+// A badge with the number of stars: "★2½" is two and a half stars, "★½" is half a star, nothing without stars.
+[[nodiscard]] inline auto formatStars(const std::int32_t halfStars) -> std::string
+{
+    if (halfStars <= 0) { return {}; }
+    auto result = std::string{PREF_STAR};
+    if (const auto stars = halfStars / 2; stars > 0) { result += fmt::to_string(stars); }
+    if (halfStars % 2 != 0) { result += PREF_HALF; }
+    return result;
+}
 
 template<typename T>
 concept use_refable = !std::is_trivially_copyable_v<T> && !std::is_reference_v<T>;

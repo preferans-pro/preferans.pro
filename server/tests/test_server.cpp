@@ -548,6 +548,214 @@ TEST_CASE("friends")
     }
 }
 
+TEST_CASE("seasons")
+{
+    auto data = GameData{};
+    for (const auto* id : {"alice", "bob", "carol", "dave"}) {
+        auto& user = *data.add_users();
+        user.set_player_id(id);
+        user.set_player_name(id);
+    }
+    const auto play = [&](const std::int32_t gameId, const std::array<std::int32_t, 3> mmr) {
+        static constexpr auto ids = std::array{"alice", "bob", "carol"};
+        for (auto i = 0uz; i < std::size(ids); ++i) {
+            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            game.set_mmr(mmr[i]);
+            addOrUpdateUserGame(data, ids[i], game);
+        }
+    };
+    const auto places = [&](const std::int32_t seasonId) {
+        const auto standings = seasonStandings(data, seasonId);
+        return standings
+            | rv::transform([](const SeasonStanding& s) { return std::tuple{s.playerId, s.mmr, s.games, s.place}; })
+            | rng::to_vector;
+    };
+    using Places = std::vector<std::tuple<std::string, std::int32_t, std::int32_t, std::int32_t>>;
+    using HalfStars = std::map<PlayerId, std::int32_t>;
+    // {season, place} of every award of the player
+    const auto awardsOf = [&](const PlayerId& playerId) {
+        const auto awards = seasonAwardsByPlayerId(data);
+        auto result = std::vector<std::pair<std::int32_t, std::int32_t>>{};
+        if (not awards.contains(playerId)) { return result; }
+        for (const auto& award : awards.at(playerId).awards()) { result.emplace_back(award.season(), award.place()); }
+        return result;
+    };
+    using Awards = std::vector<std::pair<std::int32_t, std::int32_t>>;
+    const auto userGameIds = [&](const PlayerId& playerId) {
+        auto msg = Message{};
+        REQUIRE(msg.ParseFromString(makeUserGames(data, playerId)));
+        const auto games = makeMethod<UserGames>(msg);
+        REQUIRE(games);
+        return games->games() | rv::transform(&UserGame::id) | rng::to_vector;
+    };
+
+    SECTION("without seasons everything is the season #1 and nobody has stars")
+    {
+        play(1, {100, -30, -70});
+        play(2, {-10, 50, -40});
+        REQUIRE(currentSeasonId(data) == FirstSeasonId);
+        REQUIRE(seasonIdByGameId(data, 1) == FirstSeasonId);
+        REQUIRE(seasonIdByGameId(data, 2) == FirstSeasonId);
+        REQUIRE(seasonMmr(data, "alice", FirstSeasonId) == 90);
+        REQUIRE(places(FirstSeasonId) == Places{{"alice", 90, 2, 1}, {"bob", 20, 2, 2}, {"carol", -110, 2, 3}});
+        REQUIRE(halfStarsByPlayerId(data).empty());
+        REQUIRE(userGameIds("alice") == std::vector{1, 2});
+        REQUIRE(lastGameId(data) == 2);
+    }
+
+    SECTION("a new season starts from zero and awards the finished one")
+    {
+        play(1, {100, -30, -70});
+        play(2, {-10, 50, -40});
+        const auto season = startNewSeason(data, 5000);
+        REQUIRE(season.id() == 2);
+        REQUIRE(season.started() == 5000);
+        REQUIRE(season.first_game_id() == 3);
+        REQUIRE(data.seasons_size() == 2);
+        REQUIRE(data.seasons(0).id() == FirstSeasonId);
+        REQUIRE(data.seasons(0).started() == 1001); // the first game
+        REQUIRE(currentSeasonId(data) == 2);
+
+        REQUIRE(seasonMmr(data, "alice", 2) == 0);
+        REQUIRE(places(2).empty());
+        REQUIRE(userGameIds("alice").empty());
+        REQUIRE(seasonMmr(data, "alice", 1) == 90); // the finished season is kept
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+
+        play(3, {-20, -40, 60});
+        REQUIRE(seasonIdByGameId(data, 2) == 1);
+        REQUIRE(seasonIdByGameId(data, 3) == 2);
+        REQUIRE(seasonMmr(data, "carol", 2) == 60);
+        REQUIRE(seasonMmr(data, "carol", 1) == -110);
+        REQUIRE(userGameIds("carol") == std::vector{3});
+        REQUIRE(places(2) == Places{{"carol", 60, 1, 1}, {"alice", -20, 1, 2}, {"bob", -40, 1, 3}});
+        // the current season awards nothing until it is finished
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+    }
+
+    SECTION("a season is dated by its first and last games")
+    {
+        using TimeSpan = std::optional<std::pair<std::int64_t, std::int64_t>>;
+        REQUIRE(seasonGamesTimeSpan(data, FirstSeasonId) == TimeSpan{});
+        play(1, {100, -30, -70});
+        play(2, {-10, 50, -40});
+        REQUIRE(seasonGamesTimeSpan(data, FirstSeasonId) == TimeSpan{{1001, 1002}});
+        startNewSeason(data, 5000);
+        REQUIRE(seasonGamesTimeSpan(data, 1) == TimeSpan{{1001, 1002}});
+        REQUIRE(seasonGamesTimeSpan(data, 2) == TimeSpan{}); // nothing is played yet
+        play(3, {-20, -40, 60});
+        REQUIRE(seasonGamesTimeSpan(data, 2) == TimeSpan{{1003, 1003}});
+    }
+
+    SECTION("stars add up over the seasons")
+    {
+        play(1, {100, -30, -70});
+        startNewSeason(data, 5000);
+        play(2, {-10, 50, -40}); // bob, alice, carol
+        startNewSeason(data, 6000);
+        play(3, {30, 20, -50}); // alice, bob, carol
+        startNewSeason(data, 7000);
+        REQUIRE(currentSeasonId(data) == 4);
+        // alice: 1st, 2nd, 1st; bob: 2nd, 1st, 2nd
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", 5}, {"bob", 4}});
+        REQUIRE(awardsOf("alice") == Awards{{1, WinnerPlace}, {2, RunnerUpPlace}, {3, WinnerPlace}});
+        REQUIRE(awardsOf("bob") == Awards{{1, RunnerUpPlace}, {2, WinnerPlace}, {3, RunnerUpPlace}});
+        REQUIRE(awardsOf("carol").empty());
+        REQUIRE(totalHalfStars(seasonAwardsByPlayerId(data).at("alice")) == 5);
+    }
+
+    SECTION("those who did not play in a season are not ranked")
+    {
+        play(1, {-100, -30, 130});
+        REQUIRE(rng::none_of(seasonStandings(data, 1), equalTo(std::string{"dave"}), &SeasonStanding::playerId));
+        startNewSeason(data, 5000);
+        REQUIRE_FALSE(halfStarsByPlayerId(data).contains("dave"));
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"carol", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+    }
+
+    SECTION("players with equal MMR share a place")
+    {
+        play(1, {50, 50, -100});
+        REQUIRE(places(1) == Places{{"alice", 50, 1, 1}, {"bob", 50, 1, 1}, {"carol", -100, 1, 3}});
+        startNewSeason(data, 5000);
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", WinnerHalfStars}});
+        play(2, {80, -40, -40});
+        startNewSeason(data, 6000);
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", 4}, {"bob", 3}, {"carol", RunnerUpHalfStars}});
+    }
+
+    SECTION("nobody is awarded when all are level")
+    {
+        play(1, {0, 0, 0});
+        startNewSeason(data, 5000);
+        REQUIRE(halfStarsByPlayerId(data).empty());
+    }
+
+    SECTION("an empty season keeps the game IDs of the next one apart")
+    {
+        play(1, {100, -30, -70});
+        startNewSeason(data, 5000);
+        startNewSeason(data, 6000); // nothing was played in the season #2
+        REQUIRE(data.seasons(1).first_game_id() == 2);
+        REQUIRE(data.seasons(2).first_game_id() == 2);
+        play(2, {10, 20, -30});
+        REQUIRE(seasonIdByGameId(data, 2) == 3);
+        REQUIRE(places(2).empty());
+        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+    }
+
+    SECTION("a new game never gets an ID of a finished season")
+    {
+        play(1, {100, -30, -70});
+        play(2, {-10, 50, -40});
+        startNewSeason(data, 5000);
+        for (auto& user : *data.mutable_users()) { user.clear_games(); }
+        REQUIRE(lastGameId(data) == 2);
+        REQUIRE(seasonIdByGameId(data, lastGameId(data) + 1) == 2);
+    }
+
+    SECTION("removeLastSeason merges the games back")
+    {
+        REQUIRE_FALSE(removeLastSeason(data));
+        play(1, {100, -30, -70});
+        startNewSeason(data, 5000);
+        play(2, {-10, 50, -40});
+        REQUIRE(removeLastSeason(data));
+        REQUIRE(currentSeasonId(data) == FirstSeasonId);
+        REQUIRE(seasonMmr(data, "alice", FirstSeasonId) == 90);
+        REQUIRE(halfStarsByPlayerId(data).empty());
+        REQUIRE(userGameIds("alice") == std::vector{1, 2});
+        REQUIRE_FALSE(removeLastSeason(data)); // the season #1 always stays
+    }
+}
+
+TEST_CASE("formatSeasonDuration")
+{
+    static constexpr auto day = std::int64_t{86'400};
+    static constexpr auto start = 1'770'336'000 + 20 * 3600; // Feb 6, 2026, 20:00
+    REQUIRE(formatSeasonDuration(start, start) == "1 day");
+    REQUIRE(formatSeasonDuration(start, start + 3 * 3600) == "1 day"); // the same evening
+    REQUIRE(formatSeasonDuration(start, start + 5 * 3600) == "2 days"); // after midnight
+    REQUIRE(formatSeasonDuration(start, start + 3 * day) == "4 days");
+    REQUIRE(formatSeasonDuration(start, start + 29 * day) == "30 days");
+    REQUIRE(formatSeasonDuration(start, start + 30 * day) == "1 month");
+    REQUIRE(formatSeasonDuration(start, start + 78 * day) == "2.6 months"); // Feb 6 - Apr 25
+    REQUIRE(formatSeasonDuration(start, start + 90 * day) == "3 months");
+    REQUIRE(formatSeasonDuration(start, start + 400 * day) == "13.2 months");
+    REQUIRE(formatSeasonDuration(start, start - day) == "1 day"); // never negative
+}
+
+TEST_CASE("formatStars")
+{
+    REQUIRE(formatStars(-1).empty());
+    REQUIRE(formatStars(0).empty());
+    REQUIRE(formatStars(1) == "★½");
+    REQUIRE(formatStars(2) == "★1");
+    REQUIRE(formatStars(3) == "★1½");
+    REQUIRE(formatStars(4) == "★2");
+    REQUIRE(formatStars(21) == "★10½");
+}
+
 TEST_CASE("progression")
 {
     SECTION("arithmetic")

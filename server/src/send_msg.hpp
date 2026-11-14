@@ -238,25 +238,25 @@ inline auto sendUserGames() -> task<>
     for (const auto& player : players()) { co_await sendUserGames(player); }
 }
 
-[[nodiscard]] inline auto totalMmrByPlayerId(const Player::IdView playerId) -> std::int32_t
+// The MMR of the current season and the awards of the finished ones, for the players at the table
+[[nodiscard]] inline auto makeLadder() -> std::string
 {
-    return userByPlayerId(ctx().gameData, playerId)
-        .transform([](const User& user) { return rng::accumulate(user.games(), 0, std::plus{}, &UserGame::mmr); })
-        .value_or(0);
+    const auto& data = ctx().gameData;
+    const auto season = currentSeasonId(data);
+    const auto allAwards = seasonAwardsByPlayerId(data);
+    auto mmr = std::map<PlayerId, std::int32_t>{};
+    auto awards = std::map<PlayerId, SeasonAwards>{};
+    for (const auto& player : players()) {
+        mmr.emplace(player.id, seasonMmr(data, player.id, season));
+        if (const auto it = allAwards.find(player.id); it != std::end(allAwards)) { awards.insert(*it); }
+    }
+    return makeLadder(mmr, awards, season);
 }
 
 inline auto sendLadderToOne(const ChannelPtr& ch) -> task<>
-{
-    auto ladder = std::map<PlayerId, std::int32_t>{};
-    for (const auto& player : players()) { ladder.emplace(player.id, totalMmrByPlayerId(player.id)); }
-    co_await sendToOne(ch, makeLadder(ladder));
-}
+{ co_await sendToOne(ch, makeLadder()); }
 
 inline auto sendLadder() -> task<>
-{
-    auto ladder = std::map<PlayerId, std::int32_t>{};
-    for (const auto& player : players()) { ladder.emplace(player.id, totalMmrByPlayerId(player.id)); }
-    co_await sendToAll(makeLadder(ladder));
-}
+{ co_await sendToAll(makeLadder()); }
 
 } // namespace pref

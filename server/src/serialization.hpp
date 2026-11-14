@@ -279,10 +279,15 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeLadder(const std::map<PlayerId, std::int32_t>& mmr) -> std::string
+[[nodiscard]] inline auto makeLadder(
+    const std::map<PlayerId, std::int32_t>& mmr,
+    const std::map<PlayerId, SeasonAwards>& awards,
+    const std::int32_t season) -> std::string
 {
     auto result = Ladder{};
     for (const auto& [playerId, value] : mmr) { (*result.mutable_mmr())[playerId] = value; }
+    for (const auto& [playerId, value] : awards) { (*result.mutable_awards())[playerId] = value; }
+    result.set_season(season);
     return makeMessage(result).SerializeAsString();
 }
 

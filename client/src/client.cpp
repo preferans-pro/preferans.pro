@@ -369,7 +369,8 @@ struct Player {
     PlayerId playsOnBehalfOf;
     std::optional<TricksTakenAnimation> tricksTakenAnimation;
     int tricksTaken{};
-    int totalMmr{};
+    int totalMmr{}; // of the current season
+    SeasonAwards awards; // of the finished seasons
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
@@ -948,6 +949,7 @@ struct Context {
     r::Font initialFont;
     r::Font fontAwesome;
     r::Font fontAwesomeXL;
+    std::map<std::tuple<int, int, int, int>, r::Texture> starsBadgeTextures; // by size and colors
     float scale = 1.f;
     float offsetX = 0.f;
     float offsetY = 0.f;
@@ -969,6 +971,9 @@ struct Context {
     mutable std::map<PlayerId, Player> players;
     std::vector<PlayerId> tableOrder;
     std::unordered_map<PlayerId, int> ladderMmr;
+    std::unordered_map<PlayerId, SeasonAwards> ladderAwards;
+    int season{};
+    std::string tooltip; // requested during a frame, drawn on top of everything at its end
     EMSCRIPTEN_WEBSOCKET_T ws{};
     int leftCardCount = 10;
     int rightCardCount = 10;
@@ -2945,6 +2950,7 @@ auto finishLogin(auto& response) -> void
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
         if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
+        if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
     if (ctx().areAllPlayersJoined()) { ctx().startGameButton.isVisible = true; }
@@ -3090,6 +3096,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     PREF_DI(playerId, playerName);
     auto player = Player{playerId, std::move(playerName)};
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
+    if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
     ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     if (ctx().areAllPlayersJoined()) { ctx().startGameButton.isVisible = true; }
     syncAudioPeers();
@@ -3673,10 +3680,16 @@ auto handleLadder(const Message& msg) -> void
 {
     auto ladder = makeMethod<Ladder>(msg);
     if (not ladder) { return; }
+    ctx().season = ladder->season();
+    const auto& allAwards = ladder->awards();
     for (const auto& [playerId, mmr] : ladder->mmr()) {
+        const auto awardsIt = allAwards.find(playerId);
+        const auto awards = awardsIt != std::end(allAwards) ? awardsIt->second : SeasonAwards{};
         ctx().ladderMmr.insert_or_assign(playerId, mmr);
+        ctx().ladderAwards.insert_or_assign(playerId, awards);
         if (not ctx().players.contains(playerId)) { continue; }
         ctx().player(playerId).totalMmr = mmr;
+        ctx().player(playerId).awards = awards;
     }
 }
 
@@ -4085,6 +4098,36 @@ auto drawWelcomeScreen() -> float
     return y + titleSize.y;
 }
 
+// A tooltip next to the mouse, kept inside the window
+auto drawTooltip(const std::string& text, const r::Vector2& mousePos) -> void
+{
+    static constexpr auto padding = 8.f;
+    static constexpr auto shift = 12.f;
+    static constexpr auto margin = 4.f;
+    const auto textSize = ctx().fontS.MeasureText(text, ctx().fontSizeS(), FontSpacing);
+    const auto rect = r::Rectangle{
+        std::min(mousePos.x + shift, VirtualW - textSize.x - padding * 2.f - margin),
+        std::min(mousePos.y + shift, VirtualH - textSize.y - padding * 2.f - margin),
+        textSize.x + padding * 2.f,
+        textSize.y + padding * 2.f,
+    };
+    drawRectangleWithBorder(rect, getGuiColor(BASE_COLOR_NORMAL), getGuiColor(BORDER_COLOR_NORMAL));
+    ctx().fontS.DrawText(
+        text,
+        {rect.x + padding, rect.y + padding},
+        ctx().fontSizeS(),
+        FontSpacing,
+        getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+}
+
+// The tooltip requested during the frame is drawn last, so that nothing covers it
+auto drawPendingTooltip() -> void
+{
+    if (std::empty(ctx().tooltip)) { return; }
+    drawTooltip(ctx().tooltip, r::Mouse::GetPosition());
+    ctx().tooltip.clear();
+}
+
 auto drawAgreements(const float reservedTop) -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -4155,27 +4198,7 @@ auto drawAgreements(const float reservedTop) -> void
             if (isRowHovered) { hoveredTooltipText = tooltipText; }
         }
 
-        if (isTooltipVisible) {
-            static constexpr auto tooltipPadding = 8.f;
-            static constexpr auto tooltipShift = 12.f;
-            static constexpr auto tooltipMargin = 4.f;
-            const auto tooltipTextSize = measureGuiText(hoveredTooltipText);
-            const auto tooltipRect = r::Rectangle{
-                std::min(
-                    mousePos.x + tooltipShift, VirtualW - tooltipTextSize.x - tooltipPadding * 2.f - tooltipMargin),
-                std::min(
-                    mousePos.y + tooltipShift, VirtualH - tooltipTextSize.y - tooltipPadding * 2.f - tooltipMargin),
-                tooltipTextSize.x + tooltipPadding * 2.f,
-                tooltipTextSize.y + tooltipPadding * 2.f,
-            };
-            drawRectangleWithBorder(tooltipRect, getGuiColor(BASE_COLOR_NORMAL), getGuiColor(BORDER_COLOR_NORMAL));
-            ctx().fontS.DrawText(
-                hoveredTooltipText.c_str(),
-                {tooltipRect.x + tooltipPadding, tooltipRect.y + tooltipPadding},
-                ctx().fontSizeS(),
-                FontSpacing,
-                getGuiColor(LABEL, TEXT_COLOR_NORMAL));
-        }
+        if (isTooltipVisible) { drawTooltip(hoveredTooltipText, mousePos); }
     });
 }
 
@@ -4673,6 +4696,109 @@ auto drawTalonDiscardPopUp() -> void
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
 }
 
+// A pill with the number of stars, e.g., "★2½", next to a name.
+// The stars are shown in the lobby and in the ladder, but not at the table during the play.
+struct StarsBadge {
+    std::string text; // empty without stars
+    float fontSize{};
+    r::Vector2 textSize{};
+    r::Vector2 size{}; // whole pixels
+};
+
+inline constexpr auto StarsBadgeMargin = 1; // transparent pixels around the pill in its texture
+
+// NOTE: the font is the C struct on purpose: a temporary `r::Font` made of `GuiGetFont()` would unload the font
+[[nodiscard]] auto makeStarsBadge(const ::Font& font, const float nameFontSize, const int halfStars) -> StarsBadge
+{
+    auto text = halfStars == 0 ? std::string{"★0"} : formatStars(halfStars);
+    if (std::empty(text)) { return {}; }
+    const auto fontSize = nameFontSize * 0.8f;
+    const auto textSize = r::Vector2{MeasureTextEx(font, text.c_str(), fontSize, FontSpacing)};
+    const auto height = std::round(fontSize * 1.3f);
+    const auto width = std::max(height, std::round(textSize.x + fontSize * 0.8f));
+    return {.text = std::move(text), .fontSize = fontSize, .textSize = textSize, .size = {width, height}};
+}
+
+// The room a badge takes after a name, nothing without stars
+[[nodiscard]] auto starsBadgeRoom(const StarsBadge& badge, const float gap) -> float
+{ return std::empty(badge.text) ? 0.f : gap + badge.size.x; }
+
+// A smooth pill of the given size and colors. The shapes are drawn without anti-aliasing, which shows on a shape
+// this small, so the pill is rasterized here, with the coverage of its edge computed per pixel, once per look.
+[[nodiscard]] auto starsBadgeTexture(
+    const int width, const int height, const r::Color rimColor, const r::Color fillColor) -> const r::Texture&
+{
+    auto& textures = ctx().starsBadgeTextures;
+    const auto key = std::tuple{width, height, ColorToInt(rimColor), ColorToInt(fillColor)};
+    if (const auto it = textures.find(key); it != std::end(textures)) { return it->second; }
+    const auto mix = [](const unsigned char from, const unsigned char to, const float amount) {
+        return static_cast<unsigned char>(std::lerp(static_cast<float>(from), static_cast<float>(to), amount));
+    };
+    const auto radius = static_cast<float>(height) * 0.5f;
+    const auto rimWidth = std::max(1.5f, static_cast<float>(height) / 20.f);
+    auto image = r::Image{width + StarsBadgeMargin * 2, height + StarsBadgeMargin * 2, BLANK};
+    for (auto y = 0; y < image.height; ++y) {
+        for (auto x = 0; x < image.width; ++x) {
+            // The distance from the center of the pixel to the edge of the pill, negative inside the pill
+            const auto px = static_cast<float>(x - StarsBadgeMargin) + 0.5f;
+            const auto py = static_cast<float>(y - StarsBadgeMargin) + 0.5f;
+            const auto axisX = std::clamp(px, radius, static_cast<float>(width) - radius);
+            const auto distance = std::hypot(px - axisX, py - radius) - radius;
+            const auto coverage = std::clamp(0.5f - distance, 0.f, 1.f);
+            const auto rim = std::clamp(0.5f + distance + rimWidth, 0.f, 1.f);
+            image.DrawPixel(
+                x,
+                y,
+                {mix(fillColor.r, rimColor.r, rim),
+                 mix(fillColor.g, rimColor.g, rim),
+                 mix(fillColor.b, rimColor.b, rim),
+                 static_cast<unsigned char>(coverage * 255.f)});
+        }
+    }
+    auto texture = r::Texture{image.LoadTexture()};
+    texture.SetFilter(TEXTURE_FILTER_BILINEAR);
+    return textures.emplace(key, std::move(texture)).first->second;
+}
+
+// The badge follows the color scheme: yellowish on the background color.
+// Returns the rectangle of the pill, which is empty without stars.
+auto drawStarsBadge(const ::Font& font, const StarsBadge& badge, const float left, const float centerY) -> r::Rectangle
+{
+    if (std::empty(badge.text)) { return {}; }
+    const auto color = yellowColor();
+    const auto fillColor = getGuiColor(BACKGROUND_COLOR);
+    // Whole pixels: the texture is drawn one to one, its edge is smooth already
+    const auto pos = r::Vector2{std::round(left), std::round(centerY - badge.size.y * 0.5f)};
+    starsBadgeTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
+        .Draw(pos - static_cast<float>(StarsBadgeMargin));
+    const auto textPos
+        = pos + r::Vector2{(badge.size.x - badge.textSize.x) * 0.5f, (badge.size.y - badge.textSize.y) * 0.5f};
+    ::DrawTextEx(font, badge.text.c_str(), textPos, badge.fontSize, FontSpacing, color);
+    return {pos, badge.size};
+}
+
+// The seasons the stars were earned in, a line for each
+[[nodiscard]] auto formatAwards(const SeasonAwards& awards) -> std::string
+{
+    if (std::empty(awards.awards())) { return ctx().localizeText(GameText::NoSeasonAwards); }
+    const auto lines = awards.awards()
+        | rv::transform([](const SeasonAward& award) {
+                           const auto isWinner = award.place() == WinnerPlace;
+                           const auto text
+                               = ctx().localizeText(isWinner ? GameText::SeasonWinner : GameText::SeasonRunnerUp);
+                           return fmt::format(fmt::runtime(text), award.season());
+                       })
+        | rng::to_vector;
+    return fmt::format("{}", fmt::join(lines, "\n"));
+}
+
+// Hovering a badge tells in which seasons its stars were earned
+auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards) -> void
+{
+    if (not hasArea(badgeRect) or not r::Mouse::GetPosition().CheckCollision(badgeRect)) { return; }
+    ctx().tooltip = formatAwards(awards);
+}
+
 auto drawConnectedPlayers() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -4682,6 +4808,10 @@ auto drawConnectedPlayers() -> void
     static const auto& fontAvatar = ctx().fontL;
     static const auto fontNameSize = ctx().fontSizeM();
     static const auto fontAvatarSize = ctx().fontSizeL() * 1.2f;
+    static const auto badgeGap = fontNameSize * 0.25f;
+    const auto makeBadge = [](const PlayerId& id) {
+        return makeStarsBadge(fontName, fontNameSize, totalHalfStars(ctx().player(id).awards));
+    };
     const auto [rectColorDefault, textColorDefault] = std::invoke([&] -> std::pair<r::Color, r::Color> {
         const auto& scheme = ctx().settingsMenu.loadedColorScheme;
         if (scheme == "genesis") { return {getGuiColor(BORDER_COLOR_DISABLED), getGuiColor(TEXT_COLOR_FOCUSED)}; }
@@ -4703,7 +4833,7 @@ auto drawConnectedPlayers() -> void
         const auto& [id, name] = player;
         const auto nameSize = fontName.MeasureText(name, fontNameSize, FontSpacing);
         const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
-        const auto contentWidth = std::max(nameSize.x, avatarSize.x);
+        const auto contentWidth = std::max(nameSize.x + starsBadgeRoom(makeBadge(id), badgeGap), avatarSize.x);
         const auto contentHeight = nameSize.y + avatarSize.y + pad * 1.5f;
         const auto requiredSide = std::max(contentWidth, contentHeight) + pad * 2.0f;
         contentSizes[i] = r::Vector2{contentWidth, contentHeight};
@@ -4740,8 +4870,14 @@ auto drawConnectedPlayers() -> void
         });
         drawRectangleWithBorder({x, y, maxSide, maxSide}, rectColor, textColor);
         const auto nameSize = fontName.MeasureText(name, fontNameSize, FontSpacing);
-        const auto namePos = r::Vector2{x + (maxSide - nameSize.x) / 2.0f, y + maxSide - pad - nameSize.y};
+        const auto badge = makeBadge(id);
+        const auto nameWithBadgeW = nameSize.x + starsBadgeRoom(badge, badgeGap);
+        const auto namePos = r::Vector2{x + (maxSide - nameWithBadgeW) / 2.0f, y + maxSide - pad - nameSize.y};
         fontName.DrawText(name, namePos, fontNameSize, FontSpacing, textColor);
+        const auto badgeRect
+            = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + badgeGap, namePos.y + nameSize.y * 0.5f);
+        // Not when a window, e.g., the ladder, covers the badge
+        if (not isMouseOverBlockingOverlay()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
         const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
         const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
         fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
@@ -5903,7 +6039,7 @@ auto handleCardClick(
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
         "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "␣", "“", "”", "«", "»",
-        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN,
+        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, PREF_STAR, PREF_HALF,
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
     ); // clang-format on
@@ -7250,12 +7386,17 @@ auto drawOverallScoreboard() -> void
 auto drawLadder() -> void
 {
     if (not isVisible(ctx().ladderMenu)) { return; }
+    struct RankedPlayer {
+        PlayerName name;
+        int mmr{};
+        SeasonAwards awards;
+    };
     auto rankedPlayers = players()
-        | rv::transform([](const auto& player) { return std::pair{player.name, player.totalMmr}; })
+        | rv::transform([](const auto& player) { return RankedPlayer{player.name, player.totalMmr, player.awards}; })
         | rng::to_vector;
-    rng::sort(rankedPlayers, [](const auto& lhs, const auto& rhs) {
-        if (lhs.second != rhs.second) { return lhs.second > rhs.second; }
-        return lhs.first < rhs.first;
+    rng::sort(rankedPlayers, [](const RankedPlayer& lhs, const RankedPlayer& rhs) {
+        if (lhs.mmr != rhs.mmr) { return lhs.mmr > rhs.mmr; }
+        return lhs.name < rhs.name;
     });
 
     static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
@@ -7263,19 +7404,31 @@ auto drawLadder() -> void
     static constexpr auto gap = rowH * 0.8f;
     static constexpr auto rightPad = 26.f;
     withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::Ladder);
-        auto rows = std::vector<std::tuple<std::string, std::string, int>>{};
+        // The ladder is of the current season, the stars are of the finished ones
+        auto title = ctx().localizeText(GameText::Ladder);
+        if (ctx().season > 0) { title += fmt::format(" — {} {}", ctx().localizeText(GameText::Season), ctx().season); }
+        static const auto badgeGap = getGuiTextSize() * 0.35f;
+        struct Row {
+            std::string left;
+            std::string mmr;
+            int mmrValue{};
+            StarsBadge badge;
+            SeasonAwards awards;
+        };
+        auto rows = std::vector<Row>{};
         rows.reserve(std::max(1uz, std::size(rankedPlayers)));
         for (auto&& [i, player] : rankedPlayers | rv::enumerate) {
-            rows.emplace_back(
-                fmt::format("{}. {}", i + 1, player.first),
-                fmt::format("{}{}", player.second > 0 ? " " : "", player.second),
-                player.second);
+            rows.push_back(
+                {.left = fmt::format("{}. {}", i + 1, player.name),
+                 .mmr = fmt::format("{}{}", player.mmr > 0 ? " " : "", player.mmr),
+                 .mmrValue = player.mmr,
+                 .badge = makeStarsBadge(ctx().fontS, getGuiTextSize(), totalHalfStars(player.awards)),
+                 .awards = player.awards});
         }
         auto leftColW = 0.f;
         auto mmrColW = 0.f;
-        for (const auto& [left, mmr, _] : rows) {
-            leftColW = std::max(leftColW, measureGuiText(left).x);
+        for (const auto& [left, mmr, _, badge, awards] : rows) {
+            leftColW = std::max(leftColW, measureGuiText(left).x + starsBadgeRoom(badge, badgeGap));
             mmrColW = std::max(mmrColW, measureGuiText(mmr).x);
         }
         const auto titleW = measureGuiText(title).x + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 2.f;
@@ -7294,11 +7447,19 @@ auto drawLadder() -> void
         withGuiStyle(LABEL, TEXT_PADDING, GuiGetStyle(STATUSBAR, TEXT_PADDING), [&] {
             for (auto&& [i, row] : rows | rv::enumerate) {
                 const auto rowTop = lineTop + rowH * static_cast<float>(i);
-                const auto& [left, mmr, mmrValue] = row;
+                const auto& [left, mmr, mmrValue, badge, awards] = row;
                 const auto mmrTextSize = measureGuiText(mmr);
                 const auto mmrTextX = mmrColRightX - mmrTextSize.x;
                 const auto leftLabelW = std::max(10.f, mmrTextX - gap - leftColX);
                 GuiLabel({leftColX, rowTop, leftLabelW, rowH}, left.c_str());
+                // The label is left-aligned: its text starts after the border and the padding, see GetTextBounds()
+                const auto leftTextEndX = leftColX
+                    + getStyle(LABEL, BORDER_WIDTH)
+                    + getStyle(LABEL, TEXT_PADDING)
+                    + static_cast<float>(GetTextWidth(left.c_str()));
+                const auto badgeRect
+                    = drawStarsBadge(ctx().fontS, badge, leftTextEndX + badgeGap, rowTop + rowH * 0.5f);
+                showAwardsTooltip(badgeRect, awards);
                 const auto color
                     = mmrValue > 0 ? greenColor() : (mmrValue < 0 ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL));
                 ctx().fontS.DrawText(
@@ -7820,6 +7981,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     drawSettingsMenu();
     drawLogoutMessage();
     drawPlayerLeftPopUp();
+    drawPendingTooltip();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));

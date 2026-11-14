@@ -13,17 +13,21 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pref {
 
@@ -149,6 +153,196 @@ inline auto removeFromAllFriends(GameData& data, const PlayerIdView playerId) ->
     for (auto& user : *data.mutable_users()) { eraseFriend(user, playerId); }
 }
 
+inline constexpr auto FirstSeasonId = std::int32_t{1};
+
+struct SeasonStanding {
+    PlayerId playerId;
+    PlayerName playerName;
+    std::int32_t mmr{};
+    std::int32_t games{};
+    std::int32_t place{}; // 1-based, players with equal MMR share a place
+
+    [[nodiscard]] auto operator==(const SeasonStanding&) const -> bool = default;
+};
+
+[[nodiscard]] inline auto currentSeasonId(const GameData& data) -> std::int32_t
+{ return std::empty(data.seasons()) ? FirstSeasonId : data.seasons().rbegin()->id(); }
+
+[[nodiscard]] inline auto seasonIdByGameId(const GameData& data, const std::int32_t gameId) -> std::int32_t
+{
+    auto result = std::empty(data.seasons()) ? FirstSeasonId : data.seasons().begin()->id();
+    for (const auto& season : data.seasons()) {
+        if (gameId < season.first_game_id()) { break; }
+        result = season.id();
+    }
+    return result;
+}
+
+[[nodiscard]] inline auto isSeasonGame(const GameData& data, const std::int32_t seasonId)
+{
+    return [&data, seasonId](const UserGame& game) { return seasonIdByGameId(data, game.id()) == seasonId; };
+}
+
+[[nodiscard]] inline auto seasonMmr(const GameData& data, const PlayerIdView playerId, const std::int32_t seasonId)
+    -> std::int32_t
+{
+    return userByPlayerId(data, playerId)
+        .transform([&](const User& user) {
+            return rng::accumulate(
+                user.games() | rv::filter(isSeasonGame(data, seasonId)), 0, std::plus{}, &UserGame::mmr);
+        })
+        .value_or(0);
+}
+
+// The table of a season: only the users who played in it, the best MMR first.
+[[nodiscard]] inline auto seasonStandings(const GameData& data, const std::int32_t seasonId)
+    -> std::vector<SeasonStanding>
+{
+    auto result = std::vector<SeasonStanding>{};
+    for (const auto& user : data.users()) {
+        auto games = user.games() | rv::filter(isSeasonGame(data, seasonId));
+        const auto gamesCount = static_cast<std::int32_t>(rng::distance(games));
+        if (gamesCount == 0) { continue; }
+        result.push_back(
+            {.playerId = std::string{user.player_id()},
+             .playerName = std::string{user.player_name()},
+             .mmr = rng::accumulate(games, 0, std::plus{}, &UserGame::mmr),
+             .games = gamesCount,
+             .place = 0});
+    }
+    rng::sort(result, [](const SeasonStanding& lhs, const SeasonStanding& rhs) {
+        return std::tie(rhs.mmr, lhs.playerName, lhs.playerId) < std::tie(lhs.mmr, rhs.playerName, rhs.playerId);
+    });
+    for (auto i = 0uz; i < std::size(result); ++i) {
+        const auto isTied = i > 0 and result[i].mmr == result[i - 1].mmr;
+        result[i].place = isTied ? result[i - 1].place : static_cast<std::int32_t>(i + 1);
+    }
+    return result;
+}
+
+// A star for a season won, half a star for a season finished second.
+// Nobody is awarded when all the players are level, e.g., the only game of a season was abandoned at zero.
+[[nodiscard]] inline auto seasonHalfStars(const std::vector<SeasonStanding>& standings)
+    -> std::map<PlayerId, std::int32_t>
+{
+    auto result = std::map<PlayerId, std::int32_t>{};
+    if (std::empty(standings) or standings.front().mmr == standings.back().mmr) { return result; }
+    for (const auto& standing : standings) {
+        if (const auto halfStars = halfStarsForPlace(standing.place); halfStars > 0) {
+            result.emplace(standing.playerId, halfStars);
+        }
+    }
+    return result;
+}
+
+// Who won and who finished second in every finished season, i.e., in all but the current one.
+[[nodiscard]] inline auto seasonAwardsByPlayerId(const GameData& data) -> std::map<PlayerId, SeasonAwards>
+{
+    auto result = std::map<PlayerId, SeasonAwards>{};
+    const auto currentId = currentSeasonId(data);
+    for (const auto& season : data.seasons()) {
+        if (season.id() == currentId) { continue; }
+        const auto standings = seasonStandings(data, season.id());
+        const auto awarded = seasonHalfStars(standings);
+        for (const auto& standing : standings) {
+            if (not awarded.contains(standing.playerId)) { continue; }
+            auto& award = *result[standing.playerId].add_awards();
+            award.set_season(season.id());
+            award.set_place(standing.place);
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] inline auto halfStarsByPlayerId(const GameData& data) -> std::map<PlayerId, std::int32_t>
+{
+    auto result = std::map<PlayerId, std::int32_t>{};
+    for (const auto& [playerId, awards] : seasonAwardsByPlayerId(data)) {
+        result.emplace(playerId, totalHalfStars(awards));
+    }
+    return result;
+}
+
+[[nodiscard]] inline auto lastGameId(const GameData& gameData) -> std::int32_t
+{
+    auto result = std::int32_t{};
+    for (const auto& user : gameData.users()) {
+        for (const auto& game : user.games()) { result = std::max(result, game.id()); }
+    }
+    for (const auto& game : gameData.games()) { result = std::max(result, game.id()); }
+    // A new game must never get an ID that belongs to a finished season, even if the latest games were removed
+    for (const auto& season : gameData.seasons()) { result = std::max(result, season.first_game_id() - 1); }
+    return result;
+}
+
+// A season is shown as started with its first game and ended with its last one, the same as in Prefbuff:
+// the timestamps of these two games, nothing for a season without games.
+[[nodiscard]] inline auto seasonGamesTimeSpan(const GameData& data, const std::int32_t seasonId)
+    -> std::optional<std::pair<std::int64_t, std::int64_t>>
+{
+    auto result = std::optional<std::pair<std::int64_t, std::int64_t>>{};
+    for (const auto& user : data.users()) {
+        for (const auto& game : user.games() | rv::filter(isSeasonGame(data, seasonId))) {
+            const auto timestamp = game.timestamp();
+            if (timestamp <= 0) { continue; }
+            result = result ? std::pair{std::min(result->first, timestamp), std::max(result->second, timestamp)}
+                            : std::pair{timestamp, timestamp};
+        }
+    }
+    return result;
+}
+
+// How long a season lasted, both its first and last days included: "4 days", "2.6 months".
+// The same as formatSeasonDuration() in Prefbuff.
+[[nodiscard]] inline auto formatSeasonDuration(const std::int64_t first, const std::int64_t last) -> std::string
+{
+    static constexpr auto SecPerDay = std::int64_t{86'400};
+    static constexpr auto DaysPerMonth = 365.25 / 12.;
+    const auto days = std::max(std::int64_t{}, last / SecPerDay - first / SecPerDay) + 1;
+    if (static_cast<double>(days) < DaysPerMonth) { return fmt::format("{} {}", days, days == 1 ? "day" : "days"); }
+    const auto tenths = std::llround(static_cast<double>(days) / DaysPerMonth * 10.);
+    if (tenths % 10 == 0) { return fmt::format("{} {}", tenths / 10, tenths == 10 ? "month" : "months"); }
+    return fmt::format("{}.{} months", tenths / 10, tenths % 10);
+}
+
+[[nodiscard]] inline auto firstGameTimestamp(const GameData& data) -> std::optional<std::int64_t>
+{
+    auto result = std::optional<std::int64_t>{};
+    for (const auto& user : data.users()) {
+        for (const auto& game : user.games()) {
+            if (game.timestamp() > 0 and (not result or game.timestamp() < *result)) { result = game.timestamp(); }
+        }
+    }
+    return result;
+}
+
+// Finishes the current season and starts the next one, where everyone begins from zero MMR.
+inline auto startNewSeason(GameData& data, const std::int64_t now) -> const Season&
+{
+    if (std::empty(data.seasons())) {
+        // Everything played so far becomes the season #1
+        auto& first = *data.add_seasons();
+        first.set_id(FirstSeasonId);
+        first.set_started(firstGameTimestamp(data).value_or(now));
+        first.set_first_game_id(1);
+    }
+    const auto id = currentSeasonId(data) + 1;
+    const auto firstGameId = lastGameId(data) + 1;
+    auto& season = *data.add_seasons();
+    season.set_id(id);
+    season.set_started(now);
+    season.set_first_game_id(firstGameId);
+    return season;
+}
+
+// Undoes startNewSeason: the games of the removed season, if any, fall back into the previous one.
+inline auto removeLastSeason(GameData& data) -> bool
+{
+    if (std::size(data.seasons()) < 2) { return false; }
+    data.mutable_seasons()->RemoveLast();
+    return true;
+}
+
 inline auto addOrUpdateUserGame(GameData& gameData, const PlayerIdView playerId, const UserGame& newGame) -> void
 {
     auto& users = *gameData.mutable_users();
@@ -268,11 +462,14 @@ inline auto revokeAuthToken(GameData& data, const PlayerIdView playerId, const s
     });
 }
 
+// The game shows only the current season, the previous ones are available in Prefbuff
 [[nodiscard]] inline auto makeUserGames(const GameData& data, const PlayerId& playerId) -> std::string
 { // clang-format off
     return makeMessage(userByPlayerId(data, playerId).transform([&](const User& user) {
         auto result = UserGames{};
-        for (const auto& game : user.games()) { *result.add_games() = game; }
+        for (const auto& game : user.games() | rv::filter(isSeasonGame(data, currentSeasonId(data)))) {
+            *result.add_games() = game;
+        }
         return result;
     }).value_or(UserGames{})).SerializeAsString();
 } // clang-format on
@@ -332,16 +529,6 @@ inline auto storeGameData(const fs::path& path, const GameData& gameData) -> voi
         PREF_W("error: failed to parse GameData, {}", PREF_V(path));
         return {};
     }
-    return result;
-}
-
-[[nodiscard]] inline auto lastGameId(const GameData& gameData) -> std::int32_t
-{
-    auto result = std::int32_t{};
-    for (const auto& user : gameData.users()) {
-        for (const auto& game : user.games()) { result = std::max(result, game.id()); }
-    }
-    for (const auto& game : gameData.games()) { result = std::max(result, game.id()); }
     return result;
 }
 

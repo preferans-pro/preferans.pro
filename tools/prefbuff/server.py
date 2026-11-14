@@ -16,14 +16,14 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 ANALYSIS_CACHE: dict[str, str] = {}
 ANALYSIS_MODEL = os.environ.get("PREFBUFF_ANALYSIS_MODEL", "claude-sonnet-4-6")
 ANALYSIS_SYSTEM_PROMPT = (
     "You are an experienced Preferans analyst (3-player Russian variant).\n"
-    "Input JSON: `player_name`, `stats`, `gameTotals` for the target player; "
+    "Input JSON: `player_name`, `season`, `stats`, `gameTotals` for the target player; "
     "`opponents` maps other players to the same structure. All played the same deals, so comparisons are valid.\n\n"
     "`gameTotals`: `totalGames`, `totalMmr` (PRIMARY rating metric — base final conclusions on it), "
     "`gameProfitabilityPct` (positive MMR / total absolute MMR across games), `totalDump`, `totalPool`, `totalWhists`.\n\n"
@@ -42,8 +42,11 @@ ANALYSIS_SYSTEM_PROMPT = (
     "- `threePlusAcesCategory` + `threePlusAcesPct` (~7.93% random)\n\n"
     "`Pct` fields are percent strings (e.g. \"9.8%\"). "
     "Profitability means positive MMR divided by total absolute MMR, not share of winning deals.\n\n"
+    "The `season` object identifies the reporting period with `label` and `current`. "
+    "If the label is a numbered season and `current` is false, describe the player's performance in the past tense and explicitly mention that season number (for example, 'In Season 1, ...'). "
+    "If `current` is true, use present tense. If the label is 'All seasons', describe the overall career period without implying a single season.\n\n"
     "Task: write a short analysis of the player's style — ONE paragraph, 2–4 sentences, "
-    "no headings/lists/markdown, NO exact numbers or percentages, starting with the player's name.\n"
+    "no headings/lists/markdown, no exact stats or percentages (the season number is allowed), starting with the player's name.\n"
     "Use qualitative comparisons (\"more often than others\", \"on average\", \"noticeably weaker\", \"consistently profitable\", \"stands out\"). "
     "Compare with opponents where meaningful.\n"
     "Cover: overall style (aggressive/conservative/balanced), entry threshold (tight/loose), "
@@ -139,8 +142,102 @@ def _load_pref_pb2() -> Any:
     return pref_pb2
 
 
-def _sum_mmr(user: Any) -> int:
-    return sum(game.mmr for game in user.games)
+# Seasons mirror server/src/game_data.hpp: a season owns the games with IDs in
+# [first_game_id, the next season's first_game_id), the last season is the current one,
+# and no seasons at all means that everything belongs to the implicit season #1.
+FIRST_SEASON_ID = 1
+WINNER_HALF_STARS = 2
+RUNNER_UP_HALF_STARS = 1
+ALL_SEASONS = "all"
+
+
+def _season_id_by_game_id(seasons: list[dict[str, Any]], game_id: int) -> int:
+    result = seasons[0]["id"]
+    for season in seasons:
+        if game_id < season["first_game_id"]:
+            break
+        result = season["id"]
+    return result
+
+
+def _load_seasons(game_data: Any) -> list[dict[str, Any]]:
+    seasons = [{"id": season.id, "first_game_id": season.first_game_id} for season in game_data.seasons]
+    if not seasons:
+        seasons = [{"id": FIRST_SEASON_ID, "first_game_id": 1}]
+    for index, season in enumerate(seasons):
+        season["current"] = index + 1 == len(seasons)
+    # A season is shown as started with its first game and ended with its last one, None without games
+    timestamps: dict[int, list[int]] = {}
+    for user in game_data.users:
+        for g in user.games:
+            if g.timestamp > 0:
+                timestamps.setdefault(_season_id_by_game_id(seasons, g.id), []).append(g.timestamp)
+    for season in seasons:
+        played = timestamps.get(season["id"])
+        season["started"] = min(played) if played else None
+        season["ended"] = max(played) if played else None
+    return seasons
+
+
+def _season_standings(game_data: Any, seasons: list[dict[str, Any]], season_id: int) -> list[dict[str, Any]]:
+    """The table of a season: only the users who played in it, the best MMR first."""
+    standings = []
+    for user in game_data.users:
+        games = [g for g in user.games if _season_id_by_game_id(seasons, g.id) == season_id]
+        if not games:
+            continue
+        standings.append(
+            {
+                "player_id": user.player_id,
+                "player_name": user.player_name,
+                "mmr": sum(g.mmr for g in games),
+                "games": len(games),
+            }
+        )
+    standings.sort(key=lambda row: (-row["mmr"], row["player_name"], row["player_id"]))
+    for index, row in enumerate(standings):
+        is_tied = index > 0 and row["mmr"] == standings[index - 1]["mmr"]
+        row["place"] = standings[index - 1]["place"] if is_tied else index + 1
+    return standings
+
+
+def _season_half_stars(standings: list[dict[str, Any]]) -> dict[str, int]:
+    """A star (two halves) for a season won, half a star for a season finished second."""
+    if not standings or standings[0]["mmr"] == standings[-1]["mmr"]:
+        return {}  # all the players are level: nobody is awarded
+    by_place = {1: WINNER_HALF_STARS, 2: RUNNER_UP_HALF_STARS}
+    return {row["player_id"]: by_place[row["place"]] for row in standings if row["place"] in by_place}
+
+
+def _load_awards(game_data: Any, seasons: list[dict[str, Any]]) -> dict[str, list[dict[str, int]]]:
+    """Awards per player for the finished seasons, i.e., all but the current one."""
+    awards: dict[str, list[dict[str, int]]] = {}
+    for season in seasons:
+        if season["current"]:
+            continue
+        standings = _season_standings(game_data, seasons, season["id"])
+        places = {row["player_id"]: row["place"] for row in standings}
+        for player_id, half_stars in _season_half_stars(standings).items():
+            awards.setdefault(player_id, []).append(
+                {"season": season["id"], "place": places[player_id], "half_stars": half_stars}
+            )
+    return awards
+
+
+def _parse_season(data: dict[str, Any], query: str) -> tuple[bool, int | None]:
+    """Returns (ok, season ID); the ID is None for all the seasons. No season in the query means the current one."""
+    raw = parse_qs(query).get("season", [""])[0].strip()
+    if raw in ("", "current"):
+        return True, data["seasons"][-1]["id"]
+    if raw == ALL_SEASONS:
+        return True, None
+    if raw.isascii() and raw.isdigit() and any(season["id"] == int(raw) for season in data["seasons"]):
+        return True, int(raw)
+    return False, None
+
+
+def _season_games(user: dict[str, Any], season_id: int | None) -> list[dict[str, Any]]:
+    return [g for g in user["games"] if season_id is None or g["season"] == season_id]
 
 
 PLAYER_ID_COOKIE = "preferans_player_id"
@@ -194,6 +291,7 @@ class DataStore:
                 "game_players": {},
                 "auth_tokens": {},
                 "friends": {},
+                "seasons": [{"id": FIRST_SEASON_ID, "started": None, "ended": None, "current": True, "first_game_id": 1}],
                 "error": f"Data file not found: {self.data_path}",
             }
         with self._lock:
@@ -216,6 +314,8 @@ class DataStore:
         with self.data_path.open("rb") as f:
             game_data.ParseFromString(f.read())
 
+        seasons = _load_seasons(game_data)
+        awards = _load_awards(game_data, seasons)
         users = []
         user_names_by_id = {}
         auth_tokens = {}
@@ -233,11 +333,12 @@ class DataStore:
                 {
                     "player_id": user.player_id,
                     "player_name": user.player_name,
-                    "games_count": len(user.games),
-                    "total_mmr": _sum_mmr(user),
+                    "half_stars": sum(award["half_stars"] for award in awards.get(user.player_id, ())),
+                    "awards": awards.get(user.player_id, []),
                     "games": [
                         {
                             "id": g.id,
+                            "season": _season_id_by_game_id(seasons, g.id),
                             "game_type": PREF_PB2.GameType.Name(g.game_type),
                             "timestamp": g.timestamp,
                             "duration": g.duration,
@@ -308,8 +409,8 @@ class DataStore:
                 "player_names": {pid: user_names_by_id.get(pid, pid) for pid in sorted(players)},
             }
 
-        users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
         return {
+            "seasons": seasons,
             "users": users,
             "users_by_id": {u["player_id"]: u for u in users},
             "games": games,
@@ -426,17 +527,38 @@ def make_handler(store: DataStore):
             if visible is None:
                 return
 
+            if path == "/api/seasons":
+                _json_response(
+                    self,
+                    [
+                        {key: season[key] for key in ("id", "started", "ended", "current")}
+                        for season in data["seasons"]
+                    ],
+                )
+                return
+
+            season_ok, season_id = _parse_season(data, parsed.query)
+            if not season_ok:
+                _json_response(self, {"error": "Unknown season"}, status=400)
+                return
+
             if path == "/api/users":
-                users = [
-                    {
-                        "player_id": user["player_id"],
-                        "player_name": user["player_name"],
-                        "games_count": user["games_count"],
-                        "total_mmr": user["total_mmr"],
-                    }
-                    for user in data["users"]
-                    if user["player_id"] in visible
-                ]
+                users = []
+                for user in data["users"]:
+                    if user["player_id"] not in visible:
+                        continue
+                    games = _season_games(user, season_id)
+                    users.append(
+                        {
+                            "player_id": user["player_id"],
+                            "player_name": user["player_name"],
+                            "games_count": len(games),
+                            "total_mmr": sum(g["mmr"] for g in games),
+                            "half_stars": user["half_stars"],
+                            "awards": user["awards"],
+                        }
+                    )
+                users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
                 _json_response(self, users)
                 return
 
@@ -449,7 +571,7 @@ def make_handler(store: DataStore):
                 if user is None:
                     _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
                     return
-                _json_response(self, user["games"])
+                _json_response(self, _season_games(user, season_id))
                 return
 
             if path.startswith("/api/games/"):
@@ -492,19 +614,38 @@ def make_handler(store: DataStore):
                 _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
                 return
             player_name = user["player_name"]
+            raw_season = str(payload.get("season") or "")
+            selected_season = next(
+                (s for s in data["seasons"] if str(s["id"]) == raw_season), None
+            )
+            if raw_season == ALL_SEASONS:
+                season_context = {"label": "All seasons", "current": False}
+            elif selected_season is not None:
+                season_context = {
+                    "label": f"Season {selected_season['id']}",
+                    "current": bool(selected_season["current"]),
+                }
+            else:
+                current_season = data["seasons"][-1]
+                season_context = {
+                    "label": f"Season {current_season['id']}",
+                    "current": True,
+                }
             opponents = payload.get("opponents") if isinstance(payload.get("opponents"), dict) else {}
             opponents = {pid: op for pid, op in opponents.items() if pid in visible and pid != player_id}
             game_totals = payload.get("gameTotals") if isinstance(payload.get("gameTotals"), dict) else {}
             cache_payload = {
                 "player_name": player_name,
+                "season": season_context,
                 "stats": stats,
                 "gameTotals": game_totals,
                 "opponents": opponents,
             }
-            # Cache only by number of games played — regenerate only when a new game is added
-            # for the target player or any opponent, not on every data refresh.
+            # Cache only by the selected season and the number of games played — regenerate only when
+            # a new game is added for the target player or any opponent, not on every data refresh.
             cache_signature = {
                 "player_name": player_name,
+                "season": str(payload.get("season") or ""),
                 "totalGames": game_totals.get("totalGames"),
                 "opponents": {
                     pid: (op.get("gameTotals") or {}).get("totalGames")

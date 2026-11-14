@@ -33,31 +33,102 @@ Preferans CLI
 Usage:
   pref-cli <path> add --user <name> <password>
   pref-cli <path> add --friend <id> <friend>
+  pref-cli <path> add --season
   pref-cli <path> show --users
   pref-cli <path> show --user <id>
   pref-cli <path> show --games <id>
   pref-cli <path> show --game <game>
   pref-cli <path> show --tokens <id>
   pref-cli <path> show --friends <id>
+  pref-cli <path> show --seasons
   pref-cli <path> remove --user <id>
   pref-cli <path> remove --games <id>
   pref-cli <path> remove --game <id> <game>
   pref-cli <path> remove --tokens <id> [--token=<token>]
   pref-cli <path> remove --friend <id> <friend>
+  pref-cli <path> remove --season
   pref-cli (-h | --help)
 )";
 
 constexpr auto LogOnNone
     = [](const PlayerIdView playerId) { return OnNone([playerId] { PREF_W("{} not found", PREF_V(playerId)); }); };
 
+[[nodiscard]] auto halfStarsOf(const std::map<PlayerId, std::int32_t>& halfStars, const PlayerIdView playerId)
+    -> std::int32_t
+{
+    const auto it = halfStars.find(PlayerId{playerId});
+    return it != std::end(halfStars) ? it->second : 0;
+}
+
+// The MMR is of the current season, the stars are of the finished ones
 auto listUsers(const GameData& data) -> void
 {
     auto nameWidth = std::size_t{};
     for (const auto& user : data.users()) { nameWidth = std::max(nameWidth, user.player_name().size()); }
-    rng::for_each(data.users(), [nameWidth](const auto& user) {
-        auto mmr = sum(user.games() | rv::transform([](auto&& game) { return game.mmr(); }));
-        std::println("{} | {:<{}} | {:+d}", user.player_id(), user.player_name(), nameWidth, mmr);
+    const auto season = currentSeasonId(data);
+    const auto halfStars = halfStarsByPlayerId(data);
+    rng::for_each(data.users(), [&](const auto& user) {
+        std::println(
+            "{} | {:<{}} | {:+d} | {}",
+            user.player_id(),
+            user.player_name(),
+            nameWidth,
+            seasonMmr(data, user.player_id(), season),
+            formatStars(halfStarsOf(halfStars, user.player_id())));
     });
+}
+
+// The stars are awarded only when the season is finished
+auto printStandings(const std::vector<SeasonStanding>& standings, const bool isFinished) -> void
+{
+    auto nameWidth = std::size_t{};
+    for (const auto& standing : standings) { nameWidth = std::max(nameWidth, std::size(standing.playerName)); }
+    const auto halfStars = isFinished ? seasonHalfStars(standings) : std::map<PlayerId, std::int32_t>{};
+    for (const auto& standing : standings) {
+        const auto stars = formatStars(halfStarsOf(halfStars, standing.playerId));
+        std::println(
+            "  {}. {:<{}} | {:>+5} | {:>3} games{}",
+            standing.place,
+            standing.playerName,
+            nameWidth,
+            standing.mmr,
+            standing.games,
+            std::empty(stars) ? "" : fmt::format(" | {}", stars));
+    }
+}
+
+// From the first game of the season to its last one and how long that is, the same as in Prefbuff;
+// the current season lasts until now. Nothing for a season without games.
+[[nodiscard]] auto formatSeasonDates(const GameData& data, const std::int32_t seasonId, const bool isCurrent)
+    -> std::string
+{
+    const auto span = seasonGamesTimeSpan(data, seasonId);
+    if (not span) { return {}; }
+    const auto first = formatDate(span->first);
+    if (isCurrent) {
+        return fmt::format("since {} ({})", first, formatSeasonDuration(span->first, localTimeSinceEpochInSec()));
+    }
+    const auto last = formatDate(span->second);
+    const auto dates = first == last ? first : fmt::format("{} - {}", first, last);
+    return fmt::format("{} ({})", dates, formatSeasonDuration(span->first, span->second));
+}
+
+auto showSeasons(const GameData& data) -> void
+{
+    auto seasons = data.seasons() | rng::to_vector;
+    // No season was ever started: everything belongs to the implicit season #1
+    if (std::empty(seasons)) { seasons.emplace_back().set_id(FirstSeasonId); }
+    for (auto i = 0uz; i < std::size(seasons); ++i) {
+        const auto& season = seasons[i];
+        const auto isCurrent = i + 1 == std::size(seasons);
+        const auto dates = formatSeasonDates(data, season.id(), isCurrent);
+        std::println(
+            "Season {}{} | {}",
+            season.id(),
+            std::empty(dates) ? "" : fmt::format(" | {}", dates),
+            isCurrent ? "current" : "finished");
+        printStandings(seasonStandings(data, season.id()), not isCurrent);
+    }
 }
 
 auto showUser(const GameData& data, const PlayerIdView playerId) -> void
@@ -93,10 +164,11 @@ auto showTokens(const GameData& data, const PlayerIdView playerId) -> void
 
 auto showGames(const GameData& data, const PlayerIdView playerId) -> void
 {
-    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([](const User& user) {
-        rng::for_each(user.games(), [](const UserGame& game) {
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data](const User& user) {
+        rng::for_each(user.games(), [&data](const UserGame& game) {
             std::println(
-                "| #{:<2} | {} {} | {} | {} | {:>+4} | {}/{}/{}",
+                "| S{:<2} | #{:<2} | {} {} | {} | {} | {:>+4} | {}/{}/{}",
+                seasonIdByGameId(data, game.id()),
                 game.id(),
                 formatDate(game.timestamp()),
                 formatTime(game.timestamp()),
@@ -296,6 +368,36 @@ auto removeFriend(GameData& data, const PlayerIdView playerId, const PlayerIdVie
     PREF_I("Removed friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
 }
 
+// The server reads the data file only at startup and rewrites it as a whole afterwards
+auto printServerNote() -> void
+{ std::println("Note: the server must be stopped while seasons are changed, otherwise it overwrites the data file"); }
+
+auto addSeason(GameData& data) -> void
+{
+    const auto finishedId = currentSeasonId(data);
+    const auto standings = seasonStandings(data, finishedId);
+    if (std::empty(standings)) {
+        PREF_W("Season {} has no games yet, a new season is not started", finishedId);
+        return;
+    }
+    const auto& season = startNewSeason(data, localTimeSinceEpochInSec());
+    std::println("Season {} is finished:", finishedId);
+    printStandings(standings, true);
+    std::println("Season {} is started: everyone begins from zero MMR", season.id());
+    printServerNote();
+}
+
+auto removeSeason(GameData& data) -> void
+{
+    const auto removedId = currentSeasonId(data);
+    if (not removeLastSeason(data)) {
+        PREF_W("Season {} is the only one, nothing to remove", removedId);
+        return;
+    }
+    std::println("Season {} is removed: season {} is current again", removedId, currentSeasonId(data));
+    printServerNote();
+}
+
 auto removeUser(GameData& data, const PlayerNameView playerId) -> void
 {
     auto& users = *data.mutable_users();
@@ -356,6 +458,8 @@ auto main(int argc, char** argv) -> int
                 pref::showTokens(data, args.at("<id>").asString());
             } else if (args.at("--friends").asBool()) {
                 pref::showFriends(data, args.at("<id>").asString());
+            } else if (args.at("--seasons").asBool()) {
+                pref::showSeasons(data);
             } else if (args.at("--games").asBool()) {
                 pref::showGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
@@ -376,6 +480,8 @@ auto main(int argc, char** argv) -> int
                 pref::removeUser(data, args.at("<id>").asString());
             } else if (args.at("--friend").asBool()) {
                 pref::removeFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
+            } else if (args.at("--season").asBool()) {
+                pref::removeSeason(data);
             } else if (args.at("--games").asBool()) {
                 pref::removeGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
@@ -393,6 +499,8 @@ auto main(int argc, char** argv) -> int
                 pref::addUser(data, args.at("<name>").asString(), args.at("<password>").asString());
             } else if (args.at("--friend").asBool()) {
                 pref::addFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
+            } else if (args.at("--season").asBool()) {
+                pref::addSeason(data);
             }
             pref::storeGameData(path, data);
         }
