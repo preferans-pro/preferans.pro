@@ -32,15 +32,18 @@ Preferans CLI
 
 Usage:
   pref-cli <path> add --user <name> <password>
+  pref-cli <path> add --friend <id> <friend>
   pref-cli <path> show --users
   pref-cli <path> show --user <id>
   pref-cli <path> show --games <id>
   pref-cli <path> show --game <game>
   pref-cli <path> show --tokens <id>
+  pref-cli <path> show --friends <id>
   pref-cli <path> remove --user <id>
   pref-cli <path> remove --games <id>
   pref-cli <path> remove --game <id> <game>
   pref-cli <path> remove --tokens <id> [--token=<token>]
+  pref-cli <path> remove --friend <id> <friend>
   pref-cli (-h | --help)
 )";
 
@@ -65,6 +68,19 @@ auto showUser(const GameData& data, const PlayerIdView playerId) -> void
         std::println("Password: {}", user.password());
         std::println("Tokens:   {}", user.auth_tokens_size());
         std::println("Games:    {}", user.games_size());
+        std::println("Friends:  {}", user.friends_size());
+    });
+}
+
+auto showFriends(const GameData& data, const PlayerIdView playerId) -> void
+{
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data](const User& user) {
+        rng::for_each(user.friends(), [&data](const std::string_view friendId) {
+            const auto name = userByPlayerId(data, friendId)
+                                  .transform([](const User& friendUser) { return friendUser.player_name(); })
+                                  .value_or("<unknown>");
+            std::println("{} | {}", friendId, name);
+        });
     });
 }
 
@@ -250,6 +266,36 @@ auto addUser(GameData& data, const PlayerName& name, const std::string& password
     PREF_I("Added profileId: {}", newUser.player_id());
 }
 
+auto addFriend(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> void
+{
+    if (playerId == friendId) {
+        PREF_W("A user cannot be their own friend: {}", PREF_V(playerId));
+        return;
+    }
+    if (not userByPlayerId(data, playerId)) {
+        PREF_W("{} not found", PREF_V(playerId));
+        return;
+    }
+    if (not userByPlayerId(data, friendId)) {
+        PREF_W("{} not found", PREF_V(friendId));
+        return;
+    }
+    if (areFriends(data, playerId, friendId) and areFriends(data, friendId, playerId)) {
+        PREF_W("Already friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
+        return;
+    }
+    if (addFriends(data, playerId, friendId)) { PREF_I("Added friends: {}, {}", PREF_V(playerId), PREF_V(friendId)); }
+}
+
+auto removeFriend(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> void
+{
+    if (not removeFriends(data, playerId, friendId)) {
+        PREF_W("Not friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
+        return;
+    }
+    PREF_I("Removed friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
+}
+
 auto removeUser(GameData& data, const PlayerNameView playerId) -> void
 {
     auto& users = *data.mutable_users();
@@ -259,6 +305,7 @@ auto removeUser(GameData& data, const PlayerNameView playerId) -> void
         return;
     }
     users.erase(it, rng::end(users));
+    removeFromAllFriends(data, playerId);
     PREF_I("Removed {}", PREF_V(playerId));
 }
 
@@ -307,6 +354,8 @@ auto main(int argc, char** argv) -> int
                 pref::showUser(data, args.at("<id>").asString());
             } else if (args.at("--tokens").asBool()) {
                 pref::showTokens(data, args.at("<id>").asString());
+            } else if (args.at("--friends").asBool()) {
+                pref::showFriends(data, args.at("<id>").asString());
             } else if (args.at("--games").asBool()) {
                 pref::showGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
@@ -325,6 +374,8 @@ auto main(int argc, char** argv) -> int
                 pref::removeTokens(data, args.at("<id>").asString(), tokenOpt);
             } else if (args.at("--user").asBool()) {
                 pref::removeUser(data, args.at("<id>").asString());
+            } else if (args.at("--friend").asBool()) {
+                pref::removeFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
             } else if (args.at("--games").asBool()) {
                 pref::removeGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
@@ -340,6 +391,8 @@ auto main(int argc, char** argv) -> int
         } else if (args.at("add").asBool()) {
             if (args.at("--user").asBool()) {
                 pref::addUser(data, args.at("<name>").asString(), args.at("<password>").asString());
+            } else if (args.at("--friend").asBool()) {
+                pref::addFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
             }
             pref::storeGameData(path, data);
         }

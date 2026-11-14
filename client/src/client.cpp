@@ -1379,6 +1379,39 @@ auto saveToLocalStorageAuthToken() -> void
 auto removeFromLocalStorageAuthToken() -> void
 { removeFromLocalStorage(AuthTokenStorageKey); }
 
+auto saveToCookie(const std::string_view key, const std::string_view value, const std::int32_t maxAgeSec) -> void
+{
+    const auto name = fmt::format("{}{}", LocalStoragePrefix, key);
+    const auto content = std::string{value};
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM(
+        {
+            const secure = location.protocol === "https:" ? "; Secure" : "";
+            document.cookie = UTF8ToString($0) + "=" + encodeURIComponent(UTF8ToString($1))
+                + "; path=/; max-age=" + $2 + "; SameSite=Strict" + secure;
+        },
+        name.c_str(),
+        content.c_str(),
+        maxAgeSec);
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+auto saveSessionCookies() -> void
+{
+    constexpr auto MaxAgeSec = 400 * 24 * 60 * 60; // browsers cap cookie lifetime at 400 days
+    saveToCookie(PlayerIdStorageKey, ctx().myPlayerId, MaxAgeSec);
+    saveToCookie(AuthTokenStorageKey, ctx().authToken, MaxAgeSec);
+}
+
+auto removeSessionCookies() -> void
+{
+    saveToCookie(PlayerIdStorageKey, "", 0);
+    saveToCookie(AuthTokenStorageKey, "", 0);
+}
+
 [[nodiscard]] auto isPlayerTurn(const PlayerId& playerId) -> bool
 { return not std::empty(ctx().turnPlayerId) and ctx().turnPlayerId == playerId; }
 
@@ -2939,6 +2972,7 @@ auto handleLoginResponse(const Message& msg) -> void
     ctx().authToken = std::string{loginResponse->auth_token()};
     saveToLocalStoragePlayerId();
     saveToLocalStorageAuthToken();
+    saveSessionCookies();
     finishLogin(*loginResponse);
 }
 
@@ -3035,6 +3069,7 @@ auto handleAuthResponse(const Message& msg) -> void
         ctx().authToken.clear();
         removeFromLocalStoragePlayerId();
         removeFromLocalStorageAuthToken();
+        removeSessionCookies();
         return;
     }
     ctx().stage = authResponse->stage();
@@ -3042,6 +3077,7 @@ auto handleAuthResponse(const Message& msg) -> void
     ctx().myPlayerName = std::string{authResponse->player_name()};
     PREF_I("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(ctx().stage));
     saveToLocalStoragePlayerName();
+    saveSessionCookies();
     finishLogin(*authResponse);
 }
 
@@ -4562,6 +4598,7 @@ auto drawLogoutMessage() -> void
         ctx().authToken.clear();
         removeFromLocalStoragePlayerId();
         removeFromLocalStorageAuthToken();
+        removeSessionCookies();
         ctx().isLoggedIn = false;
         ctx().sound.stopAllMusic();
         ctx().clear();

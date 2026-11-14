@@ -105,6 +105,50 @@ template<typename GameDataT>
         .value_or(false);
 }
 
+[[nodiscard]] inline auto areFriends(const GameData& data, const PlayerIdView playerId, const PlayerIdView friendId)
+    -> bool
+{
+    return userByPlayerId(data, playerId)
+        .transform([&](const User& user) { return rng::contains(user.friends(), friendId); })
+        .value_or(false);
+}
+
+[[nodiscard]] inline auto addFriends(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
+{
+    if (playerId == friendId) { return false; }
+    const auto user = userByPlayerId(data, playerId);
+    const auto friendUser = userByPlayerId(data, friendId);
+    if (not user or not friendUser) { return false; }
+    const auto addFriend = [](User& to, const PlayerIdView id) {
+        if (not rng::contains(to.friends(), id)) { to.add_friends(std::string{id}); }
+    };
+    addFriend(user->get(), friendId);
+    addFriend(friendUser->get(), playerId);
+    return true;
+}
+
+inline auto eraseFriend(User& user, const PlayerIdView friendId) -> bool
+{
+    auto& friends = *user.mutable_friends();
+    const auto it = rng::remove(friends, friendId);
+    const auto erased = it != rng::end(friends);
+    friends.erase(it, rng::end(friends));
+    return erased;
+}
+
+inline auto removeFriends(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
+{
+    auto removed = false;
+    userByPlayerId(data, playerId) | OnValue([&](User& user) { removed = eraseFriend(user, friendId) or removed; });
+    userByPlayerId(data, friendId) | OnValue([&](User& user) { removed = eraseFriend(user, playerId) or removed; });
+    return removed;
+}
+
+inline auto removeFromAllFriends(GameData& data, const PlayerIdView playerId) -> void
+{
+    for (auto& user : *data.mutable_users()) { eraseFriend(user, playerId); }
+}
+
 inline auto addOrUpdateUserGame(GameData& gameData, const PlayerIdView playerId, const UserGame& newGame) -> void
 {
     auto& users = *gameData.mutable_users();

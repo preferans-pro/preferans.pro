@@ -274,6 +274,7 @@ message User {
   string password = 3;
   repeated string auth_tokens = 4;
   repeated UserGame games = 5;
+  repeated string /*player_id*/ friends = 6;
   int32 version = 100;
 }
 

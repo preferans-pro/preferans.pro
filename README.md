@@ -66,6 +66,17 @@ cmake --build <build> --target pref-cli
 ./<build>/bin/pref-cli ./server/data/game.dat add --user <name> <password>
 ```
 
+### Add Friends
+
+Players see each other's stats in Prefbuff only if they are friends. Friendship
+is mutual and can only be managed with `pref-cli`.
+
+```
+./<build>/bin/pref-cli ./server/data/game.dat add --friend <id> <friend-id>
+./<build>/bin/pref-cli ./server/data/game.dat show --friends <id>
+./<build>/bin/pref-cli ./server/data/game.dat remove --friend <id> <friend-id>
+```
+
 ### Run
 
 ```

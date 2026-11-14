@@ -3,6 +3,7 @@
 
 #include "auth.hpp"
 #include "common/common.hpp"
+#include "game_data.hpp"
 #include "server.hpp"
 
 #include <catch2/catch_all.hpp>
@@ -494,6 +495,56 @@ TEST_CASE("auth")
         REQUIRE(str == strFromSpanStr);
         REQUIRE(view == viewFromSpanView);
         REQUIRE(vec == vecFromSpanVec);
+    }
+}
+
+TEST_CASE("friends")
+{
+    auto data = GameData{};
+    for (const auto* id : {"alice", "bob", "carol"}) { data.add_users()->set_player_id(id); }
+    const auto friendsOf = [&](const std::string_view id) {
+        return userByPlayerId(std::as_const(data), id)->get().friends() | rng::to<std::vector<std::string>>;
+    };
+
+    SECTION("addFriends is mutual and idempotent")
+    {
+        REQUIRE(addFriends(data, "alice", "bob"));
+        REQUIRE(addFriends(data, "bob", "alice"));
+        REQUIRE(areFriends(data, "alice", "bob"));
+        REQUIRE(areFriends(data, "bob", "alice"));
+        REQUIRE_FALSE(areFriends(data, "alice", "carol"));
+        REQUIRE(friendsOf("alice") == std::vector<std::string>{"bob"});
+        REQUIRE(friendsOf("bob") == std::vector<std::string>{"alice"});
+        REQUIRE(friendsOf("carol").empty());
+    }
+
+    SECTION("addFriends rejects unknown users and self")
+    {
+        REQUIRE_FALSE(addFriends(data, "alice", "alice"));
+        REQUIRE_FALSE(addFriends(data, "alice", "dave"));
+        REQUIRE_FALSE(addFriends(data, "dave", "alice"));
+        REQUIRE(friendsOf("alice").empty());
+    }
+
+    SECTION("removeFriends removes both sides")
+    {
+        REQUIRE(addFriends(data, "alice", "bob"));
+        REQUIRE(addFriends(data, "alice", "carol"));
+        REQUIRE(removeFriends(data, "bob", "alice"));
+        REQUIRE_FALSE(areFriends(data, "alice", "bob"));
+        REQUIRE_FALSE(areFriends(data, "bob", "alice"));
+        REQUIRE(areFriends(data, "alice", "carol"));
+        REQUIRE_FALSE(removeFriends(data, "alice", "bob"));
+    }
+
+    SECTION("removeFromAllFriends")
+    {
+        REQUIRE(addFriends(data, "alice", "bob"));
+        REQUIRE(addFriends(data, "carol", "bob"));
+        REQUIRE(addFriends(data, "alice", "carol"));
+        removeFromAllFriends(data, "bob");
+        REQUIRE(friendsOf("alice") == std::vector<std::string>{"carol"});
+        REQUIRE(friendsOf("carol") == std::vector<std::string>{"alice"});
     }
 }
 

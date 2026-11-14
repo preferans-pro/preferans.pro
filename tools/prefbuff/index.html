@@ -831,7 +831,9 @@
       comparisonData: null,
       comparisonLoading: false,
       comparisonError: "",
-      comparisonCacheKey: ""
+      comparisonCacheKey: "",
+      signedOut: false,
+      playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
     let refreshTimer = null;
@@ -1149,7 +1151,7 @@
 
     function nameByPlayerId(playerId) {
       const user = state.users.find(u => u.player_id === playerId);
-      return user?.player_name || playerId;
+      return user?.player_name || state.playerNames[playerId] || playerId;
     }
 
     function normalizeContract(contract) {
@@ -1191,10 +1193,28 @@
         .replaceAll("♦", `<span class="suit-red">♦</span>`);
     }
 
+    function isUnauthorized(err) {
+      return err?.status === 401;
+    }
+
     async function api(path) {
       const res = await fetch(path);
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${path}`);
-      return await res.json();
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}: ${path}`);
+        err.status = res.status;
+        throw err;
+      }
+      const body = await res.json();
+      if (body?.player_names) Object.assign(state.playerNames, body.player_names);
+      return body;
+    }
+
+    function showSignedOut() {
+      state.signedOut = true;
+      state.users = [];
+      state.games = [];
+      state.gameDetails = null;
+      render();
     }
 
     function saveViewState() {
@@ -1625,7 +1645,8 @@
             for (const pid of Object.keys(d?.hands || {})) allPlayerIds.add(pid);
           }
         }
-        const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId);
+        const visibleIds = new Set(state.users.map(u => u.player_id));
+        const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId && visibleIds.has(pid));
         const opponentGamesLists = await Promise.all(
           opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games`, 15000))
         );
@@ -1736,6 +1757,7 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            player_id: userId,
             player_name: user?.player_name || userId,
             stats: stripStats(state.handStats),
             gameTotals: stripTotals(buildTotals(state.games)),
@@ -2689,6 +2711,10 @@
       const prevMainScrollTop = mainEl ? mainEl.scrollTop : 0;
       const prevGamesScrollTop = content.querySelector(".games-table-wrap")?.scrollTop ?? 0;
       const prevFilteredScrollTop = content.querySelector(".filtered-table-wrap")?.scrollTop ?? 0;
+      if (state.signedOut) {
+        content.innerHTML = `<div class="empty">Log in to to the game to view stats.</div>`;
+        return;
+      }
       if (state.comparisonMode) {
         renderComparisonView(content);
         const overviewIds = state.users.map(u => u.player_id);
@@ -3209,7 +3235,14 @@
           return;
         }
         if (currentVersion !== null) lastDataVersion = currentVersion;
-        await loadUsers();
+        try {
+          await loadUsers();
+        } catch (err) {
+          if (!isUnauthorized(err)) throw err;
+          showSignedOut();
+          return;
+        }
+        state.signedOut = false;
         if (state.selectedUserId && !state.users.some(u => u.player_id === state.selectedUserId)) {
           state.selectedUserId = null;
           state.selectedGameId = null;
@@ -3355,6 +3388,11 @@
         lastDataVersion = await fetchDataVersion();
         startAutoRefresh();
       } catch (err) {
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          startAutoRefresh();
+          return;
+        }
         document.getElementById("content").innerHTML =
           `<div class="empty">Failed to load data: ${esc(err?.message || err)}</div>`;
       }

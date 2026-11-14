@@ -108,10 +108,7 @@ def _call_claude(stats_payload: dict[str, Any]) -> str:
 ROOT = Path(__file__).resolve().parents[2]
 PREF_PB2 = None
 EXCLUDED_PLAYER_IDS = {
-    "018e63b3-0621-4cf7-bb3f-77c1bc160d38",
-    "d17df67d-0bff-4594-b5c6-61fe69a743be",
-    "ff036b26-a85f-4b24-a2dc-beca0f02e964",
-    "4a5303ba-c6e7-4b86-bec2-ad9109e5c40c",
+    "f427c3ed-025c-4f12-af1c-b0bab1ebbba6",
 }
 
 def _load_pref_pb2() -> Any:
@@ -146,6 +143,39 @@ def _sum_mmr(user: Any) -> int:
     return sum(game.mmr for game in user.games)
 
 
+PLAYER_ID_COOKIE = "preferans_player_id"
+AUTH_TOKEN_COOKIE = "preferans_auth_token"
+
+
+def _cookie(header: str, name: str) -> str:
+    for part in header.split(";"):
+        key, sep, value = part.strip().partition("=")
+        if sep and key == name:
+            return unquote(value)
+    return ""
+
+
+def _hash_auth_token(token: str) -> str | None:
+    try:
+        raw = bytes.fromhex(token)
+    except ValueError:
+        return None
+    return hashlib.blake2b(raw, digest_size=32).hexdigest()
+
+
+def _authenticate(data: dict[str, Any], player_id: str, token: str) -> str | None:
+    if not player_id or not token:
+        return None
+    token_hash = _hash_auth_token(token)
+    if token_hash is None or token_hash not in data["auth_tokens"].get(player_id, ()):
+        return None
+    return player_id
+
+
+def _visible_player_ids(data: dict[str, Any], viewer_id: str) -> frozenset[str]:
+    return frozenset({viewer_id}) | data["friends"].get(viewer_id, frozenset())
+
+
 @dataclass
 class DataStore:
     data_path: Path
@@ -159,7 +189,11 @@ class DataStore:
         except FileNotFoundError:
             return {
                 "users": [],
+                "users_by_id": {},
                 "games": {},
+                "game_players": {},
+                "auth_tokens": {},
+                "friends": {},
                 "error": f"Data file not found: {self.data_path}",
             }
         with self._lock:
@@ -184,8 +218,15 @@ class DataStore:
 
         users = []
         user_names_by_id = {}
+        auth_tokens = {}
+        friends = {}
+        game_players: dict[str, set[str]] = {}
         for user in game_data.users:
             user_names_by_id[user.player_id] = user.player_name
+            auth_tokens[user.player_id] = frozenset(user.auth_tokens)
+            friends[user.player_id] = frozenset(user.friends)
+            for g in user.games:
+                game_players.setdefault(str(g.id), set()).add(user.player_id)
             if user.player_id in EXCLUDED_PLAYER_IDS:
                 continue
             users.append(
@@ -212,6 +253,10 @@ class DataStore:
 
         games = {}
         for game in sorted(game_data.games, key=lambda g: g.id, reverse=True):
+            players = game_players.setdefault(str(game.id), set())
+            for deal in game.deals:
+                players.update(deal.hands.keys())
+                players.update(deal.scores.keys())
             deals = []
             for deal in sorted(game.deals, key=lambda d: d.id):
                 hands = {
@@ -257,10 +302,21 @@ class DataStore:
                         "trick_history": trick_history,
                     }
                 )
-            games[str(game.id)] = {"id": game.id, "deals": deals}
+            games[str(game.id)] = {
+                "id": game.id,
+                "deals": deals,
+                "player_names": {pid: user_names_by_id.get(pid, pid) for pid in sorted(players)},
+            }
 
         users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
-        return {"users": users, "games": games}
+        return {
+            "users": users,
+            "users_by_id": {u["player_id"]: u for u in users},
+            "games": games,
+            "game_players": {gid: frozenset(pids) for gid, pids in game_players.items()},
+            "auth_tokens": auth_tokens,
+            "friends": friends,
+        }
 
 
 def _safe_write(handler: BaseHTTPRequestHandler, status: int, content_type: str, body: bytes) -> None:
@@ -295,6 +351,17 @@ def make_handler(store: DataStore):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_: Any) -> None:
             return
+
+        def _authorize(self, data: dict[str, Any]) -> frozenset[str] | None:
+            """Returns the player IDs visible to the viewer, or sends 401 and returns None."""
+            cookies = self.headers.get("Cookie", "")
+            viewer_id = _authenticate(
+                data, _cookie(cookies, PLAYER_ID_COOKIE), _cookie(cookies, AUTH_TOKEN_COOKIE)
+            )
+            if viewer_id is None:
+                _json_response(self, {"error": "Log in to Preferans to view stats"}, status=401)
+                return None
+            return _visible_player_ids(data, viewer_id)
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -342,7 +409,23 @@ def make_handler(store: DataStore):
                     _text_response(self, "Not found", status=404)
                 return
 
+            if path == "/api/health":
+                _json_response(self, {"ok": True})
+                return
+
+            if path == "/api/version":
+                _json_response(self, {"version": store.version()})
+                return
+
+            if not path.startswith("/api/"):
+                _text_response(self, "Not found", status=404)
+                return
+
             data = store.get()
+            visible = self._authorize(data)
+            if visible is None:
+                return
+
             if path == "/api/users":
                 users = [
                     {
@@ -352,13 +435,17 @@ def make_handler(store: DataStore):
                         "total_mmr": user["total_mmr"],
                     }
                     for user in data["users"]
+                    if user["player_id"] in visible
                 ]
                 _json_response(self, users)
                 return
 
             if path.startswith("/api/users/") and path.endswith("/games"):
                 player_id = path[len("/api/users/") : -len("/games")].strip("/")
-                user = next((u for u in data["users"] if u["player_id"] == player_id), None)
+                if player_id not in visible:
+                    _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
+                    return
+                user = data["users_by_id"].get(player_id)
                 if user is None:
                     _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
                     return
@@ -367,16 +454,10 @@ def make_handler(store: DataStore):
 
             if path.startswith("/api/games/"):
                 game_id = path.split("/")[-1]
-                game = data["games"].get(game_id)
-                _json_response(self, game if game is not None else None)
-                return
-
-            if path == "/api/health":
-                _json_response(self, {"ok": True})
-                return
-
-            if path == "/api/version":
-                _json_response(self, {"version": store.version()})
+                if not (data["game_players"].get(game_id, frozenset()) & visible):
+                    _json_response(self, {"error": "Only friends can see each other's games"}, status=403)
+                    return
+                _json_response(self, data["games"].get(game_id))
                 return
 
             _text_response(self, "Not found", status=404)
@@ -398,10 +479,24 @@ def make_handler(store: DataStore):
             if not isinstance(stats, dict):
                 _json_response(self, {"error": "Missing stats object"}, status=400)
                 return
+            data = store.get()
+            visible = self._authorize(data)
+            if visible is None:
+                return
+            player_id = payload.get("player_id")
+            if not isinstance(player_id, str) or player_id not in visible:
+                _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
+                return
+            user = data["users_by_id"].get(player_id)
+            if user is None:
+                _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
+                return
+            player_name = user["player_name"]
             opponents = payload.get("opponents") if isinstance(payload.get("opponents"), dict) else {}
+            opponents = {pid: op for pid, op in opponents.items() if pid in visible and pid != player_id}
             game_totals = payload.get("gameTotals") if isinstance(payload.get("gameTotals"), dict) else {}
             cache_payload = {
-                "player_name": payload.get("player_name"),
+                "player_name": player_name,
                 "stats": stats,
                 "gameTotals": game_totals,
                 "opponents": opponents,
@@ -409,7 +504,7 @@ def make_handler(store: DataStore):
             # Cache only by number of games played — regenerate only when a new game is added
             # for the target player or any opponent, not on every data refresh.
             cache_signature = {
-                "player_name": payload.get("player_name"),
+                "player_name": player_name,
                 "totalGames": game_totals.get("totalGames"),
                 "opponents": {
                     pid: (op.get("gameTotals") or {}).get("totalGames")
@@ -427,7 +522,7 @@ def make_handler(store: DataStore):
             except Exception as exc:  # noqa: BLE001
                 _json_response(self, {"error": str(exc)}, status=500)
                 return
-            text = _strip_leading_name(text, payload.get("player_name"))
+            text = _strip_leading_name(text, player_name)
             ANALYSIS_CACHE[cache_key] = text
             _json_response(self, {"text": text, "cached": False})
 
