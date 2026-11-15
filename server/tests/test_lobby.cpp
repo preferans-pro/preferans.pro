@@ -11,17 +11,26 @@
 #include "transport.hpp"
 
 #include <catch2/catch_all.hpp>
+#include <exec/async_scope.hpp>
+#include <exec/scope.hpp>
 #include <execpools/asio/asio_thread_pool.hpp>
 #include <range/v3/all.hpp>
+#include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <stdexec/execution.hpp>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <ctime>
 #include <deque>
+#include <filesystem>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -231,18 +240,22 @@ struct TestServer {
     auto run(Tasks... work) -> void
     {
         stdx::sync_wait(stdx::when_all(stdx::starts_on(pool.get_scheduler(), std::move(work))...));
-        for (auto& client : clients) {
-            const auto onPayload = [&](const sys::error_code&, std::string payload) {
-                if (payload.starts_with('\0')) {
-                    client.closeReason = payload.substr(1);
-                    return;
-                }
-                auto msg = Message{};
-                REQUIRE(msg.ParseFromString(payload));
-                client.inbox.push_back(std::move(msg));
-            };
-            while (client.ch->try_receive(onPayload)) { }
-        }
+        for (auto& client : clients) { drain(client); }
+    }
+
+    // Collects what the server has sent to the client
+    static auto drain(Client& client) -> void
+    {
+        const auto onPayload = [&](const sys::error_code&, std::string payload) {
+            if (payload.starts_with('\0')) {
+                client.closeReason = payload.substr(1);
+                return;
+            }
+            auto msg = Message{};
+            REQUIRE(msg.ParseFromString(payload));
+            client.inbox.push_back(std::move(msg));
+        };
+        while (client.ch->try_receive(onPayload)) { }
     }
 
     template<typename Method>
@@ -1037,6 +1050,288 @@ TEST_CASE("lobbies")
         test.send(anna, makeFrom<SpeechBubble>(anna.id));
         REQUIRE(std::size(boris.inbox) == size + 1);
     }
+}
+
+namespace {
+
+// How late a 1 ms timer on the server thread fires: the longest stretches the thread was busy with something else
+class StallProbe {
+public:
+    explicit StallProbe(TestServer& test)
+        : m_ex{test.server.ex}
+    { m_scope.spawn(stdx::starts_on(test.pool.get_scheduler(), run())); }
+    StallProbe(const StallProbe&) = delete;
+    StallProbe(StallProbe&&) = delete;
+    auto operator=(const StallProbe&) -> StallProbe& = delete;
+    auto operator=(StallProbe&&) -> StallProbe& = delete;
+    ~StallProbe()
+    { stop(); }
+
+    auto stop() -> void
+    {
+        m_isStopped = true;
+        stdx::sync_wait(m_scope.on_empty());
+    }
+
+    [[nodiscard]] auto report() const -> std::string
+    {
+        auto sorted = m_lateness;
+        rng::sort(sorted);
+        const auto at = [&](const double q) {
+            return std::empty(sorted)
+                ? 0.
+                : sorted[static_cast<std::size_t>(q * static_cast<double>(std::size(sorted) - 1))];
+        };
+        const auto over
+            = [&](const double ms) { return rng::count_if(sorted, [ms](const double v) { return v > ms; }); };
+        return fmt::format(
+            "ticks: {}, late p50: {:.2f} ms, p99: {:.2f} ms, p99.9: {:.2f} ms, max: {:.2f} ms, >10 ms: {}, >50 ms: {}",
+            std::size(sorted),
+            at(0.5),
+            at(0.99),
+            at(0.999),
+            std::empty(sorted) ? 0. : sorted.back(),
+            over(10.),
+            over(50.));
+    }
+
+private:
+    auto run() -> task<>
+    {
+        while (not m_isStopped) {
+            const auto start = std::chrono::steady_clock::now();
+            co_await sleepFor(1ms, m_ex);
+            const auto late = std::chrono::steady_clock::now() - start - 1ms;
+            m_lateness.push_back(std::chrono::duration<double, std::milli>{late}.count());
+        }
+    }
+
+    net::any_io_executor m_ex;
+    ex::async_scope m_scope;
+    std::atomic_bool m_isStopped;
+    std::vector<double> m_lateness; // on the server thread only, read once the probe is stopped
+};
+
+// The CPU time the server thread has spent so far
+[[nodiscard]] auto serverThreadCpuTime(TestServer& test) -> std::chrono::duration<double>
+{
+    const auto now = [] {
+        auto ts = timespec{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return std::chrono::duration<double>{static_cast<double>(ts.tv_sec) + (static_cast<double>(ts.tv_nsec) / 1e9)};
+    };
+    const auto result = stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then(now)));
+    REQUIRE(result);
+    return std::get<0>(*result);
+}
+
+// The history of a server that has been running for a while: finished seasons, games with their deals
+auto addHistory(GameData& data, const std::vector<PlayerId>& ids, const std::int32_t games) -> void
+{
+    for (const auto& [id, firstGameId] :
+         {std::pair{1, 1}, std::pair{2, (games / 3) + 1}, std::pair{3, (2 * games / 3) + 1}}) {
+        auto& season = *data.add_seasons();
+        season.set_id(id);
+        season.set_started(1'700'000'000 + (id * 1'000'000));
+        season.set_first_game_id(firstGameId);
+    }
+    auto deck = std::vector<CardName>{};
+    for (const auto* suit : {PREF_SPADES, PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS}) {
+        for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+            deck.push_back(fmt::format("{}_of_{}", rank, suit));
+        }
+    }
+    for (auto gameId = 1; gameId <= games; ++gameId) {
+        const auto first = static_cast<std::size_t>(gameId * 7) % std::size(ids);
+        const auto players
+            = std::array{ids[first], ids[(first + 1) % std::size(ids)], ids[(first + 2) % std::size(ids)]};
+        auto hands = std::vector<std::pair<PlayerId, std::vector<CardName>>>{};
+        auto trickHistory = std::vector<DealTrickEntry>{};
+        for (auto i = 0uz; i < std::size(players); ++i) {
+            hands.emplace_back(
+                players[i],
+                std::vector(
+                    std::next(std::begin(deck), static_cast<std::ptrdiff_t>(i * 10)),
+                    std::next(std::begin(deck), static_cast<std::ptrdiff_t>((i + 1) * 10))));
+        }
+        for (auto trick = 0uz; trick < 10; ++trick) {
+            auto& entry = trickHistory.emplace_back();
+            for (auto i = 0uz; i < std::size(players); ++i) {
+                entry.plays.push_back({players[i], hands[i].second[trick]});
+            }
+            entry.winnerPlayerId = players[trick % 3];
+        }
+        const auto talon = std::vector{deck[30], deck[31]};
+        addOrUpdateGameDeal(data, gameId, 1, hands, talon, talon);
+        auto scores = std::vector<std::pair<PlayerId, DealPlayerScore>>{};
+        auto tricks = std::vector<std::pair<PlayerId, int>>{};
+        auto choices = std::vector<std::pair<PlayerId, std::string>>{};
+        for (auto i = 0uz; i < std::size(players); ++i) {
+            auto& score = scores.emplace_back(players[i], DealPlayerScore{}).second;
+            const auto mmr = ((gameId + static_cast<std::int32_t>(i)) % 21) - 10;
+            score.set_mmr(mmr);
+            tricks.emplace_back(players[i], i == 0 ? 6 : 2);
+            choices.emplace_back(players[i], i == 0 ? std::string{PREF_SIX PREF_SPADE} : std::string{PREF_PASS});
+            auto game = makeUserGame(gameId, GameType::RANKED, 1'700'000'000 + gameId);
+            game.set_mmr(mmr);
+            game.set_duration(600);
+            addOrUpdateUserGame(data, players[i], game);
+        }
+        addOrUpdateGameDealResult(
+            data, gameId, 1, players[0], PREF_SIX PREF_SPADE, choices, tricks, scores, trickHistory);
+    }
+}
+
+} // namespace
+
+// The server with 1024 tables in a game each, a production-sized data file and a few password logins.
+// Hidden: `test_server "[.benchmark]"`. The log goes to a file in the temporary directory, as a server's log goes
+// to a file or a journal.
+TEST_CASE("1024 tables", "[.benchmark]")
+{
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto Tables = 1024uz;
+    static constexpr auto PasswordLoginEvery = 32uz; // the first player of every 32nd table logs in with a password
+    static constexpr auto HistoryGames = 1000;
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-bench-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto previousLogger = spdlog::default_logger();
+    auto logger = std::make_shared<spdlog::logger>(
+        "bench", std::make_shared<spdlog::sinks::basic_file_sink_mt>((dir / "server.log").string()));
+    logger->set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
+    spdlog::set_default_logger(logger);
+    auto restoreLogger = ex::scope_guard{[&] noexcept { spdlog::set_default_logger(previousLogger); }};
+
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.store.data;
+    auto names = std::vector<std::string>{};
+    auto ids = std::vector<PlayerId>{};
+    for (auto i = 0uz; i < Tables * NumberOfPlayers; ++i) {
+        names.push_back(fmt::format("u{:04}", i));
+        ids.emplace_back(addUser(data, names.back()).player_id());
+    }
+    for (auto t = 0uz; t < Tables; ++t) {
+        const auto base = t * NumberOfPlayers;
+        REQUIRE(addFriends(data, ids[base], ids[base + 1]));
+        REQUIRE(addFriends(data, ids[base], ids[base + 2]));
+        REQUIRE(addFriends(data, ids[base + 1], ids[base + 2]));
+    }
+    addHistory(data, ids, HistoryGames);
+    const auto password = std::string{"secret"};
+    for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) {
+        userByPlayerId(data, ids[t * NumberOfPlayers])->get().set_password(hashPassword(password));
+    }
+    server.store.path = dir / "game.dat";
+    server.store.gameId = lastGameId(data);
+    storeGameData(server.store.path, data);
+    REQUIRE(fs::exists(server.store.path));
+    const auto initialSize = fs::file_size(server.store.path);
+
+    auto clients = std::vector<Client*>{};
+    const auto step = [&](Client& client, const auto& method, const std::size_t table) {
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), test.dispatch(client, method)));
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            auto& other = *clients[(table * NumberOfPlayers) + i];
+            TestServer::drain(other);
+            other.inbox.clear();
+        }
+    };
+
+    auto results = std::vector<std::string>{};
+    auto probe = std::optional<StallProbe>{};
+    probe.emplace(test);
+    const auto measure = [&](const std::string_view phase, auto&& work) {
+        const auto cpu = serverThreadCpuTime(test);
+        const auto start = Clock::now();
+        work();
+        const auto wall = std::chrono::duration<double>{Clock::now() - start};
+        results.push_back(
+            fmt::format(
+                "{:>6}: wall {:7.3f} s, server thread CPU {:7.3f} s",
+                phase,
+                wall.count(),
+                (serverThreadCpuTime(test) - cpu).count()));
+    };
+
+    for (auto i = 0uz; i < std::size(ids); ++i) { clients.push_back(&test.connect(names[i])); }
+    const auto totalStart = Clock::now();
+    measure("seat", [&] {
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                auto& client = *clients[(t * NumberOfPlayers) + i];
+                if (i == 0 and t % PasswordLoginEvery == 0) {
+                    step(client, makeLoginRequest(client, password), t);
+                } else {
+                    client.authToken = bytes2hex(generateToken());
+                    addAuthToken(data, client.id, hashToken(hex2bytes(client.authToken)));
+                    step(client, makeAuthRequest(client), t);
+                }
+                REQUIRE(client.session.id != 0);
+            }
+        }
+    });
+    REQUIRE(std::size(server.tables) == Tables);
+    auto tables = std::vector<TablePtr>{};
+    for (auto t = 0uz; t < Tables; ++t) {
+        tables.push_back(server.findTable(clients[t * NumberOfPlayers]->session.tableId));
+    }
+    measure("ready", [&] {
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                using enum ReadyCheckState;
+                auto& client = *clients[(t * NumberOfPlayers) + i];
+                step(client, makeReadyCheck(client.id, i == 0 ? REQUESTED : ACCEPTED), t);
+            }
+        }
+    });
+    REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->phase() == TablePhase::Game; }));
+    const auto clientOf = [&](const Table& table, const std::size_t t) -> Client& {
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            if (clients[(t * NumberOfPlayers) + i]->id == table.whoseTurnId()) {
+                return *clients[(t * NumberOfPlayers) + i];
+            }
+        }
+        FAIL("nobody to move");
+        throw;
+    };
+    // the deals go in turns: a move at every table, then the next move
+    measure("play", [&] {
+        for (auto move = 0; move < 3 + 30; ++move) {
+            for (auto t = 0uz; t < Tables; ++t) {
+                auto& table = *tables[t];
+                auto& client = clientOf(table, t);
+                if (move < 3) {
+                    step(client, makeBidding(client.id, PREF_PASS), t);
+                } else {
+                    step(client, makePlayCard(client.id, *std::begin(table.player(client.id).hand)), t);
+                }
+            }
+        }
+    });
+    REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->dealId == 2; }));
+    const auto totalWall = std::chrono::duration<double>{Clock::now() - totalStart};
+    probe->stop();
+    const auto stalls = probe->report();
+    probe.reset();
+    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then([&] { server.shutdown(); })));
+
+    const auto stored = loadGameData(server.store.path);
+    REQUIRE(std::size(stored.games()) == HistoryGames + Tables);
+    fmt::println(
+        stderr,
+        "\n1024 tables benchmark\n"
+        "data file: {:.2f} MB -> {:.2f} MB\n{}\n{:>6}: wall {:7.3f} s\nstalls of the server thread: {}\n",
+        static_cast<double>(initialSize) / 1e6,
+        static_cast<double>(fs::file_size(server.store.path)) / 1e6,
+        fmt::join(results, "\n"),
+        "total",
+        totalWall.count(),
+        stalls);
 }
 
 } // namespace pref
