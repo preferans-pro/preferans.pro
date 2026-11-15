@@ -240,7 +240,10 @@ inline auto sendPingPong(const Message& msg, const ChannelPtr& ch) -> task<>
 { co_await sendToOne(ch, msg.SerializeAsString()); }
 
 inline auto sendUserGames(const Table& table, const Player& player) -> task<>
-{ co_await sendToOne(player.conn.ch, makeMessage(table.store.currentSeasonGames(player.id)).SerializeAsString()); }
+{
+    const auto games = co_await table.shared.currentSeasonGames(player.id);
+    co_await sendToOne(player.conn.ch, makeMessage(games).SerializeAsString());
+}
 
 inline auto sendUserGames(const Table& table) -> task<>
 {
@@ -248,24 +251,16 @@ inline auto sendUserGames(const Table& table) -> task<>
 }
 
 // The MMR of the current season and the awards of the finished ones, for the players at the table
-[[nodiscard]] inline auto makeLadder(const Table& table) -> std::string
+[[nodiscard]] inline auto makeLadder(const Table& table) -> task<std::string>
 {
-    const auto& data = table.store.data;
-    const auto season = currentSeasonId(data);
-    const auto& allAwards = table.store.finishedSeasonAwards();
-    auto mmr = std::map<PlayerId, std::int32_t>{};
-    auto awards = std::map<PlayerId, SeasonAwards>{};
-    for (const auto& player : players(table)) {
-        mmr.emplace(player.id, table.store.currentSeasonMmr(player.id));
-        if (const auto it = allAwards.find(player.id); it != std::end(allAwards)) { awards.insert(*it); }
-    }
-    return makeLadder(mmr, awards, season);
+    const auto ladder = co_await table.shared.ladder(table.players | rv::keys | rng::to_vector);
+    co_return makeLadder(ladder.mmr, ladder.awards, ladder.season);
 }
 
 inline auto sendLadderToOne(const Table& table, const ChannelPtr& ch) -> task<>
-{ co_await sendToOne(ch, makeLadder(table)); }
+{ co_await sendToOne(ch, co_await makeLadder(table)); }
 
 inline auto sendLadder(const Table& table) -> task<>
-{ co_await sendToAll(table, makeLadder(table)); }
+{ co_await sendToAll(table, co_await makeLadder(table)); }
 
 } // namespace pref

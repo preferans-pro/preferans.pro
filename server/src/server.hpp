@@ -8,6 +8,7 @@
 #include "game_data.hpp"
 #include "lobby.hpp"
 #include "proto/pref.pb.h"
+#include "shared_state.hpp"
 #include "transport.hpp"
 
 #include <boost/asio.hpp>
@@ -34,7 +35,7 @@ namespace pref {
 using Hand = std::set<CardName>;
 
 struct PlayerSession {
-    using Id = std::uint64_t;
+    using Id = SessionId;
 
     Id id{}; // unique within the server, zero until the player is logged in
     std::string playerId;
@@ -186,19 +187,21 @@ enum class TablePhase {
 };
 
 // A lobby and, once all the players are in, the table with its game. It owns all the state of one game, nothing of it
-// is shared with the other tables.
+// is shared with the other tables: what is, it reaches through the coroutines of `shared`.
 struct Table {
     using Players = std::map<Player::Id, Player, std::less<>>;
 
     Table(
         const TableId aId,
         net::any_io_executor executor,
-        GameStore& gameStore,
-        const std::chrono::milliseconds pauseBetweenDeals)
+        SharedState& sharedState,
+        const std::chrono::milliseconds pauseBetweenDeals,
+        const std::chrono::seconds timeToReconnect)
         : id{aId}
         , ex{std::move(executor)}
-        , store{gameStore}
+        , shared{sharedState}
         , dealPause{pauseBetweenDeals}
+        , reconnectTimeout{timeToReconnect}
     {
     }
 
@@ -232,8 +235,9 @@ struct Table {
 
     TableId id{};
     net::any_io_executor ex;
-    GameStore& store; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+    SharedState& shared; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::chrono::milliseconds dealPause{};
+    std::chrono::seconds reconnectTimeout{};
     bool isClosed{};
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
@@ -258,16 +262,8 @@ struct Table {
     std::int32_t gameDuration{};
 };
 
-// Whoever works with a table across suspension points holds it, a closed table included
-using TablePtr = std::shared_ptr<Table>;
-
-struct Seat {
-    TablePtr table;
-    bool isNew{}; // the player has just sat down, otherwise they come back to their seat
-};
-
-// Everything the server runs: the persisted data, the lobby lookup, the join policy and the live tables.
-// It owns the lifecycle of the tables: a table is opened for its first player and closed when the last one leaves.
+// What runs the tables: the executors, the settings and the state the tables share. It makes the tables, each with
+// the executor it runs on.
 struct Server {
     // `passwordCheckerExecutor` checks the passwords and `writerExecutor` writes the database, off the thread of the
     // tables; without them that work runs on `executor`
@@ -282,35 +278,14 @@ struct Server {
     auto operator=(Server&&) -> Server& = delete;
     ~Server() = default;
 
-    [[nodiscard]] auto findTable(TableId tableId) const -> TablePtr;
-    [[nodiscard]] auto findTableByPlayer(Player::IdView playerId) const -> TablePtr;
-    [[nodiscard]] auto openTable() -> TablePtr;
-    auto closeTable(Table& table) -> void;
-    // The seat of the player, taken with `session` when they don't have one: the join policy picks the lobby
-    [[nodiscard]] auto seat(const ChannelPtr& ch, Player::IdView playerId, PlayerSession& session)
-        -> std::expected<Seat, std::string>;
-    auto unseat(Table& table, Player::IdView playerId) -> void;
-    [[nodiscard]] auto nextSessionId() -> PlayerSession::Id;
-    // Writes the changes in the background, unless a write is already on its way: it writes again when it's done
-    auto scheduleSave() -> void;
-    // Closes the tables and writes the whole data
+    // Closes the tables and writes what is left of the data
     auto shutdown() -> task<>;
 
     net::any_io_executor ex;
     net::any_io_executor passwordCheckerEx;
-    net::any_io_executor writerEx;
-    GameStore store;
-    std::unique_ptr<LobbyDirectory> lobbies;
-    std::unique_ptr<JoinPolicy> joinPolicy;
-    std::map<TableId, TablePtr> tables;
-    std::size_t maxTables = DefaultMaxTables;
     std::chrono::milliseconds dealPause = 3s;
     std::chrono::seconds reconnectTimeout = 60s;
-    std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
-    PlayerSession::Id lastSessionId{};
-    bool isSaving{};
-    bool isStopping{};
-    exec::async_scope saves;
+    SharedState shared;
 };
 
 inline constexpr auto ToPlayerId = &Table::Players::value_type::first;

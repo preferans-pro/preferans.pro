@@ -267,7 +267,7 @@ auto restartTrustCheckDecision(Table& table, const Player::IdView secondDefender
     return result;
 }
 
-auto prepareNewSession(Server& server, Table& table, const Player::IdView playerId, PlayerSession& session) -> task<>
+auto prepareNewSession(Table& table, const Player::IdView playerId, PlayerSession& session) -> task<>
 {
     PREF_I(
         "{}, {}, {}, {}{}",
@@ -277,7 +277,7 @@ auto prepareNewSession(Server& server, Table& table, const Player::IdView player
         PREF_V(session.id),
         PREF_M(session.playerId));
     auto& player = table.player(playerId);
-    player.sessionId = server.nextSessionId();
+    player.sessionId = co_await table.shared.nextSessionId();
     session.id = player.sessionId;
     session.playerId = playerId;
     session.playerName = player.name; // keep the first connected player's name
@@ -344,10 +344,10 @@ auto openCardsAndLetAnotherWhisterPlay(Table& table) -> task<>
     co_await sendDealCardsExcept(table, passiveWhister.id, passiveWhister.hand);
 }
 
-auto reconnectPlayer(
-    Server& server, Table& table, const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session) -> task<>
+auto reconnectPlayer(Table& table, const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session)
+    -> task<>
 {
-    co_await prepareNewSession(server, table, playerId, session);
+    co_await prepareNewSession(table, playerId, session);
     // the player may have been removed while the previous connection was being closed
     if (not table.isSeated(session)) { co_return; }
     auto& player = table.player(playerId);
@@ -484,12 +484,16 @@ auto clearGameState(Table& table) -> void
 }
 
 // The game of the table, if any, is over: the state is dropped at once, before anyone else can act on it
-auto removePlayer(Server& server, Table& table, Player::Id playerId) -> task<>
+auto removePlayer(Table& table, Player::Id playerId) -> task<>
 {
     assert(table.players.contains(playerId) and "player exists");
     PREF_DD(table.id, playerId);
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
-    server.unseat(table, playerId);
+    // the seat is given up in the shared state, the table is changed here
+    const auto isClosed = co_await table.shared.unseat(table.id, playerId);
+    if (const auto it = table.players.find(playerId); it != std::end(table.players)) { table.players.erase(it); }
+    assert(isClosed == std::empty(table.players) and "a table is closed with its last player");
+    table.isClosed = isClosed;
     clearGameState(table);
     co_await sendPlayerLeft(table, std::move(playerId));
     co_await sendToAll(table, std::move(dealFinished));
@@ -497,7 +501,7 @@ auto removePlayer(Server& server, Table& table, Player::Id playerId) -> task<>
 
 // Waits for the player to come back and removes them otherwise.
 // The table is held: it may be closed in the meantime.
-auto disconnected(Server& server, const TablePtr tablePtr, const PlayerSession session) -> task<>
+auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<>
 {
     auto& table = *tablePtr;
     const auto& playerId = session.playerId;
@@ -505,14 +509,14 @@ auto disconnected(Server& server, const TablePtr tablePtr, const PlayerSession s
     if (not table.isSeated(session)) { co_return; }
     auto& player = table.player(playerId);
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(player.conn.ch->get_executor()); }
-    player.conn.reconnectTimer->expires_after(server.reconnectTimeout);
+    player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
     if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
         if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
         co_return;
     }
     // the player may have come back or left while the timer was firing
     if (not table.isSeated(session)) { co_return; }
-    co_await removePlayer(server, table, playerId);
+    co_await removePlayer(table, playerId);
 }
 
 using TrickComparator = std::function<bool(int, int)>;
@@ -671,17 +675,20 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
     const auto finalResult = calculateFinalResult(makeFinalScore(table.scoreSheet));
     auto playerDealScores = std::vector<std::pair<Player::Id, DealPlayerScore>>{};
     auto lastDealMmr = std::map<Player::Id, std::int32_t>{};
+    auto userGames = std::vector<std::pair<Player::Id, UserGame>>{};
+    // what the players had in the game before this deal
+    const auto prevGames = co_await table.shared.userGames(table.gameId, table.scoreSheet | rv::keys | rng::to_vector);
     for (const auto& [playerId, score] : table.scoreSheet) {
         auto prevPool = 0;
         auto prevDump = 0;
         auto prevWhists = 0;
         auto prevMmr = 0;
-        // what the player had in the game before this deal: found without going through the games they have played
-        if (const auto* game = table.store.currentSeasonGame(playerId, table.gameId)) {
-            prevPool = game->pool();
-            prevDump = game->dump();
-            prevWhists = game->whists();
-            prevMmr = game->mmr();
+        if (const auto it = prevGames.find(playerId); it != std::end(prevGames)) {
+            const auto& game = it->second;
+            prevPool = game.pool();
+            prevDump = game.dump();
+            prevWhists = game.whists();
+            prevMmr = game.mmr();
         }
 
         PREF_DD(table.id, playerId, score.dump, score.pool);
@@ -700,7 +707,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         dealScore.set_mmr(totalMmr - prevMmr);
         lastDealMmr.emplace(playerId, totalMmr - prevMmr);
         playerDealScores.emplace_back(playerId, std::move(dealScore));
-        table.store.recordUserGame(
+        userGames.emplace_back(
             playerId, makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
     const auto deal = makeDeal(
@@ -714,9 +721,8 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         tricks,
         playerDealScores,
         table.trickHistory);
-    table.store.recordDeal(table.gameId, deal);
+    co_await table.shared.recordDeal(table.gameId, deal, userGames);
     PREF_DD(table.id, finalResult);
-    table.store.save();
     co_await sendUserGames(table);
     co_await sendLadder(table);
     const auto pools = table.scoreSheet
@@ -753,7 +759,7 @@ auto startGame(Table& table) -> task<>
     assert(std::size(table.players) == NumberOfPlayers);
     // TODO: use UTC on the server and local time zone on the client
     table.gameStarted = localTimeSinceEpochInSec();
-    table.gameId = table.store.nextGameId();
+    table.gameId = co_await table.shared.startGame(table.players | rv::keys | rng::to_vector, table.gameStarted);
     table.dealId = 0;
     PREF_I(
         "{}, gameId: {} started: {} {}",
@@ -761,10 +767,6 @@ auto startGame(Table& table) -> task<>
         table.gameId,
         formatDate(table.gameStarted),
         formatTime(table.gameStarted));
-    for (const auto& id : table.players | rv::keys) {
-        table.store.recordUserGame(id, makeUserGame(table.gameId, GameType::RANKED, table.gameStarted));
-    }
-    table.store.save();
     setTableOrderForNewGame(table);
     resetWhoseTurn(table);
     setForehandId(table);
@@ -781,20 +783,36 @@ auto startGame(Table& table) -> task<>
 [[nodiscard]] auto generateClientAuthToken() -> std::string
 { return bytes2hex(generateToken()); }
 
+// The player sits down at the table: the seat is theirs in the shared state already
+auto takeSeat(
+    Table& table,
+    const ChannelPtr& ch,
+    const Player::IdView playerId,
+    PlayerSession& session,
+    const PlayerSession::Id sessionId) -> void
+{
+    session.id = sessionId;
+    session.playerId = playerId;
+    session.tableId = table.id;
+    PREF_DD(session.tableId, session.playerId, session.playerName, session.id);
+    table.players.emplace(session.playerId, Player{session.playerId, session.playerName, session.id, ch});
+}
+
 auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
 {
     auto loginRequest = makeMethod<LoginRequest>(msg);
     if (not loginRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     auto& playerName = *loginRequest->mutable_player_name();
-    auto& store = server.store;
+    auto& shared = server.shared;
     PREF_DD(playerName);
     auto isValid = false;
-    if (auto hash = playerPasswordHash(store, playerName)) {
+    const auto login = co_await shared.findLogin(playerName);
+    if (login) {
         // Argon2 takes tens of milliseconds and 64 MiB: the other tables don't wait for it.
         // The checker gets copies: the data may change meanwhile.
         isValid = co_await runOn(
-            server.passwordCheckerEx, server.ex, [password = loginRequest->password(), hash = std::string{*hash}] {
+            server.passwordCheckerEx, server.ex, [password = loginRequest->password(), hash = login->passwordHash] {
                 return verifyPassword(password, hash);
             });
     }
@@ -804,24 +822,24 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
         co_await sendLoginError(ch, std::move(error));
         co_return session;
     }
-    assert(userPlayerId(store, playerName));
+    assert(login);
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerId = *userPlayerId(store, playerName);
+    const auto& playerId = login->playerId;
     session.playerName = std::move(playerName);
-    auto seat = server.seat(ch, playerId, session);
+    auto seat = co_await shared.seat(playerId);
     if (not seat) {
         PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
         co_await sendLoginError(ch, std::move(seat.error()));
         co_return PlayerSession{};
     }
     auto& table = *seat->table;
+    if (seat->isNew) { takeSeat(table, ch, playerId, session, seat->sessionId); }
     auto authToken = generateClientAuthToken();
-    store.addAuthToken(playerId, toServerAuthToken(authToken));
-    server.store.save();
+    co_await shared.addAuthToken(playerId, toServerAuthToken(authToken));
     PREF_DD(table.id, session.playerName, playerId);
     co_await sendLoginResponse(table, ch, playerId, std::move(authToken));
     if (not seat->isNew) {
-        co_await reconnectPlayer(server, table, ch, playerId, session);
+        co_await reconnectPlayer(table, ch, playerId, session);
         co_return session;
     }
     co_await sendPlayerJoined(table, session);
@@ -836,28 +854,28 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
     if (not authRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     const auto playerId = authRequest->player_id();
-    const auto& store = server.store;
-    if (not verifyPlayerIdAndAuthToken(store, playerId, toServerAuthToken(authRequest->auth_token()))) {
+    auto& shared = server.shared;
+    const auto knownName = co_await shared.authenticate(playerId, toServerAuthToken(authRequest->auth_token()));
+    if (not knownName) {
         auto error = fmt::format("unknown {} or wrong auth token", PREF_V(playerId));
         PREF_DW(error);
         co_await sendAuthError(ch, std::move(error));
         co_return session;
     }
-    assert(userByPlayerId(store, playerId));
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerName = userByPlayerId(store, playerId)->get().player_name();
+    const auto& playerName = *knownName;
     session.playerName = playerName;
-    auto seat = server.seat(ch, playerId, session);
+    auto seat = co_await shared.seat(playerId);
     if (not seat) {
         PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
         co_await sendAuthError(ch, std::move(seat.error()));
         co_return PlayerSession{};
     }
     auto& table = *seat->table;
+    if (seat->isNew) { takeSeat(table, ch, playerId, session, seat->sessionId); }
     PREF_DD(table.id, playerName, playerId);
     co_await sendAuthResponse(table, ch, playerName);
     if (not seat->isNew) {
-        co_await reconnectPlayer(server, table, ch, playerId, session);
+        co_await reconnectPlayer(table, ch, playerId, session);
         co_return session;
     }
     co_await sendPlayerJoined(table, session);
@@ -878,15 +896,14 @@ template<typename Method>
     return result;
 }
 
-auto handleLogout(Server& server, Table& table, const Message& msg) -> task<>
+auto handleLogout(Table& table, const Message& msg) -> task<>
 {
     auto logout = makeTableMethod<Logout>(table, msg);
     if (not logout) { co_return; }
     auto& playerId = *logout->mutable_player_id();
     PREF_DD(table.id, playerId);
-    server.store.revokeAuthToken(playerId, toServerAuthToken(logout->auth_token()));
-    server.store.save();
-    co_await removePlayer(server, table, std::move(playerId));
+    co_await table.shared.revokeAuthToken(playerId, toServerAuthToken(logout->auth_token()));
+    co_await removePlayer(table, std::move(playerId));
 }
 
 auto handleReadyCheck(Table& table, const Message& msg) -> task<>
@@ -1281,6 +1298,17 @@ auto handleAudioSignal(Table& table, const Message& msg) -> task<>
     co_await forwardToOne(table, toPlayerId, msg);
 }
 
+// The connection of the session is over: its player gets the time to come back
+auto waitForReconnect(Server& server, const PlayerSession& session, const auto sch) -> task<>
+{
+    if (session.id == 0) { co_return; }
+    // nothing to wait for when the player has left or another connection took the seat over
+    auto table = co_await server.shared.findTable(session.tableId);
+    if (not table or not table->isSeated(session)) { co_return; }
+    stdx::start_detached(
+        stdx::starts_on(sch, disconnected(std::move(table), session) | stdx::upon_error(Detached("disconnected"))));
+}
+
 auto launchSession(Server& server, Stream ws) -> task<>
 {
     ws.binary(true);
@@ -1323,36 +1351,15 @@ auto launchSession(Server& server, Stream ws) -> task<>
                         return true;
                     }));
           })
-        | stdx::then([&] {
+        | stdx::let_value([&] {
               if (chn) {
                   assert(chn->is_open());
                   scp.request_stop();
               }
-              // nothing to wait for when the player has left or another connection took the seat over
-              auto table = server.findTable(ssn.tableId);
-              if (ssn.id == 0 or not table or not table->isSeated(ssn)) { return; }
-              stdx::start_detached(
-                  stdx::starts_on(
-                      sch, disconnected(server, std::move(table), ssn) | stdx::upon_error(Detached("disconnected"))));
+              return waitForReconnect(server, ssn, sch);
           })
         | stdx::upon_error([](const std::exception_ptr& error) { PrintError("launchSession", error); }));
     co_await scp.on_empty();
-}
-
-auto saveInBackground(Server& server) -> task<>
-{
-    auto& store = server.store;
-    while (store.isDirty and not server.isStopping) {
-        co_await sleepFor(server.saveDelay, server.ex);
-        if (server.isStopping) { break; } // the final write is the one of the shutdown
-        // The changes are taken here, on the thread of the tables, the writer gets only them: the ones made since
-        // the last write, which go to the database in one transaction. The whole data is never written.
-        co_await runOn(server.writerEx, server.ex, [path = store.path, db = store.db, write = store.takeChanges()] {
-            return writeStoreChanges(path, *db, *write);
-        });
-        store.onWritten();
-    }
-    server.isSaving = false;
 }
 
 } // namespace
@@ -1433,97 +1440,22 @@ Server::Server(
     net::any_io_executor writerExecutor)
     : ex{std::move(executor)}
     , passwordCheckerEx{passwordCheckerExecutor ? std::move(passwordCheckerExecutor) : ex}
-    , writerEx{writerExecutor ? std::move(writerExecutor) : ex}
-    , store{std::move(gameStore)}
-    , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
-    , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store)}
+    , shared{ex, std::move(gameStore), writerExecutor ? std::move(writerExecutor) : ex}
 {
-    store.onSave = [this] { scheduleSave(); };
-}
-
-auto Server::findTable(const TableId tableId) const -> TablePtr
-{
-    const auto it = tables.find(tableId);
-    return it != std::end(tables) ? it->second : nullptr;
-}
-
-auto Server::findTableByPlayer(const Player::IdView playerId) const -> TablePtr
-{
-    const auto tableId = lobbies->findByPlayer(playerId);
-    return tableId ? findTable(*tableId) : nullptr;
-}
-
-auto Server::openTable() -> TablePtr
-{
-    const auto tableId = lobbies->create();
-    PREF_DD(tableId);
-    return tables.emplace(tableId, std::make_shared<Table>(tableId, ex, store, dealPause)).first->second;
-}
-
-auto Server::closeTable(Table& table) -> void
-{
-    PREF_DD(table.id);
-    assert(std::empty(table.players) and "nobody sits at the table");
-    table.isClosed = true;
-    lobbies->remove(table.id);
-    tables.erase(table.id);
-}
-
-auto Server::seat(const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session)
-    -> std::expected<Seat, std::string>
-{
-    if (auto table = findTableByPlayer(playerId)) { return Seat{.table = std::move(table), .isNew = false}; }
-    const auto decision = joinPolicy->decide(playerId, *lobbies);
-    if (const auto* reject = std::get_if<RejectJoin>(&decision)) { return std::unexpected{reject->error}; }
-    const auto* join = std::get_if<JoinLobby>(&decision);
-    // the server keeps the limit of tables whatever the policy decides
-    if (join == nullptr and std::size(tables) >= maxTables) { return std::unexpected{std::string{ServerIsFull}}; }
-    auto table = join != nullptr ? findTable(join->id) : openTable();
-    // the lobby keeps the limit of players whatever the policy decides
-    if (not table or not lobbies->seat(table->id, playerId)) {
-        if (table and std::empty(table->players)) { closeTable(*table); }
-        return std::unexpected{std::string{PartyIsFull}};
-    }
-    session.id = nextSessionId();
-    session.playerId = playerId;
-    session.tableId = table->id;
-    PREF_DD(session.tableId, session.playerId, session.playerName, session.id);
-    table->players.emplace(session.playerId, Player{session.playerId, session.playerName, session.id, ch});
-    return Seat{.table = std::move(table), .isNew = true};
-}
-
-auto Server::unseat(Table& table, const Player::IdView playerId) -> void
-{
-    lobbies->unseat(playerId);
-    if (const auto it = table.players.find(playerId); it != std::end(table.players)) { table.players.erase(it); }
-    if (std::empty(table.players)) { closeTable(table); }
-}
-
-auto Server::nextSessionId() -> PlayerSession::Id
-{ return ++lastSessionId; }
-
-auto Server::scheduleSave() -> void
-{
-    if (isSaving or isStopping) { return; }
-    isSaving = true;
-    saves.spawn(saveInBackground(*this) | stdx::upon_error([this](const std::exception_ptr& error) {
-                    PrintError("saveInBackground", error);
-                    isSaving = false;
-                }));
+    // the settings are the ones of the time the table is opened at
+    shared.makeTable = [this](const TableId tableId) {
+        return std::make_shared<Table>(tableId, ex, shared, dealPause, reconnectTimeout);
+    };
 }
 
 auto Server::shutdown() -> task<>
 {
-    isStopping = true;
-    const auto closing = std::exchange(tables, {});
-    for (const auto& [tableId, table] : closing) {
+    const auto closing = co_await shared.stop();
+    for (const auto& [_, table] : closing) {
         table->isClosed = true;
         table->players.clear(); // the connections and the timers go while their executor is alive
-        lobbies->remove(tableId);
     }
-    saves.request_stop(); // cuts the delay before a write short
-    co_await saves.on_empty(); // the write on its way is older than the final one
-    store.flush(); // what is left, with the last write again if the stop has cut its result off
+    co_await shared.flush();
 }
 
 [[nodiscard]] auto beats(const Beat beat) -> bool
@@ -1673,7 +1605,7 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     if (method == "Log") { handleLog(session, *msg); co_return; }
     // The message goes to the table of the connection and to no other one.
     // The table is held until the message is handled: it may be closed in the meantime.
-    const auto tablePtr = server.findTable(session.tableId);
+    const auto tablePtr = co_await server.shared.findTable(session.tableId);
     if (not tablePtr or not tablePtr->isSeated(session)) {
         PREF_W(
             "{}, error: {} from a player who is not at the table, {}",
@@ -1683,7 +1615,7 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
         co_return;
     }
     auto& table = *tablePtr;
-    if (method == "Logout") { co_await handleLogout(server, table, *msg); co_return; }
+    if (method == "Logout") { co_await handleLogout(table, *msg); co_return; }
     if (method == "ReadyCheck") { co_await handleReadyCheck(table, *msg); co_return; }
     if (method == "Bidding") { co_await handleBidding(table, *msg); co_return; }
     if (method == "DiscardTalon") { co_await handleDiscardTalon(table, *msg); co_return; }

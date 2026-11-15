@@ -235,6 +235,19 @@ public:
     }
 };
 
+// The tables as the shared state has them: read directly, the tests run on the thread of the server or while it idles
+[[nodiscard]] auto tableById(const Server& server, const TableId tableId) -> TablePtr
+{
+    const auto it = server.shared.tables.find(tableId);
+    return it != std::end(server.shared.tables) ? it->second : nullptr;
+}
+
+[[nodiscard]] auto tableByPlayer(const Server& server, const PlayerIdView playerId) -> TablePtr
+{
+    const auto tableId = server.shared.lobbies->findByPlayer(playerId);
+    return tableId ? tableById(server, *tableId) : nullptr;
+}
+
 // The server without the sockets: the messages go straight to the dispatcher, on the thread of the server
 struct TestServer {
     // Without the password checker and the writer executors their work runs on the thread of the server
@@ -288,7 +301,7 @@ struct TestServer {
     {
         auto& client = connect(name);
         client.authToken = bytes2hex(generateToken());
-        server.store.addAuthToken(client.id, hashToken(hex2bytes(client.authToken)));
+        server.shared.store.addAuthToken(client.id, hashToken(hex2bytes(client.authToken)));
         send(client, makeAuthRequest(client));
         return client;
     }
@@ -310,7 +323,7 @@ struct TestServer {
     }
 
     [[nodiscard]] auto tableOf(const std::string_view name) const -> TablePtr
-    { return server.findTableByPlayer(idOf(name)); }
+    { return tableByPlayer(server, idOf(name)); }
 
     // All the players are in: one requests the ready check, the others accept it
     auto readyCheck(const std::vector<Client*>& players, const std::size_t from = 0) -> void
@@ -492,7 +505,7 @@ TEST_CASE("lobbies")
 {
     auto test = TestServer{};
     auto& server = test.server;
-    auto& data = server.store.data;
+    auto& data = server.shared.store.data;
     for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena", "fedor", "greta"}) { addUser(data, name); }
 
     SECTION("friend groups get separate lobbies")
@@ -505,8 +518,8 @@ TEST_CASE("lobbies")
         const auto secondTable = test.tableOf("dmitri");
         const auto thirdTable = test.tableOf("greta");
 
-        REQUIRE(std::size(server.tables) == 3);
-        REQUIRE(server.lobbies->size() == 3);
+        REQUIRE(std::size(server.shared.tables) == 3);
+        REQUIRE(server.shared.lobbies->size() == 3);
         REQUIRE(firstTable != secondTable);
         REQUIRE(seatedIds(*firstTable) == idsOf({"anna", "boris", "clara"}));
         REQUIRE(seatedIds(*secondTable) == idsOf({"dmitri", "elena", "fedor"}));
@@ -516,7 +529,7 @@ TEST_CASE("lobbies")
         REQUIRE(thirdTable->phase() == TablePhase::Lobby);
         for (const auto* client : clients) {
             REQUIRE(client->session.id != 0);
-            REQUIRE(client->session.tableId == server.findTableByPlayer(client->id)->id);
+            REQUIRE(client->session.tableId == tableByPlayer(server, client->id)->id);
         }
 
         // a player is told about the players of the lobby they join, and about those who join it afterwards
@@ -543,7 +556,7 @@ TEST_CASE("lobbies")
         // nothing about a lobby reaches the players of another one
         for (const auto* client : clients) {
             for (const auto* other : clients) {
-                if (server.findTableByPlayer(client->id) == server.findTableByPlayer(other->id)) { continue; }
+                if (tableByPlayer(server, client->id) == tableByPlayer(server, other->id)) { continue; }
                 INFO(client->name << " is told about " << other->name);
                 REQUIRE_FALSE(mentions(*client, *other));
             }
@@ -598,9 +611,10 @@ TEST_CASE("lobbies")
         const auto requireUntouched = [&] {
             REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
             REQUIRE(
-                server.lobbies->find(table->id)->players == std::vector{idOf("anna"), idOf("boris"), idOf("clara")});
-            REQUIRE_FALSE(server.lobbies->findByPlayer(idOf("greta")));
-            REQUIRE(std::size(server.tables) == 1);
+                server.shared.lobbies->find(table->id)->players
+                == std::vector{idOf("anna"), idOf("boris"), idOf("clara")});
+            REQUIRE_FALSE(server.shared.lobbies->findByPlayer(idOf("greta")));
+            REQUIRE(std::size(server.shared.tables) == 1);
             REQUIRE(inboxSizes() == sizes); // nobody is told about the fourth player
         };
 
@@ -656,7 +670,7 @@ TEST_CASE("lobbies")
     SECTION("the limit of a lobby doesn't depend on the join policy")
     {
         // nobody is a friend of anybody: the policy alone decides who plays together
-        server.joinPolicy = std::make_unique<FirstLobbyJoinPolicy>();
+        server.shared.joinPolicy = std::make_unique<FirstLobbyJoinPolicy>();
         test.authAll({"anna", "dmitri", "greta"});
         const auto table = test.tableOf("anna");
         REQUIRE(seatedIds(*table) == idsOf({"anna", "dmitri", "greta"}));
@@ -665,13 +679,13 @@ TEST_CASE("lobbies")
         REQUIRE(received<AuthResponse>(boris).front().error() == "party is full");
         REQUIRE(boris.session.id == 0);
         REQUIRE(seatedIds(*table) == idsOf({"anna", "dmitri", "greta"}));
-        REQUIRE(std::size(server.tables) == 1);
+        REQUIRE(std::size(server.shared.tables) == 1);
     }
 
     SECTION("a table is opened for its first player and closed when the last one leaves")
     {
         befriend(data, {"anna", "boris", "clara"});
-        REQUIRE(std::empty(server.tables));
+        REQUIRE(std::empty(server.shared.tables));
         const auto clients = test.authAll({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
         REQUIRE(table->phase() == TablePhase::Seated);
@@ -688,7 +702,7 @@ TEST_CASE("lobbies")
         logout(*clients[0]);
         REQUIRE(table->phase() == TablePhase::Lobby);
         REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
-        REQUIRE_FALSE(server.lobbies->findByPlayer(clients[0]->id));
+        REQUIRE_FALSE(server.shared.lobbies->findByPlayer(clients[0]->id));
         for (const auto* client : {clients[1], clients[2]}) {
             REQUIRE(received<PlayerLeft>(*client).back().player_id() == clients[0]->id);
             REQUIRE(received<DealFinished>(*client).back().is_game_over());
@@ -699,11 +713,11 @@ TEST_CASE("lobbies")
         REQUIRE(std::array{std::size(clients[1]->inbox), std::size(clients[2]->inbox)} == sizes);
 
         logout(*clients[1]);
-        REQUIRE(server.findTable(table->id) == table);
+        REQUIRE(tableById(server, table->id) == table);
         logout(*clients[2]);
         REQUIRE(table->phase() == TablePhase::Closed);
-        REQUIRE(std::empty(server.tables));
-        REQUIRE(server.lobbies->size() == 0);
+        REQUIRE(std::empty(server.shared.tables));
+        REQUIRE(server.shared.lobbies->size() == 0);
 
         // a new lobby is another table
         test.auth("anna");
@@ -723,9 +737,9 @@ TEST_CASE("lobbies")
             auto error = std::error_code{};
             fs::remove_all(dir, error);
         }};
-        server.store.path = dir / "game.db";
-        server.saveDelay = 0ms;
-        REQUIRE(storeGameData(server.store.path, data));
+        server.shared.store.path = dir / "game.db";
+        server.shared.saveDelay = 0ms;
+        REQUIRE(storeGameData(server.shared.store.path, data));
         const auto firstClients = test.authAll({"anna", "boris", "clara"});
         const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
         const auto firstTable = test.tableOf("anna");
@@ -823,12 +837,12 @@ TEST_CASE("lobbies")
         }
 
         // each game is stored for its own players
-        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
         REQUIRE(std::empty(data.games()));
-        const auto stored = loadGameData(server.store.path);
+        const auto stored = loadGameData(server.shared.store.path);
         REQUIRE(std::size(stored.games()) == 2);
         const auto requireStored = [&](const Table& table, const std::set<PlayerId>& ids, const PlayerId& declarer) {
-            const auto game = loadGame(server.store.path, table.gameId);
+            const auto game = loadGame(server.shared.store.path, table.gameId);
             REQUIRE(game);
             REQUIRE(std::size(game->deals()) == 1);
             const auto& deal = game->deals().Get(0);
@@ -909,7 +923,7 @@ TEST_CASE("lobbies")
             auto& greta = test.auth("greta");
             test.send(greta, makeReadyCheck(greta.id, ReadyCheckState::REQUESTED));
             REQUIRE(test.tableOf("greta")->phase() == TablePhase::Lobby);
-            REQUIRE(server.store.gameId == 0);
+            REQUIRE(server.shared.store.gameId == 0);
         }
 
         SECTION("all the answers arrive together")
@@ -921,7 +935,7 @@ TEST_CASE("lobbies")
                 test.dispatch(*clients[2], makeReadyCheck(clients[2]->id, ACCEPTED)));
             REQUIRE(table->phase() == TablePhase::Game);
             REQUIRE(table->gameId == 1);
-            REQUIRE(server.store.gameId == 1);
+            REQUIRE(server.shared.store.gameId == 1);
             REQUIRE(table->dealId == 1);
             for (const auto* client : clients) {
                 REQUIRE(std::size(received<TableOrder>(*client)) == 1);
@@ -1051,7 +1065,7 @@ TEST_CASE("lobbies")
         test.send(anna, makeAuthRequest(anna));
 
         REQUIRE(test.tableOf("anna") == table);
-        REQUIRE(std::size(server.tables) == 2);
+        REQUIRE(std::size(server.shared.tables) == 2);
         REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
         REQUIRE(anna.session.tableId == table->id);
         REQUIRE(anna.session.id != stale.session.id);
@@ -1079,8 +1093,8 @@ TEST_CASE("the limit of tables")
 {
     auto test = TestServer{};
     auto& server = test.server;
-    auto& data = server.store.data;
-    server.maxTables = 1;
+    auto& data = server.shared.store.data;
+    server.shared.maxTables = 1;
     for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
     befriend(data, {"anna", "boris", "clara"});
     const auto& anna = test.auth("anna");
@@ -1090,8 +1104,8 @@ TEST_CASE("the limit of tables")
     const auto& dmitri = test.auth("dmitri");
     REQUIRE(received<AuthResponse>(dmitri).front().error() == "server is full");
     REQUIRE(dmitri.session.id == 0);
-    REQUIRE(std::size(server.tables) == 1);
-    REQUIRE_FALSE(server.lobbies->findByPlayer(idOf("dmitri")));
+    REQUIRE(std::size(server.shared.tables) == 1);
+    REQUIRE_FALSE(server.shared.lobbies->findByPlayer(idOf("dmitri")));
 
     // the friends still join the table, and a player comes back to their seat
     const auto& boris = test.auth("boris");
@@ -1109,7 +1123,7 @@ TEST_CASE("the limit of tables")
         logout.set_auth_token(client->authToken);
         test.send(*client, logout);
     }
-    REQUIRE(std::empty(server.tables));
+    REQUIRE(std::empty(server.shared.tables));
     const auto& dmitriAgain = test.auth("dmitri");
     REQUIRE(std::empty(received<AuthResponse>(dmitriAgain).front().error()));
     REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
@@ -1396,56 +1410,56 @@ TEST_CASE("the database")
         auto writer = execpools::asio_thread_pool{1};
         auto test = TestServer{{}, writer.get_executor()};
         auto& server = test.server;
-        server.store.path = path;
-        server.store.data = loadGameData(path);
-        server.saveDelay = 0ms;
+        server.shared.store.path = path;
+        server.shared.store.data = loadGameData(path);
+        server.shared.saveDelay = 0ms;
         const auto onServer = [&](auto work) {
             stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then(std::move(work))));
         };
         const auto waitForSaves
-            = [&] { stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty())); };
+            = [&] { stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty())); };
         auto isSaving = false;
         auto isWrittenAtOnce = true;
         onServer([&] {
-            server.store.addAuthToken(idOf("anna"), "token");
-            server.store.save();
-            server.store.save();
-            isSaving = server.isSaving;
+            server.shared.store.addAuthToken(idOf("anna"), "token");
+            server.shared.store.save();
+            server.shared.store.save();
+            isSaving = server.shared.isSaving;
             isWrittenAtOnce = hasToken(loadGameData(path));
         });
         REQUIRE(isSaving);
         REQUIRE_FALSE(isWrittenAtOnce); // not by the thread of the tables
         waitForSaves();
-        REQUIRE_FALSE(server.isSaving);
-        REQUIRE_FALSE(server.store.isDirty);
-        REQUIRE(std::empty(server.store.pendingChanges));
-        REQUIRE_FALSE(server.store.writing);
+        REQUIRE_FALSE(server.shared.isSaving);
+        REQUIRE_FALSE(server.shared.store.isDirty);
+        REQUIRE(std::empty(server.shared.store.pendingChanges));
+        REQUIRE_FALSE(server.shared.store.writing);
         REQUIRE(hasToken(loadGameData(path)));
         REQUIRE(countOf("auth_tokens") == 1);
 
         // the next changes follow it
         onServer([&] {
-            server.store.revokeAuthToken(idOf("anna"), "token");
-            server.store.addAuthToken(idOf("boris"), "another");
-            server.store.save();
+            server.shared.store.revokeAuthToken(idOf("anna"), "token");
+            server.shared.store.addAuthToken(idOf("boris"), "another");
+            server.shared.store.save();
         });
         waitForSaves();
         REQUIRE(countOf("auth_tokens") == 1);
         REQUIRE_FALSE(hasToken(loadGameData(path)));
         REQUIRE(verifyPlayerIdAndAuthToken(loadGameData(path), idOf("boris"), "another"));
 
-        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.store.data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.shared.store.data));
 
         // a change that comes too late for the background is written by the shutdown, which empties the log
-        server.saveDelay = 1h;
+        server.shared.saveDelay = 1h;
         onServer([&] {
-            server.store.addAuthToken(idOf("boris"), "token");
-            server.store.save();
+            server.shared.store.addAuthToken(idOf("boris"), "token");
+            server.shared.store.save();
         });
         REQUIRE(fs::file_size(walPath) > 0);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
         REQUIRE(verifyPlayerIdAndAuthToken(loadGameData(path), idOf("boris"), "token"));
-        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.store.data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.shared.store.data));
         REQUIRE(fs::file_size(walPath) == 0);
     }
 
@@ -1456,9 +1470,9 @@ TEST_CASE("the database")
         for (const auto* name : {"clara"}) { addUser(data, name); }
         befriend(data, {"anna", "boris", "clara"});
         REQUIRE(storeGameData(path, data));
-        server.store.path = path;
-        server.store.data = loadGameData(path);
-        server.saveDelay = 0ms;
+        server.shared.store.path = path;
+        server.shared.store.data = loadGameData(path);
+        server.shared.saveDelay = 0ms;
         const auto clients = test.authAll({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
         test.readyCheck(clients);
@@ -1469,10 +1483,10 @@ TEST_CASE("the database")
         auto logout = makeFrom<Logout>(idOf("clara"));
         logout.set_auth_token(clients[2]->authToken);
         test.send(*clients[2], logout);
-        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
 
         // the deal is in the database only: the server doesn't keep the deals
-        const auto& kept = server.store.data;
+        const auto& kept = server.shared.store.data;
         REQUIRE(std::empty(kept.games()));
         REQUIRE(std::size(userByPlayerId(kept, idOf("anna"))->get().games()) == 1);
         REQUIRE(std::size(userByPlayerId(kept, idOf("anna"))->get().auth_tokens()) == 1);
@@ -1496,7 +1510,7 @@ TEST_CASE("the database")
         auto restarted = GameStore{path};
         REQUIRE(bytesOf(restarted.data) == expected);
         REQUIRE(restarted.gameId == table->gameId);
-        REQUIRE(restarted.currentSeasonMmr(idOf("anna")) == server.store.currentSeasonMmr(idOf("anna")));
+        REQUIRE(restarted.currentSeasonMmr(idOf("anna")) == server.shared.store.currentSeasonMmr(idOf("anna")));
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
     }
 
@@ -1604,7 +1618,7 @@ TEST_CASE("the password is checked off the thread of the tables")
     auto passwordChecker = net::io_context{}; // runs only when the test runs it
     auto test = TestServer{passwordChecker.get_executor()};
     auto& server = test.server;
-    auto& data = server.store.data;
+    auto& data = server.shared.store.data;
     for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
     befriend(data, {"anna", "boris", "clara"});
     userByPlayerId(data, idOf("dmitri"))->get().set_password(hashPassword("secret"));
@@ -1820,8 +1834,8 @@ TEST_CASE("many tables", "[.benchmark]")
     auto writer = execpools::asio_thread_pool{1};
     auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor()};
     auto& server = test.server;
-    server.maxTables = std::max(server.maxTables, Tables); // as `--max-tables` of the server
-    auto& data = server.store.data;
+    server.shared.maxTables = std::max(server.shared.maxTables, Tables); // as `--max-tables` of the server
+    auto& data = server.shared.store.data;
     auto names = std::vector<std::string>{};
     auto ids = std::vector<PlayerId>{};
     for (auto i = 0uz; i < Tables * NumberOfPlayers; ++i) {
@@ -1838,23 +1852,23 @@ TEST_CASE("many tables", "[.benchmark]")
             }
         }
     }
-    addHistory(server.store, ids, HistoryGames);
+    addHistory(server.shared.store, ids, HistoryGames);
     const auto password = std::string{"secret"};
     const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
     for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) { userAt(t * NumberOfPlayers).set_password(passwordHash); }
-    server.store.path = dir / "game.db";
-    REQUIRE(storeGameData(server.store.path, data));
-    const auto initialSize = fs::file_size(server.store.path);
+    server.shared.store.path = dir / "game.db";
+    REQUIRE(storeGameData(server.shared.store.path, data));
+    const auto initialSize = fs::file_size(server.shared.store.path);
     // The server starts with this history: it has neither the games nor what the users played in the finished
     // seasons. What the start costs is measured.
     const auto usersCount = data.users_size();
     data = GameData{}; // the history as it was made here is freed now, not as a part of the start
     const auto loadStart = Clock::now();
-    server.store.load();
+    server.shared.store.load();
     const auto loadWall = std::chrono::duration<double>{Clock::now() - loadStart};
     REQUIRE(std::empty(data.games()));
     REQUIRE(data.users_size() == usersCount);
-    REQUIRE(server.store.gameId == HistoryGames);
+    REQUIRE(server.shared.store.gameId == HistoryGames);
     const auto userGamesOf = [](const GameData& gameData) {
         return rng::accumulate(gameData.users(), 0uz, std::plus{}, [](const User& user) {
             return static_cast<std::size_t>(user.games_size());
@@ -1901,17 +1915,17 @@ TEST_CASE("many tables", "[.benchmark]")
                 } else {
                     client.authToken = bytes2hex(generateToken());
                     // by the index of the store: not a scan of the users per login
-                    addAuthToken(server.store, client.id, hashToken(hex2bytes(client.authToken)));
+                    addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
                     step(client, makeAuthRequest(client), t);
                 }
                 REQUIRE(client.session.id != 0);
             }
         }
     });
-    REQUIRE(std::size(server.tables) == Tables);
+    REQUIRE(std::size(server.shared.tables) == Tables);
     auto tables = std::vector<TablePtr>{};
     for (auto t = 0uz; t < Tables; ++t) {
-        tables.push_back(server.findTable(clients[t * NumberOfPlayers]->session.tableId));
+        tables.push_back(tableById(server, clients[t * NumberOfPlayers]->session.tableId));
     }
     measure("ready", [&] {
         for (auto t = 0uz; t < Tables; ++t) {
@@ -1953,9 +1967,9 @@ TEST_CASE("many tables", "[.benchmark]")
     probe.reset();
     stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
 
-    REQUIRE(std::empty(server.store.data.games())); // the deals played are in the database only
+    REQUIRE(std::empty(server.shared.store.data.games())); // the deals played are in the database only
     {
-        auto db = SQLite::Database{server.store.path.string(), SQLite::OPEN_READONLY};
+        auto db = SQLite::Database{server.shared.store.path.string(), SQLite::OPEN_READONLY};
         const auto storedGames = db.execAndGet("SELECT count(*) FROM games").getInt64();
         REQUIRE(static_cast<std::size_t>(storedGames) == static_cast<std::size_t>(HistoryGames) + Tables);
         const auto storedDeals = db.execAndGet("SELECT count(*) FROM deals").getInt64();
@@ -1969,7 +1983,7 @@ TEST_CASE("many tables", "[.benchmark]")
         Tables,
         HistoryGames,
         static_cast<double>(initialSize) / 1e6,
-        static_cast<double>(fs::file_size(server.store.path)) / 1e6,
+        static_cast<double>(fs::file_size(server.shared.store.path)) / 1e6,
         loadWall.count(),
         fmt::join(results, "\n"),
         "total",

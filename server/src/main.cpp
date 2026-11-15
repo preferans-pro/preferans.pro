@@ -145,7 +145,7 @@ auto runServer(const int argc, const char* const argv[]) -> int
         auto writer = execpools::asio_thread_pool{WriterThreads};
         auto ex = pool.get_executor();
         server.emplace(ex, std::move(store), passwordCheckers.get_executor(), writer.get_executor());
-        server->maxTables = maxTables;
+        server->shared.maxTables = maxTables;
 #ifdef PREF_SSL
         auto accept = createAcceptor(
             *server,
