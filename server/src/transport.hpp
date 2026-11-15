@@ -111,7 +111,7 @@ inline constexpr auto PrintError = [](const std::string_view func, const std::ex
         if (const auto code = error.code(); code == net::experimental::error::channel_cancelled
             or code == web::error::closed
             or code == net::error::operation_aborted) {
-            PREF_I("[{}] {}", func, code.message());
+            PREF_D("[{}] {}", func, code.message());
             return;
         }
         logErr(error.code().message());
@@ -176,21 +176,21 @@ struct Connection {
 
     auto closeStream(const TableId tableId) -> task<>
     {
-        PREF_DI(tableId);
+        PREF_DD(tableId);
         assert(ch->is_open());
         co_await sendToOne(ch, std::string{"\0", 1}.append("Another tab connected"));
     }
 
     auto cancelReconnectTimer(const TableId tableId) -> void
     {
-        PREF_DI(tableId);
+        PREF_DD(tableId);
         assert(reconnectTimer);
         reconnectTimer->cancel();
     }
 
     auto replaceChannel(const TableId tableId, const ChannelPtr& channel) -> void
     {
-        PREF_DI(tableId);
+        PREF_DD(tableId);
         ch = channel;
     }
 
@@ -214,7 +214,7 @@ inline auto sendOrClose(Stream& ws, std::string payload) -> task<bool>
 
 inline auto payloadSender(Stream& ws, Channel& ch) -> stdx::sender auto
 {
-    PREF_I();
+    PREF_D();
     return ex::repeat_effect_until(
         ch.async_receive()
         | stdx::let_value([&ws](std::string payload) { return sendOrClose(ws, std::move(payload)); })

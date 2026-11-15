@@ -109,7 +109,7 @@ template<Users Data>
 [[nodiscard]] auto verifyPlayerIdAndAuthToken(
     const Data& data, const PlayerIdView playerId, const std::string_view authToken) -> bool
 {
-    PREF_DI(playerId);
+    PREF_DD(playerId);
     return userByPlayerId(data, playerId)
         .transform([&](const User& user) { return rng::contains(user.auth_tokens(), authToken); })
         .value_or(false);
@@ -501,21 +501,21 @@ auto addAuthToken(Data& data, const PlayerIdView playerId, std::string serverAut
     userByPlayerId(data, playerId) | OnValue([&](User& user) {
         user.add_auth_tokens(std::move(serverAuthToken));
         const auto totalTokens = std::size(user.auth_tokens());
-        PREF_DI(playerId, totalTokens);
+        PREF_DD(playerId, totalTokens);
     });
 }
 
 template<Users Data>
 auto revokeAuthToken(Data& data, const PlayerIdView playerId, const std::string_view serverAuthToken) -> void
 {
-    PREF_DI(playerId);
+    PREF_DD(playerId);
     userByPlayerId(data, playerId) | OnValue([&](User& user) {
         auto& tokens = *user.mutable_auth_tokens();
         const auto tokensCount = std::size(tokens);
         tokens.erase(rng::remove(tokens, serverAuthToken), rng::end(tokens));
         const auto tokensLeft = std::size(tokens);
         const auto tokensRemoved = tokensCount - tokensLeft;
-        PREF_DI(playerId, tokensRemoved, tokensLeft);
+        PREF_DD(playerId, tokensRemoved, tokensLeft);
     });
 }
 
@@ -539,7 +539,7 @@ auto revokeAuthToken(Data& data, const PlayerIdView playerId, const std::string_
     const std::int32_t whists,
     const std::int32_t mmr) -> UserGame
 {
-    PREF_DI(gameId, duration, pool, dump, whists, mmr);
+    PREF_DD(gameId, duration, pool, dump, whists, mmr);
     auto result = UserGame{};
     result.set_id(gameId);
     result.set_duration(duration);

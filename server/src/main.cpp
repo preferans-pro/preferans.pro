@@ -83,6 +83,7 @@ auto startLogging() -> void
     spdlog::set_default_logger(std::move(logger));
     spdlog::set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
     spdlog::flush_on(spdlog::level::err);
+    pref::setLogLevel();
 }
 
 auto stopLogging() -> void

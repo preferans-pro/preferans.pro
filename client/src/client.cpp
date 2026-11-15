@@ -1150,7 +1150,7 @@ auto loadCardShineShader() -> void
     cardShineShader.shader = LoadShader(nullptr, shaders("card_shine.fs").c_str());
     cardShineShader.isLoaded = IsShaderValid(cardShineShader.shader);
     if (not cardShineShader.isLoaded) {
-        spdlog::error("failed to load card shine shader");
+        PREF_E("failed to load card shine shader");
         return;
     }
     cardShineShader.timeLoc = GetShaderLocation(cardShineShader.shader, "uTime");
@@ -1294,7 +1294,7 @@ struct AnimatedTrickCounter {
 auto saveToLocalStorage(const std::string_view key, const std::string_view value) -> void
 {
     const auto js = fmt::format("localStorage.setItem('{}{}', '{}');", LocalStoragePrefix, key, value);
-    PREF_DI(key);
+    PREF_DD(key);
     emscripten_run_script(js.c_str());
 }
 
@@ -2813,7 +2813,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     -> AudioSignal
 {
     auto result = AudioSignal{};
-    PREF_DI(fromPlayerId, toPlayerId, kind, data);
+    PREF_DD(fromPlayerId, toPlayerId, kind, data);
     result.set_from_player_id(fromPlayerId);
     result.set_to_player_id(toPlayerId);
     result.set_kind(kind);
@@ -2895,7 +2895,7 @@ auto sendSpeechBubble(const std::string& text) -> void
 
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
 {
-    PREF_DI(toPlayerId, kind, data);
+    PREF_DD(toPlayerId, kind, data);
     if (toPlayerId == ctx().myPlayerId) { return; }
     sendMessage(ctx().ws, makeMessage(makeAudioSignal(ctx().myPlayerId, toPlayerId, kind, data)));
 }
@@ -2973,7 +2973,7 @@ auto handleLoginResponse(const Message& msg) -> void
     }
     ctx().stage = loginResponse->stage();
     if (ctx().stage != GameStage::UNKNOWN) { ctx().isGameStarted = true; }
-    PREF_I("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(ctx().stage));
+    PREF_D("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(ctx().stage));
     ctx().myPlayerId = std::string{loginResponse->player_id()};
     ctx().authToken = std::string{loginResponse->auth_token()};
     saveToLocalStoragePlayerId();
@@ -3055,7 +3055,7 @@ auto handleReadyCheck(const Message& msg) -> void
     if (not readyCheck) { return; }
     const auto playerId = std::string{readyCheck->player_id()};
     ctx().player(playerId).readyCheckState = readyCheck->state();
-    PREF_I("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(ctx().player(playerId).readyCheckState));
+    PREF_D("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(ctx().player(playerId).readyCheckState));
     if (ctx().player(playerId).readyCheckState == ReadyCheckState::REQUESTED) {
         ctx().readyCheckPopUp.isVisible = true;
         startReadyCheck(playerId);
@@ -3081,7 +3081,7 @@ auto handleAuthResponse(const Message& msg) -> void
     ctx().stage = authResponse->stage();
     if (ctx().stage != GameStage::UNKNOWN) { ctx().isGameStarted = true; }
     ctx().myPlayerName = std::string{authResponse->player_name()};
-    PREF_I("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(ctx().stage));
+    PREF_D("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(ctx().stage));
     saveToLocalStoragePlayerName();
     saveSessionCookies();
     finishLogin(*authResponse);
@@ -3093,7 +3093,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     if (not playerJoined) { return; }
     auto playerId = std::string{playerJoined->player_id()};
     auto playerName = std::string{playerJoined->player_name()};
-    PREF_DI(playerId, playerName);
+    PREF_DD(playerId, playerName);
     auto player = Player{playerId, std::move(playerName)};
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
     if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
@@ -3107,7 +3107,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     const auto playerLeft = makeMethod<PlayerLeft>(msg);
     if (not playerLeft) { return; }
     const auto playerId = std::string{playerLeft->player_id()};
-    PREF_DI(playerId);
+    PREF_DD(playerId);
     if (ctx().isGameStarted) {
         ctx().playerLeftPopUp.isVisible = true;
         ctx().playerLeftPopUp.playerName = std::move(ctx().player(playerId).name);
@@ -3125,7 +3125,7 @@ auto handleTableOrder(const Message& msg) -> void
     ctx().tableOrder.clear();
     ctx().tableOrder.reserve(static_cast<std::size_t>(tableOrder->player_id_size()));
     for (const auto& playerId : tableOrder->player_id()) { ctx().tableOrder.push_back(playerId); }
-    PREF_I("tableOrder: {}", ctx().tableOrder);
+    PREF_D("tableOrder: {}", ctx().tableOrder);
 }
 
 [[nodiscard]] auto isGame(const std::string_view b) -> bool
@@ -3144,7 +3144,7 @@ auto handleForehand(const Message& msg) -> void
     auto forehand = makeMethod<Forehand>(msg);
     if (not forehand) { return; }
     auto playerId = std::string{forehand->player_id()};
-    PREF_DI(playerId);
+    PREF_DD(playerId);
     ctx().forehandId = std::move(playerId);
 }
 
@@ -3175,7 +3175,7 @@ auto handleDealCards(const Message& msg) -> void
     });
     player.hand.clear();
     for (const auto& cardName : dealCards->cards()) { player.hand.emplace_back(&getCard(cardName)); }
-    PREF_I("{}, hand: {}", PREF_V(player.id), player.hand | rv::transform(&Card::name));
+    PREF_D("{}, hand: {}", PREF_V(player.id), player.hand | rv::transform(&Card::name));
     player.sortCards();
     const auto shouldAnimateInitialDeal = playerId == ctx().myPlayerId
         && ctx().stage == GameStage::UNKNOWN
@@ -3215,7 +3215,7 @@ auto handlePlayerTurn(const Message& msg) -> void
     ctx().stage = playerTurn->stage();
     const auto minBid = playerTurn->min_bid();
     const auto passRound = playerTurn->pass_round();
-    PREF_I(
+    PREF_D(
         "turnPlayerId: {}, stage: {}, {}{}",
         ctx().turnPlayerId,
         GameStage_Name(ctx().stage),
@@ -3328,7 +3328,7 @@ auto handleBidding(const Message& msg) -> void
         ctx().bidding.playerId = playerId;
     }
     if (bid != PREF_PASS and (newRank > curRank or curRank == AllRanks)) { curRank = newRank; }
-    PREF_DI(playerId, bid, curRank, newRank);
+    PREF_DD(playerId, bid, curRank, newRank);
     ctx().player(playerId).bid = std::move(bid);
 }
 
@@ -3338,7 +3338,7 @@ auto handleWhisting(const Message& msg) -> void
     if (not whisting) { return; }
     const auto playerId = std::string{whisting->player_id()};
     auto choice = std::string{whisting->choice()};
-    PREF_DI(playerId, choice);
+    PREF_DD(playerId, choice);
     ctx().player(playerId).whistingChoice = std::move(choice);
 }
 
@@ -3348,7 +3348,7 @@ auto handleOpenWhistPlay(const Message& msg) -> void
     if (not openWhistPlay) { return; }
     const auto activeWhisterId = std::string{openWhistPlay->active_whister_id()};
     auto passiveWhisterId = std::string{openWhistPlay->passive_whister_id()};
-    PREF_DI(activeWhisterId, passiveWhisterId);
+    PREF_DD(activeWhisterId, passiveWhisterId);
     auto& activeWhister = ctx().player(activeWhisterId);
     activeWhister.playsOnBehalfOf = std::move(passiveWhisterId);
 }
@@ -3360,7 +3360,7 @@ auto handleHowToPlay(const Message& msg) -> void
     const auto playerId = std::string{howToPlay->player_id()};
     const auto choice = howToPlay->choice();
     ctx().player(playerId).howToPlayChoice = choice;
-    PREF_DI(playerId, choice);
+    PREF_DD(playerId, choice);
 }
 
 auto handleMakeOffer(const Message& msg) -> void
@@ -3371,7 +3371,7 @@ auto handleMakeOffer(const Message& msg) -> void
     const auto offer = makeOffer->offer();
     ctx().player(playerId).offer = offer;
     ctx().player(playerId).offerTricks = makeOffer->tricks();
-    PREF_I(
+    PREF_D(
         "{}, state: {}, tricks: {}",
         PREF_V(playerId),
         Offer_Name(ctx().player(playerId).offer),
@@ -3404,7 +3404,7 @@ auto handlePlayCard(const Message& msg) -> void
     auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
-    PREF_DI(playerId, cardName);
+    PREF_DD(playerId, cardName);
     const auto revealFromBack = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand);
     const auto visibleHandBeforePlay = ctx().player(playerId).hand;
     const auto hiddenCardCountBeforePlay = std::invoke([&] -> int {
@@ -3456,21 +3456,21 @@ auto handleGameState(const Message& msg) -> void
     ctx().lastTrickOrTalon.clear();
     ctx().lastTrickOrTalonRevealStartedAt = 0.0;
     for (auto&& cardName : gameState->last_trick()) {
-        PREF_DI(cardName);
+        PREF_DD(cardName);
         const auto& card = getCard(cardName);
         ctx().lastTrickOrTalon.push_back(card.name);
     }
     for (auto&& tricks : gameState->taken_tricks()) {
         const auto playerId = std::string{tricks.player_id()};
         auto&& tricksTaken = tricks.taken();
-        PREF_DI(playerId, tricksTaken);
+        PREF_DD(playerId, tricksTaken);
         setPlayerTricksTaken(playerId, tricksTaken);
     }
     const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     for (auto&& cardsLeft : gameState->cards_left()) {
         const auto playerId = std::string{cardsLeft.player_id()};
         auto&& cardsLeftCount = cardsLeft.count();
-        PREF_DI(playerId, cardsLeftCount);
+        PREF_DD(playerId, cardsLeftCount);
         if (leftOpponentId == playerId) {
             ctx().leftCardCount = std::min(cardsLeftCount, 10);
             continue;
@@ -3486,7 +3486,7 @@ auto handleTrickFinished(const Message& msg) -> void
 {
     const auto trickFinished = makeMethod<TrickFinished>(msg);
     if (not trickFinished) { return; }
-    PREF_I();
+    PREF_D();
     ctx().isGameFreezed = true;
     waitFor(
         1s,
@@ -3501,7 +3501,7 @@ auto handleTrickFinished(const Message& msg) -> void
             for (auto&& tricks : trickFinished->tricks()) {
                 const auto playerId = std::string{tricks.player_id()};
                 auto&& tricksTaken = tricks.taken();
-                PREF_DI(playerId, tricksTaken);
+                PREF_DD(playerId, tricksTaken);
                 if (ctx().player(playerId).tricksTaken != tricksTaken) { winnerPlayerId = playerId; }
                 nextTricksTaken.emplace_back(playerId, tricksTaken);
             }
@@ -3534,7 +3534,7 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().isDealFinished = true;
     ctx().offerButton.beenClicked = false;
     ctx().isGameOver = dealFinished->is_game_over();
-    PREF_DI(ctx().isGameOver);
+    PREF_DD(ctx().isGameOver);
     ctx().scoreSheet.score = dealFinished->score_sheet() // clang-format off
         | rv::transform(unpair([](const auto& playerId, const auto& score) {
         return std::pair{playerId, Score{
@@ -3577,7 +3577,7 @@ auto handleSpeechBubble(const Message& msg) -> void
 {
     const auto speechBubble = makeMethod<SpeechBubble>(msg);
     if (not speechBubble) { return; }
-    PREF_I("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
+    PREF_D("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
     ctx().speechBubbleMenu.text.insert_or_assign(
         std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
 }
@@ -3671,7 +3671,7 @@ auto handleUserGames(const Message& msg) -> void
 {
     auto userGames = makeMethod<UserGames>(msg);
     if (not userGames) { return; }
-    PREF_I();
+    PREF_D();
     ctx().overallScoreboard.userGames = std::move(*userGames);
     updateOverallScoreboardTable();
 }
@@ -3698,7 +3698,7 @@ auto handleOpenTalon(const Message& msg) -> void
     const auto openTalon = makeMethod<OpenTalon>(msg);
     if (not openTalon) { return; }
     const auto cardName = openTalon->card();
-    PREF_DI(cardName);
+    PREF_DD(cardName);
     ctx().leadSuit = cardSuit(cardName);
     ctx().passGameTalon.push(getCard(cardName));
 }
@@ -3709,7 +3709,7 @@ auto handleMiserCards(const Message& msg) -> void
     if (not miserCards) { return; }
     ctx().miserCardsPanel.played = miserCards->played_cards() | rng::to_vector;
     ctx().miserCardsPanel.remaining = miserCards->remaining_cards() | rng::to_vector;
-    PREF_DI(ctx().miserCardsPanel.played, ctx().miserCardsPanel.remaining);
+    PREF_DD(ctx().miserCardsPanel.played, ctx().miserCardsPanel.remaining);
     ctx().miserCardsPanel.isVisible = true;
 }
 
@@ -3871,7 +3871,7 @@ auto setupWebsocket() -> void
 {
     PREF_I("url: {}", ctx().url);
     if (ctx().ws != 0) {
-        PREF_I("ws is already connected");
+        PREF_D("ws is already connected");
         onWsOpen(0, nullptr, nullptr);
         return;
     }
@@ -6017,7 +6017,7 @@ auto handleCardClick(
         const auto it = std::next(rit).base();
         const auto& cardName = (*it)->name;
         if (not isCardPlayable(hand, cardName)) {
-            PREF_W("Can't play {}", PREF_V(cardName));
+            PREF_D("Can't play {}", PREF_V(cardName));
             return;
         }
         const auto posIt = ctx().cardPositions.find(cardName);
@@ -7632,7 +7632,7 @@ auto teardownAudioEngine() -> void
 
 auto initAudioEngine() -> void
 {
-    PREF_I();
+    PREF_D();
     if (std::empty(ctx().myPlayerId)) { return; }
     const auto peersJson = peerIdsAsJson();
     // clang-format off
@@ -8012,7 +8012,7 @@ auto setMicStatus(std::string status, const bool isError) -> void
     if (isError) {
         PREF_W("error: {}", status);
     } else {
-        PREF_DI(status);
+        PREF_DD(status);
     }
     ctx().microphone.status = std::move(status);
     ctx().microphone.isError = isError;
@@ -8026,7 +8026,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_microphone_status(const char* statu
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_audio_signal(const char* toPlayerId, const char* kind, const char* data)
     -> void
 {
-    PREF_DI(toPlayerId, kind, data);
+    PREF_DD(toPlayerId, kind, data);
     if (not toPlayerId or not kind or not data) { return; }
     pref::sendAudioSignal(toPlayerId, kind, data);
 }
@@ -8034,6 +8034,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_audio_signal(const char* toPlayerId
 int main(const int argc, const char* const argv[])
 {
     spdlog::set_pattern("[%^%l%$][%!] %v");
+    pref::setLogLevel();
     auto& ctx = pref::ctx();
     pref::updateWindowSize();
     EnableEventWaiting();

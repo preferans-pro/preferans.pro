@@ -176,6 +176,7 @@ public:
     {
         auto logger = std::make_shared<spdlog::logger>("test", std::make_shared<spdlog::sinks::ostream_sink_mt>(m_out));
         logger->set_pattern("%s|%v");
+        logger->set_level(spdlog::level::debug);
         spdlog::set_default_logger(std::move(logger));
     }
     LogCapture(const LogCapture&) = delete;
@@ -1522,8 +1523,13 @@ private:
     auto result = std::int32_t{};
     const auto [end, error] = std::from_chars(std::data(value), std::data(value) + std::size(value), result);
     if (error != std::errc{} or end != std::data(value) + std::size(value) or result <= 0) {
-        FAIL(variable << " must be a positive integer, up to " << std::numeric_limits<std::int32_t>::max()
-                      << ", not \"" << value << "\"");
+        FAIL(
+            variable
+            << " must be a positive integer, up to "
+            << std::numeric_limits<std::int32_t>::max()
+            << ", not \""
+            << value
+            << "\"");
     }
     return result;
 }

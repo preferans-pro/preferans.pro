@@ -58,6 +58,16 @@ inline constexpr auto FormatString = std::invoke([] {
 template<>
 inline constexpr std::array<char, 0> FormatString<0>;
 
+// DEBUG logs are never printed in Release builds (NDEBUG).
+#ifdef NDEBUG
+inline constexpr auto DebugLogs = false;
+#else
+inline constexpr auto DebugLogs = true;
+#endif
+
+inline void setLogLevel() noexcept
+{ spdlog::set_level(DebugLogs ? spdlog::level::debug : spdlog::level::info); }
+
 } // namespace pref
 
 // clang-format off
@@ -77,6 +87,12 @@ inline constexpr std::array<char, 0> FormatString<0>;
 #define PREF_APPLY(...) PREF_GET_MACRO(__VA_ARGS__, PREF_APPLY_8, PREF_APPLY_7, PREF_APPLY_6, PREF_APPLY_5, PREF_APPLY_4, PREF_APPLY_3, PREF_APPLY_2, PREF_APPLY_1, PREF_APPLY_0) (__VA_ARGS__)
 // clang-format on
 
+#define PREF_D(...)                                                                                                    \
+    do {                                                                                                               \
+        if constexpr (pref::DebugLogs) {                                                                               \
+            SPDLOG_LOGGER_CALL(spdlog::default_logger_raw(), spdlog::level::debug, __VA_ARGS__ __VA_OPT__(, ) "");     \
+        }                                                                                                              \
+    } while (false) // PREF DEBUG
 #define PREF_I(...) SPDLOG_INFO(__VA_ARGS__ __VA_OPT__(, ) "") // PREF INFO
 #define PREF_W(...) SPDLOG_WARN(__VA_ARGS__ __VA_OPT__(, ) "") // PREF WARNING
 #define PREF_E(...) SPDLOG_ERROR(__VA_ARGS__ __VA_OPT__(, ) "") // PREF ERROR
@@ -88,6 +104,7 @@ inline constexpr std::array<char, 0> FormatString<0>;
             std::size(pref::FormatString<PREF_NARG(__VA_ARGS__)>)},                                                    \
         PREF_APPLY(__VA_ARGS__))
 
+#define PREF_DD(...) PREF_DUMP(PREF_D, __VA_ARGS__) // PREF DEBUG DUMP
 #define PREF_DI(...) PREF_DUMP(PREF_I, __VA_ARGS__) // PREF INFO DUMP
 #define PREF_DW(...) PREF_DUMP(PREF_W, __VA_ARGS__) // PREF WARNING DUMP
 #define PREF_DE(...) PREF_DUMP(PREF_E, __VA_ARGS__) // PREF ERROR DUMP
