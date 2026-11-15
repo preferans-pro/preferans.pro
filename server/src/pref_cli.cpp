@@ -437,6 +437,8 @@ auto main(int argc, char** argv) -> int
     try {
         const auto args = docopt::docopt(std::string{pref::Usage}, {std::next(argv), std::next(argv, argc)});
         const auto path = args.at("<path>").asString();
+        // The games with their deals are most of the database: they are neither loaded nor, when the data is stored,
+        // written; the one game to show is loaded on its own
         auto data = pref::loadGameData(path, pref::Games::None);
         const auto parseInt32 = [](const std::string& value) -> std::optional<std::int32_t> {
             auto number = std::int32_t{};

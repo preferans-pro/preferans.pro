@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <gsl/gsl>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -24,6 +26,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 // The data on the disk: an SQLite database in the WAL mode, one file (with `<file>-wal` and `<file>-shm` next to it
 // while it is open). The server reads it into GameData at startup, all but the games with their deals, and then only
@@ -99,6 +102,11 @@ CREATE TABLE IF NOT EXISTS deals (
 );
 )sql";
 // clang-format on
+
+// What is looked up by the game: the games of a season are a range of game IDs, so the server at its start and
+// Prefbuff read the games of the users of one season, not all of them ever played. Made whenever the database is
+// opened to be written, so that a database made before the index gets it; whoever only reads works without it.
+inline constexpr auto DatabaseIndexes = "CREATE INDEX IF NOT EXISTS user_games_by_game ON user_games (game_id)";
 
 // One change of GameData. A change holds what it changes as a whole, so writing it again changes nothing.
 struct UserGameChange {
@@ -185,6 +193,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
         } else if (version != DatabaseVersion) {
             throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
         }
+        db.exec(DatabaseIndexes);
         return db;
     } catch (const std::exception& error) {
         throw detail::databaseError(path, error.what());
@@ -232,10 +241,32 @@ namespace detail {
 
 namespace detail {
 
-// In the transaction of the caller
-[[nodiscard]] inline auto readGameData(SQLite::Database& db, const Games which) -> GameData
+// What the players made in the finished seasons, i.e., in all but the last one: by the index of the season in
+// GameData.seasons, per user, the MMR and the number of the games
+using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<std::int32_t, std::int32_t>>>;
+
+// The index in GameData.seasons of the season the game is of, as `seasonIdByGameId` has it: a game belongs to the
+// last season that starts before it, and to the first one when there is none
+[[nodiscard]] inline auto seasonIndexByGameId(const GameData& data, const std::int32_t gameId) -> int
+{
+    const auto& seasons = data.seasons();
+    const auto it = std::ranges::upper_bound(seasons, gameId, std::less{}, &Season::first_game_id);
+    return it == std::begin(seasons) ? 0 : static_cast<int>(std::distance(std::begin(seasons), it)) - 1;
+}
+
+// In the transaction of the caller. With `finished`, the games of the users (User.games) are read of the current
+// season only, and the ones of the finished seasons are summed up there: one pass over all of them, as they lie.
+[[nodiscard]] inline auto readGameData(SQLite::Database& db, const Games which, FinishedSeasons* const finished = {})
+    -> GameData
 {
     auto result = GameData{};
+    for (auto query = SQLite::Statement{db, "SELECT id, started, first_game_id FROM seasons ORDER BY id"};
+         query.executeStep();) {
+        auto& season = *result.add_seasons();
+        season.set_id(query.getColumn(0).getInt());
+        season.set_started(query.getColumn(1).getInt64());
+        season.set_first_game_id(query.getColumn(2).getInt());
+    }
     auto users = std::unordered_map<std::string, User*>{};
     for (auto query = SQLite::Statement{db, "SELECT player_id, player_name, password, version FROM users ORDER BY id"};
          query.executeStep();) {
@@ -261,14 +292,24 @@ namespace detail {
          query.executeStep();) {
         if (auto* user = userOf(query.getColumn(0).getString())) { user->add_friends(query.getColumn(1).getString()); }
     }
+    const auto finishedCount = std::max(0, result.seasons_size() - 1);
+    if (finished) { finished->assign(static_cast<std::size_t>(finishedCount), {}); }
     for (auto query = SQLite::Statement{
              db,
              "SELECT player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
              "FROM user_games ORDER BY rowid"};
          query.executeStep();) {
         if (auto* user = userOf(query.getColumn(0).getString())) {
+            const auto gameId = query.getColumn(1).getInt();
+            if (const auto season = finished ? seasonIndexByGameId(result, gameId) : finishedCount;
+                season < finishedCount) {
+                auto& [mmr, games] = (*finished)[static_cast<std::size_t>(season)][user];
+                mmr += query.getColumn(8).getInt();
+                ++games;
+                continue;
+            }
             auto& game = *user->add_games();
-            game.set_id(query.getColumn(1).getInt());
+            game.set_id(gameId);
             game.set_game_type(static_cast<GameType>(query.getColumn(2).getInt()));
             game.set_timestamp(query.getColumn(3).getInt64());
             game.set_duration(query.getColumn(4).getInt());
@@ -277,13 +318,6 @@ namespace detail {
             game.set_whists(query.getColumn(7).getInt());
             game.set_mmr(query.getColumn(8).getInt());
         }
-    }
-    for (auto query = SQLite::Statement{db, "SELECT id, started, first_game_id FROM seasons ORDER BY id"};
-         query.executeStep();) {
-        auto& season = *result.add_seasons();
-        season.set_id(query.getColumn(0).getInt());
-        season.set_started(query.getColumn(1).getInt64());
-        season.set_first_game_id(query.getColumn(2).getInt());
     }
     if (which == Games::None) { return result; }
     auto games = std::unordered_map<std::int32_t, Game*>{};
@@ -374,11 +408,41 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     transaction.commit();
 }
 
-// What the server has of the database in its memory: the data without the games, and the latest game ID
+// What a player made in a season
+struct SeasonTotal {
+    PlayerId playerId;
+    std::int32_t mmr{};
+    std::int32_t games{};
+};
+
+// What the server has of the database in its memory, which doesn't grow with the history: the data without the games
+// and, of the games of the users, with the ones of the current season only; the latest game ID; of every finished
+// season, in their order, what its players made in it, which is all its awards are given by.
 struct StoredData {
     GameData data;
     std::int32_t lastGameId{};
+    std::vector<std::pair<std::int32_t /*season ID*/, std::vector<SeasonTotal>>> finishedSeasons;
 };
+
+// In the transaction of the caller
+[[nodiscard]] inline auto readStoredData(SQLite::Database& db) -> StoredData
+{
+    auto finished = detail::FinishedSeasons{};
+    auto result = StoredData{
+        .data = detail::readGameData(db, Games::None, &finished),
+        .lastGameId = lastStoredGameId(db),
+        .finishedSeasons = {}};
+    for (auto index = 0uz; index < std::size(finished); ++index) {
+        auto& totals = result.finishedSeasons
+                           .emplace_back(result.data.seasons(static_cast<int>(index)).id(), std::vector<SeasonTotal>{})
+                           .second;
+        totals.reserve(std::size(finished[index]));
+        for (const auto& [user, total] : finished[index]) {
+            totals.push_back({.playerId = std::string{user->player_id()}, .mmr = total.first, .games = total.second});
+        }
+    }
+    return result;
+}
 
 // The database as the server writes it: one connection that stays open between the writes, used by one thread at a
 // time (the writer; the thread of the tables at startup and at shutdown).
@@ -398,7 +462,7 @@ public:
         try {
             auto& db = open(path).db;
             auto transaction = SQLite::Transaction{db}; // one view of the data
-            auto result = StoredData{.data = detail::readGameData(db, Games::None), .lastGameId = lastStoredGameId(db)};
+            auto result = readStoredData(db);
             transaction.commit();
             return result;
         } catch (...) {

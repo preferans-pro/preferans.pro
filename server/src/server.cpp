@@ -676,14 +676,13 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         auto prevDump = 0;
         auto prevWhists = 0;
         auto prevMmr = 0;
-        userByPlayerId(table.store, playerId) | OnValue([&](const User& user) {
-            const auto gameIt = rng::find(user.games(), table.gameId, &UserGame::id);
-            if (gameIt == rng::end(user.games())) { return; }
-            prevPool = gameIt->pool();
-            prevDump = gameIt->dump();
-            prevWhists = gameIt->whists();
-            prevMmr = gameIt->mmr();
-        });
+        // what the player had in the game before this deal: found without going through the games they have played
+        if (const auto* game = table.store.currentSeasonGame(playerId, table.gameId)) {
+            prevPool = game->pool();
+            prevDump = game->dump();
+            prevWhists = game->whists();
+            prevMmr = game->mmr();
+        }
 
         PREF_DD(table.id, playerId, score.dump, score.pool);
         auto totalWhists = 0;

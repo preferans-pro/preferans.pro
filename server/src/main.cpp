@@ -110,7 +110,8 @@ auto stopLogging() -> void
     }
     PREF_I("file descriptors, soft limit: {} (was {}), hard limit: {}", limit.rlim_cur, soft, limit.rlim_max);
     if (limit.rlim_cur == RLIM_INFINITY) { return maxTables; }
-    // the listening socket, the database (with its log and index), the log, the connections that haven't taken a seat yet
+    // the listening socket, the database (with its log and index), the log, the connections that haven't taken a seat
+    // yet
     static constexpr auto MinReserve = rlim_t{64};
     const auto reserve = std::max(MinReserve, limit.rlim_cur / 10);
     const auto fit = limit.rlim_cur > reserve ? (limit.rlim_cur - reserve) / NumberOfPlayers : 0;

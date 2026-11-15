@@ -1223,11 +1223,14 @@ TEST_CASE("the database")
         auto withoutGames = data;
         withoutGames.clear_games();
 
-        // the server has everything but the games, and gives the next game the next ID
+        // the server has neither the games nor what the users played in the finished season (all of it here), and
+        // gives the next game the next ID
         {
             const auto store = GameStore{path};
             REQUIRE(std::empty(store.data.games()));
-            REQUIRE(bytesOf(store.data) == bytesOf(withoutGames));
+            auto currentSeasonOnly = withoutGames;
+            for (auto& user : *currentSeasonOnly.mutable_users()) { user.clear_games(); }
+            REQUIRE(bytesOf(store.data) == bytesOf(currentSeasonOnly));
             REQUIRE(store.gameId == 3);
         }
         REQUIRE(bytesOf(loadGameData(path, Games::None)) == bytesOf(withoutGames));
@@ -1269,6 +1272,123 @@ TEST_CASE("the database")
         REQUIRE(GameStore{path}.gameId == 9);
         REQUIRE(loadGame(path, 9));
         REQUIRE(std::empty(loadGame(path, 9)->deals()));
+    }
+
+    SECTION("the server has the current season only, and the awards of the finished ones")
+    {
+        addUser(data, "clara");
+        addUser(data, "dmitri"); // plays in no season
+        const auto played = [&](const char* name, const std::int32_t gameId, const std::int32_t mmr) {
+            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            game.MergeFrom(makeUserGame(gameId, 60, 1, 2, 3, mmr));
+            addOrUpdateUserGame(data, idOf(name), game);
+        };
+        // season #1: anna wins, boris and clara share the second place
+        played("anna", 1, 10);
+        played("boris", 1, -5);
+        played("clara", 1, -5);
+        played("anna", 2, 4);
+        played("boris", 2, 1);
+        played("clara", 2, 1);
+        startNewSeason(data, 5000);
+        // season #2: everyone is level, nobody is awarded
+        played("anna", 3, 0);
+        played("boris", 3, 0);
+        startNewSeason(data, 6000);
+        // season #3: clara wins, anna is second
+        played("clara", 4, 7);
+        played("anna", 4, 2);
+        played("boris", 4, -9);
+        startNewSeason(data, 7000);
+        // season #4, the current one, with the games out of the order of their IDs
+        played("boris", 6, 3);
+        played("anna", 6, -3);
+        played("boris", 5, 8);
+        played("clara", 5, -8);
+        REQUIRE(std::size(data.seasons()) == 4);
+        REQUIRE(storeGameData(path, data));
+
+        auto store = GameStore{path};
+        // the games of the users: the ones of the current season, as they are in the database
+        auto expected = data;
+        for (auto& user : *expected.mutable_users()) {
+            auto& games = *user.mutable_games();
+            games.erase(rng::remove_if(games, [](const UserGame& game) { return game.id() < 5; }), rng::end(games));
+        }
+        REQUIRE(bytesOf(store.data) == bytesOf(expected));
+        REQUIRE(
+            rng::equal(
+                userByPlayerId(std::as_const(store), idOf("boris"))->get().games() | rv::transform(&UserGame::id),
+                std::array{6, 5}));
+        REQUIRE(store.gameId == 6);
+
+        // what is told of the seasons is what the whole data tells
+        const auto awardsOf = [](const std::map<PlayerId, SeasonAwards>& awards) {
+            auto result = std::map<PlayerId, std::vector<std::pair<std::int32_t, std::int32_t>>>{};
+            for (const auto& [playerId, playerAwards] : awards) {
+                for (const auto& award : playerAwards.awards()) {
+                    result[playerId].emplace_back(award.season(), award.place());
+                }
+            }
+            return result;
+        };
+        const auto whole = awardsOf(seasonAwardsByPlayerId(data));
+        REQUIRE(std::size(whole) == 3);
+        REQUIRE(whole.at(idOf("anna")) == std::vector{std::pair{1, 1}, std::pair{3, 2}});
+        REQUIRE(whole.at(idOf("clara")) == std::vector{std::pair{1, 2}, std::pair{3, 1}});
+        REQUIRE(awardsOf(store.finishedSeasonAwards()) == whole);
+        for (const auto* name : {"anna", "boris", "clara", "dmitri"}) {
+            INFO(name);
+            REQUIRE(store.currentSeasonMmr(idOf(name)) == seasonMmr(data, idOf(name), 4));
+            auto games = UserGames{};
+            for (const auto& game : userByPlayerId(std::as_const(data), idOf(name))->get().games()) {
+                if (seasonIdByGameId(data, game.id()) == 4) { *games.add_games() = game; }
+            }
+            REQUIRE(store.currentSeasonGames(idOf(name)).SerializeAsString() == games.SerializeAsString());
+        }
+
+        // the game a player is in is found, the other ones are not looked for
+        REQUIRE(store.currentSeasonGame(idOf("boris"), 5)->mmr() == 8);
+        REQUIRE(store.currentSeasonGame(idOf("boris"), 6)->mmr() == 3);
+        REQUIRE_FALSE(store.currentSeasonGame(idOf("boris"), 4)); // of a finished season: not in the memory
+        REQUIRE_FALSE(store.currentSeasonGame(idOf("clara"), 6));
+        REQUIRE_FALSE(store.currentSeasonGame(idOf("nobody"), 6));
+
+        // a game played now goes on from what the season has, in the memory and in the database
+        store.recordUserGame(idOf("clara"), makeUserGame(store.nextGameId(), GameType::RANKED, 8000));
+        store.recordUserGame(idOf("clara"), makeUserGame(7, 60, 1, 2, 3, 5));
+        REQUIRE(store.currentSeasonGame(idOf("clara"), 7)->mmr() == 5);
+        REQUIRE(store.currentSeasonMmr(idOf("clara")) == -3);
+        REQUIRE(store.flush());
+        played("clara", 7, 5);
+        data.mutable_users(2)->mutable_games()->rbegin()->set_timestamp(8000);
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data)); // the finished seasons are as they were
+        auto restarted = GameStore{path};
+        REQUIRE(restarted.gameId == 7);
+        REQUIRE(restarted.currentSeasonMmr(idOf("clara")) == -3);
+        REQUIRE(awardsOf(restarted.finishedSeasonAwards()) == whole);
+
+        // one season, or none at all: everything is of the current season
+        data.mutable_seasons()->DeleteSubrange(1, 3);
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(data));
+        REQUIRE(std::empty(GameStore{path}.finishedSeasonAwards()));
+        data.clear_seasons();
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(data));
+
+        // a database made before the index of the games gets it when it is opened to be written
+        const auto hasIndex = [&] {
+            auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY};
+            return db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name = 'user_games_by_game'").getInt() == 1;
+        };
+        REQUIRE(hasIndex());
+        openDatabase(path).exec("DROP INDEX user_games_by_game");
+        REQUIRE_FALSE(hasIndex());
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data)); // read without it
+        REQUIRE_FALSE(hasIndex());
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(data));
+        REQUIRE(hasIndex());
     }
 
     SECTION("the changes are written in the background")
@@ -1477,7 +1597,6 @@ TEST_CASE("the database")
         REQUIRE_THROWS(loadGameData(path));
         REQUIRE_FALSE(storeGameData(path, data));
     }
-
 }
 
 TEST_CASE("the password is checked off the thread of the tables")
@@ -1724,20 +1843,26 @@ TEST_CASE("many tables", "[.benchmark]")
     const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
     for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) { userAt(t * NumberOfPlayers).set_password(passwordHash); }
     server.store.path = dir / "game.db";
-    server.store.gameId = lastGameId(data);
-    server.store.prepareSeasons(); // as when the data is loaded
     REQUIRE(storeGameData(server.store.path, data));
-    data.clear_games(); // as when the data is loaded: the server doesn't have the games
     const auto initialSize = fs::file_size(server.store.path);
-    // what a start of the server costs with this history
+    // The server starts with this history: it has neither the games nor what the users played in the finished
+    // seasons. What the start costs is measured.
+    const auto usersCount = data.users_size();
+    data = GameData{}; // the history as it was made here is freed now, not as a part of the start
     const auto loadStart = Clock::now();
-    {
-        const auto loaded = StoreDatabase{}.load(server.store.path);
-        REQUIRE(std::empty(loaded.data.games()));
-        REQUIRE(loaded.data.users_size() == data.users_size());
-        REQUIRE(loaded.lastGameId == HistoryGames);
-    }
+    server.store.load();
     const auto loadWall = std::chrono::duration<double>{Clock::now() - loadStart};
+    REQUIRE(std::empty(data.games()));
+    REQUIRE(data.users_size() == usersCount);
+    REQUIRE(server.store.gameId == HistoryGames);
+    const auto userGamesOf = [](const GameData& gameData) {
+        return rng::accumulate(gameData.users(), 0uz, std::plus{}, [](const User& user) {
+            return static_cast<std::size_t>(user.games_size());
+        });
+    };
+    // the third season of the history is the current one
+    const auto currentSeasonGames = static_cast<std::size_t>(HistoryGames - (2 * HistoryGames / 3));
+    REQUIRE(userGamesOf(data) == currentSeasonGames * NumberOfPlayers);
 
     auto clients = std::vector<Client*>{};
     const auto step = [&](Client& client, const auto& method, const std::size_t table) {

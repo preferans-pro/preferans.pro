@@ -125,7 +125,6 @@ python3 ./tools/prefbuff/server.py ./server/data/game.db \
 The data is an SQLite database (`./server/data/game.db`), created when it is missing. Back it up with
 `sqlite3 ./server/data/game.db ".backup <copy>"`.
 
-
 ### Test
 
 Requires a Debug build.
