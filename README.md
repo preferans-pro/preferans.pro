@@ -128,10 +128,56 @@ The data is an SQLite database (`./server/data/game.db`), created when it is mis
 ### Test
 
 Requires a Debug build.
+
+#### Catch2
+
 ```
 cmake --build <build> --target test_server
 ./<build>/bin/test_server
+```
+
+#### Pytest
+
+```
+cmake --build <build> --target server pref-cli
 ./tests/run-tests.sh
+```
+
+#### Address Sanitizer
+
+Also runs UBSan and LeakSan.
+
+```
+cmake -S server -B build-asan-server -GNinja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
+cmake --build build-asan-server --target test_server server
+./build-asan-server/bin/test_server
+```
+
+#### Thread Sanitizer
+
+```
+cmake -S server -B build-tsan-server -GNinja -DCMAKE_BUILD_TYPE=Debug -DENABLE_THREAD_SANITIZER=ON
+cmake --build build-tsan-server --target test_server server
+./build-tsan-server/bin/test_server
+```
+
+#### Benchmark
+
+Hidden from the normal runs, so build it optimized. `many tables` seats the tables and plays a deal each;
+`many full games` plays whole games.
+```
+cmake -S server -B build-bench-server -GNinja -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_FLAGS_DEBUG=-O2 -g -DNDEBUG"
+cmake --build build-bench-server --target test_server
+./build-bench-server/bin/test_server "[.benchmark]"      # both
+./build-bench-server/bin/test_server "many full games"   # one
+```
+The size is set by the environment: `PREF_BENCH_TABLES` (1024), `PREF_BENCH_GAMES` (games per table in
+`many full games`, 2), `PREF_BENCH_HISTORY_GAMES` (1000), `PREF_BENCH_THREADS` (as many as the machine has).
+
+Big run (about 10 minutes, under 3 GB of memory):
+```
+PREF_BENCH_TABLES=32768 PREF_BENCH_HISTORY_GAMES=100000 PREF_BENCH_GAMES=1 \
+    ./build-bench-server/bin/test_server "many full games"
 ```
 
 ### Dependencies
