@@ -1399,6 +1399,7 @@ TEST_CASE("1024 tables", "[.benchmark]")
     }
     server.store.path = dir / "game.dat";
     server.store.gameId = lastGameId(data);
+    server.store.prepareSeasons(); // as when the data is loaded
     REQUIRE(storeGameData(server.store.path, data));
     const auto initialSize = fs::file_size(server.store.path);
 

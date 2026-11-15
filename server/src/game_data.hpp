@@ -164,12 +164,11 @@ struct SeasonStanding {
 
 [[nodiscard]] inline auto seasonIdByGameId(const GameData& data, const std::int32_t gameId) -> std::int32_t
 {
-    auto result = std::empty(data.seasons()) ? FirstSeasonId : data.seasons().begin()->id();
-    for (const auto& season : data.seasons()) {
-        if (gameId < season.first_game_id()) { break; }
-        result = season.id();
-    }
-    return result;
+    const auto& seasons = data.seasons();
+    if (std::empty(seasons)) { return FirstSeasonId; }
+    // The seasons go in the order of their first games: a game belongs to the last one that starts before it
+    const auto it = rng::upper_bound(seasons, gameId, std::less{}, &Season::first_game_id);
+    return it == rng::begin(seasons) ? seasons.begin()->id() : rng::prev(it)->id();
 }
 
 [[nodiscard]] inline auto isSeasonGame(const GameData& data, const std::int32_t seasonId)
@@ -567,6 +566,47 @@ inline auto storeGameData(const fs::path& path, const GameData& gameData) -> boo
 }
 
 // The persisted data and the only state the tables share: users, finished games, seasons.
+// What the caches of the seasons are made for: pref-cli changes the seasons while the server is stopped, tests in
+// memory
+using SeasonsKey = std::pair<int, std::int32_t>; // how many, the first game of the latest
+
+[[nodiscard]] inline auto seasonsKey(const GameData& data) -> SeasonsKey
+{ return {data.seasons_size(), std::empty(data.seasons()) ? 0 : data.seasons().rbegin()->first_game_id()}; }
+
+// The current season of every user, so that what the server does after every deal (records the games, sends them and
+// the ladder) costs as much as the games of one player in this season, not as much as all the users and their history.
+struct CurrentSeason {
+    struct Player {
+        int user{}; // in GameData.users
+        std::int32_t mmr{};
+        std::vector<int> games; // in User.games, the ones of this season
+    };
+
+    std::int32_t id{};
+    SeasonsKey seasons;
+    int usersCount{}; // pref-cli adds them
+    std::map<PlayerId, Player, std::less<>> players;
+};
+
+[[nodiscard]] inline auto makeCurrentSeason(const GameData& data) -> CurrentSeason
+{
+    auto result = CurrentSeason{
+        .id = currentSeasonId(data), .seasons = seasonsKey(data), .usersCount = data.users_size(), .players = {}};
+    for (auto u = 0; u < data.users_size(); ++u) {
+        const auto& user = data.users(u);
+        const auto [it, isNew]
+            = result.players.try_emplace(user.player_id(), CurrentSeason::Player{.user = u, .mmr = 0, .games = {}});
+        if (not isNew) { continue; } // the first one is the one found by userByPlayerId
+        for (auto g = 0; g < user.games_size(); ++g) {
+            const auto& game = user.games(g);
+            if (seasonIdByGameId(data, game.id()) != result.id) { continue; }
+            it->second.mmr += game.mmr();
+            it->second.games.push_back(g);
+        }
+    }
+    return result;
+}
+
 // This is the seam for an external storage.
 struct GameStore {
     GameStore() = default;
@@ -574,8 +614,7 @@ struct GameStore {
         : path{std::move(dataPath)}
         , data{loadGameData(path)}
         , gameId{lastGameId(data)}
-    {
-    }
+    { prepareSeasons(); }
 
     // Game IDs are unique and grow across all the tables: a season is a range of them
     [[nodiscard]] auto nextGameId() -> std::int32_t
@@ -610,15 +649,61 @@ struct GameStore {
         return isWritten;
     }
 
-    // The awards of the finished seasons. They change only with the seasons, which pref-cli changes while the server
-    // is stopped, so they are computed once (again only if the seasons change, as tests do in memory).
+    // The awards of the finished seasons. They change only with the seasons, so they are computed once.
     [[nodiscard]] auto finishedSeasonAwards() -> const std::map<PlayerId, SeasonAwards>&
     {
-        if (not seasonAwards or seasonAwardsKey != data.seasons_size()) {
+        if (not seasonAwards or seasonAwardsKey != seasonsKey(data)) {
             seasonAwards = seasonAwardsByPlayerId(data);
-            seasonAwardsKey = data.seasons_size();
+            seasonAwardsKey = seasonsKey(data);
         }
         return *seasonAwards;
+    }
+
+    // Goes through the history once, at startup, rather than with the first ladder
+    auto prepareSeasons() -> void
+    {
+        std::ignore = finishedSeasonAwards();
+        std::ignore = currentSeason();
+    }
+
+    [[nodiscard]] auto currentSeasonMmr(const PlayerIdView playerId) -> std::int32_t
+    {
+        const auto* player = currentSeasonPlayer(playerId);
+        return player ? player->mmr : 0;
+    }
+
+    [[nodiscard]] auto currentSeasonGames(const PlayerIdView playerId) -> UserGames
+    {
+        auto result = UserGames{};
+        if (const auto* player = currentSeasonPlayer(playerId)) {
+            const auto& games = data.users(player->user).games();
+            for (const auto g : player->games) { *result.add_games() = games.Get(g); }
+        }
+        return result;
+    }
+
+    // As addOrUpdateUserGame, keeping the current season up to date
+    auto recordUserGame(const PlayerIdView playerId, const UserGame& newGame) -> void
+    {
+        auto* player = currentSeasonPlayer(playerId);
+        if (not player or seasonIdByGameId(data, newGame.id()) != currentSeason().id) {
+            addOrUpdateUserGame(data, playerId, newGame); // nothing of the current season changes
+            return;
+        }
+        auto& games = *data.mutable_users(player->user)->mutable_games();
+        // a game is recorded when it starts and updated after each deal: it is one of the latest
+        const auto known
+            = rng::find_if(player->games | rv::reverse, [&](const int g) { return games.Get(g).id() == newGame.id(); });
+        if (known != rng::end(player->games | rv::reverse)) {
+            auto& game = *games.Mutable(*known);
+            player->mmr -= game.mmr();
+            game.MergeFrom(newGame);
+            player->mmr += game.mmr();
+            return;
+        }
+        *games.Add() = newGame;
+        player->mmr += newGame.mmr();
+        player->games.push_back(games.size() - 1);
     }
 
     fs::path path;
@@ -627,7 +712,24 @@ struct GameStore {
     bool isDirty{};
     std::function<void()> onSave; // schedules the write
     std::optional<std::map<PlayerId, SeasonAwards>> seasonAwards;
-    int seasonAwardsKey{};
+    SeasonsKey seasonAwardsKey;
+    std::optional<CurrentSeason> season;
+
+private:
+    [[nodiscard]] auto currentSeason() -> CurrentSeason&
+    {
+        if (not season or season->seasons != seasonsKey(data) or season->usersCount != data.users_size()) {
+            season = makeCurrentSeason(data);
+        }
+        return *season;
+    }
+
+    [[nodiscard]] auto currentSeasonPlayer(const PlayerIdView playerId) -> CurrentSeason::Player*
+    {
+        auto& current = currentSeason();
+        const auto it = current.players.find(playerId);
+        return it != std::end(current.players) ? &it->second : nullptr;
+    }
 };
 
 } // namespace pref

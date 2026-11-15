@@ -735,6 +735,59 @@ TEST_CASE("seasons")
     }
 }
 
+TEST_CASE("the store keeps the current season up to date")
+{
+    auto store = GameStore{};
+    auto& data = store.data;
+    for (const auto* id : {"alice", "bob"}) {
+        auto& user = *data.add_users();
+        user.set_player_id(id);
+        user.set_player_name(id);
+    }
+    // the store must tell what is computed from the whole history
+    const auto isUpToDate = [&] {
+        for (const auto* id : {"alice", "bob", "nobody"}) {
+            const auto season = currentSeasonId(data);
+            REQUIRE(store.currentSeasonMmr(id) == seasonMmr(data, id, season));
+            auto msg = Message{};
+            REQUIRE(msg.ParseFromString(makeUserGames(data, id)));
+            REQUIRE(
+                store.currentSeasonGames(id).SerializeAsString() == makeMethod<UserGames>(msg)->SerializeAsString());
+        }
+        return true;
+    };
+    const auto record = [&](const PlayerIdView id, const std::int32_t gameId, const std::int32_t mmr) {
+        auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+        game.set_mmr(mmr);
+        store.recordUserGame(id, game);
+    };
+    store.prepareSeasons();
+
+    record("alice", 1, 0); // the game starts
+    record("alice", 1, 40); // a deal
+    record("alice", 1, -10); // another deal, the total changes
+    record("bob", 1, 10);
+    record("alice", 2, 25);
+    record("nobody", 3, 99); // unknown: ignored
+    REQUIRE(store.currentSeasonMmr("alice") == 15);
+    REQUIRE(isUpToDate());
+
+    startNewSeason(data, 5000); // in memory, as pref-cli does in the file
+    record("alice", 3, 7);
+    record("bob", 1, 20); // a game of the finished season changes only the history
+    REQUIRE(store.currentSeasonMmr("alice") == 7);
+    REQUIRE(store.currentSeasonMmr("bob") == 0);
+    REQUIRE(seasonMmr(data, "bob", FirstSeasonId) == 20);
+    REQUIRE(isUpToDate());
+
+    REQUIRE(removeLastSeason(data));
+    REQUIRE(isUpToDate());
+    record("bob", 4, 5);
+    startNewSeason(data, 6000); // as many seasons as before the removal, starting with another game
+    REQUIRE(store.currentSeasonMmr("bob") == 0);
+    REQUIRE(isUpToDate());
+}
+
 TEST_CASE("formatSeasonDuration")
 {
     static constexpr auto day = std::int64_t{86'400};

@@ -240,7 +240,7 @@ inline auto sendPingPong(const Message& msg, const ChannelPtr& ch) -> task<>
 { co_await sendToOne(ch, msg.SerializeAsString()); }
 
 inline auto sendUserGames(const Table& table, const Player& player) -> task<>
-{ co_await sendToOne(player.conn.ch, makeUserGames(table.store.data, player.id)); }
+{ co_await sendToOne(player.conn.ch, makeMessage(table.store.currentSeasonGames(player.id)).SerializeAsString()); }
 
 inline auto sendUserGames(const Table& table) -> task<>
 {
@@ -256,7 +256,7 @@ inline auto sendUserGames(const Table& table) -> task<>
     auto mmr = std::map<PlayerId, std::int32_t>{};
     auto awards = std::map<PlayerId, SeasonAwards>{};
     for (const auto& player : players(table)) {
-        mmr.emplace(player.id, seasonMmr(data, player.id, season));
+        mmr.emplace(player.id, table.store.currentSeasonMmr(player.id));
         if (const auto it = allAwards.find(player.id); it != std::end(allAwards)) { awards.insert(*it); }
     }
     return makeLadder(mmr, awards, season);

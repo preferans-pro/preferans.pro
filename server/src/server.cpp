@@ -709,10 +709,8 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         dealScore.set_mmr(totalMmr - prevMmr);
         lastDealMmr.emplace(playerId, totalMmr - prevMmr);
         playerDealScores.emplace_back(playerId, std::move(dealScore));
-        addOrUpdateUserGame(
-            table.store.data,
-            playerId,
-            makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
+        table.store.recordUserGame(
+            playerId, makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
     addOrUpdateGameDealResult(
         table.store.data,
@@ -771,7 +769,7 @@ auto startGame(Table& table) -> task<>
         formatDate(table.gameStarted),
         formatTime(table.gameStarted));
     for (const auto& id : table.players | rv::keys) {
-        addOrUpdateUserGame(table.store.data, id, makeUserGame(table.gameId, GameType::RANKED, table.gameStarted));
+        table.store.recordUserGame(id, makeUserGame(table.gameId, GameType::RANKED, table.gameStarted));
     }
     table.store.save();
     setTableOrderForNewGame(table);
