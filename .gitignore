@@ -25,3 +25,4 @@ game_viewer.log
 benchmark-results/
 merge-perf.py
 perf.sh
+tests/_generated/

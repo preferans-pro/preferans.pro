@@ -21,6 +21,8 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <stdexec/execution.hpp>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,6 +48,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -235,7 +238,7 @@ public:
     }
 };
 
-// The tables as the shared state has them: read directly, the tests run on the thread of the server or while it idles
+// The tables as the shared state has them: read directly, while the server idles
 [[nodiscard]] auto tableById(const Server& server, const TableId tableId) -> TablePtr
 {
     const auto it = server.shared.tables.find(tableId);
@@ -248,11 +251,16 @@ public:
     return tableId ? tableById(server, *tableId) : nullptr;
 }
 
-// The server without the sockets: the messages go straight to the dispatcher, on the thread of the server
+// The server without the sockets: the messages go straight to the dispatcher, on the game threads of the server
 struct TestServer {
-    // Without the password checker and the writer executors their work runs on the thread of the server
-    explicit TestServer(net::any_io_executor passwordCheckerEx = {}, net::any_io_executor writerEx = {})
-        : server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
+    // Without the password checker and the writer executors their work runs on the game threads. With one game
+    // thread the pieces of the server take turns in the same order every time.
+    explicit TestServer(
+        net::any_io_executor passwordCheckerEx = {},
+        net::any_io_executor writerEx = {},
+        const std::uint32_t threads = 1)
+        : pool{threads}
+        , server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
     { server.dealPause = 0ms; }
 
     // Runs pieces of the server to the end and collects what it has sent to the clients.
@@ -262,6 +270,14 @@ struct TestServer {
     {
         stdx::sync_wait(stdx::when_all(stdx::starts_on(pool.get_scheduler(), std::move(work))...));
         for (auto& client : clients) { drain(client); }
+    }
+
+    // Runs the pieces of the server at once, on all the game threads there are, to the end
+    auto runAll(std::vector<task<>> work) -> void
+    {
+        auto scope = ex::async_scope{};
+        for (auto& piece : work) { scope.spawn(stdx::starts_on(pool.get_scheduler(), std::move(piece))); }
+        stdx::sync_wait(scope.on_empty());
     }
 
     // Collects what the server has sent to the client
@@ -368,7 +384,7 @@ struct TestServer {
         send(client, makePlayCard(client.id, *std::begin(hand)));
     }
 
-    execpools::asio_thread_pool pool{1};
+    execpools::asio_thread_pool pool;
     Server server;
     std::deque<Client> clients;
 };
@@ -1651,7 +1667,342 @@ TEST_CASE("the password is checked off the thread of the tables")
 
 namespace {
 
-// How late a 1 ms timer on the server thread fires: the longest stretches the thread was busy with something else
+// As many game threads as the machine runs at once, two at least: what shares a strand still takes turns then, and
+// the rest really runs at once
+[[nodiscard]] auto manyThreads() -> std::uint32_t
+{ return std::max(2U, std::thread::hardware_concurrency()); }
+
+[[nodiscard]] auto isOnStrand(const net::any_io_executor& executor) -> bool
+{
+    const auto* const strand = executor.target<net::strand<net::any_io_executor>>();
+    return strand != nullptr and strand->running_in_this_thread();
+}
+
+// Collects what the server has sent to the client, off the thread of the test: Catch2 checks nothing there
+auto drainQuietly(Client& client) -> void
+{
+    const auto onPayload = [&](const sys::error_code&, std::string payload) {
+        if (payload.starts_with('\0')) {
+            client.closeReason = payload.substr(1);
+            return;
+        }
+        if (auto msg = Message{}; msg.ParseFromString(payload)) { client.inbox.push_back(std::move(msg)); }
+    };
+    while (client.ch->try_receive(onPayload)) { }
+}
+
+// The directory, the tables and the sessions say the same. Read while the server idles.
+auto requireConsistent(const Server& server) -> void
+{
+    const auto& shared = server.shared;
+    REQUIRE(shared.lobbies->size() == std::size(shared.tables));
+    auto seated = 0uz;
+    for (const auto& [tableId, table] : shared.tables) {
+        INFO("table " << tableId);
+        REQUIRE_FALSE(table->isClosed);
+        const auto lobby = shared.lobbies->find(tableId);
+        REQUIRE(lobby);
+        REQUIRE(toSet(lobby->players) == seatedIds(*table));
+        for (const auto& [playerId, player] : table->players) {
+            INFO("player " << playerId);
+            REQUIRE(shared.sessions.contains(playerId));
+            REQUIRE(shared.sessions.at(playerId) == player.sessionId);
+        }
+        seated += std::size(table->players);
+    }
+    REQUIRE(std::size(shared.sessions) == seated);
+}
+
+// A new connection of the user with a token of its own, not sent to the server yet
+auto connectWithToken(TestServer& test, const std::string_view name) -> Client&
+{
+    auto& client = test.connect(name);
+    client.authToken = bytes2hex(generateToken());
+    addAuthToken(test.server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
+    return client;
+}
+
+} // namespace
+
+// The server on many game threads: a table, a connection and the shared state run on a strand each, so the tables
+// run at once while the steps of one table take turns
+TEST_CASE("the strands")
+{
+    static constexpr auto Tables = 64uz;
+    // more threads than the machine runs at once: a step is put aside in the middle for another one
+    const auto threads = GENERATE(manyThreads(), 2 * manyThreads());
+    INFO("threads: " << threads);
+    auto test = TestServer{{}, {}, threads};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    const auto nameOf
+        = [](const std::size_t table, const std::size_t seat) { return fmt::format("u{}-{}", table, seat); };
+    // friends by the table: the indexes of the store are made when it is loaded, the data is scanned here
+    for (auto t = 0uz; t < Tables; ++t) {
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) { addUser(data, nameOf(t, i)); }
+    }
+    const auto befriendTables = [&] {
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                for (auto j = 0uz; j < NumberOfPlayers; ++j) {
+                    if (i != j) {
+                        data.mutable_users(static_cast<int>((t * NumberOfPlayers) + i))
+                            ->add_friends(idOf(nameOf(t, j)));
+                    }
+                }
+            }
+        }
+    };
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-strands-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    // the data goes through the database, as in the server: the store has its indexes then
+    const auto loadStore = [&] {
+        server.shared.store.path = dir / "game.db";
+        REQUIRE(storeGameData(server.shared.store.path, data));
+        server.shared.store.load();
+        server.shared.saveDelay = 0ms;
+    };
+    auto failures = std::atomic_size_t{}; // of the pieces that run off the thread of the test
+    // the server is stopped before it goes: a write of the data may be on its way
+    auto stop = ex::scope_guard{[&] noexcept {
+        if (not server.shared.isStopping) {
+            stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+        }
+    }};
+
+    SECTION("a step stays on its strand, the shared state on its own")
+    {
+        loadStore();
+        auto& client = connectWithToken(test, nameOf(0, 0));
+        test.send(client, makeAuthRequest(client));
+        const auto table = tableById(server, client.session.tableId);
+        REQUIRE(table);
+        const auto step = [&]() -> task<> {
+            for (auto i = 0; i < 1000; ++i) {
+                if (not isOnStrand(table->ex)) { ++failures; }
+                if (co_await server.shared.findTable(table->id) != table) { ++failures; }
+                if (not isOnStrand(table->ex) or isOnStrand(server.shared.ex)) { ++failures; }
+                co_await sleepFor(0ms, server.ex); // whatever it waits for, on whatever thread
+                if (not isOnStrand(table->ex)) { ++failures; }
+            }
+        };
+        const auto shared = [&]() -> task<> {
+            co_await exec::reschedule_coroutine_on(server.shared.sch);
+            for (auto i = 0; i < 1000; ++i) {
+                co_await sleepFor(0ms, server.ex);
+                if (not isOnStrand(server.shared.ex) or isOnStrand(table->ex)) { ++failures; }
+            }
+        };
+        stdx::sync_wait(stdx::when_all(stdx::starts_on(table->sch, step()), stdx::starts_on(table->sch, shared())));
+        REQUIRE(failures == 0);
+    }
+
+    SECTION("the tables play at once")
+    {
+        befriendTables();
+        loadStore();
+        auto clients = std::vector<Client*>{};
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) { clients.push_back(&connectWithToken(test, nameOf(t, i))); }
+        }
+        // what the player to move at the table does next: read on the strand of the table
+        struct Move {
+            PlayerId playerId;
+            CardName card;
+        };
+        const auto nextMove = [](const TablePtr table) -> task<Move> {
+            const auto playerId = PlayerId{table->whoseTurnId()};
+            const auto& hand = table->player(playerId).hand;
+            co_return Move{.playerId = playerId, .card = std::empty(hand) ? CardName{} : *std::begin(hand)};
+        };
+        // a table from the logins to the end of its first deal, which everyone passes
+        const auto play = [&](const std::size_t t) -> task<> {
+            const auto clientAt = [&](const std::size_t i) -> Client& { return *clients[(t * NumberOfPlayers) + i]; };
+            const auto send = [&](Client& client, const auto& method) -> task<> {
+                co_await test.dispatch(client, method);
+                for (auto i = 0uz; i < NumberOfPlayers; ++i) { drainQuietly(clientAt(i)); }
+            };
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) { co_await send(clientAt(i), makeAuthRequest(clientAt(i))); }
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                using enum ReadyCheckState;
+                co_await send(clientAt(i), makeReadyCheck(clientAt(i).id, i == 0 ? REQUESTED : ACCEPTED));
+            }
+            const auto table = co_await server.shared.findTable(clientAt(0).session.tableId);
+            if (not table) {
+                ++failures;
+                co_return;
+            }
+            for (auto move = 0; move < 3 + 30; ++move) {
+                const auto [playerId, card] = co_await stdx::starts_on(table->sch, nextMove(table));
+                auto* mover = static_cast<Client*>(nullptr);
+                for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                    if (clientAt(i).id == playerId) { mover = &clientAt(i); }
+                }
+                if (mover == nullptr or (move >= 3 and std::empty(card))) {
+                    ++failures;
+                    co_return;
+                }
+                if (move < 3) {
+                    co_await send(*mover, makeBidding(playerId, PREF_PASS));
+                } else {
+                    co_await send(*mover, makePlayCard(playerId, card));
+                }
+            }
+        };
+        auto work = std::vector<task<>>{};
+        for (auto t = 0uz; t < Tables; ++t) { work.push_back(play(t)); }
+        test.runAll(std::move(work));
+
+        REQUIRE(failures == 0);
+        requireConsistent(server);
+        REQUIRE(std::size(server.shared.tables) == Tables);
+        auto gameIds = std::set<std::int32_t>{};
+        for (const auto& [tableId, table] : server.shared.tables) {
+            INFO("table " << tableId);
+            REQUIRE(table->phase() == TablePhase::Game);
+            REQUIRE(table->stage == GameStage::BIDDING);
+            REQUIRE(table->dealId == 2);
+            gameIds.insert(table->gameId);
+        }
+        // every game has its own ID, none is skipped
+        REQUIRE(std::size(gameIds) == Tables);
+        REQUIRE(*std::begin(gameIds) == 1);
+        REQUIRE(*std::rbegin(gameIds) == static_cast<std::int32_t>(Tables));
+        for (const auto* client : clients) {
+            INFO(client->name);
+            REQUIRE(std::empty(client->closeReason));
+            REQUIRE(std::size(received<TableOrder>(*client)) == 1);
+            REQUIRE(std::size(received<PlayCard>(*client)) == 30);
+            REQUIRE(std::size(received<DealFinished>(*client)) == 1);
+            REQUIRE(std::size(received<DealCards>(*client)) == 2);
+        }
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+        const auto stored = loadGameData(server.shared.store.path);
+        REQUIRE(std::size(stored.games()) == Tables);
+        for (const auto& game : stored.games()) { REQUIRE(std::size(game.deals()) == 1); }
+        for (const auto& user : stored.users()) { REQUIRE(std::size(user.games()) == 1); }
+    }
+
+    SECTION("a table starts one game, however many answers to the ready check come at once")
+    {
+        befriendTables();
+        loadStore();
+        auto clients = std::vector<Client*>{};
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                clients.push_back(&connectWithToken(test, nameOf(t, i)));
+                test.send(*clients.back(), makeAuthRequest(*clients.back()));
+            }
+        }
+        REQUIRE(std::size(server.shared.tables) == Tables);
+        // every player answers twice, and a connection sends one message at a time
+        const auto answer = [&](Client& client) -> task<> {
+            for (auto i = 0; i < 2; ++i) {
+                co_await test.dispatch(client, makeReadyCheck(client.id, ReadyCheckState::ACCEPTED));
+            }
+        };
+        auto work = std::vector<task<>>{};
+        for (auto* client : clients) { work.push_back(answer(*client)); }
+        test.runAll(std::move(work));
+        for (auto* client : clients) { TestServer::drain(*client); }
+
+        requireConsistent(server);
+        REQUIRE(server.shared.store.gameId == static_cast<std::int32_t>(Tables));
+        for (const auto& [tableId, table] : server.shared.tables) {
+            INFO("table " << tableId);
+            REQUIRE(table->phase() == TablePhase::Game);
+            REQUIRE(table->dealId == 1);
+            REQUIRE_FALSE(table->isGameStarting);
+        }
+        for (const auto* client : clients) {
+            INFO(client->name);
+            REQUIRE(std::size(received<TableOrder>(*client)) == 1);
+            REQUIRE(std::size(received<DealCards>(*client)) == 1);
+            REQUIRE(std::size(server.shared.store.currentSeasonGames(client->id).games()) == 1);
+        }
+    }
+
+    SECTION("two connections of a player get to the table at once: the latest one keeps the seat")
+    {
+        loadStore(); // nobody has friends: a table per player
+        static constexpr auto Players = Tables;
+        auto clients = std::vector<std::array<Client*, 2>>{};
+        auto work = std::vector<task<>>{};
+        for (auto p = 0uz; p < Players; ++p) {
+            auto& pair = clients.emplace_back();
+            for (auto*& client : pair) {
+                client = &connectWithToken(test, nameOf(p, 0));
+                work.push_back(test.dispatch(*client, makeAuthRequest(*client)));
+            }
+        }
+        test.runAll(std::move(work));
+        for (const auto& pair : clients) {
+            for (auto* client : pair) { TestServer::drain(*client); }
+        }
+
+        requireConsistent(server);
+        REQUIRE(std::size(server.shared.tables) == Players);
+        for (const auto& pair : clients) {
+            INFO(pair[0]->name);
+            const auto table = tableByPlayer(server, pair[0]->id);
+            REQUIRE(table);
+            REQUIRE(seatedIds(*table) == std::set<PlayerId>{pair[0]->id});
+            const auto isSeated = [&](const Client* client) { return table->isSeated(client->session); };
+            REQUIRE(rng::count_if(pair, isSeated) == 1);
+            const auto& winner = isSeated(pair[0]) ? *pair[0] : *pair[1];
+            const auto& loser = isSeated(pair[0]) ? *pair[1] : *pair[0];
+            REQUIRE(table->player(winner.id).conn.ch == winner.ch);
+            REQUIRE(std::empty(winner.closeReason));
+            REQUIRE(std::size(received<AuthResponse>(winner)) == 1);
+            REQUIRE(loser.closeReason == AnotherTabConnected);
+        }
+    }
+
+    SECTION("a player comes back while they log out with the previous connection: they stay")
+    {
+        loadStore(); // nobody has friends: a table per player
+        static constexpr auto Players = Tables;
+        auto before = std::vector<Client*>{};
+        auto after = std::vector<Client*>{};
+        for (auto p = 0uz; p < Players; ++p) {
+            before.push_back(&connectWithToken(test, nameOf(p, 0)));
+            test.send(*before.back(), makeAuthRequest(*before.back()));
+            REQUIRE(before.back()->session.id != 0);
+        }
+        auto work = std::vector<task<>>{};
+        for (auto p = 0uz; p < Players; ++p) {
+            auto logout = makeFrom<Logout>(before[p]->id);
+            logout.set_auth_token(before[p]->authToken);
+            work.push_back(test.dispatch(*before[p], logout));
+            after.push_back(&connectWithToken(test, nameOf(p, 0)));
+            work.push_back(test.dispatch(*after.back(), makeAuthRequest(*after.back())));
+        }
+        test.runAll(std::move(work));
+        for (auto* client : after) { TestServer::drain(*client); }
+
+        // whichever came first, the player sits at one table with the new connection, and the directory knows it
+        requireConsistent(server);
+        REQUIRE(std::size(server.shared.tables) == Players);
+        for (const auto* client : after) {
+            INFO(client->name);
+            REQUIRE(client->session.id != 0);
+            REQUIRE(std::empty(client->closeReason));
+            const auto table = tableByPlayer(server, client->id);
+            REQUIRE(table);
+            REQUIRE(table->id == client->session.tableId);
+            REQUIRE(table->isSeated(client->session));
+            REQUIRE(table->player(client->id).conn.ch == client->ch);
+        }
+    }
+}
+
+namespace {
+
+// How late a 1 ms timer on the game threads fires: the longest stretches all of them were busy with something else
 class StallProbe {
 public:
     explicit StallProbe(TestServer& test)
@@ -1706,20 +2057,15 @@ private:
     net::any_io_executor m_ex;
     ex::async_scope m_scope;
     std::atomic_bool m_isStopped;
-    std::vector<double> m_lateness; // on the server thread only, read once the probe is stopped
+    std::vector<double> m_lateness; // by the probe only, read once it is stopped
 };
 
-// The CPU time the server thread has spent so far
-[[nodiscard]] auto serverThreadCpuTime(TestServer& test) -> std::chrono::duration<double>
+// The CPU time the process has spent so far, on all its threads
+[[nodiscard]] auto processCpuTime() -> std::chrono::duration<double>
 {
-    const auto now = [] {
-        auto ts = timespec{};
-        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-        return std::chrono::duration<double>{static_cast<double>(ts.tv_sec) + (static_cast<double>(ts.tv_nsec) / 1e9)};
-    };
-    const auto result = stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then(now)));
-    REQUIRE(result);
-    return std::get<0>(*result);
+    auto ts = timespec{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return std::chrono::duration<double>{static_cast<double>(ts.tv_sec) + (static_cast<double>(ts.tv_nsec) / 1e9)};
 }
 
 // A count of the benchmark, from the environment: a positive integer
@@ -1807,7 +2153,9 @@ auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::i
 
 // The server with many tables in a game each, a production-sized database and a few password logins.
 // Hidden: `test_server "[.benchmark]"`. The tables are as many as PREF_BENCH_TABLES says (1024 by default), the
-// games of the history as many as PREF_BENCH_HISTORY_GAMES (1000): Catch2 passes no options to a test case.
+// games of the history as many as PREF_BENCH_HISTORY_GAMES (1000), the game threads as many as PREF_BENCH_THREADS
+// (as the machine has): Catch2 passes no options to a test case.
+// The tables act at once, as their players do: a message of every table, then the next ones.
 // The log goes to a file in the temporary directory, as a server's log goes to a file or a journal.
 // Nothing here may take the square of the number of tables: 32768 of them are 98304 clients.
 TEST_CASE("many tables", "[.benchmark]")
@@ -1816,6 +2164,8 @@ TEST_CASE("many tables", "[.benchmark]")
     static constexpr auto PasswordLoginEvery = 32uz; // the first player of every 32nd table logs in with a password
     const auto Tables = static_cast<std::size_t>(benchCount("PREF_BENCH_TABLES", 1024));
     const auto HistoryGames = benchCount("PREF_BENCH_HISTORY_GAMES", 1000);
+    const auto Threads = static_cast<std::uint32_t>(
+        benchCount("PREF_BENCH_THREADS", static_cast<std::int32_t>(std::max(1U, std::thread::hardware_concurrency()))));
     const auto dir = fs::temp_directory_path() / fmt::format("pref-bench-{}", ::getpid());
     fs::create_directories(dir);
     auto _ = ex::scope_guard{[&] noexcept {
@@ -1832,7 +2182,7 @@ TEST_CASE("many tables", "[.benchmark]")
     // as in the server: Argon2 on the password checkers, the database written by the writer
     auto passwordCheckers = execpools::asio_thread_pool{2};
     auto writer = execpools::asio_thread_pool{1};
-    auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor()};
+    auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor(), Threads};
     auto& server = test.server;
     server.shared.maxTables = std::max(server.shared.maxTables, Tables); // as `--max-tables` of the server
     auto& data = server.shared.store.data;
@@ -1879,12 +2229,17 @@ TEST_CASE("many tables", "[.benchmark]")
     REQUIRE(userGamesOf(data) == currentSeasonGames * NumberOfPlayers);
 
     auto clients = std::vector<Client*>{};
-    const auto step = [&](Client& client, const auto& method, const std::size_t table) {
-        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), test.dispatch(client, method)));
-        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            auto& other = *clients[(table * NumberOfPlayers) + i];
-            TestServer::drain(other);
-            other.inbox.clear();
+    const auto clientAt
+        = [&](const std::size_t t, const std::size_t i) -> Client& { return *clients[(t * NumberOfPlayers) + i]; };
+    // A message of every table, all at once; `messageOf` gives the one of a table
+    const auto round = [&](const auto& messageOf) {
+        auto work = std::vector<task<>>{};
+        work.reserve(Tables);
+        for (auto t = 0uz; t < Tables; ++t) { work.push_back(messageOf(t)); }
+        test.runAll(std::move(work));
+        for (auto* client : clients) {
+            TestServer::drain(*client);
+            client->inbox.clear();
         }
     };
 
@@ -1892,72 +2247,67 @@ TEST_CASE("many tables", "[.benchmark]")
     auto probe = std::optional<StallProbe>{};
     probe.emplace(test);
     const auto measure = [&](const std::string_view phase, auto&& work) {
-        const auto cpu = serverThreadCpuTime(test);
+        const auto cpu = processCpuTime();
         const auto start = Clock::now();
         work();
         const auto wall = std::chrono::duration<double>{Clock::now() - start};
         results.push_back(
             fmt::format(
-                "{:>6}: wall {:7.3f} s, server thread CPU {:7.3f} s",
-                phase,
-                wall.count(),
-                (serverThreadCpuTime(test) - cpu).count()));
+                "{:>6}: wall {:7.3f} s, process CPU {:7.3f} s", phase, wall.count(), (processCpuTime() - cpu).count()));
     };
 
     for (auto i = 0uz; i < std::size(ids); ++i) { clients.push_back(&test.connect(names[i])); }
     const auto totalStart = Clock::now();
     measure("seat", [&] {
-        for (auto t = 0uz; t < Tables; ++t) {
-            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-                auto& client = *clients[(t * NumberOfPlayers) + i];
-                if (i == 0 and t % PasswordLoginEvery == 0) {
-                    step(client, makeLoginRequest(client, password), t);
-                } else {
-                    client.authToken = bytes2hex(generateToken());
-                    // by the index of the store: not a scan of the users per login
-                    addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
-                    step(client, makeAuthRequest(client), t);
-                }
-                REQUIRE(client.session.id != 0);
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            const auto withPassword = [&](const std::size_t t) { return i == 0 and t % PasswordLoginEvery == 0; };
+            for (auto t = 0uz; t < Tables; ++t) {
+                if (withPassword(t)) { continue; }
+                auto& client = clientAt(t, i);
+                client.authToken = bytes2hex(generateToken());
+                // by the index of the store: not a scan of the users per login
+                addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
             }
+            round([&](const std::size_t t) {
+                auto& client = clientAt(t, i);
+                return withPassword(t) ? test.dispatch(client, makeLoginRequest(client, password))
+                                       : test.dispatch(client, makeAuthRequest(client));
+            });
         }
     });
+    REQUIRE(rng::all_of(clients, [](const Client* client) { return client->session.id != 0; }));
     REQUIRE(std::size(server.shared.tables) == Tables);
     auto tables = std::vector<TablePtr>{};
-    for (auto t = 0uz; t < Tables; ++t) {
-        tables.push_back(tableById(server, clients[t * NumberOfPlayers]->session.tableId));
-    }
+    for (auto t = 0uz; t < Tables; ++t) { tables.push_back(tableById(server, clientAt(t, 0).session.tableId)); }
     measure("ready", [&] {
-        for (auto t = 0uz; t < Tables; ++t) {
-            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            round([&](const std::size_t t) {
                 using enum ReadyCheckState;
-                auto& client = *clients[(t * NumberOfPlayers) + i];
-                step(client, makeReadyCheck(client.id, i == 0 ? REQUESTED : ACCEPTED), t);
-            }
+                auto& client = clientAt(t, i);
+                return test.dispatch(client, makeReadyCheck(client.id, i == 0 ? REQUESTED : ACCEPTED));
+            });
         }
     });
     REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->phase() == TablePhase::Game; }));
     const auto clientOf = [&](const Table& table, const std::size_t t) -> Client& {
         for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            if (clients[(t * NumberOfPlayers) + i]->id == table.whoseTurnId()) {
-                return *clients[(t * NumberOfPlayers) + i];
-            }
+            if (clientAt(t, i).id == table.whoseTurnId()) { return clientAt(t, i); }
         }
         FAIL("nobody to move");
         throw;
     };
-    // the deals go in turns: a move at every table, then the next move
+    // the deals go in turns: a move at every table, then the next move. The move is picked here, between the
+    // rounds, while the tables idle.
     measure("play", [&] {
         for (auto move = 0; move < 3 + 30; ++move) {
-            for (auto t = 0uz; t < Tables; ++t) {
-                auto& table = *tables[t];
-                auto& client = clientOf(table, t);
-                if (move < 3) {
-                    step(client, makeBidding(client.id, PREF_PASS), t);
-                } else {
-                    step(client, makePlayCard(client.id, *std::begin(table.player(client.id).hand)), t);
-                }
-            }
+            auto movers = std::vector<Client*>{};
+            for (auto t = 0uz; t < Tables; ++t) { movers.push_back(&clientOf(*tables[t], t)); }
+            round([&](const std::size_t t) {
+                auto& client = *movers[t];
+                return move < 3
+                    ? test.dispatch(client, makeBidding(client.id, PREF_PASS))
+                    : test.dispatch(client, makePlayCard(client.id, *std::begin(tables[t]->player(client.id).hand)));
+            });
         }
     });
     REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->dealId == 2; }));
@@ -1977,10 +2327,11 @@ TEST_CASE("many tables", "[.benchmark]")
     }
     fmt::println(
         stderr,
-        "\n{} tables benchmark, {} games of history\n"
+        "\n{} tables benchmark, {} game threads, {} games of history\n"
         "database: {:.2f} MB -> {:.2f} MB, loaded in {:.3f} s\n{}\n{:>6}: wall {:7.3f} s\n"
-        "stalls of the server thread: {}\n",
+        "stalls of the game threads: {}\n",
         Tables,
+        Threads,
         HistoryGames,
         static_cast<double>(initialSize) / 1e6,
         static_cast<double>(fs::file_size(server.shared.store.path)) / 1e6,
@@ -1990,5 +2341,80 @@ TEST_CASE("many tables", "[.benchmark]")
         totalWall.count(),
         stalls);
 }
+
+#ifndef PREF_SSL
+// The server stopped with players connected over real sockets used to crash: the connections outlived the server
+TEST_CASE("the server stops with players connected")
+{
+    auto probe = net::io_context{};
+    auto port = std::uint16_t{};
+    {
+        auto acceptor = tcp::acceptor{probe, {net::ip::address_v4::loopback(), 0}};
+        port = acceptor.local_endpoint().port();
+    }
+    const auto endpoint = tcp::endpoint{net::ip::address_v4::loopback(), port};
+    auto test = std::make_unique<TestServer>(net::any_io_executor{}, net::any_io_executor{}, 2U);
+    addUser(test->server.shared.store.data, "anna").set_password(hashPassword("secret"));
+    // the data goes through the database, as in the server: the store has its indexes then
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-stop-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    test->server.shared.store.path = dir / "game.db";
+    REQUIRE(storeGameData(test->server.shared.store.path, test->server.shared.store.data));
+    test->server.shared.store.load();
+    auto accepting = ex::async_scope{};
+    accepting.spawn(stdx::starts_on(test->pool.get_scheduler(), createAcceptor(test->server, endpoint)));
+
+    auto io = net::io_context{};
+    auto ws = web::stream<beast::tcp_stream>{io};
+    for (auto attempt = 0; attempt < 100; ++attempt) {
+        auto error = sys::error_code{};
+        ws.next_layer().socket().connect(endpoint, error);
+        if (not error) { break; }
+        std::this_thread::sleep_for(50ms);
+    }
+    ws.binary(true);
+    ws.handshake("localhost", "/");
+    auto login = LoginRequest{};
+    login.set_player_name("anna");
+    login.set_password("secret");
+    ws.write(net::buffer(makeMessage(login).SerializeAsString()));
+    auto buf = beast::flat_buffer{};
+    ws.read(buf); // seated: the connection has a session
+    REQUIRE(buf.size() > 0);
+
+    // what main does at a signal: the acceptor stops, the server shuts down, the pool stops, the server goes
+    accepting.request_stop();
+    stdx::sync_wait(accepting.on_empty());
+    stdx::sync_wait(stdx::starts_on(test->pool.get_scheduler(), test->server.shutdown()));
+    // a blocking read never times out: wait for the socket to be readable (data or the end) for a while instead,
+    // so that a connection left open fails the test and doesn't hang it
+    auto error = sys::error_code{};
+    auto timedOut = false;
+    while (not timedOut and not error) {
+        auto isReadable = false;
+        ws.next_layer().socket().async_wait(tcp::socket::wait_read, [&](const sys::error_code&) { isReadable = true; });
+        io.restart();
+        io.run_for(5s);
+        if (not isReadable) {
+            timedOut = true;
+            ws.next_layer().socket().cancel();
+            io.restart();
+            io.poll();
+        } else {
+            ws.read(buf, error);
+        }
+    }
+    CHECK_FALSE(timedOut); // the server has ended the connection, it doesn't wait for the pool to be stopped
+    auto& gameThreads = net::query(test->pool.get_executor(), net::execution::context);
+    gameThreads.stop();
+    gameThreads.join();
+    test.reset();
+    SUCCEED();
+}
+#endif // PREF_SSL
 
 } // namespace pref

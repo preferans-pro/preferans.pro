@@ -507,11 +507,11 @@ auto main(int argc, char** argv) -> int
             }
             pref::storeGameData(path, data, pref::Games::None);
         }
-        return 1;
+        return 0;
     } catch (const std::exception& error) {
         PREF_DE(error);
-        return 0;
+        return 1;
     } catch (...) {
-        return 0;
+        return 1;
     }
 }

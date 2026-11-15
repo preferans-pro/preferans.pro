@@ -239,15 +239,19 @@ inline auto sendDealFinished(
 inline auto sendPingPong(const Message& msg, const ChannelPtr& ch) -> task<>
 { co_await sendToOne(ch, msg.SerializeAsString()); }
 
-inline auto sendUserGames(const Table& table, const Player& player) -> task<>
+// Takes copies: the player may leave while the shared state is asked
+inline auto sendUserGames(const Table& table, const Player::Id playerId, const ChannelPtr ch) -> task<>
 {
-    const auto games = co_await table.shared.currentSeasonGames(player.id);
-    co_await sendToOne(player.conn.ch, makeMessage(games).SerializeAsString());
+    const auto games = co_await table.shared.currentSeasonGames(playerId);
+    co_await sendToOne(ch, makeMessage(games).SerializeAsString());
 }
 
 inline auto sendUserGames(const Table& table) -> task<>
 {
-    for (const auto& player : players(table)) { co_await sendUserGames(table, player); }
+    const auto receivers = players(table)
+        | rv::transform([](const Player& player) { return std::pair{player.id, player.conn.ch}; })
+        | rng::to_vector;
+    for (const auto& [playerId, ch] : receivers) { co_await sendUserGames(table, playerId, ch); }
 }
 
 // The MMR of the current season and the awards of the finished ones, for the players at the table

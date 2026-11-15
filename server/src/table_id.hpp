@@ -7,8 +7,8 @@
 
 namespace pref {
 
-// Whatever logs for a table puts this ID first into the line: the tables run on one thread and take turns at every
-// suspension point, so only the ID tells which table a line is about
+// Whatever logs for a table puts this ID first into the line: the tables run at once, on whatever game thread is
+// free, so only the ID tells which table a line is about
 using TableId = std::uint64_t;
 
 } // namespace pref

@@ -188,6 +188,8 @@ enum class TablePhase {
 
 // A lobby and, once all the players are in, the table with its game. It owns all the state of one game, nothing of it
 // is shared with the other tables: what is, it reaches through the coroutines of `shared`.
+// It runs on a strand of its own (`ex`): whatever reads or changes it is started on `sch`, so the steps of a table
+// run one at a time while the tables run in parallel. They still take turns where they wait, see `SharedState`.
 struct Table {
     using Players = std::map<Player::Id, Player, std::less<>>;
 
@@ -199,6 +201,7 @@ struct Table {
         const std::chrono::seconds timeToReconnect)
         : id{aId}
         , ex{std::move(executor)}
+        , sch{ex}
         , shared{sharedState}
         , dealPause{pauseBetweenDeals}
         , reconnectTimeout{timeToReconnect}
@@ -234,11 +237,13 @@ struct Table {
     }
 
     TableId id{};
-    net::any_io_executor ex;
+    net::any_io_executor ex; // the strand of the table
+    StrandScheduler sch; // keeps a coroutine on it
     SharedState& shared; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::chrono::milliseconds dealPause{};
     std::chrono::seconds reconnectTimeout{};
     bool isClosed{};
+    bool isGameStarting{}; // the game is on its way to the shared state for its ID
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
     Player::Id whoseTurnPlayerId;
@@ -263,10 +268,10 @@ struct Table {
 };
 
 // What runs the tables: the executors, the settings and the state the tables share. It makes the tables, each with
-// the executor it runs on.
+// a strand of `ex` to run on.
 struct Server {
-    // `passwordCheckerExecutor` checks the passwords and `writerExecutor` writes the database, off the thread of the
-    // tables; without them that work runs on `executor`
+    // `executor` is the pool of the game threads. `passwordCheckerExecutor` checks the passwords and `writerExecutor`
+    // writes the database, off the game threads; without them that work runs on `executor`
     Server(
         net::any_io_executor executor,
         GameStore gameStore,
@@ -284,8 +289,14 @@ struct Server {
     net::any_io_executor ex;
     net::any_io_executor passwordCheckerEx;
     std::chrono::milliseconds dealPause = 3s;
-    std::chrono::seconds reconnectTimeout = 60s;
+    // How long the seat of a player whose connection is gone waits for them: the game ends for everyone when it runs
+    // out, so it covers more than a page reload (a laptop that wakes up, a router that restarts, a phone that changes
+    // the network). The others can leave the table sooner.
+    std::chrono::seconds reconnectTimeout = 5min;
     SharedState shared;
+    // The connections the acceptor accepted: `shutdown` stops them and waits for them to end, so none outlives the
+    // server. Declared last, so it goes first.
+    ex::async_scope sessions;
 };
 
 inline constexpr auto ToPlayerId = &Table::Players::value_type::first;
@@ -320,7 +331,8 @@ struct Beat {
 [[nodiscard]] auto calculateDealScore(
     const ScoreSheet& scoreSheet, const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore;
 
-// Handles a message of the connection `ch` that `session` belongs to
+// Handles a message of the connection `ch` that `session` belongs to. It runs where it is called, on the strand of
+// the connection, and goes to the shared state and to the table of the connection by itself.
 auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg)
     -> task<>;
 

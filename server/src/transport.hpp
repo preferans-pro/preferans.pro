@@ -9,7 +9,7 @@
 
 #include <asioexec/use_sender.hpp>
 #include <boost/asio.hpp>
-#include <boost/asio/experimental/channel.hpp> // IWYU pragma: keep
+#include <boost/asio/experimental/concurrent_channel.hpp> // IWYU pragma: keep
 #include <boost/beast.hpp>
 #include <boost/system.hpp>
 #include <exec/repeat_effect_until.hpp>
@@ -27,6 +27,7 @@
 #include <cassert>
 #include <chrono>
 #include <coroutine>
+#include <exception>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -60,7 +61,9 @@ using Stream = web::stream<net::ssl::stream<beast::tcp_stream>>;
 using Stream = netx::use_sender_t::as_default_on_t<web::stream<beast::tcp_stream>>;
 #endif // PREF_SSL
 
-using Channel = netx::use_sender_t::as_default_on_t<net::experimental::channel<void(sys::error_code, std::string)>>;
+// What a table sends to a connection: the table writes it on its strand, the connection reads it on its own
+using Channel
+    = netx::use_sender_t::as_default_on_t<net::experimental::concurrent_channel<void(sys::error_code, std::string)>>;
 using ChannelPtr = std::shared_ptr<Channel>;
 using SteadyTimer = net::as_tuple_t<netx::use_sender_t>::as_default_on_t<net::steady_timer>;
 using Acceptor = netx::use_sender_t::as_default_on_t<tcp::acceptor>;
@@ -68,6 +71,79 @@ using SignalSet = net::as_tuple_t<netx::use_sender_t>::as_default_on_t<net::sign
 
 template<class T = void>
 using task = ex::task<T>; // NOLINT(readability-identifier-naming)
+
+// A strand of the executor: what runs on it runs one at a time, on whatever thread of the pool is free
+[[nodiscard]] inline auto makeStrand(const net::any_io_executor& executor) -> net::any_io_executor
+{ return net::make_strand(executor); }
+
+// The scheduler of an executor, a strand as a rule. A coroutine comes back to the scheduler it was started on after
+// everything it waits for (`stdx::starts_on(scheduler, coroutine)`), and so do the ones it calls: that keeps the
+// whole of it on the strand.
+class StrandScheduler {
+    // shared: the schedulers of stdexec are small and copied without throwing
+    using Executor = std::shared_ptr<const net::any_io_executor>;
+
+    template<typename Receiver>
+    struct Operation {
+        using operation_state_concept = stdx::operation_state_t;
+
+        auto start() noexcept -> void
+        {
+            try {
+                net::post(*executor, [this] { stdx::set_value(std::move(receiver)); });
+            } catch (...) {
+                stdx::set_error(std::move(receiver), std::current_exception());
+            }
+        }
+
+        Executor executor;
+        Receiver receiver;
+    };
+
+    struct Env {
+        template<typename Tag>
+        [[nodiscard]] auto query(stdx::get_completion_scheduler_t<Tag> /*query*/) const noexcept -> StrandScheduler
+        { return StrandScheduler{executor}; }
+
+        Executor executor;
+    };
+
+    struct Sender {
+        using sender_concept = stdx::sender_t;
+        using completion_signatures
+            = stdx::completion_signatures<stdx::set_value_t(), stdx::set_error_t(std::exception_ptr)>;
+
+        template<typename Receiver>
+        [[nodiscard]] auto connect(Receiver receiver) const -> Operation<Receiver>
+        { return {executor, std::move(receiver)}; }
+
+        [[nodiscard]] auto get_env() const noexcept -> Env // NOLINT(readability-identifier-naming)
+        { return {executor}; }
+
+        Executor executor;
+    };
+
+    explicit StrandScheduler(Executor executor) noexcept
+        : m_executor{std::move(executor)}
+    {
+    }
+
+public:
+    using scheduler_concept = stdx::scheduler_t;
+
+    explicit StrandScheduler(net::any_io_executor executor)
+        : m_executor{std::make_shared<const net::any_io_executor>(std::move(executor))}
+    {
+    }
+
+    [[nodiscard]] auto schedule() const noexcept -> Sender
+    { return {m_executor}; }
+
+    [[nodiscard]] auto operator==(const StrandScheduler&) const noexcept -> bool = default;
+
+private:
+    Executor m_executor;
+};
 
 // The completion token of the operations of a WebSocket stream.
 // Beast keeps the executor of a completion handler for the idle timer and the keep-alive pings of the stream, so
@@ -166,6 +242,12 @@ inline auto sendToMany(const std::span<const ChannelPtr> channels, std::string p
     for (const auto& ch : channels) { co_await sendToOne(ch, payload); }
 }
 
+inline constexpr auto AnotherTabConnected = std::string_view{"Another tab connected"};
+
+// Tells the connection to close its stream, with the reason
+inline auto sendClose(const ChannelPtr& ch, const std::string_view reason) -> task<>
+{ co_await sendToOne(ch, std::string{"\0", 1}.append(reason)); }
+
 struct Connection {
     Connection() = default;
     // NOLINTNEXTLINE(modernize-pass-by-value)
@@ -178,7 +260,7 @@ struct Connection {
     {
         PREF_DD(tableId);
         assert(ch->is_open());
-        co_await sendToOne(ch, std::string{"\0", 1}.append("Another tab connected"));
+        co_await sendClose(ch, AnotherTabConnected);
     }
 
     auto cancelReconnectTimer(const TableId tableId) -> void

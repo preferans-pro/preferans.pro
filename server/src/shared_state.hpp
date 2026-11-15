@@ -38,10 +38,16 @@ using TablePtr = std::shared_ptr<Table>;
 
 using SessionId = std::uint64_t;
 
+// A seat of a player, the one they had or a new one: the table tells which when the player gets to it
 struct Seat {
     TablePtr table;
-    bool isNew{}; // the player has just got the seat, otherwise they come back to it
-    SessionId sessionId{}; // of a new seat
+    SessionId sessionId{}; // of the connection that asked: the latest one of a player holds the seat
+};
+
+enum class Unseated {
+    NotSeated, // the seat isn't of that session: the player has left already or has come back since
+    Left,
+    Closed, // the last player left: the table is closed
 };
 
 // What a login is checked against
@@ -61,16 +67,19 @@ struct LadderData {
 // in flight. A table owns the rest (see `Table`), so this is all that tables running on different threads would have
 // in common.
 //
-// The tables and the connections reach it only through its coroutines. They take and return values: nothing they
-// give out points into the shared data, and they never change a table, which is up to whoever called. They run where
-// they are called for now; with a thread of its own, the shared state is hopped to and back inside of them, and the
-// callers stay as they are. A coroutine is one step of a table (a game started, a deal recorded): one hop then.
+// It runs on a strand of its own (`ex`), as every table does on its one. The tables and the connections reach it only
+// through its coroutines, which hop to its strand and, when they are done, back to where they were called: the
+// callers don't see it. They take and return values: nothing they give out points into the shared data, and they
+// never change a table, which is up to whoever called. A coroutine is one step of a table (a game started, a deal
+// recorded): one hop then. Whoever called waits meanwhile, and the other steps of its table go on: what was true at
+// the table before the call is checked again after it.
 //
-// The fields are for the startup and the tests.
+// The fields are for the startup and the tests, which read them while the server idles.
 struct SharedState {
-    // `writerExecutor` writes the database
-    SharedState(net::any_io_executor executor, GameStore gameStore, net::any_io_executor writerExecutor)
-        : ex{std::move(executor)}
+    // The shared state gets a strand of `executor`; `writerExecutor` writes the database
+    SharedState(const net::any_io_executor& executor, GameStore gameStore, net::any_io_executor writerExecutor)
+        : ex{makeStrand(executor)}
+        , sch{ex}
         , writerEx{std::move(writerExecutor)}
         , store{std::move(gameStore)}
         , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
@@ -86,6 +95,7 @@ struct SharedState {
 
     [[nodiscard]] auto findLogin(const PlayerNameView playerName) -> task<std::optional<Login>>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         co_return userByPlayerName(store, playerName).transform([](const User& user) {
             return Login{.playerId = PlayerId{user.player_id()}, .passwordHash = std::string{user.password()}};
         });
@@ -95,6 +105,7 @@ struct SharedState {
     [[nodiscard]] auto authenticate(const PlayerIdView playerId, const std::string_view serverAuthToken)
         -> task<std::optional<PlayerName>>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         if (not verifyPlayerIdAndAuthToken(store, playerId, serverAuthToken)) { co_return std::nullopt; }
         co_return userByPlayerId(std::as_const(store), playerId).transform([](const User& user) {
             return PlayerName{user.player_name()};
@@ -103,23 +114,27 @@ struct SharedState {
 
     auto addAuthToken(const PlayerIdView playerId, std::string serverAuthToken) -> task<>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         store.addAuthToken(playerId, std::move(serverAuthToken));
         store.save();
-        co_return;
     }
 
     auto revokeAuthToken(const PlayerIdView playerId, const std::string_view serverAuthToken) -> task<>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         store.revokeAuthToken(playerId, serverAuthToken);
         store.save();
-        co_return;
     }
 
-    // The seat of the player, taken in the lobby the join policy picks when they don't have one. A table is opened
-    // for its first player. The caller puts the player of a new seat at the table.
+    // The seat of the player: the one they have, or one taken in the lobby the join policy picks. A table is opened
+    // for its first player. The caller brings the player to the table with the session ID they got here, and the
+    // table tells a new player from one who comes back: two connections of a player get there in any order.
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
-        if (auto table = tableByPlayer(playerId)) { co_return Seat{.table = std::move(table), .isNew = false}; }
+        co_await exec::reschedule_coroutine_on(sch);
+        if (auto table = tableByPlayer(playerId)) {
+            co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
+        }
         const auto decision = joinPolicy->decide(playerId, *lobbies);
         if (const auto* reject = std::get_if<RejectJoin>(&decision)) { co_return std::unexpected{reject->error}; }
         const auto* join = std::get_if<JoinLobby>(&decision);
@@ -134,30 +149,39 @@ struct SharedState {
             if (join == nullptr) { closeTable(tableId); }
             co_return std::unexpected{std::string{PartyIsFull}};
         }
-        co_return Seat{.table = std::move(table), .isNew = true, .sessionId = ++lastSessionId};
+        co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
     }
 
-    // The player leaves the table. The table is closed with its last player: returns whether it is, for the caller
-    // to mark it.
-    [[nodiscard]] auto unseat(const TableId tableId, const PlayerIdView playerId) -> task<bool>
+    // The player leaves the table, unless the seat isn't of that session anymore: the player may have come back
+    // while the table was on its way here, and stays then. The table is closed with its last player. The caller
+    // changes the table by what it gets.
+    [[nodiscard]] auto unseat(const TableId tableId, const PlayerIdView playerId, const SessionId sessionId)
+        -> task<Unseated>
     {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto it = sessions.find(playerId);
+        if (it == std::end(sessions) or it->second != sessionId or lobbies->findByPlayer(playerId) != tableId) {
+            co_return Unseated::NotSeated;
+        }
+        sessions.erase(it);
         lobbies->unseat(playerId);
         const auto lobby = lobbies->find(tableId);
-        if (lobby and not std::empty(lobby->players)) { co_return false; }
+        if (lobby and not std::empty(lobby->players)) { co_return Unseated::Left; }
         closeTable(tableId);
-        co_return true;
+        co_return Unseated::Closed;
     }
 
     [[nodiscard]] auto findTable(const TableId tableId) -> task<TablePtr>
-    { co_return tableById(tableId); }
-
-    [[nodiscard]] auto nextSessionId() -> task<SessionId>
-    { co_return ++lastSessionId; }
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return tableById(tableId);
+    }
 
     // A game of the players starts. Game IDs are unique and grow across all the tables: a season is a range of them.
     [[nodiscard]] auto startGame(const std::vector<PlayerId>& playerIds, const std::int64_t started)
         -> task<std::int32_t>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         const auto gameId = store.nextGameId();
         for (const auto& playerId : playerIds) {
             store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED, started));
@@ -170,6 +194,7 @@ struct SharedState {
     [[nodiscard]] auto userGames(const std::int32_t gameId, const std::vector<PlayerId>& playerIds)
         -> task<std::map<PlayerId, UserGame>>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         auto result = std::map<PlayerId, UserGame>{};
         for (const auto& playerId : playerIds) {
             if (const auto* game = store.currentSeasonGame(playerId, gameId)) { result.emplace(playerId, *game); }
@@ -181,17 +206,21 @@ struct SharedState {
     auto recordDeal(
         const std::int32_t gameId, const Deal& deal, const std::vector<std::pair<PlayerId, UserGame>>& games) -> task<>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         for (const auto& [playerId, game] : games) { store.recordUserGame(playerId, game); }
         store.recordDeal(gameId, deal);
         store.save();
-        co_return;
     }
 
     [[nodiscard]] auto currentSeasonGames(const PlayerIdView playerId) -> task<UserGames>
-    { co_return store.currentSeasonGames(playerId); }
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return store.currentSeasonGames(playerId);
+    }
 
     [[nodiscard]] auto ladder(const std::vector<PlayerId>& playerIds) -> task<LadderData>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         auto result = LadderData{.mmr = {}, .awards = {}, .season = currentSeasonId(store.data)};
         const auto& allAwards = store.finishedSeasonAwards();
         for (const auto& playerId : playerIds) {
@@ -204,15 +233,18 @@ struct SharedState {
     // The server stops: no table is open anymore. Returns the ones that were, for the caller to close.
     [[nodiscard]] auto stop() -> task<std::map<TableId, TablePtr>>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         isStopping = true;
         auto closing = std::exchange(tables, {});
         for (const auto& [tableId, _] : closing) { lobbies->remove(tableId); }
+        sessions.clear();
         co_return closing;
     }
 
     // Writes what is left: after `stop`
     auto flush() -> task<>
     {
+        co_await exec::reschedule_coroutine_on(sch);
         saves.request_stop(); // cuts the delay before a write short
         co_await saves.on_empty(); // the write on its way is older than the final one
         store.flush(); // what is left, with the last write again if the stop has cut its result off
@@ -223,13 +255,15 @@ struct SharedState {
     {
         if (isSaving or isStopping) { return; }
         isSaving = true;
-        saves.spawn(saveInBackground() | stdx::upon_error([this](const std::exception_ptr& error) {
-                        PrintError("saveInBackground", error);
-                        isSaving = false;
-                    }));
+        saves.spawn(
+            stdx::starts_on(sch, saveInBackground()) | stdx::upon_error([this](const std::exception_ptr& error) {
+                PrintError("saveInBackground", error);
+                isSaving = false;
+            }));
     }
 
-    net::any_io_executor ex; // what the shared state runs on
+    net::any_io_executor ex; // the strand the shared state runs on
+    StrandScheduler sch; // keeps a coroutine on it
     net::any_io_executor writerEx;
     GameStore store;
     std::unique_ptr<LobbyDirectory> lobbies;
@@ -239,6 +273,7 @@ struct SharedState {
     std::size_t maxTables = DefaultMaxTables;
     std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
     SessionId lastSessionId{};
+    std::map<PlayerId, SessionId, std::less<>> sessions; // the latest session of every seated player
     bool isSaving{};
     bool isStopping{};
     exec::async_scope saves;
@@ -254,6 +289,13 @@ private:
     {
         const auto tableId = lobbies->findByPlayer(playerId);
         return tableId ? tableById(*tableId) : nullptr;
+    }
+
+    [[nodiscard]] auto newSession(const PlayerIdView playerId) -> SessionId
+    {
+        const auto sessionId = ++lastSessionId;
+        sessions.insert_or_assign(PlayerId{playerId}, sessionId);
+        return sessionId;
     }
 
     [[nodiscard]] auto openTable(const TableId tableId) -> TablePtr

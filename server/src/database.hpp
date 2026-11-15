@@ -445,7 +445,7 @@ struct StoredData {
 }
 
 // The database as the server writes it: one connection that stays open between the writes, used by one thread at a
-// time (the writer; the thread of the tables at startup and at shutdown).
+// time (the writer; the shared state at startup and at shutdown).
 class StoreDatabase {
 public:
     // How long a write waits for the lock when another process holds it

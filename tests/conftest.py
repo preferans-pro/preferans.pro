@@ -6,11 +6,36 @@ from websockets import connect
 import asyncio
 import contextlib
 import os
-import pref_pb2
+import re
 import pytest
 import socket
 import subprocess
+import sys
 import time
+
+
+def _load_pref_pb2():
+    # Generate the stubs of pref.proto and of cpp_features.proto it imports: the
+    # protobuf Python package doesn't ship cpp_features_pb2.
+    root = Path(__file__).resolve().parents[1]
+    gen_dir = Path(__file__).with_name('_generated')
+    gen_dir.mkdir(exist_ok=True)
+    protobuf_src = root / 'client' / 'deps' / 'protobuf' / 'src'
+    subprocess.run(
+        ['protoc', f'--python_out={gen_dir}', f'--proto_path={root / "proto"}',
+         f'--proto_path={protobuf_src}', str(root / 'proto' / 'pref.proto'),
+         str(protobuf_src / 'google' / 'protobuf' / 'cpp_features.proto')],
+        check=True)
+    sys.path.insert(0, str(gen_dir))
+    import google.protobuf
+    extra = gen_dir / 'google' / 'protobuf'
+    if str(extra) not in google.protobuf.__path__:
+        google.protobuf.__path__.append(str(extra))
+    import pref_pb2
+    return pref_pb2
+
+
+pref_pb2 = _load_pref_pb2()
 
 
 def pytest_addoption(parser):
@@ -30,7 +55,18 @@ def project_dir(request):
 
 @pytest.fixture
 def server_path(project_dir):
-    yield Path(os.path.join(project_dir, 'build-server', 'bin', 'server'))
+    yield Path(project_dir) / 'build-dbg-server' / 'bin' / 'server'
+
+
+@pytest.fixture
+def cli_path(project_dir):
+    yield Path(project_dir) / 'build-dbg-server' / 'bin' / 'pref-cli'
+
+
+def free_port():
+    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
 
 
 def wait_for_port(host, port, timeout=5.0):
@@ -47,13 +83,36 @@ def wait_for_port(host, port, timeout=5.0):
     raise TimeoutError(f'Port {host}:{port} did not open within {timeout}s')
 
 
+PASSWORD = 'password'
+
+
+def make_database(cli, path, names):
+    """A database with a user per name, all friends of each other (they are seated in one lobby)."""
+    def run(*args):
+        return subprocess.run([str(cli), str(path), *args], check=True,
+                               capture_output=True, text=True)
+    ids = []
+    for name in names:
+        out = run('add', '--user', name, PASSWORD)
+        ids.append(re.search(r'profileId: (\S+)', out.stdout + out.stderr).group(1))
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            run('add', '--friend', a, b)
+    return ids
+
+
+async def send_message(websocket, method, payload):
+    msg = pref_pb2.Message()
+    msg.method = method
+    msg.payload = payload.SerializeToString()
+    await websocket.send(msg.SerializeToString())
+
+
 async def send_join(websocket, name):
     jr = pref_pb2.LoginRequest()
     jr.player_name = name
-    msg = pref_pb2.Message()
-    msg.method = 'LoginRequest'
-    msg.payload = jr.SerializeToString()
-    await websocket.send(msg.SerializeToString())
+    jr.password = PASSWORD
+    await send_message(websocket, 'LoginRequest', jr)
 
 
 async def recv_message(websocket, timeout=5.0):
@@ -74,32 +133,28 @@ async def recv_until(websocket, predicate, timeout=5.0):
             return msg
 
 
-async def open_client(name, delay):
-    ws = await connect('ws://0.0.0.0:8080')
-    await asyncio.sleep(delay)
+async def open_client(port, name):
+    ws = await connect(f'ws://127.0.0.1:{port}')
     await send_join(ws, name)
     return ws
 
 
 @pytest.fixture
-def server_proc(server_path):
-    host = '0.0.0.0'
-    port = 8080
+def server_proc(server_path, cli_path, tmp_path):
+    host = '127.0.0.1'
+    port = free_port()
+    make_database(cli_path, tmp_path / 'game.db', ['Player0', 'Player1', 'Player2'])
     proc = subprocess.Popen(
-        [str(server_path), host, str(port)],
-        stdout=None,
-        stderr=None,
-        text=True,
+        [str(server_path), host, str(port), str(tmp_path / 'game.db')],
         env={**os.environ},
     )
     try:
         wait_for_port(host, port, timeout=10.0)
     except Exception:
         proc.kill()
-        out, err = proc.communicate(timeout=2)
-        raise RuntimeError(
-            f'Server failed to start.\nOUT:\n{out}\nERR:\n{err}')
-    yield proc
+        proc.wait(timeout=2)
+        raise
+    yield port
     proc.terminate()
     try:
         proc.wait(timeout=3)
