@@ -9,7 +9,9 @@
 
 #include <common/common.hpp>
 #include <common/logger.hpp>
+#include <fcntl.h>
 #include <range/v3/all.hpp>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -97,15 +100,6 @@ template<typename GameDataT>
     PREF_DI(playerId);
     return userByPlayerId(data, playerId)
         .transform([&](const User& user) { return rng::contains(user.auth_tokens(), authToken); })
-        .value_or(false);
-}
-
-[[nodiscard]] inline auto verifyPlayerNameAndPassword(
-    const GameData& data, const PlayerNameView playerName, const std::string_view password) -> bool
-{
-    PREF_DI(playerName);
-    return playerPasswordHash(data, playerName)
-        .transform([&](const std::string_view hash) { return verifyPassword(password, hash); })
         .value_or(false);
 }
 
@@ -503,31 +497,71 @@ inline auto revokeAuthToken(GameData& data, const PlayerIdView playerId, const s
     return result;
 }
 
-inline auto storeGameData(const fs::path& path, const GameData& gameData) -> void
+// Writes the file so that a crash leaves either the old content or the new one: the bytes go to `<path>.tmp`, which
+// replaces the file once it is on the disk. The old file stays when anything fails.
+[[nodiscard]] inline auto writeFileAtomically(const fs::path& path, const std::string_view bytes) -> bool
 {
-    auto out = std::ofstream{path, std::ios::binary};
-    if (not out) {
-        PREF_W("error: {}, {}", std::strerror(errno), PREF_V(path));
-        return;
+    auto tmpPath = path;
+    tmpPath += ".tmp";
+    const auto fail = [&](const std::string_view operation, const int error) {
+        PREF_E("error: {}: {}, {}", operation, std::strerror(error), PREF_V(path));
+        ::unlink(tmpPath.c_str());
+        return false;
+    };
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    const auto fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) { return fail("open", errno); }
+    auto written = std::size_t{};
+    while (written < std::size(bytes)) {
+        const auto result = ::write(fd, std::data(bytes) + written, std::size(bytes) - written);
+        if (result < 0 and errno == EINTR) { continue; }
+        if (result < 0) {
+            const auto error = errno;
+            ::close(fd);
+            return fail("write", error);
+        }
+        written += static_cast<std::size_t>(result);
     }
-    if (not gameData.SerializeToOstream(&out)) {
-        PREF_W("error: failed to serialize GameData, {}", PREF_V(path));
-        return;
+    if (::fsync(fd) != 0) {
+        const auto error = errno;
+        ::close(fd);
+        return fail("fsync", error);
     }
+    if (::close(fd) != 0) { return fail("close", errno); }
+    if (::rename(tmpPath.c_str(), path.c_str()) != 0) { return fail("rename", errno); }
+    // the new name of the file is durable once its directory is on the disk too
+    const auto dirPath = path.has_parent_path() ? path.parent_path() : fs::path{"."};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    if (const auto dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dirFd >= 0) {
+        if (::fsync(dirFd) != 0) { PREF_W("error: fsync: {}, {}", std::strerror(errno), PREF_V(dirPath)); }
+        ::close(dirFd);
+    }
+    return true;
 }
 
+inline auto storeGameData(const fs::path& path, const GameData& gameData) -> bool
+{
+    auto bytes = std::string{};
+    if (not gameData.SerializeToString(&bytes)) {
+        PREF_E("error: failed to serialize GameData, {}", PREF_V(path));
+        return false;
+    }
+    return writeFileAtomically(path, bytes);
+}
+
+// A missing file is no data yet; a file that can't be read is an error, not to be overwritten with empty data
 [[nodiscard]] inline auto loadGameData(const fs::path& path) -> GameData
 {
     PREF_DI(path);
-    auto in = std::ifstream{path, std::ios::binary};
-    if (not in) {
-        PREF_W("error: {}, {}", std::strerror(errno), PREF_V(path));
+    if (auto error = std::error_code{}; not fs::exists(path, error)) {
+        PREF_W("error: no such file, {}", PREF_V(path));
         return {};
     }
+    auto in = std::ifstream{path, std::ios::binary};
+    if (not in) { throw std::runtime_error{fmt::format("can't open {}: {}", path.string(), std::strerror(errno))}; }
     auto result = GameData{};
     if (not result.ParseFromIstream(&in)) {
-        PREF_W("error: failed to parse GameData, {}", PREF_V(path));
-        return {};
+        throw std::runtime_error{fmt::format("can't parse GameData from {}", path.string())};
     }
     return result;
 }
@@ -547,15 +581,53 @@ struct GameStore {
     [[nodiscard]] auto nextGameId() -> std::int32_t
     { return ++gameId; }
 
-    auto save() const -> void
+    // The data has changed: it is written later, in the background, see `onSave`
+    auto save() -> void
     {
         if (std::empty(path)) { return; } // the server runs without a data file
-        storeGameData(path, data);
+        isDirty = true;
+        if (onSave) { onSave(); }
+    }
+
+    // The bytes to write: from now on the data counts as saved, until it changes again or the write fails
+    [[nodiscard]] auto takeSnapshot() -> std::string
+    {
+        isDirty = false;
+        return data.SerializeAsString();
+    }
+
+    auto onWritten(const bool isWritten) -> void
+    {
+        if (not isWritten) { isDirty = true; } // the next write retries
+    }
+
+    // Writes the data now, if it has changed
+    auto flush() -> bool
+    {
+        if (not isDirty) { return true; }
+        const auto isWritten = writeFileAtomically(path, takeSnapshot());
+        onWritten(isWritten);
+        return isWritten;
+    }
+
+    // The awards of the finished seasons. They change only with the seasons, which pref-cli changes while the server
+    // is stopped, so they are computed once (again only if the seasons change, as tests do in memory).
+    [[nodiscard]] auto finishedSeasonAwards() -> const std::map<PlayerId, SeasonAwards>&
+    {
+        if (not seasonAwards or seasonAwardsKey != data.seasons_size()) {
+            seasonAwards = seasonAwardsByPlayerId(data);
+            seasonAwardsKey = data.seasons_size();
+        }
+        return *seasonAwards;
     }
 
     fs::path path;
     GameData data;
     std::int32_t gameId{}; // the last one given out
+    bool isDirty{};
+    std::function<void()> onSave; // schedules the write
+    std::optional<std::map<PlayerId, SeasonAwards>> seasonAwards;
+    int seasonAwardsKey{};
 };
 
 } // namespace pref

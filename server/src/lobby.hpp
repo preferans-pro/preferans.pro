@@ -26,6 +26,9 @@
 namespace pref {
 
 inline constexpr auto PartyIsFull = std::string_view{"party is full"};
+// The server has as many tables as it may run: nobody opens a new one until another closes
+inline constexpr auto ServerIsFull = std::string_view{"server is full"};
+inline constexpr auto DefaultMaxTables = std::size_t{1024};
 
 // What the lobby lookup knows about a lobby: who sits in it, nothing about its game
 struct LobbyInfo {

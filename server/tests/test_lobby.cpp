@@ -31,6 +31,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -231,7 +232,9 @@ public:
 
 // The server without the sockets: the messages go straight to the dispatcher, on the thread of the server
 struct TestServer {
-    TestServer()
+    // Without the password checker and the writer executors their work runs on the thread of the server
+    explicit TestServer(net::any_io_executor passwordCheckerEx = {}, net::any_io_executor writerEx = {})
+        : server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
     { server.dealPause = 0ms; }
 
     // Runs pieces of the server to the end and collects what it has sent to the clients.
@@ -348,7 +351,7 @@ struct TestServer {
     }
 
     execpools::asio_thread_pool pool{1};
-    Server server{pool.get_executor(), GameStore{}};
+    Server server;
     std::deque<Client> clients;
 };
 
@@ -1052,6 +1055,171 @@ TEST_CASE("lobbies")
     }
 }
 
+TEST_CASE("the limit of tables")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.store.data;
+    server.maxTables = 1;
+    for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    const auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+
+    // a player who would open a table is rejected, no table is opened
+    const auto& dmitri = test.auth("dmitri");
+    REQUIRE(received<AuthResponse>(dmitri).front().error() == "server is full");
+    REQUIRE(dmitri.session.id == 0);
+    REQUIRE(std::size(server.tables) == 1);
+    REQUIRE_FALSE(server.lobbies->findByPlayer(idOf("dmitri")));
+
+    // the friends still join the table, and a player comes back to their seat
+    const auto& boris = test.auth("boris");
+    REQUIRE(std::empty(received<AuthResponse>(boris).front().error()));
+    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+    auto& annaAgain = test.connect("anna");
+    annaAgain.authToken = anna.authToken;
+    test.send(annaAgain, makeAuthRequest(annaAgain));
+    REQUIRE(std::empty(received<AuthResponse>(annaAgain).front().error()));
+    REQUIRE(annaAgain.session.tableId == table->id);
+
+    // the closed table frees its place
+    for (auto* client : {&annaAgain, &test.clientOf(idOf("boris"))}) {
+        auto logout = makeFrom<Logout>(client->id);
+        logout.set_auth_token(client->authToken);
+        test.send(*client, logout);
+    }
+    REQUIRE(std::empty(server.tables));
+    const auto& dmitriAgain = test.auth("dmitri");
+    REQUIRE(std::empty(received<AuthResponse>(dmitriAgain).front().error()));
+    REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+}
+
+TEST_CASE("the data file")
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-data-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto path = dir / "game.dat";
+    auto tmpPath = path;
+    tmpPath += ".tmp";
+    auto data = GameData{};
+    for (const auto* name : {"anna", "boris"}) { addUser(data, name); }
+    REQUIRE(storeGameData(path, data));
+    const auto hasToken
+        = [](const GameData& gameData) { return verifyPlayerIdAndAuthToken(gameData, idOf("anna"), "token"); };
+
+    SECTION("the changes are written in the background")
+    {
+        auto writer = execpools::asio_thread_pool{1};
+        auto test = TestServer{{}, writer.get_executor()};
+        auto& server = test.server;
+        server.store.path = path;
+        server.store.data = loadGameData(path);
+        server.saveDelay = 0ms;
+        const auto onServer = [&](auto work) {
+            stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then(std::move(work))));
+        };
+        auto isSaving = false;
+        auto isWrittenAtOnce = true;
+        onServer([&] {
+            addAuthToken(server.store.data, idOf("anna"), "token");
+            server.store.save();
+            server.store.save();
+            isSaving = server.isSaving;
+            isWrittenAtOnce = hasToken(loadGameData(path));
+        });
+        REQUIRE(isSaving);
+        REQUIRE_FALSE(isWrittenAtOnce); // not by the thread of the tables
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+        REQUIRE_FALSE(server.isSaving);
+        REQUIRE_FALSE(server.store.isDirty);
+        REQUIRE(hasToken(loadGameData(path)));
+        REQUIRE_FALSE(fs::exists(tmpPath));
+
+        // a change that comes too late for the background is written by the shutdown
+        server.saveDelay = 1h;
+        onServer([&] {
+            addAuthToken(server.store.data, idOf("boris"), "token");
+            server.store.save();
+        });
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+        REQUIRE(verifyPlayerIdAndAuthToken(loadGameData(path), idOf("boris"), "token"));
+    }
+
+    SECTION("a failed write keeps the old file and is retried")
+    {
+        auto store = GameStore{path};
+        addAuthToken(store.data, idOf("anna"), "token");
+        store.save();
+        fs::create_directory(tmpPath); // the temporary file can't be written
+        REQUIRE_FALSE(store.flush());
+        REQUIRE(store.isDirty);
+        const auto old = loadGameData(path);
+        REQUIRE(std::size(old.users()) == 2);
+        REQUIRE_FALSE(hasToken(old));
+
+        fs::remove(tmpPath);
+        REQUIRE(store.flush());
+        REQUIRE_FALSE(store.isDirty);
+        REQUIRE(hasToken(loadGameData(path)));
+    }
+
+    SECTION("a file that can't be read isn't taken for empty data")
+    {
+        {
+            auto out = std::ofstream{path, std::ios::binary | std::ios::trunc};
+            out << "\x0f\x0f\x0f"; // a field of an unknown wire type
+        }
+        REQUIRE_THROWS(GameStore{path});
+
+        // a missing file is no data yet, and an empty one is empty data
+        fs::remove(path);
+        REQUIRE(std::empty(GameStore{path}.data.users()));
+        std::ofstream{path}.close();
+        REQUIRE(std::empty(GameStore{path}.data.users()));
+    }
+}
+
+TEST_CASE("the password is checked off the thread of the tables")
+{
+    auto passwordChecker = net::io_context{}; // runs only when the test runs it
+    auto test = TestServer{passwordChecker.get_executor()};
+    auto& server = test.server;
+    auto& data = server.store.data;
+    for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    userByPlayerId(data, idOf("dmitri"))->get().set_password(hashPassword("secret"));
+    const auto clients = test.authAll({"anna", "boris", "clara"});
+    test.readyCheck(clients);
+    const auto table = test.tableOf("anna");
+    REQUIRE(table->stage == GameStage::BIDDING);
+    auto& dmitri = test.connect("dmitri");
+
+    auto scope = ex::async_scope{};
+    scope.spawn(stdx::starts_on(test.pool.get_scheduler(), test.dispatch(dmitri, makeLoginRequest(dmitri, "secret"))));
+    // the login waits for its password check, the game goes on meanwhile
+    auto& bidder = test.clientOf(table->whoseTurnId());
+    const auto bids = std::size(received<Bidding>(*clients[0]));
+    test.bid(*table, PREF_PASS);
+    REQUIRE(table->player(bidder.id).bid == PREF_PASS);
+    REQUIRE(std::size(received<Bidding>(*clients[0])) == bids + 1);
+    REQUIRE(dmitri.session.id == 0);
+    REQUIRE(std::empty(dmitri.inbox));
+
+    REQUIRE(passwordChecker.run() > 0); // checks the password
+    stdx::sync_wait(scope.on_empty());
+    TestServer::drain(dmitri);
+    REQUIRE(dmitri.session.id != 0);
+    const auto responses = received<LoginResponse>(dmitri);
+    REQUIRE(std::size(responses) == 1);
+    REQUIRE(std::empty(responses.front().error()));
+    REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+}
+
 namespace {
 
 // How late a 1 ms timer on the server thread fires: the longest stretches the thread was busy with something else
@@ -1206,7 +1374,10 @@ TEST_CASE("1024 tables", "[.benchmark]")
     spdlog::set_default_logger(logger);
     auto restoreLogger = ex::scope_guard{[&] noexcept { spdlog::set_default_logger(previousLogger); }};
 
-    auto test = TestServer{};
+    // as in the server: Argon2 on the password checkers, the data file written by the writer
+    auto passwordCheckers = execpools::asio_thread_pool{2};
+    auto writer = execpools::asio_thread_pool{1};
+    auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor()};
     auto& server = test.server;
     auto& data = server.store.data;
     auto names = std::vector<std::string>{};
@@ -1228,8 +1399,7 @@ TEST_CASE("1024 tables", "[.benchmark]")
     }
     server.store.path = dir / "game.dat";
     server.store.gameId = lastGameId(data);
-    storeGameData(server.store.path, data);
-    REQUIRE(fs::exists(server.store.path));
+    REQUIRE(storeGameData(server.store.path, data));
     const auto initialSize = fs::file_size(server.store.path);
 
     auto clients = std::vector<Client*>{};
@@ -1318,7 +1488,7 @@ TEST_CASE("1024 tables", "[.benchmark]")
     probe->stop();
     const auto stalls = probe->report();
     probe.reset();
-    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then([&] { server.shutdown(); })));
+    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
 
     const auto stored = loadGameData(server.store.path);
     REQUIRE(std::size(stored.games()) == HistoryGames + Tables);

@@ -12,6 +12,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/system.hpp>
+#include <exec/async_scope.hpp>
 #include <range/v3/all.hpp>
 
 #include <array>
@@ -268,7 +269,13 @@ struct Seat {
 // Everything the server runs: the persisted data, the lobby lookup, the join policy and the live tables.
 // It owns the lifecycle of the tables: a table is opened for its first player and closed when the last one leaves.
 struct Server {
-    Server(net::any_io_executor executor, GameStore gameStore);
+    // `passwordCheckerExecutor` checks the passwords and `writerExecutor` writes the data file, off the thread of the
+    // tables; without them that work runs on `executor`
+    Server(
+        net::any_io_executor executor,
+        GameStore gameStore,
+        net::any_io_executor passwordCheckerExecutor = {},
+        net::any_io_executor writerExecutor = {});
     Server(const Server&) = delete;
     Server(Server&&) = delete;
     auto operator=(const Server&) -> Server& = delete;
@@ -284,16 +291,26 @@ struct Server {
         -> std::expected<Seat, std::string>;
     auto unseat(Table& table, Player::IdView playerId) -> void;
     [[nodiscard]] auto nextSessionId() -> PlayerSession::Id;
-    auto shutdown() -> void;
+    // Writes the data in the background, unless a write is already on its way: it writes again when it's done
+    auto scheduleSave() -> void;
+    // Closes the tables and writes the latest data
+    auto shutdown() -> task<>;
 
     net::any_io_executor ex;
+    net::any_io_executor passwordCheckerEx;
+    net::any_io_executor writerEx;
     GameStore store;
     std::unique_ptr<LobbyDirectory> lobbies;
     std::unique_ptr<JoinPolicy> joinPolicy;
     std::map<TableId, TablePtr> tables;
+    std::size_t maxTables = DefaultMaxTables;
     std::chrono::milliseconds dealPause = 3s;
     std::chrono::seconds reconnectTimeout = 60s;
+    std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
     PlayerSession::Id lastSessionId{};
+    bool isSaving{};
+    bool isStopping{};
+    exec::async_scope saves;
 };
 
 inline constexpr auto ToPlayerId = &Table::Players::value_type::first;

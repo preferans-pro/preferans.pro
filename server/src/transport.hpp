@@ -144,6 +144,17 @@ template<typename Rep, typename Period>
 auto sleepFor(const std::chrono::duration<Rep, Period> duration, net::any_io_executor ex) -> task<>
 { co_await SteadyTimer{ex, duration}.async_wait(); }
 
+// Runs the work on the executor `on` and completes with its result on the executor `back`
+template<typename Work>
+[[nodiscard]] auto runOn(const net::any_io_executor& on, net::any_io_executor back, Work work)
+{
+    return net::post(on, netx::use_sender)
+        | stdx::then(std::move(work))
+        | stdx::let_value([back = std::move(back)](auto& result) {
+               return net::post(back, netx::use_sender) | stdx::then([&result] { return std::move(result); });
+           });
+}
+
 inline auto sendToOne(const ChannelPtr& ch, std::string payload) -> task<>
 {
     assert(ch);

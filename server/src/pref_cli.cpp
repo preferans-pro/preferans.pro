@@ -13,6 +13,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -505,6 +506,9 @@ auto main(int argc, char** argv) -> int
             pref::storeGameData(path, data);
         }
         return 1;
+    } catch (const std::exception& error) {
+        PREF_DE(error);
+        return 0;
     } catch (...) {
         return 0;
     }

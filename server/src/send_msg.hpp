@@ -252,7 +252,7 @@ inline auto sendUserGames(const Table& table) -> task<>
 {
     const auto& data = table.store.data;
     const auto season = currentSeasonId(data);
-    const auto allAwards = seasonAwardsByPlayerId(data);
+    const auto& allAwards = table.store.finishedSeasonAwards();
     auto mmr = std::map<PlayerId, std::int32_t>{};
     auto awards = std::map<PlayerId, SeasonAwards>{};
     for (const auto& player : players(table)) {

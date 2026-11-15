@@ -796,9 +796,18 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     if (not loginRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     auto& playerName = *loginRequest->mutable_player_name();
-    const auto password = loginRequest->password();
     auto& data = server.store.data;
-    if (not verifyPlayerNameAndPassword(data, playerName, password)) {
+    PREF_DI(playerName);
+    auto isValid = false;
+    if (auto hash = playerPasswordHash(data, playerName)) {
+        // Argon2 takes tens of milliseconds and 64 MiB: the other tables don't wait for it.
+        // The checker gets copies: the data may change meanwhile.
+        isValid = co_await runOn(
+            server.passwordCheckerEx, server.ex, [password = loginRequest->password(), hash = std::string{*hash}] {
+                return verifyPassword(password, hash);
+            });
+    }
+    if (not isValid) {
         auto error = fmt::format("unknown {} or wrong password", PREF_V(playerName));
         PREF_DW(error);
         co_await sendLoginError(ch, std::move(error));
@@ -1339,6 +1348,22 @@ auto launchSession(Server& server, Stream ws) -> task<>
     co_await scp.on_empty();
 }
 
+auto saveInBackground(Server& server) -> task<>
+{
+    auto& store = server.store;
+    while (store.isDirty and not server.isStopping) {
+        co_await sleepFor(server.saveDelay, server.ex);
+        if (server.isStopping) { break; } // the final write is the one of the shutdown
+        // the snapshot is taken here, on the thread of the tables, the writer gets only the bytes
+        const auto isWritten
+            = co_await runOn(server.writerEx, server.ex, [path = store.path, bytes = store.takeSnapshot()] {
+                  return writeFileAtomically(path, bytes);
+              });
+        store.onWritten(isWritten);
+    }
+    server.isSaving = false;
+}
+
 } // namespace
 
 Player::Player(Id aId, Name aName, PlayerSession::Id aSessionId, const ChannelPtr& ch)
@@ -1410,12 +1435,19 @@ auto Table::countWhistingChoice(const WhistingChoice choice) const -> std::ptrdi
         equalTo(choice));
 }
 
-Server::Server(net::any_io_executor executor, GameStore gameStore)
+Server::Server(
+    net::any_io_executor executor,
+    GameStore gameStore,
+    net::any_io_executor passwordCheckerExecutor,
+    net::any_io_executor writerExecutor)
     : ex{std::move(executor)}
+    , passwordCheckerEx{passwordCheckerExecutor ? std::move(passwordCheckerExecutor) : ex}
+    , writerEx{writerExecutor ? std::move(writerExecutor) : ex}
     , store{std::move(gameStore)}
     , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
     , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store.data)}
 {
+    store.onSave = [this] { scheduleSave(); };
 }
 
 auto Server::findTable(const TableId tableId) const -> TablePtr
@@ -1453,6 +1485,8 @@ auto Server::seat(const ChannelPtr& ch, const Player::IdView playerId, PlayerSes
     const auto decision = joinPolicy->decide(playerId, *lobbies);
     if (const auto* reject = std::get_if<RejectJoin>(&decision)) { return std::unexpected{reject->error}; }
     const auto* join = std::get_if<JoinLobby>(&decision);
+    // the server keeps the limit of tables whatever the policy decides
+    if (join == nullptr and std::size(tables) >= maxTables) { return std::unexpected{std::string{ServerIsFull}}; }
     auto table = join != nullptr ? findTable(join->id) : openTable();
     // the lobby keeps the limit of players whatever the policy decides
     if (not table or not lobbies->seat(table->id, playerId)) {
@@ -1477,13 +1511,30 @@ auto Server::unseat(Table& table, const Player::IdView playerId) -> void
 auto Server::nextSessionId() -> PlayerSession::Id
 { return ++lastSessionId; }
 
-auto Server::shutdown() -> void
+auto Server::scheduleSave() -> void
 {
+    if (isSaving or isStopping) { return; }
+    isSaving = true;
+    saves.spawn(saveInBackground(*this) | stdx::upon_error([this](const std::exception_ptr& error) {
+                    PrintError("saveInBackground", error);
+                    isSaving = false;
+                }));
+}
+
+auto Server::shutdown() -> task<>
+{
+    isStopping = true;
     const auto closing = std::exchange(tables, {});
     for (const auto& [tableId, table] : closing) {
         table->isClosed = true;
         table->players.clear(); // the connections and the timers go while their executor is alive
         lobbies->remove(tableId);
+    }
+    saves.request_stop(); // cuts the delay before a write short
+    co_await saves.on_empty(); // the write on its way is older than the final one
+    if (not std::empty(store.path)) {
+        store.isDirty = true; // the stop may have cut the result of the last write off
+        store.flush();
     }
 }
 
@@ -1665,23 +1716,34 @@ auto createAcceptor(
     tcp::endpoint endpoint) -> task<>
 {
     PREF_I();
+    static constexpr auto RetryDelay = 100ms;
+    static constexpr auto WarningInterval = 1s;
     auto acceptor = Acceptor{server.ex, endpoint};
     auto sch = co_await stdx::get_scheduler();
-    co_await ex::repeat_effect_until(
-        acceptor.async_accept()
-        | stdx::then([&](auto socket) {
+    auto failedAccepts = std::size_t{}; // since the last warning
+    auto lastWarning = std::chrono::steady_clock::time_point{};
+    // a failed accept doesn't stop the server: it may be out of file descriptors until some players leave
+    while (not(co_await stdx::get_stop_token()).stop_requested()) {
+        auto error = sys::error_code{};
+        try {
+            auto socket = co_await acceptor.async_accept();
 #ifdef PREF_SSL
-              auto ws = Stream{std::move(socket), ssl};
+            auto ws = Stream{std::move(socket), ssl};
 #else // PREF_SSL
-              auto ws = Stream{std::move(socket)};
+            auto ws = Stream{std::move(socket)};
 #endif // PREF_SSL
-              stdx::start_detached(stdx::starts_on(sch, launchSession(server, std::move(ws))));
-              return false;
-          })
-        | stdx::upon_error([](const std::exception_ptr& error) {
-              PrintError("createAcceptor", error);
-              return true;
-          }));
+            stdx::start_detached(stdx::starts_on(sch, launchSession(server, std::move(ws))));
+            continue;
+        } catch (const sys::system_error& systemError) {
+            error = systemError.code();
+        }
+        ++failedAccepts;
+        if (const auto now = std::chrono::steady_clock::now(); now - lastWarning >= WarningInterval) {
+            PREF_W("error: {}, failed accepts: {}", error, std::exchange(failedAccepts, 0));
+            lastWarning = now;
+        }
+        co_await sleepFor(RetryDelay, server.ex);
+    }
 }
 
 } // namespace pref
