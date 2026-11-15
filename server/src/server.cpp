@@ -1498,14 +1498,17 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     -> task<>
 {
     if (not makeSessionMethod<FriendsRequest>(session, msg, &FriendsRequest::player_id)) { co_return; }
+    co_await server.shared.subscribeFriends(session.playerId, session.id, ch);
     const auto friends = co_await server.shared.friends(session.playerId);
     auto result = Friends{};
-    for (const auto& [id, name, isOnline, partySize] : friends) {
+    result.set_viewer_table_id(session.tableId);
+    for (const auto& [id, name, isOnline, partySize, partyId] : friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
         f->set_player_name(name);
         f->set_status(isOnline ? FriendStatus::ONLINE : FriendStatus::OFFLINE);
         f->set_party_size(partySize);
+        f->set_party_id(partyId);
     }
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }

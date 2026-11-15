@@ -292,7 +292,7 @@ enum class GameLang : std::size_t {
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \
     PREF_X(OverallScoreboard, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
-    PREF_X(Friends, "Friends", "Друзі", "Друзья")                                                                      \
+    PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
     PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
     PREF_X(InviteToParty, "Invite to Party", "Запросити до групи", "Пригласить в группу")                              \

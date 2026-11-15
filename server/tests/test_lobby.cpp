@@ -992,6 +992,66 @@ TEST_CASE("lobbies")
             REQUIRE(partySizes(boris).at(idOf("elena")) == 0);
         }
 
+        SECTION("friends snapshot identifies the viewer's table")
+        {
+            test.send(boris, makeFrom<FriendsRequest>(boris.id));
+            const auto snapshot = received<Friends>(boris).back();
+            REQUIRE(snapshot.viewer_table_id() != 0);
+            const auto claraFriend = std::ranges::find(snapshot.friends(), clara.id, &Friend::player_id);
+            REQUIRE(claraFriend != snapshot.friends().end());
+            REQUIRE(claraFriend->party_id() == snapshot.viewer_table_id());
+            test.leaveParty(clara);
+            test.send(boris, makeFrom<FriendsRequest>(boris.id));
+            const auto after = received<Friends>(boris).back();
+            const auto departed = std::ranges::find(after.friends(), clara.id, &Friend::player_id);
+            REQUIRE(departed != after.friends().end());
+            REQUIRE(departed->party_id() != after.viewer_table_id());
+        }
+
+        SECTION("friends outside the party are prompted to refresh when its members change")
+        {
+            // Dmitri knows Boris but not Clara, so changes to Clara still affect what he sees of Boris.
+            test.send(dmitri, makeFrom<FriendsRequest>(dmitri.id));
+            auto count = std::size(received<FriendsRequest>(dmitri));
+            test.leaveParty(clara);
+            REQUIRE(std::size(received<FriendsRequest>(dmitri)) > count);
+            REQUIRE(partySizes(dmitri).at(boris.id) == 1);
+            count = std::size(received<FriendsRequest>(dmitri));
+            test.join(boris, clara);
+            REQUIRE(std::size(received<FriendsRequest>(dmitri)) > count);
+            REQUIRE(partySizes(dmitri).at(boris.id) == 2);
+        }
+
+        SECTION("friends identify shared parties, separate parties and changes of party")
+        {
+            befriend(data, {"anna", "dmitri", "elena", "fedor", "greta"});
+            befriend(data, {"dmitri", "elena", "fedor"});
+            auto& elena = test.auth("elena");
+            auto& fedor = test.auth("fedor");
+            test.join(dmitri, elena);
+            test.join(dmitri, fedor);
+            const auto partyIds = [&](Client& client) {
+                test.send(client, makeFrom<FriendsRequest>(client.id));
+                auto result = std::map<PlayerId, std::uint64_t>{};
+                for (const auto& f : received<Friends>(client).back().friends()) {
+                    result.emplace(f.player_id(), f.party_id());
+                }
+                return result;
+            };
+            const auto ids = partyIds(anna);
+            REQUIRE(ids.at(boris.id) != 0);
+            REQUIRE(ids.at(boris.id) == ids.at(clara.id));
+            REQUIRE(ids.at(dmitri.id) != 0);
+            REQUIRE(ids.at(dmitri.id) != ids.at(boris.id));
+            REQUIRE(ids.at(dmitri.id) == ids.at(elena.id));
+            REQUIRE(ids.at(dmitri.id) == ids.at(fedor.id));
+            REQUIRE(ids.at(idOf("greta")) == 0); // offline
+            test.leaveParty(clara);
+            REQUIRE(partyIds(anna).at(clara.id) != ids.at(boris.id));
+            test.findMatch(clara);
+            REQUIRE(partyIds(anna).at(clara.id) == 0);
+        }
+
         SECTION("the friend is asked, and nothing changes until they answer")
         {
             ask(dmitri, boris);

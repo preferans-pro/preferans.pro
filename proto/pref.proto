@@ -94,6 +94,8 @@ message Friend {
   // How many players the party of the friend has, the friend included: more than one when they aren't solo. Zero
   // when the friend is offline or looks for a match.
   int32 party_size = 4;
+  // Shared by friends at the same party; zero when offline or looking for a match.
+  uint64 party_id = 5;
 }
 
 message FriendsRequest {
@@ -102,6 +104,8 @@ message FriendsRequest {
 
 message Friends {
   repeated Friend friends = 1;
+  // The viewer's table, for recognizing their own party while table updates are in flight.
+  uint64 viewer_table_id = 2;
 }
 
 enum PartyInviteKind {

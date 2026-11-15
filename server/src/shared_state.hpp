@@ -73,6 +73,7 @@ struct FriendData {
     PlayerName name;
     bool isOnline{};
     std::int32_t partySize{}; // the players of their party, them included; zero when offline or looking for a match
+    TableId partyId{};
 };
 
 // What a login is checked against
@@ -172,9 +173,13 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (not holdsSeat(tableId, playerId, sessionId)) { co_return Unseated::NotSeated; }
+        const auto oldLobby = lobbies->find(tableId);
         sessions.erase(sessions.find(playerId));
+        friendSubscribers.erase(playerId);
         dropInvitesOf(playerId);
-        co_return leaveLobby(tableId, playerId) ? Unseated::Closed : Unseated::Left;
+        const auto closed = leaveLobby(tableId, playerId);
+        if (oldLobby) { notifyFriends(*oldLobby); }
+        co_return closed ? Unseated::Closed : Unseated::Left;
     }
 
     // The player, who sits at the table with that session, goes to another one: into the party they were invited
@@ -200,18 +205,28 @@ struct SharedState {
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { co_return error(InvitationExpired); }
             if (party->isFull()) { co_return error(PartyIsFull); }
-            co_return changeLobby(tableId, playerId, *partyId);
+            auto moved = changeLobby(tableId, playerId, *partyId);
+            notifyFriends(*lobby);
+            notifyFriends(*lobbies->find(*partyId));
+            co_return moved;
         }
         if (std::holds_alternative<ToMatch>(target)) {
             if (lobby->kind != PartyKind::PARTY or not isAlone) { co_return error(NotSolo); }
-            if (const auto matchId = lobbies->findOpenMatch()) { co_return changeLobby(tableId, playerId, *matchId); }
+            if (const auto matchId = lobbies->findOpenMatch()) {
+                auto moved = changeLobby(tableId, playerId, *matchId);
+                notifyFriends(*lobby);
+                notifyFriends(*lobbies->find(*matchId));
+                co_return moved;
+            }
             // nobody waits for a match: the others come to this table. Nobody is invited to it anymore.
             lobbies->setKind(tableId, PartyKind::MATCH);
             dropInvitesTo(tableId);
+            notifyFriends(*lobby);
             co_return Moved{.table = nullptr, .kind = PartyKind::MATCH, .isClosed = false};
         }
         if (isAlone) {
             lobbies->setKind(tableId, PartyKind::PARTY);
+            notifyFriends(*lobby);
             co_return Moved{.table = nullptr, .kind = PartyKind::PARTY, .isClosed = false};
         }
         // the others stay, so one more table is needed
@@ -219,7 +234,17 @@ struct SharedState {
         lobbies->unseat(playerId);
         auto table = openTableFor(playerId);
         assert(table);
+        notifyFriends(*lobby);
         co_return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false};
+    }
+
+    auto subscribeFriends(const PlayerIdView playerId, const SessionId sessionId, const ChannelPtr ch) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto it = sessions.find(playerId);
+        if (it != std::end(sessions) and it->second == sessionId) {
+            friendSubscribers.insert_or_assign(PlayerId{playerId}, ch);
+        }
     }
 
     // The friends of the player. The ones who have a seat are online: a friend whose connection is gone is, while
@@ -241,7 +266,8 @@ struct SharedState {
                         .name = PlayerName{friendUser.player_name()},
                         .isOnline = tableId.has_value(),
                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-                        .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0});
+                        .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0,
+                        .partyId = isParty ? tableId.value_or(0) : 0});
             });
         }
         co_return result;
@@ -424,11 +450,29 @@ struct SharedState {
     std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
     SessionId lastSessionId{};
     std::map<PlayerId, SessionId, std::less<>> sessions; // the latest session of every seated player
+    std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
     bool isSaving{};
     bool isStopping{};
     exec::async_scope saves;
 
 private:
+    // Ask observers to fetch a fresh snapshot. The channel is bounded; polling remains a fallback if it is full.
+    auto notifyFriends(const LobbyInfo& lobby) -> void
+    {
+        auto observers = std::set<PlayerId>{};
+        for (const auto& playerId : lobby.players) {
+            if (const auto user = userByPlayerId(std::as_const(store), playerId)) {
+                for (const auto& id : user->get().friends()) { observers.emplace(id); }
+            }
+        }
+        const auto message = makeMessage(FriendsRequest{}).SerializeAsString();
+        for (const auto& id : observers) {
+            const auto it = friendSubscribers.find(id);
+            if (it != std::end(friendSubscribers)) {
+                if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
+            }
+        }
+    }
     [[nodiscard]] auto tableById(const TableId tableId) const -> TablePtr
     {
         const auto it = tables.find(tableId);

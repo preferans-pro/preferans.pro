@@ -828,12 +828,14 @@ struct FriendEntry {
     PlayerName name;
     bool isOnline{};
     int partySize{}; // the players of the party of the friend, the friend included: more than one when not solo
+    std::uint64_t partyId{};
 };
 
 // The friends of the player, whom they invite to the party or ask to be let into theirs
 struct FriendsPanel {
     static constexpr auto RefreshPeriod = 5.0; // seconds
     std::vector<FriendEntry> friends;
+    std::uint64_t viewerTableId{};
     static constexpr auto AnswerTimeout = 30.0; // seconds
     static constexpr auto MaxRows = 19uz; // more friends than that are scrolled
     std::size_t firstRow{}; // the friend the shown rows start with
@@ -843,6 +845,7 @@ struct FriendsPanel {
     auto clear() -> void
     {
         friends.clear();
+        viewerTableId = 0;
         invited.clear();
         requestedAt = -RefreshPeriod;
     }
@@ -3227,6 +3230,13 @@ auto handlePlayerLeft(const Message& msg) -> void
         ctx().playerLeftPopUp.playerName = std::move(ctx().player(playerId).name);
         ctx().playerLeftPopUp.visibleUntil = ctx().window.GetTime() + 3.0; // show for 3s
     }
+    // The cached snapshot may still place the departing player at this table.
+    for (auto& f : ctx().friendsPanel.friends) {
+        if (f.id == playerId and f.partyId != 0 and f.partyId == ctx().friendsPanel.viewerTableId) {
+            f.partySize = 1;
+            f.partyId = 0;
+        }
+    }
     ctx().players.erase(playerId);
     std::erase(ctx().tableOrder, playerId);
     // nobody is asked whether they are ready until there are three again
@@ -3254,22 +3264,39 @@ auto showPartyNotice(std::string text) -> void
     return std::string{error};
 }
 
+auto handleFriendsRequest(const Message&) -> void
+{
+    if (ctx().isLoggedIn) { sendFriendsRequest(); }
+}
+
 auto handleFriends(const Message& msg) -> void
 {
     const auto friends = makeMethod<Friends>(msg);
     if (not friends) { return; }
     auto& panel = ctx().friendsPanel;
+    panel.viewerTableId = friends->viewer_table_id();
     panel.friends.clear();
     for (const auto& f : friends->friends()) {
         panel.friends.push_back(
             {.id = PlayerId{f.player_id()},
              .name = PlayerName{f.player_name()},
              .isOnline = f.status() == FriendStatus::ONLINE,
-             .partySize = f.party_size()});
+             .partySize = f.party_size(),
+             .partyId = f.party_id()});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
         return std::tie(rhs.isOnline, lhs.name) < std::tie(lhs.isOnline, rhs.name);
+    });
+    // Keep each party together, ordered by its first friend's name. Zero is an unknown party (older servers).
+    auto partyNames = std::map<std::uint64_t, PlayerName>{};
+    for (const auto& f : panel.friends) {
+        if (f.partyId != 0 and f.partySize > 1) { partyNames.try_emplace(f.partyId, f.name); }
+    }
+    rng::stable_sort(panel.friends, [&](const FriendEntry& lhs, const FriendEntry& rhs) {
+        const auto& left = lhs.partyId != 0 and lhs.partySize > 1 ? partyNames.at(lhs.partyId) : lhs.name;
+        const auto& right = rhs.partyId != 0 and rhs.partySize > 1 ? partyNames.at(rhs.partyId) : rhs.name;
+        return std::tie(rhs.isOnline, left, lhs.name) < std::tie(lhs.isOnline, right, rhs.name);
     });
     // a friend who has gone doesn't answer, nor does one who has taken too long
     const auto now = ctx().window.GetTime();
@@ -3328,6 +3355,15 @@ auto handlePartyState(const Message& msg) -> void
         return;
     }
     PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
+    // Friends at our old table become visible as another party as soon as setParty runs. Update the cached
+    // snapshot first, so it doesn't briefly include us while the server's next friends response is in flight.
+    if (ctx().partyKind == PartyKind::PARTY and std::size(ctx().players) > 1) {
+        const auto oldSize = static_cast<int>(std::size(ctx().players));
+        for (auto& f : ctx().friendsPanel.friends) {
+            const auto stillTogether = rng::any_of(state->players(), [&](const auto& p) { return p.player_id() == f.id; });
+            if (ctx().players.contains(f.id) and not stillTogether and f.partySize == oldSize) { --f.partySize; }
+        }
+    }
     // the game the player has left is over for them
     if (ctx().isGameStarted) {
         ctx().sound.stopAllMusic();
@@ -3337,6 +3373,7 @@ auto handlePartyState(const Message& msg) -> void
     }
     setParty(*state);
     ctx().friendsPanel.invited.clear();
+    sendFriendsRequest();
     syncAudioPeers();
 }
 
@@ -4000,6 +4037,7 @@ auto updateWindowSize() -> void
     PREF_X(DealFinished) \
     PREF_X(Forehand) \
     PREF_X(Friends) \
+    PREF_X(FriendsRequest) \
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
@@ -5082,7 +5120,7 @@ auto drawConnectedPlayers() -> void
     };
     const auto fitName = [&](const PlayerId& id, const PlayerName& name) {
         const auto available = maxSide - pad * 2.0f;
-        auto fitted = FittedName{.size = fontNameSize};
+        auto fitted = FittedName{.size = fontNameSize, .badge = {}, .textSize = {}, .width = {}};
         for (auto i = 0; i < 2; ++i) {
             fitted.badge = makeStarsBadge(fontName, fitted.size, totalHalfStars(ctx().player(id).awards));
             fitted.textSize = fontName.MeasureText(name, fitted.size, FontSpacing);
@@ -5222,7 +5260,7 @@ auto drawFriendsPanel() -> void
         const auto rowCount = static_cast<float>(shownRows);
         const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
         const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f, panelW, panelH};
-        GuiPanel(bounds, ctx().localizeText(GameText::Friends).c_str());
+        GuiPanel(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
         const auto top = bounds.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
         if (std::empty(panel.friends)) {
             withGuiState(STATE_DISABLED, true, [&] {
@@ -5255,6 +5293,35 @@ auto drawFriendsPanel() -> void
         } else {
             panel.firstRow = 0;
         }
+        // Enclose other parties in one outline; friends at our own table need none. If scrolling cuts through a
+        // party, leave that edge open so it doesn't look like a separate party at the edge of the viewport.
+        const auto outlineLeft = bounds.x + pad * 0.3f;
+        const auto outlineRight = bounds.x + panelW - (maxFirstRow > 0 ? ScrollBarWidth + 5.f : pad * 0.3f);
+        const auto outlineColor = getGuiColor(BORDER_COLOR_NORMAL);
+        const auto visibleEnd = panel.firstRow + shownRows;
+        for (auto first = 0uz; first < std::size(panel.friends);) {
+            const auto& f = panel.friends[first];
+            auto end = first + 1;
+            if (f.partyId == 0 or f.partySize <= 1 or f.partyId == panel.viewerTableId
+                or ctx().players.contains(f.id)) {
+                first = end;
+                continue;
+            }
+            while (end < std::size(panel.friends) and panel.friends[end].partyId == f.partyId) { ++end; }
+            if (first < visibleEnd and end > panel.firstRow) {
+                const auto y1 = top
+                    + rowH * static_cast<float>(std::max(first, panel.firstRow) - panel.firstRow)
+                    + (first >= panel.firstRow ? 3.f : 0.f);
+                const auto y2 = top
+                    + rowH * static_cast<float>(std::min(end, visibleEnd) - panel.firstRow)
+                    - (end <= visibleEnd ? 3.f : 0.f);
+                DrawLineEx({outlineLeft, y1}, {outlineLeft, y2}, 2.f, outlineColor);
+                DrawLineEx({outlineRight, y1}, {outlineRight, y2}, 2.f, outlineColor);
+                if (first >= panel.firstRow) { DrawLineEx({outlineLeft, y1}, {outlineRight, y1}, 2.f, outlineColor); }
+                if (end <= visibleEnd) { DrawLineEx({outlineLeft, y2}, {outlineRight, y2}, 2.f, outlineColor); }
+            }
+            first = end;
+        }
         for (auto&& [i, f] : panel.friends | rv::drop(panel.firstRow) | rv::take(shownRows) | rv::enumerate) {
             const auto rowTop = top + rowH * static_cast<float>(i);
             const auto centerY = rowTop + rowH * 0.5f;
@@ -5273,7 +5340,8 @@ auto drawFriendsPanel() -> void
             const auto button
                 = r::Rectangle{bounds.x + rightEdge - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
             // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
-            const auto isInParty = f.partySize > 1 and not ctx().players.contains(f.id);
+            const auto isInParty = f.partySize > 1 and not ctx().players.contains(f.id)
+                and (f.partyId == 0 or f.partyId != panel.viewerTableId);
             const auto name
                 = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
             withGuiState(STATE_DISABLED, not f.isOnline, [&] {
