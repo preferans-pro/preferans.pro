@@ -68,6 +68,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+[[nodiscard]] inline auto makeSignUpResponse(const SignUpError error) -> std::string
+{
+    PREF_I("error: {}", SignUpError_Name(error));
+    auto result = SignUpResponse{};
+    result.set_error(error);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeAuthResponse(
     const TableId tableId,
     const GameStage stage,

@@ -240,6 +240,7 @@ enum class GameLang : std::size_t {
     PREF_X(Checked, "Checked", "Перевіряється", "Проверяется")                                                         \
     PREF_X(Closed, "Closed", "У темну", "Втёмную")                                                                     \
     PREF_X(ColorScheme, "Color scheme", "Кольорова схема", "Цветовая схема")                                           \
+    PREF_X(ConfirmPassword, "Confirm password", "Підтвердіть пароль", "Подтвердите пароль")                            \
     PREF_X(ConfirmTitle, "CONFIRM", "ПІДТВЕРДИТИ", "ПОДТВЕРДИТЬ")                                                      \
     PREF_X(Consolation, "Consolation", "Консоляція", "Консоляция")                                                     \
     PREF_X(CurrentPlayers, "Current players:", "Поточні гравці:", "Текущие игроки:")                                   \
@@ -248,6 +249,10 @@ enum class GameLang : std::size_t {
     PREF_X(DeclinedInvitation, "declined the invitation.", "відхилив(ла) запрошення.", "отклонил(а) приглашение.")     \
     PREF_X(DPW, "D/P/W", "Г/П/В", "Г/П/В")                                                                             \
     PREF_X(Dark, "Dark", "Темний", "Тёмный")                                                                           \
+    PREF_X(ChooseName, "Choose a name.", "Придумайте ім'я.", "Придумайте имя.")                                        \
+    PREF_X(ChooseNameAndPassword, "Choose a name and password.", "Придумайте ім'я та пароль.", "Придумайте имя и пароль.")\
+    PREF_X(ChoosePassword, "Choose a password.", "Придумайте пароль.", "Придумайте пароль.")                           \
+    PREF_X(CreateAccount, "Create", "Створити", "Создать")                                                             \
     PREF_X(Date, "DATE", "ДАТА", "ДАТА")                                                                               \
     PREF_X(Deck, "Deck", "Колода", "Колода")                                                                           \
     PREF_X(DiscardSelectedCards, "Discard selected cards?", "Скинути вибрані карти?", "Сбросить выбранные карты?")     \
@@ -258,6 +263,9 @@ enum class GameLang : std::size_t {
     PREF_X(EndThePassing, "End the passing", "Вихід із розпасів", "Выход из распасов")                                 \
     PREF_X(English, "English", "Англійська", "Английский")                                                             \
     PREF_X(Enter, "Enter", "Увійти", "Войти")                                                                          \
+    PREF_X(EnterName, "Enter your name.", "Введіть ім'я.", "Введите имя.")                                             \
+    PREF_X(EnterNameAndPassword, "Enter your name and password.", "Введіть ім'я та пароль.", "Введите имя и пароль.")  \
+    PREF_X(EnterPassword, "Enter your password.", "Введіть пароль.", "Введите пароль.")                                \
     PREF_X(GameOver, "GAME OVER", "КІНЕЦЬ ГРИ", "КОНЕЦ ИГРЫ")                                                          \
     PREF_X(Games, "GAMES", "К-ТЬ ІГОР", "К-ВО ИГР")                                                                    \
     PREF_X(GamesWithoutTalon, "Games without talon", "Ігри без прикупу", "Игры без прикупа")                           \
@@ -272,6 +280,11 @@ enum class GameLang : std::size_t {
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
     PREF_X(LogOutOfTheAccount, "Leave the game and log out?","Покинути гру та вийти?", "Покинуть игру и выйти?")       \
     PREF_X(Login, "LOG IN", "ЛОГІН", "ЛОГИН")                                                                          \
+    PREF_X(LoginButton, "Log In", "Логін", "Логин")                                                                    \
+    PREF_X(WrongNameOrPassword, "Wrong name or password.", "Невірне ім'я або пароль.",                               \
+                                "Неверное имя или пароль.")                                                    \
+    PREF_X(LoginFailed, "Login failed.", "Не вдалося увійти.", "Не удалось войти.")                                    \
+    PREF_X(LoggingIn, "Logging in...", "Вхід...", "Вход...")                                                           \
     PREF_X(Lost, "Lost", "Поразка", "Поражение")                                                                       \
     PREF_X(MMR, "MMR", "РЕЙТИНГ", "РЕЙТИНГ")                                                                           \
     PREF_X(Miser, PREF_MISER, "Мізéр", "Мизéр")                                                                        \
@@ -282,6 +295,8 @@ enum class GameLang : std::size_t {
     PREF_X(No, "No", "Ні", "Нет")                                                                                      \
     PREF_X(NoMoreForMe, "No more for me", "Більше не беру", "Моих больше нет")                                         \
     PREF_X(NoSeasonAwards, "No season wins or runner-up finishes", "Немає перемог чи других місць у сезоні", "Нет побед и вторых мест в сезоне") \
+    PREF_X(NameIsTaken, "This name is taken.", "Це ім'я вже зайняте.", "Это имя уже занято.")                          \
+    PREF_X(NameRules, "Name: 3-10 of a-z, 0-9, _-.", "Ім'я: 3-10 з a-z, 0-9, _-.", "Имя: 3-10 из a-z, 0-9, _-.")       \
     PREF_X(None, "", "", "")                                                                                           \
     PREF_X(Normal, "Normal", "Звичайна", "Обычная")                                                                    \
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \
@@ -293,12 +308,14 @@ enum class GameLang : std::size_t {
     PREF_X(OverallScoreboard, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
+    PREF_X(HaveAccountLogIn, "Already have an account? Press Log In.", "Вже є акаунт? Натисніть «Логін».", "Уже есть аккаунт? Нажмите «Логин».")\
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
     PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
     PREF_X(InviteToParty, "Invite to Party", "Запросити до групи", "Пригласить в группу")                              \
     PREF_X(InvitesYouToParty, "invites you to a party.", "запрошує вас до групи.", "приглашает вас в группу.")         \
     PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \
     PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
+    PREF_X(NoAccountSignUp, "Don't have an account? Press Sign Up.", "Немає акаунта? Натисніть «Реєстрація».", "Нет аккаунта? Нажмите «Регистрация».")\
     PREF_X(NoFriends, "No friends yet", "Друзів ще немає", "Друзей пока нет")                                          \
     PREF_X(PLAY, "PLAY", "ГРАТИ", "ИГРАТЬ")                                                                            \
     PREF_X(PARTY, "PARTY", "ГРУПА", "ГРУППА")                                                                          \
@@ -308,6 +325,13 @@ enum class GameLang : std::size_t {
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \
     PREF_X(Phrases, "PHRASES", "ФРАЗИ", "ФРАЗЫ")                                                                       \
+    PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
+    PREF_X(PasswordIsName, "The name and password must be different.", "Ім'я та пароль не повинні збігатися.", "Имя и пароль не должны совпадать.")\
+    PREF_X(PasswordRules, "Password: 8-32 characters", "Пароль: 8-32 символи", "Пароль: 8-32 символа")                 \
+    PREF_X(PasswordsDiffer, "The passwords don't match.", "Паролі не збігаються.", "Пароли не совпадают.")             \
+    PREF_X(PressCreateToSignUp, "Press Create to sign up.", "Натисніть «Створити».", "Нажмите «Создать».")             \
+    PREF_X(PressEnterToLogIn, "Press Enter to log in.", "Натисніть «Увійти».", "Нажмите «Войти».")                     \
+    PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
     PREF_X(PlayerLeftTheGame, "left the game.", "покинув(а) гру.", "покинул(ла) игру.")                                \
     PREF_X(PlayerIsBusy, "The player is busy.", "Гравець зайнятий.", "Игрок занят.")                                   \
     PREF_X(PlayerIsOffline, "The player is offline.", "Гравець не в мережі.", "Игрок не в сети.")                      \
@@ -319,12 +343,18 @@ enum class GameLang : std::size_t {
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
     PREF_X(Reveals, "Reveals", "Відкривається", "Открывается")                                                         \
+    PREF_X(RepeatPassword, "Type the password again.", "Введіть пароль ще раз.", "Введите пароль ещё раз.")            \
     PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
     PREF_X(SeasonRunnerUp, "Season {}: runner-up", "Сезон {}: друге місце", "Сезон {}: второе место")                  \
     PREF_X(SeasonWinner, "Season {}: winner", "Сезон {}: переможець", "Сезон {}: победитель")                          \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
+    PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\
+    PREF_X(SignUp, "SIGN UP", "РЕЄСТРАЦІЯ", "РЕГИСТРАЦИЯ")                                                             \
+    PREF_X(SignUpButton, "Sign Up", "Реєстрація", "Регистрация")                                                       \
+    PREF_X(SignUpFailed, "Sign-up failed.", "Не вдалося зареєструватися.", "Не удалось зарегистрироваться.")           \
+    PREF_X(SigningUp, "Signing up...", "Реєстрація...", "Регистрация...")                                              \
     PREF_X(Settings, "SETTINGS", "НАЛАШТУВАННЯ", "НАСТРОЙКИ")                                                          \
     PREF_X(SevenPlayed, "7 (played)", "7 (зіграною)", "7 (сыгранной)")                                                 \
     PREF_X(Music, "Music", "Музика", "Музыка")                                                                          \

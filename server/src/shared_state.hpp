@@ -126,6 +126,22 @@ struct SharedState {
         });
     }
 
+    [[nodiscard]] auto isNameTaken(const PlayerNameView playerName) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return store.isNameTaken(playerName);
+    }
+
+    // A player has signed up, see `GameStore::addUser`: nothing when the name was taken meanwhile
+    [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash)
+        -> task<std::optional<PlayerId>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto playerId = store.addUser(playerName, std::move(passwordHash));
+        if (playerId) { store.save(); }
+        co_return playerId;
+    }
+
     // The name of the player the token belongs to
     [[nodiscard]] auto authenticate(const PlayerIdView playerId, const std::string_view serverAuthToken)
         -> task<std::optional<PlayerName>>

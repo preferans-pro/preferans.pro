@@ -587,9 +587,10 @@ template<typename Value>
 using StringMap = std::unordered_map<std::string, Value, StringHash, std::equal_to<>>;
 
 // Where every user is in GameData.users, by ID and by name, so that a lookup doesn't scan all the users. The first user
-// with an ID or a name is the one found, as by a scan. Users are only appended (pref-cli adds them while the server is
-// stopped, tests in memory) and keep their ID and name: the new ones are indexed with the next lookup. When the users
-// are replaced or removed instead, the index is built anew: on fewer users, or on a user found by a stale entry.
+// with an ID or a name is the one found, as by a scan. Users are only appended (by the server when a player signs up,
+// by pref-cli while the server is stopped, by tests in memory) and keep their ID and name: the new ones are indexed
+// with the next lookup. When the users are replaced or removed instead, the index is built anew: on fewer users, or on
+// a user found by a stale entry.
 class UserIndex {
 public:
     [[nodiscard]] auto byPlayerId(const GameData& data, const PlayerIdView playerId) -> std::optional<int>
@@ -597,6 +598,14 @@ public:
 
     [[nodiscard]] auto byPlayerName(const GameData& data, const PlayerNameView playerName) -> std::optional<int>
     { return find(data, &UserIndex::m_byName, playerName, &User::player_name); }
+
+    // The first user whose name is `playerName` in any case (see `foldPlayerName`)
+    [[nodiscard]] auto byFoldedName(const GameData& data, const PlayerNameView playerName) -> std::optional<int>
+    {
+        return find(data, &UserIndex::m_byFoldedName, foldPlayerName(playerName), [](const User& user) {
+            return foldPlayerName(user.player_name());
+        });
+    }
 
 private:
     template<typename Proj>
@@ -620,17 +629,20 @@ private:
         if (m_count == 0) {
             m_byId.clear();
             m_byName.clear();
+            m_byFoldedName.clear();
         }
         for (; m_count < data.users_size(); ++m_count) {
             const auto& user = data.users(m_count);
             m_byId.try_emplace(std::string{user.player_id()}, m_count);
             m_byName.try_emplace(std::string{user.player_name()}, m_count);
+            m_byFoldedName.try_emplace(foldPlayerName(user.player_name()), m_count);
         }
     }
 
     int m_count{}; // the users indexed: the first ones in GameData.users
     StringMap<int> m_byId;
     StringMap<int> m_byName;
+    StringMap<int> m_byFoldedName;
 };
 
 // The current season of every user, so that what the server does after every deal (records the games, sends them and
@@ -644,7 +656,7 @@ struct CurrentSeason {
 
     std::int32_t id{};
     SeasonsKey seasons;
-    int usersCount{}; // pref-cli adds them
+    int usersCount{}; // they are added
     StringMap<Player> players;
 };
 
@@ -688,7 +700,8 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 // This is the seam for an external storage.
 //
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
-// functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`):
+// functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
+// `addUser`):
 // what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
 // as everything ever played.
 struct GameStore {
@@ -784,6 +797,29 @@ struct GameStore {
         recordChange(AuthTokenRevoked{.playerId = PlayerId{playerId}, .authToken = std::string{serverAuthToken}});
     }
 
+    // A player has signed up: a new user, as `pref-cli add --user` makes one, with a name nobody has in any case.
+    // Returns the ID of the user, nothing when the name is taken (`isNameTaken`).
+    [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash) -> std::optional<PlayerId>
+    {
+        if (isNameTaken(playerName)) { return std::nullopt; }
+        // the season as it is, before the user: it is kept up to date rather than made again of all the users
+        auto* current = season ? &currentSeason() : nullptr;
+        auto& user = *data.add_users();
+        user.set_player_id(generateUuid());
+        user.set_player_name(std::string{playerName});
+        user.set_password(passwordHash);
+        auto playerId = PlayerId{user.player_id()};
+        if (current != nullptr) {
+            current->players.try_emplace(
+                playerId, CurrentSeason::Player{.user = data.users_size() - 1, .mmr = 0, .games = {}});
+            current->usersCount = data.users_size();
+        }
+        recordChange(
+            UserAdded{
+                .playerId = playerId, .playerName = PlayerName{playerName}, .passwordHash = std::move(passwordHash)});
+        return playerId;
+    }
+
     // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals
     auto recordDeal(const std::int32_t dealGameId, const Deal& deal) -> void
     {
@@ -856,6 +892,10 @@ struct GameStore {
 
     [[nodiscard]] auto findUserByName(const PlayerNameView playerName) const -> std::optional<int>
     { return userIndex.byPlayerName(data, playerName); }
+
+    // A name a player can't sign up with: there is a user with it, in any case (see `foldPlayerName`)
+    [[nodiscard]] auto isNameTaken(const PlayerNameView playerName) const -> bool
+    { return userIndex.byFoldedName(data, playerName).has_value(); }
 
     fs::path path;
     std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>();

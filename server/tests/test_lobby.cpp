@@ -136,6 +136,14 @@ template<typename Method>
     return result;
 }
 
+[[nodiscard]] auto makeSignUpRequest(const std::string_view name, const std::string_view password) -> SignUpRequest
+{
+    auto result = SignUpRequest{};
+    result.set_player_name(std::string{name});
+    result.set_password(std::string{password});
+    return result;
+}
+
 template<typename Method>
 [[nodiscard]] auto makeFrom(const Player::IdView playerId) -> Method
 {
@@ -2412,6 +2420,234 @@ TEST_CASE("the database")
         REQUIRE_THROWS(GameStore{path});
         REQUIRE_THROWS(loadGameData(path));
         REQUIRE_FALSE(storeGameData(path, data));
+    }
+}
+
+constexpr auto SignUpPassword = "secretsecret"sv;
+
+TEST_CASE("sign-up")
+{
+    static constexpr auto password = SignUpPassword;
+
+    SECTION("the names and the passwords a player may choose")
+    {
+        for (const auto name :
+             {"Max", "max", "Max K", "a b c d e", "abcdefghij", "max1", "Max_K", "Max-K", "j.doe", "a1b2", "M 2"}) {
+            INFO(name);
+            REQUIRE(isValidPlayerName(name));
+        }
+        for (const auto name : {"", "ab", "abcdefghijk", "1max", "_max", ".max", " max", "max ", "max_", "max.",
+                                "ma  x", "ma_-x", "ma..x", "a\tb", "max!", "max@k", "Макс"}) {
+            INFO(name);
+            REQUIRE_FALSE(isValidPlayerName(name));
+        }
+        for (const auto valid : {"abcdefgh", "ABCDEFGHIJKLMnopqrstuvwxyz", "abcdefghi1", "abcde fghij", "abcdefghi!",
+                                 "12345678", "        ", "~!@#$%^&*()_+`-=[]{}|;':\",./<>?", "abcdefghijklmnopqrstuvwxyz012345"}) {
+            INFO(valid);
+            REQUIRE(isValidPassword(valid));
+        }
+        for (const auto invalid :
+             {"", "abcdefg", "abcdefghijklmnopqrstuvwxyz0123456", "abcdefg\t", "abcdefg\n", "пароль12", "abcdefg\x7f"}) {
+            INFO(invalid);
+            REQUIRE_FALSE(isValidPassword(invalid));
+        }
+    }
+
+    SECTION("the password isn't the name")
+    {
+        REQUIRE(isPasswordTheName("Alexandra", "Alexandra"));
+        // only as it is written
+        for (const auto pass : {"alexandra", "ALEXANDRA", "Alexandr", "Alexandras", "Alexandry", ""}) {
+            INFO(pass);
+            REQUIRE_FALSE(isPasswordTheName("Alexandra", pass));
+        }
+        REQUIRE_FALSE(isPasswordTheName("", ""));
+    }
+
+    SECTION("the server")
+    {
+        auto test = TestServer{};
+        auto& server = test.server;
+        auto& data = server.shared.store.data;
+        addUser(data, "anna");
+        const auto signUp = [&](const std::string_view name, const std::string_view pass = SignUpPassword) -> Client& {
+            auto& client = test.connect(name);
+            test.send(client, makeSignUpRequest(name, pass));
+            return client;
+        };
+        const auto errorOf = [](const Client& client) {
+            REQUIRE(client.session.id == 0);
+            REQUIRE(std::empty(received<LoginResponse>(client)));
+            const auto responses = received<SignUpResponse>(client);
+            REQUIRE(std::size(responses) == 1);
+            return responses.front().error();
+        };
+        // the player is logged in: returns their ID
+        const auto signedUp = [&](const Client& client) {
+            REQUIRE(std::empty(received<SignUpResponse>(client)));
+            const auto responses = received<LoginResponse>(client);
+            REQUIRE(std::size(responses) == 1);
+            const auto& response = responses.front();
+            REQUIRE(std::empty(response.error()));
+            REQUIRE_FALSE(std::empty(response.auth_token()));
+            REQUIRE(response.kind() == PartyKind::PARTY);
+            REQUIRE(std::size(response.players()) == 1);
+            REQUIRE(response.players(0).player_id() == response.player_id());
+            REQUIRE(response.players(0).player_name() == client.name);
+            REQUIRE(client.session.id != 0);
+            const auto table = tableByPlayer(server, response.player_id());
+            REQUIRE(table);
+            REQUIRE(client.session.tableId == table->id);
+            return PlayerId{response.player_id()};
+        };
+
+        SECTION("a new user is made and logged in")
+        {
+            auto& max = signUp("Max K");
+            const auto id = signedUp(max);
+            REQUIRE(std::size(data.users()) == 2);
+            const auto& user = data.users(1);
+            REQUIRE(user.player_id() == id);
+            REQUIRE(user.player_name() == "Max K");
+            REQUIRE(verifyPassword(password, user.password()));
+            REQUIRE(std::size(user.auth_tokens()) == 1);
+            // the current season knows the user without being made again
+            REQUIRE(server.shared.store.season);
+            REQUIRE(server.shared.store.season->players.contains(id));
+            REQUIRE(server.shared.store.season->usersCount == 2);
+            REQUIRE(std::empty(received<UserGames>(max).back().games()));
+
+            // and logs in with the password later
+            test.send(max, makeFrom<Logout>(id));
+            REQUIRE_FALSE(tableByPlayer(server, id));
+            auto& again = test.connect("Max K");
+            test.send(again, makeLoginRequest(again, "wrongsecret"));
+            REQUIRE(again.session.id == 0);
+            test.send(again, makeLoginRequest(again, password));
+            const auto responses = received<LoginResponse>(again);
+            REQUIRE(std::empty(responses.back().error()));
+            REQUIRE(responses.back().player_id() == id);
+        }
+
+        SECTION("a password may be the name in another case")
+        {
+            signedUp(signUp("Alexandra", "alexandra"));
+            REQUIRE(std::size(data.users()) == 2);
+        }
+
+        SECTION("a name is of one user, in any case")
+        {
+            for (const auto name : {"anna", "Anna", "ANNA", "aNNa"}) {
+                INFO(name);
+                REQUIRE(errorOf(signUp(name)) == SignUpError::SIGN_UP_NAME_TAKEN);
+            }
+            REQUIRE(std::size(data.users()) == 1);
+            const auto max = signedUp(signUp("Max_K"));
+            REQUIRE(errorOf(signUp("max_k")) == SignUpError::SIGN_UP_NAME_TAKEN);
+            REQUIRE(errorOf(signUp("MAX_K")) == SignUpError::SIGN_UP_NAME_TAKEN);
+            REQUIRE(std::size(data.users()) == 2);
+            // the name is kept as it was written, and the login takes it as it is written
+            REQUIRE(data.users(1).player_name() == "Max_K");
+            REQUIRE(server.shared.store.findUserByName("Max_K") == std::optional{1});
+            REQUIRE_FALSE(server.shared.store.findUserByName("max_k"));
+            REQUIRE(tableByPlayer(server, max));
+            // users made with pref-cli may differ only in the case: the name is taken still
+            addUser(data, "Bob");
+            addUser(data, "bob");
+            REQUIRE(errorOf(signUp("BOB")) == SignUpError::SIGN_UP_NAME_TAKEN);
+        }
+
+        SECTION("a name or a password that isn't allowed makes no user")
+        {
+            using enum SignUpError;
+            for (const auto name : {"", "ab", "abcdefghijk", "1max", " max", "max ", "max.", "ma  x", "ma-_x", "max!"}) {
+                INFO(name);
+                REQUIRE(errorOf(signUp(name)) == SIGN_UP_INVALID_NAME);
+            }
+            for (const auto pass : {"", "abcdefg", "abcdefghijklmnopqrstuvwxyz0123456", "abcdefg\t", "пароль12"}) {
+                INFO(pass);
+                REQUIRE(errorOf(signUp("max", pass)) == SIGN_UP_INVALID_PASSWORD);
+            }
+            REQUIRE(errorOf(signUp("Alexandra", "Alexandra")) == SIGN_UP_PASSWORD_IS_NAME);
+            REQUIRE(std::size(data.users()) == 1);
+            REQUIRE(std::empty(server.shared.tables));
+        }
+    }
+
+    SECTION("of those who sign up with a name at once, one gets it")
+    {
+        auto passwordChecker = net::io_context{}; // runs only when the test runs it
+        auto test = TestServer{passwordChecker.get_executor()};
+        auto& data = test.server.shared.store.data;
+        auto& first = test.connect("max");
+        auto& second = test.connect("max");
+        auto scope = ex::async_scope{};
+        for (auto* client : {&first, &second}) {
+            scope.spawn(
+                stdx::starts_on(test.pool.get_scheduler(), test.dispatch(*client, makeSignUpRequest("max", password))));
+        }
+        // the one game thread takes the pieces in turns: after these, both have found the name free and wait for the
+        // hash of their password
+        for (auto i = 0; i < 16; ++i) {
+            test.run([]() -> task<> { co_return; }());
+        }
+        REQUIRE(std::empty(data.users()));
+        REQUIRE(std::empty(first.inbox));
+        REQUIRE(std::empty(second.inbox));
+        REQUIRE(passwordChecker.run() == 2);
+        // the hashes are handed back to the game thread, where the users are made
+        stdx::sync_wait(scope.on_empty());
+        TestServer::drain(first);
+        TestServer::drain(second);
+        REQUIRE(std::size(data.users()) == 1);
+        REQUIRE((first.session.id != 0) != (second.session.id != 0));
+        const auto& winner = first.session.id != 0 ? first : second;
+        const auto& loser = first.session.id != 0 ? second : first;
+        REQUIRE(std::size(received<LoginResponse>(winner)) == 1);
+        REQUIRE(received<LoginResponse>(winner).front().player_id() == data.users(0).player_id());
+        REQUIRE(std::size(loser.inbox) == 1);
+        REQUIRE(received<SignUpResponse>(loser).front().error() == SignUpError::SIGN_UP_NAME_TAKEN);
+    }
+
+    SECTION("the user is in the database")
+    {
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-sign-up-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        const auto path = dir / "game.db";
+        auto data = GameData{};
+        addUser(data, "anna");
+        REQUIRE(storeGameData(path, data));
+
+        auto store = GameStore{path};
+        REQUIRE_FALSE(store.addUser("anna", "hash"));
+        REQUIRE_FALSE(store.isDirty);
+        const auto id = store.addUser("Max K", "hash");
+        REQUIRE(id);
+        store.addAuthToken(*id, "token");
+        REQUIRE(store.isDirty);
+        // written twice, as a write that is retried: one user
+        const auto write = store.takeChanges();
+        REQUIRE(std::holds_alternative<UserAdded>(write->changes.front()));
+        REQUIRE(writeStoreChanges(path, *store.db, *write));
+        REQUIRE(writeStoreChanges(path, *store.db, *write));
+        store.onWritten();
+        REQUIRE_FALSE(store.isDirty);
+
+        const auto stored = loadGameData(path);
+        REQUIRE(std::size(stored.users()) == 2);
+        REQUIRE(stored.users(0).player_name() == "anna");
+        REQUIRE(stored.users(1).player_id() == *id);
+        REQUIRE(stored.users(1).player_name() == "Max K");
+        REQUIRE(stored.users(1).password() == "hash");
+        REQUIRE(verifyPlayerIdAndAuthToken(stored, *id, "token"));
+        // the server that starts again knows the user
+        const auto restarted = GameStore{path};
+        REQUIRE(restarted.findUserByName("Max K") == std::optional{1});
+        REQUIRE(restarted.findUser(*id) == std::optional{1});
     }
 }
 

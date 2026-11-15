@@ -130,7 +130,14 @@ struct AuthTokenRevoked {
     std::string authToken;
 };
 
-using StoreChange = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked>;
+// A user who signed up: added, unless there is a user with this ID already
+struct UserAdded {
+    PlayerId playerId;
+    PlayerName playerName;
+    std::string passwordHash;
+};
+
+using StoreChange = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded>;
 
 namespace detail {
 
@@ -540,6 +547,15 @@ private:
         auto apply(const AuthTokenRevoked& change) -> void
         { detail::run(revokeToken, std::string_view{change.playerId}, std::string_view{change.authToken}); }
 
+        auto apply(const UserAdded& change) -> void
+        {
+            detail::run(
+                addUser,
+                std::string_view{change.playerId},
+                std::string_view{change.playerName},
+                std::string_view{change.passwordHash});
+        }
+
         SQLite::Database db;
         SQLite::Statement upsertUserGame{
             db,
@@ -555,6 +571,10 @@ private:
             "ON CONFLICT (game_id, deal_id) DO UPDATE SET data = excluded.data"};
         SQLite::Statement addToken{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
         SQLite::Statement revokeToken{db, "DELETE FROM auth_tokens WHERE player_id = ? AND token = ?"};
+        SQLite::Statement addUser{
+            db,
+            "INSERT INTO users (player_id, player_name, password, version) VALUES (?, ?, ?, 0) "
+            "ON CONFLICT (player_id) DO NOTHING"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

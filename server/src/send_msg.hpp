@@ -97,6 +97,9 @@ inline auto sendLoginResponse(
 inline auto sendLoginError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeLoginError(std::move(error))); }
 
+inline auto sendSignUpError(const ChannelPtr& ch, const SignUpError error) -> task<>
+{ co_await sendToOne(ch, makeSignUpResponse(error)); }
+
 inline auto sendAuthResponse(const Table& table, const ChannelPtr& ch, const Player::NameView playerName) -> task<>
 { co_await sendToOne(ch, makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table))); }
 

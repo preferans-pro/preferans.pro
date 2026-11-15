@@ -974,6 +974,30 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
             ChangedTable{.kind = moved->kind}));
 }
 
+// The player, whose password is checked or who has just signed up, gets a token and a seat
+auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, PlayerName playerName) -> task<PlayerSession>
+{
+    auto& shared = server.shared;
+    auto authToken = generateClientAuthToken();
+    co_await shared.addAuthToken(playerId, toServerAuthToken(authToken));
+    auto seat = co_await shared.seat(playerId);
+    if (not seat) {
+        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        co_await sendLoginError(ch, std::move(seat.error()));
+        co_return PlayerSession{};
+    }
+    const auto sch = seat->table->sch;
+    co_return co_await stdx::starts_on(
+        sch,
+        joinTable(
+            std::move(seat->table),
+            ch,
+            playerId,
+            std::move(playerName),
+            seat->sessionId,
+            LoggedIn{.authToken = std::move(authToken)}));
+}
+
 auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
 {
     auto loginRequest = makeMethod<LoginRequest>(msg);
@@ -999,25 +1023,47 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     }
     assert(login);
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto& playerId = login->playerId;
-    auto authToken = generateClientAuthToken();
-    co_await shared.addAuthToken(playerId, toServerAuthToken(authToken));
-    auto seat = co_await shared.seat(playerId);
-    if (not seat) {
-        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
-        co_await sendLoginError(ch, std::move(seat.error()));
+    co_return co_await logIn(server, ch, login->playerId, std::move(playerName));
+}
+
+// A new user, made as `pref-cli add --user` makes one, and logged in at once. The answer is the one of a login when
+// the user is made, a `SignUpResponse` with what is wrong when not.
+auto handleSignUpRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
+{
+    auto signUpRequest = makeMethod<SignUpRequest>(msg);
+    if (not signUpRequest) { co_return PlayerSession{}; }
+    auto& playerName = *signUpRequest->mutable_player_name();
+    auto& shared = server.shared;
+    PREF_DD(playerName);
+    auto error = SignUpError::SIGN_UP_OK;
+    if (not isValidPlayerName(playerName)) {
+        error = SignUpError::SIGN_UP_INVALID_NAME;
+    } else if (not isValidPassword(signUpRequest->password())) {
+        error = SignUpError::SIGN_UP_INVALID_PASSWORD;
+    } else if (isPasswordTheName(playerName, signUpRequest->password())) {
+        error = SignUpError::SIGN_UP_PASSWORD_IS_NAME;
+    }
+    // no password is hashed for a name that is taken
+    if (error == SignUpError::SIGN_UP_OK and co_await shared.isNameTaken(playerName)) {
+        error = SignUpError::SIGN_UP_NAME_TAKEN;
+    }
+    auto playerId = std::optional<PlayerId>{};
+    if (error == SignUpError::SIGN_UP_OK) {
+        // Argon2, as the check of a password: the tables don't wait for it
+        auto passwordHash
+            = co_await runOn(server.passwordCheckerEx, server.ex, [password = std::string{signUpRequest->password()}] {
+                  return hashPassword(password);
+              });
+        // the name may have been taken meanwhile: of those who sign up with it at once, one gets it
+        playerId = co_await shared.addUser(playerName, std::move(passwordHash));
+        if (not playerId) { error = SignUpError::SIGN_UP_NAME_TAKEN; }
+    }
+    if (not playerId) {
+        co_await sendSignUpError(ch, error);
         co_return PlayerSession{};
     }
-    const auto sch = seat->table->sch;
-    co_return co_await stdx::starts_on(
-        sch,
-        joinTable(
-            std::move(seat->table),
-            ch,
-            playerId,
-            std::move(playerName),
-            seat->sessionId,
-            LoggedIn{.authToken = std::move(authToken)}));
+    PREF_I("signed up: {}, {}", PREF_V(playerName), PREF_V(*playerId));
+    co_return co_await logIn(server, ch, *playerId, std::move(playerName));
 }
 
 auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
@@ -1940,6 +1986,7 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     const auto method = msg->method();
     if (method == "LoginRequest") { session = co_await handleLoginRequest(server, *msg, ch); co_return; }
     if (method == "AuthRequest") { session = co_await handleAuthRequest(server, *msg, ch); co_return; }
+    if (method == "SignUpRequest") { session = co_await handleSignUpRequest(server, *msg, ch); co_return; }
     if (session.id == 0) { co_return; }
     if (method == "PingPong") { co_await handlePingPong(*msg, ch); co_return; }
     if (method == "Log") { handleLog(session, *msg); co_return; }

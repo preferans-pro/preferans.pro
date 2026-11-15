@@ -3,8 +3,10 @@
 
 import asyncio
 import pytest
+import sqlite3
 import pref_pb2
 from conftest import open_client, recv_until, send_message
+from websockets import connect
 
 
 @pytest.mark.asyncio
@@ -87,3 +89,78 @@ async def test_server(server_proc):
             ws1.close(code=1000),
             ws2.close(code=1000),
             return_exceptions=True)
+
+
+async def sign_up(port, name, password):
+    ws = await connect(f'ws://127.0.0.1:{port}')
+    request = pref_pb2.SignUpRequest()
+    request.player_name = name
+    request.password = password
+    await send_message(ws, 'SignUpRequest', request)
+    return ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_sign_up(server_proc, tmp_path):
+    port = server_proc
+    password = 'secretsecret'
+    is_answer = lambda m: m.method in ('LoginResponse', 'SignUpResponse')
+
+    # A new user is logged in at once, solo
+    ws = await sign_up(port, 'Max K', password)
+    answer = await recv_until(ws, is_answer, timeout=5)
+    assert answer.method == 'LoginResponse'
+    signed_up = pref_pb2.LoginResponse.FromString(answer.payload)
+    assert signed_up.error == ''
+    assert signed_up.auth_token != ''
+    assert [(p.player_id, p.player_name) for p in signed_up.players] == [(signed_up.player_id, 'Max K')]
+
+    # What isn't allowed, and a name that is taken (in any case)
+    errors = pref_pb2.SignUpError
+    for name, bad_password, error in (
+        ('Max K', password, errors.SIGN_UP_NAME_TAKEN),
+        ('max k', password, errors.SIGN_UP_NAME_TAKEN),
+        ('ab', password, errors.SIGN_UP_INVALID_NAME),
+        ('1Max', password, errors.SIGN_UP_INVALID_NAME),
+        ('Max  K', password, errors.SIGN_UP_INVALID_NAME),
+        ('Max!', password, errors.SIGN_UP_INVALID_NAME),
+        ('Maxim', 'short', errors.SIGN_UP_INVALID_PASSWORD),
+        ('Maxim', 'x' * 33, errors.SIGN_UP_INVALID_PASSWORD),
+    ):
+        other = await sign_up(port, name, bad_password)
+        answer = await recv_until(other, is_answer, timeout=5)
+        assert answer.method == 'SignUpResponse', name
+        assert pref_pb2.SignUpResponse.FromString(answer.payload).error == error, name
+        await other.close()
+    # Digits and separators, and a password of any characters
+    other = await sign_up(port, 'Max_K.2', 'p@ss w0rd!')
+    answer = await recv_until(other, is_answer, timeout=5)
+    assert pref_pb2.LoginResponse.FromString(answer.payload).player_id not in ('', signed_up.player_id)
+    await other.close()
+
+    # The user logs in with the password, as any other
+    again = await connect(f'ws://127.0.0.1:{port}')
+    request = pref_pb2.LoginRequest()
+    request.player_name = 'Max K'
+    request.password = password
+    await send_message(again, 'LoginRequest', request)
+    answer = await recv_until(again, is_answer, timeout=5)
+    logged_in = pref_pb2.LoginResponse.FromString(answer.payload)
+    assert logged_in.error == ''
+    assert logged_in.player_id == signed_up.player_id
+    await again.close()
+    await ws.close()
+
+    # And is in the database: the server writes it in the background
+    deadline = asyncio.get_event_loop().time() + 10
+    while True:
+        db = sqlite3.connect(f'file:{tmp_path / "game.db"}?mode=ro', uri=True)
+        rows = db.execute('SELECT player_id, player_name FROM users ORDER BY id').fetchall()
+        db.close()
+        if len(rows) == 5:
+            break
+        assert asyncio.get_event_loop().time() < deadline, rows
+        await asyncio.sleep(0.2)
+    assert [name for _, name in rows] == ['Player0', 'Player1', 'Player2', 'Max K', 'Max_K.2']
+    assert rows[3][0] == signed_up.player_id

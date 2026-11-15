@@ -13,6 +13,7 @@
 #include <fmt/std.h>
 #include <range/v3/all.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -88,6 +89,66 @@ using PlayerNameView = std::string_view;
 using PlayerIdent = std::pair<PlayerId, PlayerName>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
+
+// What a player who signs up may call themselves and choose as the password: the client asks for it and the server
+// checks it. The users made with pref-cli are not held to it.
+inline constexpr auto MinPlayerNameLength = 3uz;
+inline constexpr auto MaxPlayerNameLength = 10uz;
+inline constexpr auto MinPasswordLength = 8uz;
+inline constexpr auto MaxPasswordLength = 32uz;
+
+[[nodiscard]] constexpr auto isAsciiLetter(const char c) noexcept -> bool
+{ return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'); }
+
+[[nodiscard]] constexpr auto isAsciiDigit(const char c) noexcept -> bool { return c >= '0' and c <= '9'; }
+
+// What separates the parts of a name: `Max K`, `Max_K`, `Max-K`, `Max.K`
+[[nodiscard]] constexpr auto isNameSeparator(const char c) noexcept -> bool
+{ return c == ' ' or c == '_' or c == '-' or c == '.'; }
+
+// From the space to the tilde: what the keyboards of the game type
+[[nodiscard]] constexpr auto isPrintableAscii(const char c) noexcept -> bool { return c >= ' ' and c <= '~'; }
+
+// Latin letters and digits, starting with a letter, with single separators between them (see `isNameSeparator`):
+// names don't differ by the spaces one can't see, nor look like one another by a run of dots or dashes
+[[nodiscard]] constexpr auto isValidPlayerName(const PlayerNameView name) noexcept -> bool
+{
+    if (std::size(name) < MinPlayerNameLength or std::size(name) > MaxPlayerNameLength) { return false; }
+    if (not isAsciiLetter(name.front())) { return false; }
+    auto wasSeparator = false;
+    for (const auto c : name) {
+        const auto isSeparator = isNameSeparator(c);
+        if ((isSeparator and wasSeparator) or (not isSeparator and not isAsciiLetter(c) and not isAsciiDigit(c))) {
+            return false;
+        }
+        wasSeparator = isSeparator;
+    }
+    return not wasSeparator; // nor at the end
+}
+
+// Any characters a keyboard of the game types, the space included: nothing is required of them, only the length
+[[nodiscard]] constexpr auto isValidPassword(const std::string_view password) noexcept -> bool
+{
+    if (std::size(password) < MinPasswordLength or std::size(password) > MaxPasswordLength) { return false; }
+    return std::ranges::all_of(password, isPrintableAscii);
+}
+
+// What makes two names one for the sign-up: the case doesn't, `Anna` is taken when there is `anna`. The login still
+// takes the name as it is written.
+[[nodiscard]] inline auto foldPlayerName(const PlayerNameView name) -> PlayerName
+{
+    auto folded = PlayerName{name};
+    for (auto& c : folded) {
+        if (c >= 'A' and c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
+    }
+    return folded;
+}
+
+// A password may not be the name of the player, as it is written: "Alexandra" is not the password of "Alexandra",
+// "alexandra" is
+[[nodiscard]] constexpr auto isPasswordTheName(const PlayerNameView name, const std::string_view password) noexcept
+    -> bool
+{ return not std::empty(password) and password == name; }
 
 using CardName = std::string;
 using CardNameView = std::string_view;
@@ -362,6 +423,8 @@ PREF_DEFINE_METHOD_NAME(PlayerJoined)
 PREF_DEFINE_METHOD_NAME(PlayerLeft)
 PREF_DEFINE_METHOD_NAME(PlayerTurn)
 PREF_DEFINE_METHOD_NAME(ReadyCheck)
+PREF_DEFINE_METHOD_NAME(SignUpRequest)
+PREF_DEFINE_METHOD_NAME(SignUpResponse)
 PREF_DEFINE_METHOD_NAME(SpeechBubble)
 PREF_DEFINE_METHOD_NAME(TableOrder)
 PREF_DEFINE_METHOD_NAME(TrickFinished)
