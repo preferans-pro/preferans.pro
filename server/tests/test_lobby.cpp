@@ -37,11 +37,13 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -2157,160 +2159,312 @@ auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::i
     }
 }
 
-} // namespace
-
-// The server with many tables in a game each, a production-sized database and a few password logins.
-// Hidden: `test_server "[.benchmark]"`. The tables are as many as PREF_BENCH_TABLES says (1024 by default), the
-// games of the history as many as PREF_BENCH_HISTORY_GAMES (1000), the game threads as many as PREF_BENCH_THREADS
-// (as the machine has): Catch2 passes no options to a test case.
-// The tables act at once, as their players do: a message of every table, then the next ones.
+// The server with a production-sized database and as many tables of three clients as PREF_BENCH_TABLES says (1024 by
+// default), the games of the history as many as PREF_BENCH_HISTORY_GAMES (1000), the game threads as many as
+// PREF_BENCH_THREADS (as the machine has): Catch2 passes no options to a test case.
 // The log goes to a file in the temporary directory, as a server's log goes to a file or a journal.
+// The tables act at once, as their players do: a message of every table, then the next ones.
 // Nothing here may take the square of the number of tables: 32768 of them are 98304 clients.
-TEST_CASE("many tables", "[.benchmark]")
-{
+struct BenchServer {
     using Clock = std::chrono::steady_clock;
     static constexpr auto PasswordLoginEvery = 32uz; // the first player of every 32nd table logs in with a password
-    const auto Tables = static_cast<std::size_t>(benchCount("PREF_BENCH_TABLES", 1024));
-    const auto HistoryGames = benchCount("PREF_BENCH_HISTORY_GAMES", 1000);
-    const auto Threads = static_cast<std::uint32_t>(
-        benchCount("PREF_BENCH_THREADS", static_cast<std::int32_t>(std::max(1U, std::thread::hardware_concurrency()))));
-    const auto dir = fs::temp_directory_path() / fmt::format("pref-bench-{}", ::getpid());
-    fs::create_directories(dir);
-    auto _ = ex::scope_guard{[&] noexcept {
-        auto error = std::error_code{};
-        fs::remove_all(dir, error);
-    }};
-    const auto previousLogger = spdlog::default_logger();
-    auto logger = std::make_shared<spdlog::logger>(
-        "bench", std::make_shared<spdlog::sinks::basic_file_sink_mt>((dir / "server.log").string()));
-    logger->set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
-    spdlog::set_default_logger(logger);
-    auto restoreLogger = ex::scope_guard{[&] noexcept { spdlog::set_default_logger(previousLogger); }};
 
-    // as in the server: Argon2 on the password checkers, the database written by the writer
-    auto passwordCheckers = execpools::asio_thread_pool{2};
-    auto writer = execpools::asio_thread_pool{1};
-    auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor(), Threads};
-    auto& server = test.server;
-    server.shared.maxTables = std::max(server.shared.maxTables, Tables); // as `--max-tables` of the server
-    auto& data = server.shared.store.data;
-    auto names = std::vector<std::string>{};
-    auto ids = std::vector<PlayerId>{};
-    for (auto i = 0uz; i < Tables * NumberOfPlayers; ++i) {
-        names.push_back(fmt::format("u{:04}", i));
-        ids.emplace_back(addUser(data, names.back()).player_id());
-    }
-    // the users are where they were added: `addFriends` and `userByPlayerId` of the data scan them all
-    const auto userAt = [&](const std::size_t i) -> User& { return *data.mutable_users(static_cast<int>(i)); };
-    for (auto t = 0uz; t < Tables; ++t) {
-        const auto base = t * NumberOfPlayers;
-        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            for (auto j = 0uz; j < NumberOfPlayers; ++j) {
-                if (i != j) { userAt(base + i).add_friends(ids[base + j]); }
+    BenchServer()
+        : Tables{static_cast<std::size_t>(benchCount("PREF_BENCH_TABLES", 1024))}
+        , HistoryGames{benchCount("PREF_BENCH_HISTORY_GAMES", 1000)}
+        , Threads{static_cast<std::uint32_t>(benchCount(
+              "PREF_BENCH_THREADS", static_cast<std::int32_t>(std::max(1U, std::thread::hardware_concurrency()))))}
+        , dir{makeDirectory()}
+        , previousLogger{spdlog::default_logger()}
+        , logger{installLogger(dir)}
+        // as in the server: Argon2 on the password checkers, the database written by the writer
+        , passwordCheckers{2}
+        , writer{1}
+        , test{passwordCheckers.get_executor(), writer.get_executor(), Threads}
+        , server{test.server}
+    {
+        server.shared.maxTables = std::max(server.shared.maxTables, Tables); // as `--max-tables` of the server
+        auto& data = server.shared.store.data;
+        for (auto i = 0uz; i < Tables * NumberOfPlayers; ++i) {
+            names.push_back(fmt::format("u{:04}", i));
+            ids.emplace_back(addUser(data, names.back()).player_id());
+        }
+        // the users are where they were added: `addFriends` and `userByPlayerId` of the data scan them all
+        const auto userAt = [&](const std::size_t i) -> User& { return *data.mutable_users(static_cast<int>(i)); };
+        for (auto t = 0uz; t < Tables; ++t) {
+            const auto base = t * NumberOfPlayers;
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                for (auto j = 0uz; j < NumberOfPlayers; ++j) {
+                    if (i != j) { userAt(base + i).add_friends(ids[base + j]); }
+                }
             }
         }
-    }
-    addHistory(server.shared.store, ids, HistoryGames);
-    const auto password = std::string{"secret"};
-    const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
-    for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) { userAt(t * NumberOfPlayers).set_password(passwordHash); }
-    server.shared.store.path = dir / "game.db";
-    REQUIRE(storeGameData(server.shared.store.path, data));
-    const auto initialSize = fs::file_size(server.shared.store.path);
-    // The server starts with this history: it has neither the games nor what the users played in the finished
-    // seasons. What the start costs is measured.
-    const auto usersCount = data.users_size();
-    data = GameData{}; // the history as it was made here is freed now, not as a part of the start
-    const auto loadStart = Clock::now();
-    server.shared.store.load();
-    const auto loadWall = std::chrono::duration<double>{Clock::now() - loadStart};
-    REQUIRE(std::empty(data.games()));
-    REQUIRE(data.users_size() == usersCount);
-    REQUIRE(server.shared.store.gameId == HistoryGames);
-    const auto userGamesOf = [](const GameData& gameData) {
-        return rng::accumulate(gameData.users(), 0uz, std::plus{}, [](const User& user) {
-            return static_cast<std::size_t>(user.games_size());
-        });
-    };
-    // the third season of the history is the current one
-    const auto currentSeasonGames = static_cast<std::size_t>(HistoryGames - (2 * HistoryGames / 3));
-    REQUIRE(userGamesOf(data) == currentSeasonGames * NumberOfPlayers);
+        addHistory(server.shared.store, ids, HistoryGames);
+        password = "secret";
+        const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
+        for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) {
+            userAt(t * NumberOfPlayers).set_password(passwordHash);
+        }
+        server.shared.store.path = dir / "game.db";
+        REQUIRE(storeGameData(server.shared.store.path, data));
+        initialSize = fs::file_size(server.shared.store.path);
+        // The server starts with this history: it has neither the games nor what the users played in the finished
+        // seasons. What the start costs is measured.
+        const auto usersCount = data.users_size();
+        data = GameData{}; // the history as it was made here is freed now, not as a part of the start
+        const auto loadStart = Clock::now();
+        server.shared.store.load();
+        loadWall = std::chrono::duration<double>{Clock::now() - loadStart};
+        REQUIRE(std::empty(data.games()));
+        REQUIRE(data.users_size() == usersCount);
+        REQUIRE(server.shared.store.gameId == HistoryGames);
+        const auto userGamesOf = [](const GameData& gameData) {
+            return rng::accumulate(gameData.users(), 0uz, std::plus{}, [](const User& user) {
+                return static_cast<std::size_t>(user.games_size());
+            });
+        };
+        // the third season of the history is the current one
+        const auto currentSeasonGames = static_cast<std::size_t>(HistoryGames - (2 * HistoryGames / 3));
+        REQUIRE(userGamesOf(data) == currentSeasonGames * NumberOfPlayers);
 
-    auto clients = std::vector<Client*>{};
-    const auto clientAt
-        = [&](const std::size_t t, const std::size_t i) -> Client& { return *clients[(t * NumberOfPlayers) + i]; };
-    // A message of every table, all at once; `messageOf` gives the one of a table
-    const auto round = [&](const auto& messageOf) {
+        for (auto i = 0uz; i < std::size(ids); ++i) { clients.push_back(&test.connect(names[i])); }
+        probe.emplace(test);
+        totalStart = Clock::now();
+    }
+
+    BenchServer(const BenchServer&) = delete;
+    auto operator=(const BenchServer&) -> BenchServer& = delete;
+    BenchServer(BenchServer&&) = delete;
+    auto operator=(BenchServer&&) -> BenchServer& = delete;
+    ~BenchServer()
+    {
+        spdlog::set_default_logger(previousLogger);
+        auto error = std::error_code{};
+        fs::remove_all(dir, error); // the log is open still, which a file system allows
+    }
+
+    [[nodiscard]] auto clientAt(const std::size_t t, const std::size_t i) const -> Client&
+    { return *clients[(t * NumberOfPlayers) + i]; }
+
+    // The client of the player to move at the table
+    [[nodiscard]] auto clientToMove(const std::size_t t) const -> Client&
+    {
+        const auto& table = *tables[t];
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            if (clientAt(t, i).id == table.whoseTurnId()) { return clientAt(t, i); }
+        }
+        FAIL("nobody to move");
+        throw;
+    }
+
+    // A message of every table of `only` (all of them by default), all at once; `messageOf` gives the one of a table
+    template<typename MessageOf>
+    auto round(const MessageOf& messageOf, const std::vector<std::size_t>& only = {}) -> void
+    {
         auto work = std::vector<task<>>{};
-        work.reserve(Tables);
-        for (auto t = 0uz; t < Tables; ++t) { work.push_back(messageOf(t)); }
+        if (std::empty(only)) {
+            work.reserve(Tables);
+            for (auto t = 0uz; t < Tables; ++t) { work.push_back(messageOf(t)); }
+        } else {
+            work.reserve(std::size(only));
+            for (const auto t : only) { work.push_back(messageOf(t)); }
+        }
         test.runAll(std::move(work));
         for (auto* client : clients) {
             TestServer::drain(*client);
             client->inbox.clear();
         }
-    };
+    }
 
-    auto results = std::vector<std::string>{};
-    auto probe = std::optional<StallProbe>{};
-    probe.emplace(test);
-    const auto measure = [&](const std::string_view phase, auto&& work) {
+    template<typename Work>
+    auto measure(const std::string_view phase, Work&& work) -> void
+    {
         const auto cpu = processCpuTime();
         const auto start = Clock::now();
         work();
         const auto wall = std::chrono::duration<double>{Clock::now() - start};
         results.push_back(
             fmt::format(
-                "{:>6}: wall {:7.3f} s, process CPU {:7.3f} s", phase, wall.count(), (processCpuTime() - cpu).count()));
-    };
+                "{:>7}: wall {:7.3f} s, process CPU {:7.3f} s", phase, wall.count(), (processCpuTime() - cpu).count()));
+    }
 
-    for (auto i = 0uz; i < std::size(ids); ++i) { clients.push_back(&test.connect(names[i])); }
-    const auto totalStart = Clock::now();
-    measure("seat", [&] {
-        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            const auto withPassword = [&](const std::size_t t) { return i == 0 and t % PasswordLoginEvery == 0; };
-            for (auto t = 0uz; t < Tables; ++t) {
-                if (withPassword(t)) { continue; }
-                auto& client = clientAt(t, i);
-                client.authToken = bytes2hex(generateToken());
-                // by the index of the store: not a scan of the users per login
-                addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
+    // All the players log in, the first of some of the tables with the password
+    auto seat() -> void
+    {
+        measure("seat", [&] {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                const auto withPassword = [&](const std::size_t t) { return i == 0 and t % PasswordLoginEvery == 0; };
+                for (auto t = 0uz; t < Tables; ++t) {
+                    if (withPassword(t)) { continue; }
+                    auto& client = clientAt(t, i);
+                    client.authToken = bytes2hex(generateToken());
+                    // by the index of the store: not a scan of the users per login
+                    addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
+                }
+                round([&](const std::size_t t) {
+                    auto& client = clientAt(t, i);
+                    return withPassword(t) ? test.dispatch(client, makeLoginRequest(client, password))
+                                           : test.dispatch(client, makeAuthRequest(client));
+                });
             }
-            round([&](const std::size_t t) {
-                auto& client = clientAt(t, i);
-                return withPassword(t) ? test.dispatch(client, makeLoginRequest(client, password))
-                                       : test.dispatch(client, makeAuthRequest(client));
-            });
-        }
-    });
-    REQUIRE(rng::all_of(clients, [](const Client* client) { return client->session.id != 0; }));
-    REQUIRE(std::size(server.shared.tables) == Tables);
-    auto tables = std::vector<TablePtr>{};
-    for (auto t = 0uz; t < Tables; ++t) { tables.push_back(tableById(server, clientAt(t, 0).session.tableId)); }
-    measure("ready", [&] {
-        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            round([&](const std::size_t t) {
-                using enum ReadyCheckState;
-                auto& client = clientAt(t, i);
-                return test.dispatch(client, makeReadyCheck(client.id, i == 0 ? REQUESTED : ACCEPTED));
-            });
-        }
-    });
-    REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->phase() == TablePhase::Game; }));
-    const auto clientOf = [&](const Table& table, const std::size_t t) -> Client& {
-        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
-            if (clientAt(t, i).id == table.whoseTurnId()) { return clientAt(t, i); }
-        }
-        FAIL("nobody to move");
-        throw;
+        });
+        REQUIRE(rng::all_of(clients, [](const Client* client) { return client->session.id != 0; }));
+        REQUIRE(std::size(server.shared.tables) == Tables);
+        for (auto t = 0uz; t < Tables; ++t) { tables.push_back(tableById(server, clientAt(t, 0).session.tableId)); }
+    }
+
+    // One of the players requests the ready check, the others accept it: the game starts at every table
+    auto ready(const std::string_view phase = "ready") -> void
+    {
+        measure(phase, [&] {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                round([&](const std::size_t t) {
+                    using enum ReadyCheckState;
+                    auto& client = clientAt(t, i);
+                    return test.dispatch(client, makeReadyCheck(client.id, i == 0 ? REQUESTED : ACCEPTED));
+                });
+            }
+        });
+        REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->phase() == TablePhase::Game; }));
+    }
+
+    // Stops the probe and the server (the final write), and returns the stalls of the game threads
+    auto finish() -> std::string
+    {
+        totalWall = std::chrono::duration<double>{Clock::now() - totalStart};
+        probe->stop();
+        auto stalls = probe->report();
+        probe.reset();
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
+        return stalls;
+    }
+
+    auto print(const std::string_view title, const std::string_view extra, const std::string_view stalls) const -> void
+    {
+        fmt::println(
+            stderr,
+            "\n{} tables {}, {} game threads, {} games of history\n"
+            "database: {:.2f} MB -> {:.2f} MB, loaded in {:.3f} s\n{}\n{}{:>7}: wall {:7.3f} s\n"
+            "stalls of the game threads: {}\n",
+            Tables,
+            title,
+            Threads,
+            HistoryGames,
+            static_cast<double>(initialSize) / 1e6,
+            static_cast<double>(fs::file_size(server.shared.store.path)) / 1e6,
+            loadWall.count(),
+            fmt::join(results, "\n"),
+            extra,
+            "total",
+            totalWall.count(),
+            stalls);
+    }
+
+    std::size_t Tables;
+    std::int32_t HistoryGames;
+    std::uint32_t Threads;
+
+private:
+    [[nodiscard]] static auto makeDirectory() -> fs::path
+    {
+        auto result = fs::temp_directory_path() / fmt::format("pref-bench-{}", ::getpid());
+        fs::create_directories(result);
+        return result;
+    }
+
+    static auto installLogger(const fs::path& dir) -> std::shared_ptr<spdlog::logger>
+    {
+        auto result = std::make_shared<spdlog::logger>(
+            "bench", std::make_shared<spdlog::sinks::basic_file_sink_mt>((dir / "server.log").string()));
+        result->set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
+        spdlog::set_default_logger(result);
+        return result;
+    }
+
+    fs::path dir;
+    std::shared_ptr<spdlog::logger> previousLogger;
+    std::shared_ptr<spdlog::logger> logger;
+    execpools::asio_thread_pool passwordCheckers;
+    execpools::asio_thread_pool writer;
+
+public:
+    TestServer test;
+    Server& server;
+    std::vector<std::string> names;
+    std::vector<PlayerId> ids;
+    std::string password;
+    std::vector<Client*> clients;
+    std::vector<TablePtr> tables;
+    std::vector<std::string> results;
+    std::optional<StallProbe> probe;
+    std::uintmax_t initialSize{};
+    std::chrono::duration<double> loadWall{};
+    Clock::time_point totalStart;
+    std::chrono::duration<double> totalWall{};
+};
+
+// A deal of the benchmark is scripted, so that a game ends after a known number of deals, and not when the
+// random cards say: the player to move holds all the spades, takes the contract of six of spades and wins
+// most of the tricks. The server doesn't check the rules of the trick.
+// The cards are dealt anew here, while the table idles: the recorded deal is the one that is played.
+auto rigDeal(Table& table) -> void
+{
+    auto cards = std::vector<CardName>{};
+    for (const auto& playerId : table.tableOrder) {
+        const auto& hand = table.player(playerId).hand;
+        cards.insert(std::end(cards), std::begin(hand), std::end(hand));
+    }
+    cards.insert(std::end(cards), std::begin(table.talon.cards), std::end(table.talon.cards));
+    REQUIRE(std::size(cards) == 32);
+    const auto isSpade = [](const CardName& card) { return card.ends_with("_of_" PREF_SPADES); };
+    auto spades = std::vector<CardName>{};
+    auto others = std::vector<CardName>{};
+    rng::partition_copy(cards, std::back_inserter(spades), std::back_inserter(others), isSpade);
+    REQUIRE(std::size(spades) == 8);
+    const auto declarerId = PlayerId{table.whoseTurnId()};
+    auto next = std::begin(others);
+    const auto take = [&](const std::ptrdiff_t count) {
+        auto result = std::vector(next, std::next(next, count));
+        next = std::next(next, count);
+        return result;
     };
+    auto declarerHand = spades;
+    rng::copy(take(2), std::back_inserter(declarerHand));
+    table.talon.cards = take(2);
+    for (const auto& playerId : table.tableOrder) {
+        auto& hand = table.player(playerId).hand;
+        hand.clear();
+        if (playerId == declarerId) {
+            hand.insert(std::begin(declarerHand), std::end(declarerHand));
+        } else {
+            const auto mine = take(10);
+            hand.insert(std::begin(mine), std::end(mine));
+        }
+    }
+    table.pendingDealHands = table.tableOrder
+        | rv::transform([&](const auto& playerId) { return std::pair{playerId, table.player(playerId).hand}; })
+        | rng::to_vector;
+    table.pendingDealTalon = table.talon.cards;
+}
+
+} // namespace
+
+// Every table seated, ready-checked and playing a deal.
+// Hidden: `test_server "[.benchmark]"`.
+TEST_CASE("many tables", "[.benchmark]")
+{
+    auto bench = BenchServer{};
+    auto& test = bench.test;
+    auto& tables = bench.tables;
+    bench.seat();
+    bench.ready();
     // the deals go in turns: a move at every table, then the next move. The move is picked here, between the
     // rounds, while the tables idle.
-    measure("play", [&] {
+    bench.measure("play", [&] {
         for (auto move = 0; move < 3 + 30; ++move) {
             auto movers = std::vector<Client*>{};
-            for (auto t = 0uz; t < Tables; ++t) { movers.push_back(&clientOf(*tables[t], t)); }
-            round([&](const std::size_t t) {
+            for (auto t = 0uz; t < bench.Tables; ++t) { movers.push_back(&bench.clientToMove(t)); }
+            bench.round([&](const std::size_t t) {
                 auto& client = *movers[t];
                 return move < 3
                     ? test.dispatch(client, makeBidding(client.id, PREF_PASS))
@@ -2319,35 +2473,156 @@ TEST_CASE("many tables", "[.benchmark]")
         }
     });
     REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->dealId == 2; }));
-    const auto totalWall = std::chrono::duration<double>{Clock::now() - totalStart};
-    probe->stop();
-    const auto stalls = probe->report();
-    probe.reset();
-    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
+    const auto stalls = bench.finish();
 
-    REQUIRE(std::empty(server.shared.store.data.games())); // the deals played are in the database only
+    REQUIRE(std::empty(bench.server.shared.store.data.games())); // the deals played are in the database only
     {
-        auto db = SQLite::Database{server.shared.store.path.string(), SQLite::OPEN_READONLY};
+        auto db = SQLite::Database{bench.server.shared.store.path.string(), SQLite::OPEN_READONLY};
         const auto storedGames = db.execAndGet("SELECT count(*) FROM games").getInt64();
-        REQUIRE(static_cast<std::size_t>(storedGames) == static_cast<std::size_t>(HistoryGames) + Tables);
+        REQUIRE(static_cast<std::size_t>(storedGames) == static_cast<std::size_t>(bench.HistoryGames) + bench.Tables);
         const auto storedDeals = db.execAndGet("SELECT count(*) FROM deals").getInt64();
-        REQUIRE(static_cast<std::size_t>(storedDeals) == static_cast<std::size_t>(HistoryGames) + Tables);
+        REQUIRE(static_cast<std::size_t>(storedDeals) == static_cast<std::size_t>(bench.HistoryGames) + bench.Tables);
     }
-    fmt::println(
-        stderr,
-        "\n{} tables benchmark, {} game threads, {} games of history\n"
-        "database: {:.2f} MB -> {:.2f} MB, loaded in {:.3f} s\n{}\n{:>6}: wall {:7.3f} s\n"
-        "stalls of the game threads: {}\n",
-        Tables,
-        Threads,
-        HistoryGames,
-        static_cast<double>(initialSize) / 1e6,
-        static_cast<double>(fs::file_size(server.shared.store.path)) / 1e6,
-        loadWall.count(),
-        fmt::join(results, "\n"),
-        "total",
-        totalWall.count(),
-        stalls);
+    bench.print("benchmark", "", stalls);
+}
+
+// Whole games: what a deal adds when it is not the first (the recording of the deal, the MMR, the games of the
+// players and the ladder sent after every deal), the end of a game and the start of the next one.
+// PREF_BENCH_GAMES (2) is the games every table plays, the first of them after the seating, the others after the
+// ready check again.
+TEST_CASE("many full games", "[.benchmark]")
+{
+    static constexpr auto MaxDeals = 40; // a game takes about 15 of the scripted deals: more is a surprise
+    const auto Games = benchCount("PREF_BENCH_GAMES", 2);
+    auto bench = BenchServer{};
+    auto& test = bench.test;
+    auto& tables = bench.tables;
+    const auto tablesCount = bench.Tables;
+    bench.seat();
+
+    auto dealsOfTable = std::vector<std::int32_t>(tablesCount); // of the game being played
+    auto totalDeals = std::size_t{};
+    auto gameIds = std::vector<std::int32_t>{}; // of every table, the last game
+    auto gameOfTable = std::vector<std::vector<std::int32_t>>(tablesCount);
+    auto dealsOfGame = std::vector<std::int32_t>{}; // per game: the same at all the tables
+    auto extra = std::string{};
+    for (auto game = 1; game <= Games; ++game) {
+        bench.ready(fmt::format("ready {}", game));
+        for (auto t = 0uz; t < tablesCount; ++t) {
+            REQUIRE(tables[t]->gameId > (game == 1 ? 0 : gameOfTable[t].back()));
+            gameOfTable[t].push_back(tables[t]->gameId);
+        }
+        std::ranges::fill(dealsOfTable, 0);
+        bench.measure(fmt::format("play {}", game), [&] {
+            auto active = std::vector<std::size_t>(tablesCount);
+            std::iota(std::begin(active), std::end(active), 0uz);
+            auto declarers = std::vector<PlayerId>(tablesCount);
+            while (not std::empty(active)) {
+                REQUIRE(*rng::max_element(dealsOfTable) < MaxDeals);
+                for (const auto t : active) {
+                    REQUIRE(tables[t]->stage == GameStage::BIDDING);
+                    rigDeal(*tables[t]);
+                    declarers[t] = PlayerId{tables[t]->whoseTurnId()};
+                }
+                // the contract: the player to move bids six of spades, the others pass
+                for (auto move = 0; move < 3; ++move) {
+                    auto movers = std::vector<Client*>(tablesCount);
+                    for (const auto t : active) { movers[t] = &bench.clientToMove(t); }
+                    bench.round(
+                        [&](const std::size_t t) {
+                            auto& client = *movers[t];
+                            return test.dispatch(
+                                client, makeBidding(client.id, move == 0 ? PREF_SIX PREF_SPADE : PREF_PASS));
+                        },
+                        active);
+                }
+                // the declarer discards two cards that aren't spades: Stalingrad starts at once
+                bench.round(
+                    [&](const std::size_t t) {
+                        REQUIRE(tables[t]->stage == GameStage::TALON_PICKING);
+                        REQUIRE(tables[t]->whoseTurnId() == declarers[t]);
+                        auto& client = bench.clientToMove(t);
+                        auto discardTalon = makeFrom<DiscardTalon>(client.id);
+                        discardTalon.set_bid(PREF_SIX PREF_SPADE);
+                        for (const auto& card : tables[t]->player(client.id).hand) {
+                            if (std::size(discardTalon.cards()) == 2) { break; }
+                            if (not card.ends_with("_of_" PREF_SPADES)) { discardTalon.add_cards(card); }
+                        }
+                        return test.dispatch(client, discardTalon);
+                    },
+                    active);
+                // the tricks: the declarer leads with a spade of theirs, the others with their first card
+                for (auto move = 0; move < 30; ++move) {
+                    auto cards = std::vector<std::pair<Client*, CardName>>(tablesCount);
+                    for (const auto t : active) {
+                        REQUIRE(tables[t]->stage == GameStage::PLAYING);
+                        auto& client = bench.clientToMove(t);
+                        const auto& hand = tables[t]->player(client.id).hand;
+                        const auto spade = rng::find_if(
+                            hand, [](const CardName& card) { return card.ends_with("_of_" PREF_SPADES); });
+                        cards[t]
+                            = {&client,
+                               client.id == declarers[t] and spade != std::end(hand) ? *spade : *std::begin(hand)};
+                    }
+                    bench.round(
+                        [&](const std::size_t t) {
+                            const auto& [client, card] = cards[t];
+                            return test.dispatch(*client, makePlayCard(client->id, card));
+                        },
+                        active);
+                }
+                for (const auto t : active) { ++dealsOfTable[t]; }
+                totalDeals += std::size(active);
+                std::erase_if(active, [&](const std::size_t t) { return tables[t]->stage == GameStage::UNKNOWN; });
+            }
+        });
+        REQUIRE(rng::all_of(tables, [](const TablePtr& table) { return table->phase() == TablePhase::Seated; }));
+        REQUIRE(rng::all_of(dealsOfTable, [&](const std::int32_t deals) { return deals == dealsOfTable.front(); }));
+        dealsOfGame.push_back(dealsOfTable.front());
+    }
+    const auto stalls = bench.finish();
+
+    // what was played is in the database only, and all of it
+    REQUIRE(std::empty(bench.server.shared.store.data.games()));
+    {
+        auto db = SQLite::Database{bench.server.shared.store.path.string(), SQLite::OPEN_READONLY};
+        const auto history = static_cast<std::int64_t>(bench.HistoryGames);
+        const auto played = static_cast<std::int64_t>(tablesCount) * Games;
+        REQUIRE(db.execAndGet("SELECT count(*) FROM games").getInt64() == history + played);
+        const auto dealsPlayed = static_cast<std::int64_t>(tablesCount) * rng::accumulate(dealsOfGame, 0);
+        REQUIRE(db.execAndGet("SELECT count(*) FROM deals").getInt64() == history + dealsPlayed);
+        REQUIRE(
+            db.execAndGet(fmt::format("SELECT count(*) FROM user_games WHERE game_id > {}", history)).getInt64()
+            == played * NumberOfPlayers);
+        // the MMR of the last game of every player is the one they have in memory
+        auto stored = SQLite::Statement{db, "SELECT mmr FROM user_games WHERE player_id = ? AND game_id = ?"};
+        for (auto t = 0uz; t < tablesCount; ++t) {
+            for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+                const auto& id = bench.clientAt(t, i).id;
+                const auto user = userByPlayerId(bench.server.shared.store, id);
+                REQUIRE(user.has_value());
+                const auto lastGameId = gameOfTable[t].back();
+                const auto game
+                    = rng::find_if(user->get().games(), [&](const UserGame& g) { return g.id() == lastGameId; });
+                REQUIRE(game != std::end(user->get().games()));
+                stored.reset();
+                stored.bind(1, id);
+                stored.bind(2, lastGameId);
+                REQUIRE(stored.executeStep());
+                REQUIRE(stored.getColumn(0).getInt() == game->mmr());
+            }
+        }
+    }
+    for (auto game = 0uz; game < std::size(dealsOfGame); ++game) {
+        extra += fmt::format("{:>7}: {} deals per table\n", fmt::format("game {}", game + 1), dealsOfGame[game]);
+    }
+    const auto seconds = bench.totalWall.count();
+    extra += fmt::format(
+        "{:>7}: {:.1f} games/s, {:.1f} deals/s\n",
+        "rate",
+        static_cast<double>(tablesCount * static_cast<std::size_t>(Games)) / seconds,
+        static_cast<double>(totalDeals) / seconds);
+    bench.print(fmt::format("full games ({} per table)", Games), extra, stalls);
 }
 
 #ifndef PREF_SSL
