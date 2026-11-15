@@ -6,6 +6,7 @@
 #include "common/common.hpp"
 #include "common/logger.hpp"
 #include "proto/pref.pb.h"
+#include "table_id.hpp"
 
 #include <concepts>
 #include <cstddef>
@@ -33,20 +34,18 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return {};
 }
 
+// The messages made for a table take its ID first: the ID goes into the log only, not into the message
+
 [[nodiscard]] inline auto makeLoginResponse(
+    const TableId tableId,
     const GameStage stage,
     const PlayerIdView playerId,
     std::string authToken,
-    const PlayersIdentsView players,
-    std::string error) -> std::string
+    const PlayersIdentsView players) -> std::string
 {
-    PREF_I("stage: {}, {}, {}{}", GameStage_Name(stage), PREF_V(players), PREF_V(playerId), PREF_M(error));
+    PREF_I("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(players), PREF_V(playerId));
     auto result = LoginResponse{};
     result.set_stage(stage);
-    if (not std::empty(error)) {
-        result.set_error(std::move(error));
-        return makeMessage(result).SerializeAsString();
-    }
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
     for (const auto& [id, name] : players) {
@@ -57,17 +56,23 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// A player who isn't let in has no table
+[[nodiscard]] inline auto makeLoginError(std::string error) -> std::string
+{
+    PREF_DI(error);
+    auto result = LoginResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::move(error));
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeAuthResponse(
-    const GameStage stage, const PlayerNameView playerName, const PlayersIdentsView players, std::string error)
+    const TableId tableId, const GameStage stage, const PlayerNameView playerName, const PlayersIdentsView players)
     -> std::string
 {
-    PREF_I("stage: {}, {}, {}{}", GameStage_Name(stage), PREF_V(playerName), PREF_V(players), PREF_M(error));
+    PREF_I("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(playerName), PREF_V(players));
     auto result = AuthResponse{};
     result.set_stage(stage);
-    if (not std::empty(error)) {
-        result.set_error(std::move(error));
-        return makeMessage(result).SerializeAsString();
-    }
     result.set_player_name(playerName);
     for (const auto& [id, name] : players) {
         auto* p = result.add_players();
@@ -77,51 +82,64 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makePlayerJoined(const PlayerNameView playerName, const PlayerIdView playerId) -> std::string
+[[nodiscard]] inline auto makeAuthError(std::string error) -> std::string
 {
-    PREF_DI(playerName, playerId);
+    PREF_DI(error);
+    auto result = AuthResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::move(error));
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makePlayerJoined(
+    const TableId tableId, const PlayerNameView playerName, const PlayerIdView playerId) -> std::string
+{
+    PREF_DI(tableId, playerName, playerId);
     auto result = PlayerJoined{};
     result.set_player_id(playerId);
     result.set_player_name(playerName);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makePlayerLeft(PlayerId playerId) -> std::string
+[[nodiscard]] inline auto makePlayerLeft(const TableId tableId, PlayerId playerId) -> std::string
 {
-    PREF_DI(playerId);
+    PREF_DI(tableId, playerId);
     auto result = PlayerLeft{};
     result.set_player_id(std::move(playerId));
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeReadyCheck(const PlayerIdView playerId, const ReadyCheckState state) -> std::string
+[[nodiscard]] inline auto makeReadyCheck(
+    const TableId tableId, const PlayerIdView playerId, const ReadyCheckState state) -> std::string
 {
-    PREF_I("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(state));
+    PREF_I("{}, {}, state: {}", PREF_V(tableId), PREF_V(playerId), ReadyCheckState_Name(state));
     auto result = ReadyCheck{};
     result.set_player_id(playerId);
     result.set_state(state);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeForehand(const PlayerIdView playerId) -> std::string
+[[nodiscard]] inline auto makeForehand(const TableId tableId, const PlayerIdView playerId) -> std::string
 {
-    PREF_DI(playerId);
+    PREF_DI(tableId, playerId);
     auto result = Forehand{};
     result.set_player_id(playerId);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeTableOrder(const std::span<const PlayerId> playerIds) -> std::string
+[[nodiscard]] inline auto makeTableOrder(const TableId tableId, const std::span<const PlayerId> playerIds)
+    -> std::string
 {
-    PREF_DI(playerIds);
+    PREF_DI(tableId, playerIds);
     auto result = TableOrder{};
     for (const auto& playerId : playerIds) { result.add_player_id(playerId); }
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeDealCards(const PlayerIdView playerId, const CardsNamesView hand) -> std::string
+[[nodiscard]] inline auto makeDealCards(const TableId tableId, const PlayerIdView playerId, const CardsNamesView hand)
+    -> std::string
 {
-    PREF_DI(playerId, hand);
+    PREF_DI(tableId, playerId, hand);
     auto result = DealCards{};
     result.set_player_id(playerId);
     for (const auto& card : hand) { result.add_cards(card); }
@@ -129,6 +147,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 [[nodiscard]] inline auto makePlayerTurn(
+    const TableId tableId,
     const PlayerIdView playerId,
     const GameStage stage,
     std::string_view minBid,
@@ -137,7 +156,8 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const CardsNamesView talon) -> std::string
 {
     PREF_I(
-        "{}, {}, {}{}{}",
+        "{}, {}, {}, {}{}{}",
+        PREF_V(tableId),
         PREF_V(playerId),
         GameStage_Name(stage),
         PREF_V(minBid),
@@ -154,63 +174,68 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeBidding(const PlayerIdView playerId, const std::string_view bid) -> std::string
+[[nodiscard]] inline auto makeBidding(const TableId tableId, const PlayerIdView playerId, const std::string_view bid)
+    -> std::string
 {
-    PREF_DI(playerId, bid);
+    PREF_DI(tableId, playerId, bid);
     auto result = Bidding{};
     result.set_player_id(playerId);
     result.set_bid(bid);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeWhisting(const PlayerIdView playerId, const std::string_view choice) -> std::string
+[[nodiscard]] inline auto makeWhisting(
+    const TableId tableId, const PlayerIdView playerId, const std::string_view choice) -> std::string
 {
-    PREF_DI(playerId, choice);
+    PREF_DI(tableId, playerId, choice);
     auto result = Whisting{};
     result.set_player_id(playerId);
     result.set_choice(choice);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeHowToPlay(const PlayerIdView playerId, const std::string_view choice) -> std::string
+[[nodiscard]] inline auto makeHowToPlay(
+    const TableId tableId, const PlayerIdView playerId, const std::string_view choice) -> std::string
 {
-    PREF_DI(playerId, choice);
+    PREF_DI(tableId, playerId, choice);
     auto result = HowToPlay{};
     result.set_player_id(playerId);
     result.set_choice(choice);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeOpenWhistPlay(const PlayerIdView activeWhisterId, const PlayerIdView passiveWhisterId)
-    -> std::string
+[[nodiscard]] inline auto makeOpenWhistPlay(
+    const TableId tableId, const PlayerIdView activeWhisterId, const PlayerIdView passiveWhisterId) -> std::string
 {
-    PREF_DI(activeWhisterId, passiveWhisterId);
+    PREF_DI(tableId, activeWhisterId, passiveWhisterId);
     auto result = OpenWhistPlay{};
     result.set_active_whister_id(activeWhisterId);
     result.set_passive_whister_id(passiveWhisterId);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeOpenTalon(const CardNameView card) -> std::string
+[[nodiscard]] inline auto makeOpenTalon(const TableId tableId, const CardNameView card) -> std::string
 {
-    PREF_DI(card);
+    PREF_DI(tableId, card);
     auto result = OpenTalon{};
     result.set_card(card);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeMiserCards(CardsNames remainingCards, CardsNames playedCards) -> std::string
+[[nodiscard]] inline auto makeMiserCards(const TableId tableId, CardsNames remainingCards, CardsNames playedCards)
+    -> std::string
 {
-    PREF_DI(remainingCards, playedCards);
+    PREF_DI(tableId, remainingCards, playedCards);
     auto result = MiserCards{};
     moveVectorToRepeated(remainingCards, *result.mutable_remaining_cards());
     moveVectorToRepeated(playedCards, *result.mutable_played_cards());
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makePlayCard(const PlayerIdView playerId, const CardNameView cardName) -> std::string
+[[nodiscard]] inline auto makePlayCard(const TableId tableId, const PlayerIdView playerId, const CardNameView cardName)
+    -> std::string
 {
-    PREF_DI(playerId, cardName);
+    PREF_DI(tableId, playerId, cardName);
     auto result = PlayCard{};
     result.set_player_id(playerId);
     result.set_card(cardName);
@@ -218,11 +243,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 [[nodiscard]] inline auto makeGameState(
+    const TableId tableId,
     const std::span<const CardName> lastTrick,
     const std::span<const std::pair<PlayerId, int>> playersTakenTricks,
     const std::span<const std::pair<PlayerId, int>> playersCardsLeft) -> std::string
 {
-    PREF_DI(lastTrick, playersTakenTricks, playersCardsLeft);
+    PREF_DI(tableId, lastTrick, playersTakenTricks, playersCardsLeft);
     auto result = GameState{};
     for (const auto& card : lastTrick) { result.add_last_trick(card); }
     for (const auto& [playerId, tricksTaken] : playersTakenTricks) {
@@ -238,10 +264,10 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeTrickFinished(const std::span<const std::pair<PlayerId, int>> playersTakenTricks)
-    -> std::string
+[[nodiscard]] inline auto makeTrickFinished(
+    const TableId tableId, const std::span<const std::pair<PlayerId, int>> playersTakenTricks) -> std::string
 {
-    PREF_DI(playersTakenTricks);
+    PREF_DI(tableId, playersTakenTricks);
     auto result = TrickFinished{};
     for (const auto& [playerId, tricksTaken] : playersTakenTricks) {
         auto* tricks = result.add_tricks();

@@ -5,6 +5,7 @@
 
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "table_id.hpp"
 
 #include <asioexec/use_sender.hpp>
 #include <boost/asio.hpp>
@@ -67,6 +68,13 @@ using SignalSet = net::as_tuple_t<netx::use_sender_t>::as_default_on_t<net::sign
 
 template<class T = void>
 using task = ex::task<T>; // NOLINT(readability-identifier-naming)
+
+// The completion token of the operations of a WebSocket stream.
+// Beast keeps the executor of a completion handler for the idle timer and the keep-alive pings of the stream, so
+// longer than the operation runs, while the executor of a `use_sender` handler refers to the state of its operation.
+// The handlers are bound to the executor of the stream instead, which lives as long as the stream does.
+[[nodiscard]] inline auto useSender(Stream& ws)
+{ return net::bind_executor(ws.get_executor(), netx::use_sender); }
 
 inline constexpr auto PrintError = [](const std::string_view func, const std::exception_ptr& eptr) {
     const auto shouldSuppress = [](const std::string_view message) {
@@ -155,23 +163,23 @@ struct Connection {
     {
     }
 
-    auto closeStream() -> task<>
+    auto closeStream(const TableId tableId) -> task<>
     {
-        PREF_I();
+        PREF_DI(tableId);
         assert(ch->is_open());
         co_await sendToOne(ch, std::string{"\0", 1}.append("Another tab connected"));
     }
 
-    auto cancelReconnectTimer() -> void
+    auto cancelReconnectTimer(const TableId tableId) -> void
     {
-        PREF_I();
+        PREF_DI(tableId);
         assert(reconnectTimer);
         reconnectTimer->cancel();
     }
 
-    auto replaceChannel(const ChannelPtr& channel) -> void
+    auto replaceChannel(const TableId tableId, const ChannelPtr& channel) -> void
     {
-        PREF_I();
+        PREF_DI(tableId);
         ch = channel;
     }
 
@@ -184,12 +192,12 @@ inline auto sendOrClose(Stream& ws, std::string payload) -> task<bool>
     assert(not std::empty(payload));
     if (payload.front() == '\0') {
         if (ws.is_open()) {
-            co_await ws.async_close({web::close_code::policy_error, payload.substr(1)}, netx::use_sender);
+            co_await ws.async_close({web::close_code::policy_error, payload.substr(1)}, useSender(ws));
         }
         co_return true;
     }
     assert(ws.is_open());
-    co_await ws.async_write(net::buffer(payload), netx::use_sender);
+    co_await ws.async_write(net::buffer(payload), useSender(ws));
     co_return false;
 }
 

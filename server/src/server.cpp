@@ -22,121 +22,125 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <expected>
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 namespace pref {
 namespace {
 
-[[nodiscard]] auto getTwoPassers() -> std::array<std::reference_wrapper<Player>, 2>;
-[[nodiscard]] auto decidePlayerTurn() -> PlayerTurnData;
+[[nodiscard]] auto getTwoPassers(Table& table) -> std::array<std::reference_wrapper<Player>, 2>;
+[[nodiscard]] auto decidePlayerTurn(Table& table) -> PlayerTurnData;
 
-auto setWhoseTurn(const Player::IdView playerId) -> void
+auto setWhoseTurn(Table& table, const Player::IdView playerId) -> void
 {
-    assert(ctx().players.contains(playerId) and "turn player exists");
-    ctx().whoseTurnPlayerId = std::string{playerId};
+    assert(table.players.contains(playerId) and "turn player exists");
+    table.whoseTurnPlayerId = std::string{playerId};
 }
 
-[[nodiscard]] auto sortedPartyIds() -> std::vector<Player::Id>
+[[nodiscard]] auto sortedPartyIds(Table& table) -> std::vector<Player::Id>
 {
-    auto result = ctx().players | rv::keys | rng::to_vector;
+    auto result = table.players | rv::keys | rng::to_vector;
     rng::sort(result);
     return result;
 }
 
-[[nodiscard]] auto nextPlayerInTableOrder(const Player::IdView playerId) -> Player::IdView
+[[nodiscard]] auto nextPlayerInTableOrder(Table& table, const Player::IdView playerId) -> Player::IdView
 {
-    assert(std::size(ctx().tableOrder) == NumberOfPlayers and "table order exists");
-    const auto it = rng::find(ctx().tableOrder, playerId);
-    assert(it != std::end(ctx().tableOrder) and "player exists in table order");
+    assert(std::size(table.tableOrder) == NumberOfPlayers and "table order exists");
+    const auto it = rng::find(table.tableOrder, playerId);
+    assert(it != std::end(table.tableOrder) and "player exists in table order");
     const auto nextIt = std::next(it);
-    return nextIt != std::end(ctx().tableOrder) ? *nextIt : ctx().tableOrder.front();
+    return nextIt != std::end(table.tableOrder) ? *nextIt : table.tableOrder.front();
 }
 
-auto setTableOrderForNewGame() -> void
+auto setTableOrderForNewGame(Table& table) -> void
 {
-    assert(std::size(ctx().players) == NumberOfPlayers and "all players joined");
-    const auto partyIds = sortedPartyIds();
-    assert(ctx().gameId > 0 and "gameId is incremented before seating is decided");
-    const auto permutation = threePlayerTablePermutation(static_cast<std::size_t>(ctx().gameId));
-    ctx().tableOrder.clear();
-    ctx().tableOrder.reserve(NumberOfPlayers);
-    for (const auto index : permutation) { ctx().tableOrder.push_back(partyIds[index]); }
-    PREF_I("tableOrder: {}", ctx().tableOrder);
+    assert(std::size(table.players) == NumberOfPlayers and "all players joined");
+    const auto partyIds = sortedPartyIds(table);
+    assert(table.gameId > 0 and "gameId is incremented before seating is decided");
+    const auto permutation = threePlayerTablePermutation(static_cast<std::size_t>(table.gameId));
+    table.tableOrder.clear();
+    table.tableOrder.reserve(NumberOfPlayers);
+    for (const auto index : permutation) { table.tableOrder.push_back(partyIds[index]); }
+    PREF_I("{}, tableOrder: {}", PREF_V(table.id), table.tableOrder);
 }
 
-auto setForehandId() -> void
+auto setForehandId(Table& table) -> void
 {
-    ctx().forehandId = ctx().whoseTurnId();
-    PREF_I("playerId: {}", ctx().forehandId);
+    table.forehandId = table.whoseTurnId();
+    PREF_I("{}, playerId: {}", PREF_V(table.id), table.forehandId);
 }
 
-auto resetWhoseTurn() -> void
+auto resetWhoseTurn(Table& table) -> void
 {
-    assert(std::size(ctx().tableOrder) == NumberOfPlayers and "table order exists");
-    setWhoseTurn(ctx().tableOrder.front());
+    assert(std::size(table.tableOrder) == NumberOfPlayers and "table order exists");
+    setWhoseTurn(table, table.tableOrder.front());
 }
 
-auto advanceWhoseTurn() -> void
+auto advanceWhoseTurn(Table& table) -> void
 {
-    setWhoseTurn(nextPlayerInTableOrder(ctx().whoseTurnId()));
-    PREF_I("playerId: {}", ctx().whoseTurnId());
+    setWhoseTurn(table, nextPlayerInTableOrder(table, table.whoseTurnId()));
+    PREF_I("{}, playerId: {}", PREF_V(table.id), table.whoseTurnId());
 }
 
-auto forehandsTurn() -> void
+auto forehandsTurn(Table& table) -> void
 {
-    PREF_I();
-    setWhoseTurn(ctx().forehandId);
+    PREF_DI(table.id);
+    setWhoseTurn(table, table.forehandId);
 }
 
-auto advanceWhoseTurn(const GameStage stage) -> void
+auto advanceWhoseTurn(Table& table, const GameStage stage) -> void
 {
     using enum GameStage;
-    PREF_I("stage: {}", GameStage_Name(stage));
-    advanceWhoseTurn();
+    PREF_I("{}, stage: {}", PREF_V(table.id), GameStage_Name(stage));
+    advanceWhoseTurn(table);
     if (not rng::contains(std::array{BIDDING, TALON_PICKING, WITHOUT_TALON}, stage)) { return; }
-    while (ctx().player(ctx().whoseTurnId()).bid == PREF_PASS) { advanceWhoseTurn(); }
+    while (table.player(table.whoseTurnId()).bid == PREF_PASS) { advanceWhoseTurn(table); }
 }
 
-auto setNextDealTurn() -> void
+auto setNextDealTurn(Table& table) -> void
 {
-    ctx().forehandId = std::string{nextPlayerInTableOrder(ctx().forehandId)};
-    setWhoseTurn(ctx().forehandId);
-    PREF_I("playerId: {}", ctx().forehandId);
+    table.forehandId = std::string{nextPlayerInTableOrder(table, table.forehandId)};
+    setWhoseTurn(table, table.forehandId);
+    PREF_I("{}, playerId: {}", PREF_V(table.id), table.forehandId);
 }
 
-[[nodiscard]] auto decideTrickWinner() -> Player::Id
+[[nodiscard]] auto decideTrickWinner(Table& table) -> Player::Id
 {
     auto finishedTrick = DealTrickEntry{};
-    finishedTrick.plays.reserve(std::size(ctx().trick) + (std::empty(ctx().talon.current) ? 0 : 1));
-    for (const auto& playedCard : ctx().trick) {
+    finishedTrick.plays.reserve(std::size(table.trick) + (std::empty(table.talon.current) ? 0 : 1));
+    for (const auto& playedCard : table.trick) {
         finishedTrick.plays.push_back(
             DealTrickCardEntry{
                 .playerId = playedCard.playerId,
                 .card = playedCard.name,
             });
     }
-    if (not std::empty(ctx().talon.current)) {
+    if (not std::empty(table.talon.current)) {
         finishedTrick.plays.push_back(
             DealTrickCardEntry{
                 .playerId = {},
-                .card = ctx().talon.current,
+                .card = table.talon.current,
             });
     }
-    const auto winnerId = decideTrickWinner(ctx().trick, ctx().trump);
+    const auto winnerId = decideTrickWinner(table.trick, table.trump, table.talon.current);
+    table.talon.current.clear();
     finishedTrick.winnerPlayerId = winnerId;
-    ctx().trickHistory.push_back(std::move(finishedTrick));
-    assert(std::size(ctx().trickHistory) <= TotalTricksPerDeal);
-    const auto winnerName = ctx().playerName(winnerId);
-    const auto tricksTaken = ++ctx().player(winnerId).tricksTaken;
-    PREF_DI(winnerName, winnerId, tricksTaken);
-    ctx().lastTrick = ctx().trick | rv::transform(&PlayedCard::name) | rng::to_vector;
-    ctx().trick.clear();
+    table.trickHistory.push_back(std::move(finishedTrick));
+    assert(std::size(table.trickHistory) <= TotalTricksPerDeal);
+    const auto winnerName = table.playerName(winnerId);
+    const auto tricksTaken = ++table.player(winnerId).tricksTaken;
+    PREF_DI(table.id, winnerName, winnerId, tricksTaken);
+    table.lastTrick = table.trick | rv::transform(&PlayedCard::name) | rng::to_vector;
+    table.trick.clear();
     return winnerId;
 }
 
@@ -220,8 +224,8 @@ auto setNextDealTurn() -> void
     std::unreachable();
 }
 
-[[nodiscard]] auto findPasserIds() -> std::vector<Player::Id>
-{ return players() | rv::filter(equalTo(PREF_PASS), &Player::bid) | rv::transform(&Player::id) | rng::to_vector; }
+[[nodiscard]] auto findPasserIds(Table& table) -> std::vector<Player::Id>
+{ return players(table) | rv::filter(equalTo(PREF_PASS), &Player::bid) | rv::transform(&Player::id) | rng::to_vector; }
 
 [[nodiscard]] constexpr auto isMiserOrTenGame(const Player& declarer) noexcept -> bool
 {
@@ -229,31 +233,31 @@ auto setNextDealTurn() -> void
     return contractLevel == ContractLevel::Miser or contractLevel == ContractLevel::Ten;
 }
 
-auto restartTrustCheckDecision(const Player::IdView secondDefenderId) -> task<>
+auto restartTrustCheckDecision(Table& table, const Player::IdView secondDefenderId) -> task<>
 {
-    const auto& [p0, p1] = getTwoPassers();
+    const auto& [p0, p1] = getTwoPassers(table);
     auto& firstDefender = (p0.get().id == secondDefenderId) ? p1.get() : p0.get();
-    ctx().isTrustCheckTieBreakPending = true;
+    table.isTrustCheckTieBreakPending = true;
     firstDefender.whistingChoice.clear();
-    setWhoseTurn(firstDefender.id);
-    co_await sendWhisting(firstDefender.id, firstDefender.whistingChoice);
-    ctx().stage = GameStage::WHISTING;
-    co_await sendPlayerTurn(decidePlayerTurn());
+    setWhoseTurn(table, firstDefender.id);
+    co_await sendWhisting(table, firstDefender.id, firstDefender.whistingChoice);
+    table.stage = GameStage::WHISTING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-[[nodiscard]] auto getTwoPassers() -> std::array<std::reference_wrapper<Player>, 2>
+[[nodiscard]] auto getTwoPassers(Table& table) -> std::array<std::reference_wrapper<Player>, 2>
 {
-    const auto whisterIds = findPasserIds();
+    const auto whisterIds = findPasserIds(table);
     assert(std::size(whisterIds) == 2 and "there are two passers");
     const auto& w0 = whisterIds[0];
     const auto& w1 = whisterIds[1];
-    assert(ctx().players.contains(w0) and ctx().players.contains(w1) and "whisters exist");
-    return {ctx().players.at(w0), ctx().players.at(w1)};
+    assert(table.players.contains(w0) and table.players.contains(w1) and "whisters exist");
+    return {table.players.at(w0), table.players.at(w1)};
 }
 
-[[nodiscard]] auto getOneOrTwoWhisters() -> std::vector<std::reference_wrapper<Player>>
+[[nodiscard]] auto getOneOrTwoWhisters(Table& table) -> std::vector<std::reference_wrapper<Player>>
 {
-    const auto passers = getTwoPassers();
+    const auto passers = getTwoPassers(table);
     auto result = passers // clang-format off
         | rv::filter([](const std::string_view choice) {
             return std::ranges::contains_subrange(choice, std::string_view{PREF_WHIST});
@@ -263,67 +267,63 @@ auto restartTrustCheckDecision(const Player::IdView secondDefenderId) -> task<>
     return result;
 }
 
-[[nodiscard]] auto isNewPlayer(const Player::IdView playerId) -> bool
-{ return std::empty(playerId) or not ctx().players.contains(playerId); }
-
-auto joinPlayer(const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session) -> void
+auto prepareNewSession(Server& server, Table& table, const Player::IdView playerId, PlayerSession& session) -> task<>
 {
-    session.playerId = playerId;
-    ++session.id;
-    assert(session.id == 1);
-    PREF_DI(session.playerId, session.playerName, session.id);
-    ctx().players.emplace(session.playerId, Player{session.playerId, session.playerName, session.id, ch});
-}
-
-auto prepareNewSession(const Player::IdView playerId, PlayerSession& session) -> task<>
-{
-    PREF_I("{}, {}, {}{}", PREF_V(playerId), PREF_V(session.playerName), PREF_V(session.id), PREF_M(session.playerId));
-    auto& player = ctx().player(playerId);
-    session.id = ++player.sessionId;
+    PREF_I(
+        "{}, {}, {}, {}{}",
+        PREF_V(table.id),
+        PREF_V(playerId),
+        PREF_V(session.playerName),
+        PREF_V(session.id),
+        PREF_M(session.playerId));
+    auto& player = table.player(playerId);
+    player.sessionId = server.nextSessionId();
+    session.id = player.sessionId;
     session.playerId = playerId;
     session.playerName = player.name; // keep the first connected player's name
-    if (player.conn.reconnectTimer) { player.conn.cancelReconnectTimer(); }
+    session.tableId = table.id;
+    if (player.conn.reconnectTimer) { player.conn.cancelReconnectTimer(table.id); }
     // the channel might be already close
-    if (player.conn.ch->is_open()) { co_await player.conn.closeStream(); }
+    if (player.conn.ch->is_open()) { co_await player.conn.closeStream(table.id); }
 }
 
-auto addCardToHand(const Player::IdView playerId, const CardName& card) -> void
+auto addCardToHand(Table& table, const Player::IdView playerId, const CardName& card) -> void
 {
-    assert(not ctx().player(playerId).hand.contains(card) and "card doesn't exists");
-    ctx().player(playerId).hand.insert(card);
+    assert(not table.player(playerId).hand.contains(card) and "card doesn't exists");
+    table.player(playerId).hand.insert(card);
 }
 
-[[nodiscard]] auto makePlayerTurnData() -> PlayerTurnData
+[[nodiscard]] auto makePlayerTurnData(Table& table) -> PlayerTurnData
 {
     using enum GameStage;
-    const auto playerId = ctx().whoseTurnId();
+    const auto playerId = table.whoseTurnId();
     auto canHalfWhist = false; // default;
     auto talon = CardsNames{};
-    if (ctx().stage == TALON_PICKING) {
-        assert((std::size(ctx().talon.cards) == 2) and "talon is two cards");
-        talon = ctx().talon.cards;
-    } else if (ctx().stage == WHISTING) {
-        if (const auto contractLevel = makeContractLevel(getDeclarer().bid);
+    if (table.stage == TALON_PICKING) {
+        assert((std::size(table.talon.cards) == 2) and "talon is two cards");
+        talon = table.talon.cards;
+    } else if (table.stage == WHISTING) {
+        if (const auto contractLevel = makeContractLevel(getDeclarer(table).bid);
             contractLevel == ContractLevel::Six or contractLevel == ContractLevel::Seven) {
             const auto checkHalfWhist = [&](const Player& self, const Player& other) {
                 return self.id == playerId and std::empty(self.whistingChoice) and other.whistingChoice == PREF_PASS;
             };
-            if (const auto& [p0, p1] = getTwoPassers(); checkHalfWhist(p0, p1) or checkHalfWhist(p1, p0)) {
+            if (const auto& [p0, p1] = getTwoPassers(table); checkHalfWhist(p0, p1) or checkHalfWhist(p1, p0)) {
                 canHalfWhist = true;
             }
         }
     }
     return {
         std::string{playerId},
-        ctx().stage,
-        std::string{ctx().passGame.minBid()},
+        table.stage,
+        std::string{table.passGame.minBid()},
         canHalfWhist,
-        ctx().passGame.round,
+        table.passGame.round,
         talon};
 }
 
-[[nodiscard]] auto playerItByWhistingChoice(Context::Players& players, const WhistingChoice choice)
-    -> Context::Players::iterator
+[[nodiscard]] auto playerItByWhistingChoice(Table::Players& players, const WhistingChoice choice)
+    -> Table::Players::iterator
 { // clang-format off
     auto it = rng::find_if(players, [&](const Player& player) {
         return not std::empty(player.whistingChoice) and makeWhistingChoice(player.whistingChoice) == choice;
@@ -332,43 +332,46 @@ auto addCardToHand(const Player::IdView playerId, const CardName& card) -> void
     return it;
 } // clang-format on
 
-[[nodiscard]] auto playerByWhistingChoice(Context::Players& players, const WhistingChoice choice) -> Player&
+[[nodiscard]] auto playerByWhistingChoice(Table::Players& players, const WhistingChoice choice) -> Player&
 { return playerItByWhistingChoice(players, choice)->second; }
 
-auto openCardsAndLetAnotherWhisterPlay() -> task<>
+auto openCardsAndLetAnotherWhisterPlay(Table& table) -> task<>
 {
-    const auto& activeWhister = playerByWhistingChoice(ctx().players, WhistingChoice::Whist);
-    const auto& passiveWhister = playerByWhistingChoice(ctx().players, WhistingChoice::Pass);
-    co_await sendOpenWhistPlay(activeWhister.id, passiveWhister.id);
-    co_await sendDealCardsExcept(activeWhister.id, activeWhister.hand);
-    co_await sendDealCardsExcept(passiveWhister.id, passiveWhister.hand);
+    const auto& activeWhister = playerByWhistingChoice(table.players, WhistingChoice::Whist);
+    const auto& passiveWhister = playerByWhistingChoice(table.players, WhistingChoice::Pass);
+    co_await sendOpenWhistPlay(table, activeWhister.id, passiveWhister.id);
+    co_await sendDealCardsExcept(table, activeWhister.id, activeWhister.hand);
+    co_await sendDealCardsExcept(table, passiveWhister.id, passiveWhister.hand);
 }
 
-auto reconnectPlayer(const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session) -> task<>
+auto reconnectPlayer(
+    Server& server, Table& table, const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session) -> task<>
 {
-    co_await prepareNewSession(playerId, session);
-    auto& player = ctx().player(playerId);
-    player.conn.replaceChannel(ch);
-    PREF_DI(session.playerName, session.playerId, session.id);
-    const auto players = pref::players();
-    if (ctx().stage == GameStage::UNKNOWN) {
+    co_await prepareNewSession(server, table, playerId, session);
+    // the player may have been removed while the previous connection was being closed
+    if (not table.isSeated(session)) { co_return; }
+    auto& player = table.player(playerId);
+    player.conn.replaceChannel(table.id, ch);
+    PREF_DI(table.id, session.playerName, session.playerId, session.id);
+    const auto players = pref::players(table);
+    if (table.stage == GameStage::UNKNOWN) {
         const auto readyChecks = players
             | rv::filter(notEqualTo(ReadyCheckState::NOT_REQUESTED), &Player::readyCheckState)
             | rv::transform([](const Player& p) { return std::pair{p.id, p.readyCheckState}; })
             | rng::to_vector;
-        for (auto&& [id, check] : readyChecks) { co_await sendReadyCheckToOne(ch, id, check); }
+        for (auto&& [id, check] : readyChecks) { co_await sendReadyCheckToOne(table, ch, id, check); }
         co_return;
     }
     // TODO: combine all the messages in a batch
     // TODO: send SpeechBubble after reconnection
     // TODO: send Offer after reconnection
-    co_await sendUserGames(player);
-    co_await sendLadderToOne(ch);
-    co_await sendTableOrderToOne(ch);
-    co_await sendDealCardsFor(ch, playerId, player.hand | rng::to<Hand>);
-    co_await sendForehand();
-    co_await sendPlayerTurn(makePlayerTurnData());
-    co_await sendPlayedCards(ch);
+    co_await sendUserGames(table, player);
+    co_await sendLadderToOne(table, ch);
+    co_await sendTableOrderToOne(table, ch);
+    co_await sendDealCardsFor(table, ch, playerId, player.hand | rng::to<Hand>);
+    co_await sendForehand(table);
+    co_await sendPlayerTurn(table, makePlayerTurnData(table));
+    co_await sendPlayedCards(table, ch);
     const auto bids = players
         | rv::filter(rng::not_fn(rng::empty), &Player::bid)
         | rv::transform([](const Player& p) { return std::pair{p.id, p.bid}; })
@@ -382,55 +385,57 @@ auto reconnectPlayer(const ChannelPtr& ch, const Player::IdView playerId, Player
         | rv::filter(rng::not_fn(rng::empty), &Player::howToPlayChoice)
         | rv::transform([](const Player& p) { return std::pair{p.id, p.howToPlayChoice}; })
         | rng::to_vector;
-    for (auto&& [id, bid] : bids) { co_await sendBiddingToOne(ch, id, bid); }
-    for (auto&& [id, whist] : choices) { co_await sendWhistingToOne(ch, id, whist); }
-    for (auto&& [id, play] : howToPlay) { co_await sendHowToPlayToOne(ch, id, play); }
+    for (auto&& [id, bid] : bids) { co_await sendBiddingToOne(table, ch, id, bid); }
+    for (auto&& [id, whist] : choices) { co_await sendWhistingToOne(table, ch, id, whist); }
+    for (auto&& [id, play] : howToPlay) { co_await sendHowToPlayToOne(table, ch, id, play); }
     if (rng::any_of(players, equalTo(PREF_OPENLY), &Player::howToPlayChoice)) {
-        const auto& activeWhister = playerByWhistingChoice(ctx().players, WhistingChoice::Whist);
-        const auto& passiveWhister = playerByWhistingChoice(ctx().players, WhistingChoice::Pass);
-        co_await sendOpenWhistPlayToOne(ch, activeWhister.id, passiveWhister.id);
+        const auto& activeWhister = playerByWhistingChoice(table.players, WhistingChoice::Whist);
+        const auto& passiveWhister = playerByWhistingChoice(table.players, WhistingChoice::Pass);
+        co_await sendOpenWhistPlayToOne(table, ch, activeWhister.id, passiveWhister.id);
         if (playerId == activeWhister.id) {
-            co_await sendDealCardsFor(ch, passiveWhister.id, passiveWhister.hand);
+            co_await sendDealCardsFor(table, ch, passiveWhister.id, passiveWhister.hand);
         } else if (playerId == passiveWhister.id) {
-            co_await sendDealCardsFor(ch, activeWhister.id, activeWhister.hand);
+            co_await sendDealCardsFor(table, ch, activeWhister.id, activeWhister.hand);
         } else {
-            co_await sendDealCardsFor(ch, passiveWhister.id, passiveWhister.hand);
-            co_await sendDealCardsFor(ch, activeWhister.id, activeWhister.hand);
+            co_await sendDealCardsFor(table, ch, passiveWhister.id, passiveWhister.hand);
+            co_await sendDealCardsFor(table, ch, activeWhister.id, activeWhister.hand);
         }
     }
-    if (ctx().passGame.now and (ctx().talon.open < std::size(ctx().talon.cards))) { co_await sendOpenTalonToOne(ch); }
-    if (ctx().stage == GameStage::PLAYING) {
-        if (const auto declarerId = findDeclarerId(); declarerId) {
-            const auto isMiser = ctx().player((*declarerId).get()).bid.contains(PREF_MIS);
-            if (isMiser) { co_await sendMiserCards(); }
+    if (table.passGame.now and (table.talon.open < std::size(table.talon.cards))) {
+        co_await sendOpenTalonToOne(table, ch);
+    }
+    if (table.stage == GameStage::PLAYING) {
+        if (const auto declarerId = findDeclarerId(table); declarerId) {
+            const auto isMiser = table.player((*declarerId).get()).bid.contains(PREF_MIS);
+            if (isMiser) { co_await sendMiserCards(table); }
         }
     }
-    co_await sendGameState(ch);
+    co_await sendGameState(table, ch);
 }
 
-auto maybeAddTalonToHand() -> void
+auto maybeAddTalonToHand(Table& table) -> void
 {
-    if (ctx().stage != GameStage::TALON_PICKING) { return; }
-    assert((std::size(ctx().talon.cards) == 2) and "talon is two cards");
-    for (const auto& card : ctx().talon.cards) { addCardToHand(ctx().whoseTurnId(), card); }
+    if (table.stage != GameStage::TALON_PICKING) { return; }
+    assert((std::size(table.talon.cards) == 2) and "talon is two cards");
+    for (const auto& card : table.talon.cards) { addCardToHand(table, table.whoseTurnId(), card); }
 }
 
-[[nodiscard]] auto decidePlayerTurn() -> PlayerTurnData
+[[nodiscard]] auto decidePlayerTurn(Table& table) -> PlayerTurnData
 {
-    maybeAddTalonToHand();
-    return makePlayerTurnData();
+    maybeAddTalonToHand(table);
+    return makePlayerTurnData(table);
 }
 
-auto removeCardFromHand(const Player::IdView playerId, CardName card) -> void
+auto removeCardFromHand(Table& table, const Player::IdView playerId, CardName card) -> void
 {
-    assert(ctx().player(playerId).hand.contains(card) and "card exists");
-    ctx().player(playerId).hand.erase(card);
-    ctx().player(playerId).playedCards.push_back(std::move(card));
+    assert(table.player(playerId).hand.contains(card) and "card exists");
+    table.player(playerId).hand.erase(card);
+    table.player(playerId).playedCards.push_back(std::move(card));
 }
 
-auto dealCards() -> task<>
+auto dealCards(Table& table) -> task<>
 {
-    ++ctx().dealId;
+    ++table.dealId;
     const auto suits = std::array{PREF_SPADES, PREF_DIAMONDS, PREF_CLUBS, PREF_HEARTS};
     const auto ranks
         = std::array{PREF_SEVEN, PREF_EIGHT, PREF_NINE, PREF_TEN, PREF_JACK, PREF_QUEEN, PREF_KING, PREF_ACE};
@@ -444,61 +449,70 @@ auto dealCards() -> task<>
         | rng::actions::shuffle(std::mt19937{std::invoke(std::random_device{})});
     const auto chunks = deck | rv::chunk(10);
     const auto hands = chunks | rv::take(NumberOfPlayers) | rng::to_vector;
-    ctx().talon.cards = chunks | rv::drop(NumberOfPlayers) | rv::join | rng::to_vector;
-    assert((std::size(ctx().talon.cards) == 2) and "talon is two cards");
-    assert((std::size(ctx().players) == NumberOfPlayers) and (std::size(hands) == NumberOfPlayers));
-    for (auto&& [playerId, hand] : rv::zip(ctx().tableOrder, hands)) {
-        ctx().player(playerId).hand = hand | rng::to<Hand>;
+    table.talon.cards = chunks | rv::drop(NumberOfPlayers) | rv::join | rng::to_vector;
+    assert((std::size(table.talon.cards) == 2) and "talon is two cards");
+    assert((std::size(table.players) == NumberOfPlayers) and (std::size(hands) == NumberOfPlayers));
+    for (auto&& [playerId, hand] : rv::zip(table.tableOrder, hands)) {
+        table.player(playerId).hand = hand | rng::to<Hand>;
     }
-    ctx().pendingDealHands = ctx().tableOrder
-        | rv::transform([](const auto& playerId) { return std::pair{playerId, ctx().player(playerId).hand}; })
+    table.pendingDealHands = table.tableOrder
+        | rv::transform([&](const auto& playerId) { return std::pair{playerId, table.player(playerId).hand}; })
         | rng::to_vector;
-    ctx().pendingDealTalon = ctx().talon.cards;
-    PREF_I("talon: {}", ctx().talon.cards);
-    const auto channels = ctx().tableOrder
-        | rv::transform([](const auto& playerId) { return std::pair{ctx().player(playerId).conn.ch, playerId}; })
+    table.pendingDealTalon = table.talon.cards;
+    PREF_I("{}, talon: {}", PREF_V(table.id), table.talon.cards);
+    const auto channels = table.tableOrder
+        | rv::transform([&](const auto& playerId) { return std::pair{table.player(playerId).conn.ch, playerId}; })
         | rng::to_vector;
     assert((std::size(channels) == NumberOfPlayers) and (std::size(hands) == NumberOfPlayers));
     for (auto&& [ch_id, hand] : rv::zip(channels, hands)) {
         const auto& [ch, id] = ch_id;
-        co_await sendDealCardsFor(ch, id, hand | rng::to<Hand>);
+        co_await sendDealCardsFor(table, ch, id, hand | rng::to<Hand>);
     }
 }
 
-auto clearGameState() -> void
+auto clearGameState(Table& table) -> void
 {
-    ctx().clear();
-    ctx().stage = GameStage::UNKNOWN;
-    ctx().whoseTurnPlayerId.clear();
-    ctx().forehandId = {};
-    ctx().tableOrder.clear();
-    ctx().scoreSheet = {};
-    ctx().gameStarted = {};
-    ctx().gameDuration = {};
-    ctx().dealId = {};
+    table.clear();
+    table.stage = GameStage::UNKNOWN;
+    table.whoseTurnPlayerId.clear();
+    table.forehandId = {};
+    table.tableOrder.clear();
+    table.scoreSheet = {};
+    table.gameStarted = {};
+    table.gameDuration = {};
+    table.dealId = {};
 }
 
-auto removePlayer(Player::Id playerId) -> task<>
+// The game of the table, if any, is over: the state is dropped at once, before anyone else can act on it
+auto removePlayer(Server& server, Table& table, Player::Id playerId) -> task<>
 {
-    assert(ctx().players.contains(playerId) and "player exists");
-    PREF_DI(playerId);
-    ctx().players.erase(playerId);
-    co_await sendPlayerLeft(std::move(playerId));
-    co_await sendDealFinished({}, {}, true);
-    clearGameState();
+    assert(table.players.contains(playerId) and "player exists");
+    PREF_DI(table.id, playerId);
+    auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
+    server.unseat(table, playerId);
+    clearGameState(table);
+    co_await sendPlayerLeft(table, std::move(playerId));
+    co_await sendToAll(table, std::move(dealFinished));
 }
 
-auto disconnected(Player::Id playerId) -> task<>
+// Waits for the player to come back and removes them otherwise.
+// The table is held: it may be closed in the meantime.
+auto disconnected(Server& server, const TablePtr tablePtr, const PlayerSession session) -> task<>
 {
-    PREF_DI(playerId);
-    auto& player = ctx().player(playerId);
+    auto& table = *tablePtr;
+    const auto& playerId = session.playerId;
+    PREF_DI(table.id, playerId);
+    if (not table.isSeated(session)) { co_return; }
+    auto& player = table.player(playerId);
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(player.conn.ch->get_executor()); }
-    player.conn.reconnectTimer->expires_after(60s);
+    player.conn.reconnectTimer->expires_after(server.reconnectTimeout);
     if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
-        if (error != net::error::operation_aborted) { PREF_DW(error); }
+        if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
         co_return;
     }
-    co_await removePlayer(std::move(playerId));
+    // the player may have come back or left while the timer was firing
+    if (not table.isSeated(session)) { co_return; }
+    co_await removePlayer(server, table, playerId);
 }
 
 using TrickComparator = std::function<bool(int, int)>;
@@ -556,22 +570,22 @@ auto distributePoolValue(
     return result;
 }
 
-[[maybe_unused]] auto hasDeclarerFulfilledContract() -> bool
+[[maybe_unused]] auto hasDeclarerFulfilledContract(Table& table) -> bool
 {
-    return findDeclarerId()
+    return findDeclarerId(table)
         .transform([&](const Player::Id& declarerId) {
-            const auto& declarer = ctx().players.at(declarerId);
+            const auto& declarer = table.players.at(declarerId);
             const auto contractLevel = makeContractLevel(declarer.bid);
             return compareTricks(contractLevel)(declarer.tricksTaken, declarerReqTricks(contractLevel));
         })
         .value_or(false);
 }
 
-auto updateScoreSheetForDeal(const bool isDownThreeTricks) -> ScoreSheet
+auto updateScoreSheetForDeal(Table& table, const bool isDownThreeTricks) -> ScoreSheet
 {
     auto lastDealScoreSheet = ScoreSheet{};
-    findDeclarerId() | OnValue([&](const Player::Id& declarerId) {
-        const auto& declarerPlayer = ctx().players.at(declarerId);
+    findDeclarerId(table) | OnValue([&](const Player::Id& declarerId) {
+        const auto& declarerPlayer = table.players.at(declarerId);
         const auto declarer = Declarer{
             .id = declarerId,
             .contractLevel = makeContractLevel(declarerPlayer.bid),
@@ -579,50 +593,50 @@ auto updateScoreSheetForDeal(const bool isDownThreeTricks) -> ScoreSheet
             .isDownThreeTricks = isDownThreeTricks,
         };
         auto whisters = std::vector<Whister>{};
-        for (const auto& passerPlayer : getTwoPassers()) {
+        for (const auto& passerPlayer : getTwoPassers(table)) {
             whisters.emplace_back(
                 passerPlayer.get().id,
                 makeWhistingChoice(passerPlayer.get().whistingChoice),
                 passerPlayer.get().tricksTaken);
         }
-        for (const auto& [id, entry] : calculateDealScore(declarer, whisters)) {
-            ctx().scoreSheet[id].dump.push_back(entry.dump);
-            ctx().scoreSheet[id].pool.push_back(entry.pool);
+        for (const auto& [id, entry] : calculateDealScore(table.scoreSheet, declarer, whisters)) {
+            table.scoreSheet[id].dump.push_back(entry.dump);
+            table.scoreSheet[id].pool.push_back(entry.pool);
             lastDealScoreSheet[id].dump.push_back(entry.dump);
             lastDealScoreSheet[id].pool.push_back(entry.pool);
             for (const auto& [targetId, whist] : entry.whists) {
-                ctx().scoreSheet[id].whists[targetId].push_back(whist);
+                table.scoreSheet[id].whists[targetId].push_back(whist);
                 lastDealScoreSheet[id].whists[targetId].push_back(whist);
             }
         }
     }) | OnNone([&] { // PassGame
-        const auto players = pref::players();
+        const auto players = pref::players(table);
         const auto minTricksTaken = rng::min(players | rv::transform(&Player::tricksTaken));
         auto currentPool = players
             | rv::transform([&](const Player& player) {
-                               return std::pair{player.id, sum(ctx().scoreSheet[player.id].pool)};
+                               return std::pair{player.id, sum(table.scoreSheet[player.id].pool)};
                            })
             | rng::to<std::map<Player::Id, std::int32_t>>;
         for (const auto& player : players) {
-            assert(ctx().passGame.now);
-            assert(ctx().passGame.round != 0);
-            if (const auto price = progressionTerm(ctx().passGame.round, PassGame::s_progression);
+            assert(table.passGame.now);
+            assert(table.passGame.round != 0);
+            if (const auto price = progressionTerm(table.passGame.round, PassGame::s_progression);
                 player.tricksTaken == 0) {
-                const auto opponentIds = ctx().tableOrder | rv::filter(notEqualTo(player.id)) | rng::to_vector;
+                const auto opponentIds = table.tableOrder | rv::filter(notEqualTo(player.id)) | rng::to_vector;
                 const auto distributed = distributePoolValue(currentPool, player.id, price, opponentIds);
                 for (const auto& [playerId, pool] : distributed.pools) {
-                    ctx().scoreSheet[playerId].pool.push_back(pool);
+                    table.scoreSheet[playerId].pool.push_back(pool);
                     lastDealScoreSheet[playerId].pool.push_back(pool);
                 }
                 for (const auto& [targetId, whist] : distributed.whists) {
-                    ctx().scoreSheet[player.id].whists[targetId].push_back(whist);
+                    table.scoreSheet[player.id].whists[targetId].push_back(whist);
                     lastDealScoreSheet[player.id].whists[targetId].push_back(whist);
                 }
-                ctx().scoreSheet[player.id].dump.push_back(distributed.dump);
+                table.scoreSheet[player.id].dump.push_back(distributed.dump);
                 lastDealScoreSheet[player.id].dump.push_back(distributed.dump);
             } else {
                 const auto dump = (player.tricksTaken - minTricksTaken) * price;
-                ctx().scoreSheet[player.id].dump.push_back(dump);
+                table.scoreSheet[player.id].dump.push_back(dump);
                 lastDealScoreSheet[player.id].dump.push_back(dump);
             }
         }
@@ -630,12 +644,12 @@ auto updateScoreSheetForDeal(const bool isDownThreeTricks) -> ScoreSheet
     return lastDealScoreSheet;
 }
 
-auto dealFinished(const bool isDownThreeTricks) -> task<bool>
+auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
 {
     const auto declarerId
-        = findDeclarerId().transform([](const Player::Id& id) { return std::string{id}; }).value_or("");
-    const auto contract = std::empty(declarerId) ? std::string{} : ctx().players.at(declarerId).bid;
-    const auto decisions = players()
+        = findDeclarerId(table).transform([](const Player::Id& id) { return std::string{id}; }).value_or("");
+    const auto contract = std::empty(declarerId) ? std::string{} : table.players.at(declarerId).bid;
+    const auto decisions = players(table)
         | rv::transform([&](const Player& player) {
                                auto choice = std::string{};
                                if (not declarerId.empty() and player.id == declarerId) {
@@ -648,30 +662,30 @@ auto dealFinished(const bool isDownThreeTricks) -> task<bool>
                                return std::pair{player.id, choice};
                            })
         | rng::to_vector;
-    const auto tricks = players()
+    const auto tricks = players(table)
         | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
         | rng::to_vector;
     addOrUpdateGameDeal(
-        ctx().gameData,
-        ctx().gameId,
-        ctx().dealId,
-        ctx().pendingDealHands,
-        ctx().pendingDealTalon,
-        ctx().talon.discardedCards);
+        table.store.data,
+        table.gameId,
+        table.dealId,
+        table.pendingDealHands,
+        table.pendingDealTalon,
+        table.talon.discardedCards);
 
-    ctx().gameDuration = pref::durationInSec(ctx().gameStarted);
-    PREF_I("gameId: {} duration: {}", ctx().gameId, formatDuration(ctx().gameDuration));
-    const auto lastDealScoreSheet = updateScoreSheetForDeal(isDownThreeTricks);
-    const auto finalResult = calculateFinalResult(makeFinalScore(ctx().scoreSheet));
+    table.gameDuration = pref::durationInSec(table.gameStarted);
+    PREF_I("{}, gameId: {} duration: {}", PREF_V(table.id), table.gameId, formatDuration(table.gameDuration));
+    const auto lastDealScoreSheet = updateScoreSheetForDeal(table, isDownThreeTricks);
+    const auto finalResult = calculateFinalResult(makeFinalScore(table.scoreSheet));
     auto playerDealScores = std::vector<std::pair<Player::Id, DealPlayerScore>>{};
     auto lastDealMmr = std::map<Player::Id, std::int32_t>{};
-    for (const auto& [playerId, score] : ctx().scoreSheet) {
+    for (const auto& [playerId, score] : table.scoreSheet) {
         auto prevPool = 0;
         auto prevDump = 0;
         auto prevWhists = 0;
         auto prevMmr = 0;
-        userByPlayerId(ctx().gameData, playerId) | OnValue([&](const User& user) {
-            const auto gameIt = rng::find(user.games(), ctx().gameId, &UserGame::id);
+        userByPlayerId(table.store.data, playerId) | OnValue([&](const User& user) {
+            const auto gameIt = rng::find(user.games(), table.gameId, &UserGame::id);
             if (gameIt == rng::end(user.games())) { return; }
             prevPool = gameIt->pool();
             prevDump = gameIt->dump();
@@ -679,10 +693,10 @@ auto dealFinished(const bool isDownThreeTricks) -> task<bool>
             prevMmr = gameIt->mmr();
         });
 
-        PREF_DI(playerId, score.dump, score.pool);
+        PREF_DI(table.id, playerId, score.dump, score.pool);
         auto totalWhists = 0;
         for (const auto& [id, whists] : score.whists) {
-            PREF_I("whists: {} -> {}", whists, id);
+            PREF_I("{}, whists: {} -> {}", PREF_V(table.id), whists, id);
             totalWhists += rng::accumulate(whists, 0);
         }
         const auto totalPool = rng::accumulate(score.pool, 0);
@@ -696,73 +710,78 @@ auto dealFinished(const bool isDownThreeTricks) -> task<bool>
         lastDealMmr.emplace(playerId, totalMmr - prevMmr);
         playerDealScores.emplace_back(playerId, std::move(dealScore));
         addOrUpdateUserGame(
-            ctx().gameData,
+            table.store.data,
             playerId,
-            makeUserGame(ctx().gameId, ctx().gameDuration, totalPool, totalDump, totalWhists, totalMmr));
+            makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
     addOrUpdateGameDealResult(
-        ctx().gameData,
-        ctx().gameId,
-        ctx().dealId,
+        table.store.data,
+        table.gameId,
+        table.dealId,
         declarerId,
         contract,
         decisions,
         tricks,
         playerDealScores,
-        ctx().trickHistory);
-    PREF_DI(finalResult);
-    storeGameData(ctx().gameDataPath, ctx().gameData);
-    co_await sendUserGames();
-    co_await sendLadder();
-    const auto pools = ctx().scoreSheet
+        table.trickHistory);
+    PREF_DI(table.id, finalResult);
+    table.store.save();
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
+    const auto pools = table.scoreSheet
         | rv::values
         | rv::transform(&Score::pool)
         | rv::transform([](const auto& pool) { return rng::accumulate(pool, 0); });
     const auto isGameOver = allPoolsSatisfy(pools, [](const std::int32_t pool) { return pool == ScoreTarget; });
-    PREF_DI(isGameOver, pools);
-    co_await sendDealFinished(lastDealMmr, lastDealScoreSheet, isGameOver);
-    ctx().clear();
+    PREF_DI(table.id, isGameOver, pools);
+    co_await sendDealFinished(table, lastDealMmr, lastDealScoreSheet, isGameOver);
+    table.clear();
     co_return isGameOver;
 }
 
-auto updateStageGame() -> void
+auto updateStageGame(Table& table) -> void
 {
-    const auto bids = players() | rv::transform(&Player::bid);
+    const auto bids = players(table) | rv::transform(&Player::bid);
     const auto passCount = rng::count(bids, std::string_view{PREF_PASS});
     const auto activeCount = rng::count_if(bids, [](auto&& bid) { return not std::empty(bid) and bid != PREF_PASS; });
     if (std::cmp_equal(passCount, WhistersCount) and std::cmp_equal(activeCount, DeclarerCount)) {
         const auto& contract = *rng::find_if(bids, notEqualTo(PREF_PASS));
-        ctx().stage = contract.contains(PREF_WT) ? GameStage::WITHOUT_TALON : GameStage::TALON_PICKING;
+        table.stage = contract.contains(PREF_WT) ? GameStage::WITHOUT_TALON : GameStage::TALON_PICKING;
         return;
     }
     if (std::cmp_equal(passCount, NumberOfPlayers)) {
-        ctx().passGame.update();
-        ctx().stage = GameStage::PLAYING;
+        table.passGame.update();
+        table.stage = GameStage::PLAYING;
         return;
     }
-    ctx().stage = GameStage::BIDDING;
+    table.stage = GameStage::BIDDING;
 }
 
-auto startGame() -> task<>
+auto startGame(Table& table) -> task<>
 {
-    assert(std::size(ctx().players) == NumberOfPlayers);
+    assert(std::size(table.players) == NumberOfPlayers);
     // TODO: use UTC on the server and local time zone on the client
-    ctx().gameStarted = localTimeSinceEpochInSec();
-    ++ctx().gameId;
-    ctx().dealId = 0;
-    PREF_I("gameId: {} started: {} {}", ctx().gameId, formatDate(ctx().gameStarted), formatTime(ctx().gameStarted));
-    for (const auto& id : ctx().players | rv::keys) {
-        addOrUpdateUserGame(ctx().gameData, id, makeUserGame(ctx().gameId, GameType::RANKED, ctx().gameStarted));
+    table.gameStarted = localTimeSinceEpochInSec();
+    table.gameId = table.store.nextGameId();
+    table.dealId = 0;
+    PREF_I(
+        "{}, gameId: {} started: {} {}",
+        PREF_V(table.id),
+        table.gameId,
+        formatDate(table.gameStarted),
+        formatTime(table.gameStarted));
+    for (const auto& id : table.players | rv::keys) {
+        addOrUpdateUserGame(table.store.data, id, makeUserGame(table.gameId, GameType::RANKED, table.gameStarted));
     }
-    storeGameData(ctx().gameDataPath, ctx().gameData);
-    setTableOrderForNewGame();
-    resetWhoseTurn();
-    setForehandId();
-    co_await sendTableOrder();
-    co_await dealCards();
-    co_await sendForehand();
-    ctx().stage = GameStage::BIDDING;
-    co_await sendPlayerTurn(decidePlayerTurn());
+    table.store.save();
+    setTableOrderForNewGame(table);
+    resetWhoseTurn(table);
+    setForehandId(table);
+    co_await sendTableOrder(table);
+    co_await dealCards(table);
+    co_await sendForehand(table);
+    table.stage = GameStage::BIDDING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
 [[nodiscard]] auto toServerAuthToken(const std::string_view authToken) -> std::string
@@ -771,163 +790,186 @@ auto startGame() -> task<>
 [[nodiscard]] auto generateClientAuthToken() -> std::string
 { return bytes2hex(generateToken()); }
 
-auto handleLoginRequest(const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
+auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
 {
     auto loginRequest = makeMethod<LoginRequest>(msg);
     if (not loginRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     auto& playerName = *loginRequest->mutable_player_name();
     const auto password = loginRequest->password();
-    if (not verifyPlayerNameAndPassword(ctx().gameData, playerName, password)) {
+    auto& data = server.store.data;
+    if (not verifyPlayerNameAndPassword(data, playerName, password)) {
         auto error = fmt::format("unknown {} or wrong password", PREF_V(playerName));
         PREF_DW(error);
-        co_await sendLoginResponse(ch, std::move(error));
+        co_await sendLoginError(ch, std::move(error));
         co_return session;
     }
-    assert(userPlayerId(ctx().gameData, playerName));
+    assert(userPlayerId(data, playerName));
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerId = *userPlayerId(ctx().gameData, playerName);
-    if (std::size(ctx().players) == NumberOfPlayers and not ctx().players.contains(playerId)) {
-        PREF_W("error: party is full");
-        co_await sendLoginResponse(ch, "party is full");
-        co_return session;
-    }
-    auto authToken = generateClientAuthToken();
-    addAuthToken(ctx().gameData, playerId, toServerAuthToken(authToken));
-    storeGameData(ctx().gameDataPath, ctx().gameData);
-    PREF_DI(playerName, playerId);
+    const auto playerId = *userPlayerId(data, playerName);
     session.playerName = std::move(playerName);
-    if (isNewPlayer(playerId)) {
-        joinPlayer(ch, playerId, session);
-        co_await sendLoginResponse(ch, {}, playerId, std::move(authToken));
-    } else {
-        co_await sendLoginResponse(ch, {}, playerId, std::move(authToken));
-        co_await reconnectPlayer(ch, playerId, session);
+    auto seat = server.seat(ch, playerId, session);
+    if (not seat) {
+        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        co_await sendLoginError(ch, std::move(seat.error()));
+        co_return PlayerSession{};
+    }
+    auto& table = *seat->table;
+    auto authToken = generateClientAuthToken();
+    addAuthToken(data, playerId, toServerAuthToken(authToken));
+    server.store.save();
+    PREF_DI(table.id, session.playerName, playerId);
+    co_await sendLoginResponse(table, ch, playerId, std::move(authToken));
+    if (not seat->isNew) {
+        co_await reconnectPlayer(server, table, ch, playerId, session);
         co_return session;
     }
-    co_await sendPlayerJoined(session);
-    co_await sendUserGames();
-    co_await sendLadder();
+    co_await sendPlayerJoined(table, session);
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
     co_return session;
 }
 
-auto handleAuthRequest(const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
+auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
 {
     const auto authRequest = makeMethod<AuthRequest>(msg);
     if (not authRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     const auto playerId = authRequest->player_id();
-    if ((std::size(ctx().players) == NumberOfPlayers and not ctx().players.contains(playerId))
-        or not verifyPlayerIdAndAuthToken(ctx().gameData, playerId, toServerAuthToken(authRequest->auth_token()))) {
-        auto error = fmt::format("party is full or unknown {} or wrong auth token", PREF_V(playerId));
+    const auto& data = server.store.data;
+    if (not verifyPlayerIdAndAuthToken(data, playerId, toServerAuthToken(authRequest->auth_token()))) {
+        auto error = fmt::format("unknown {} or wrong auth token", PREF_V(playerId));
         PREF_DW(error);
-        co_await sendAuthResponse(ch, std::move(error));
+        co_await sendAuthError(ch, std::move(error));
         co_return session;
     }
-    assert(userByPlayerId(ctx().gameData, playerId));
+    assert(userByPlayerId(data, playerId));
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerName = userByPlayerId(ctx().gameData, playerId)->get().player_name();
-    PREF_DI(playerName, playerId);
+    const auto playerName = userByPlayerId(data, playerId)->get().player_name();
     session.playerName = playerName;
-    if (isNewPlayer(playerId)) {
-        joinPlayer(ch, playerId, session);
-        co_await sendAuthResponse(ch, {}, playerName);
-    } else {
-        co_await sendAuthResponse(ch, {}, playerName);
-        co_await reconnectPlayer(ch, playerId, session);
+    auto seat = server.seat(ch, playerId, session);
+    if (not seat) {
+        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        co_await sendAuthError(ch, std::move(seat.error()));
+        co_return PlayerSession{};
+    }
+    auto& table = *seat->table;
+    PREF_DI(table.id, playerName, playerId);
+    co_await sendAuthResponse(table, ch, playerName);
+    if (not seat->isNew) {
+        co_await reconnectPlayer(server, table, ch, playerId, session);
         co_return session;
     }
-    co_await sendPlayerJoined(session);
-    co_await sendUserGames();
-    co_await sendLadder();
+    co_await sendPlayerJoined(table, session);
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
     co_return session;
 }
 
-auto handleLogout(const Message& msg) -> task<>
+// A message acts on the table of the connection it came from: one that names a player of another table is dropped
+template<typename Method>
+[[nodiscard]] auto makeTableMethod(const Table& table, const Message& msg) -> std::optional<Method>
 {
-    auto logout = makeMethod<Logout>(msg);
-    if (not logout) { co_return; }
-    auto& playerId = *logout->mutable_player_id();
-    PREF_DI(playerId);
-    revokeAuthToken(ctx().gameData, playerId, toServerAuthToken(logout->auth_token()));
-    storeGameData(ctx().gameDataPath, ctx().gameData);
-    co_await removePlayer(std::move(playerId));
+    auto result = makeMethod<Method>(msg);
+    if (result and not table.players.contains(result->player_id())) {
+        PREF_W("{}, error: {} names a player who is not at the table", PREF_V(table.id), msg.method());
+        return {};
+    }
+    return result;
 }
 
-auto handleReadyCheck(const Message& msg) -> task<>
+auto handleLogout(Server& server, Table& table, const Message& msg) -> task<>
 {
-    const auto readyCheck = makeMethod<ReadyCheck>(msg);
+    auto logout = makeTableMethod<Logout>(table, msg);
+    if (not logout) { co_return; }
+    auto& playerId = *logout->mutable_player_id();
+    PREF_DI(table.id, playerId);
+    revokeAuthToken(server.store.data, playerId, toServerAuthToken(logout->auth_token()));
+    server.store.save();
+    co_await removePlayer(server, table, std::move(playerId));
+}
+
+auto handleReadyCheck(Table& table, const Message& msg) -> task<>
+{
+    const auto readyCheck = makeTableMethod<ReadyCheck>(table, msg);
     if (not readyCheck) { co_return; }
     const auto playerId = readyCheck->player_id();
     const auto state = readyCheck->state();
-    PREF_I("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(state));
+    PREF_I("{}, {}, state: {}", PREF_V(table.id), PREF_V(playerId), ReadyCheckState_Name(state));
     if (state == ReadyCheckState::REQUESTED) {
-        for (auto& readyCheckState : players() | rv::transform(&Player::readyCheckState)) {
+        for (auto& readyCheckState : players(table) | rv::transform(&Player::readyCheckState)) {
             readyCheckState = ReadyCheckState::NOT_REQUESTED;
         }
     }
-    ctx().player(playerId).readyCheckState = (state == ReadyCheckState::REQUESTED) ? ReadyCheckState::ACCEPTED : state;
-    co_await forwardToAllExcept(msg, playerId);
-    if (rng::all_of(players(), equalTo(ReadyCheckState::ACCEPTED), &Player::readyCheckState)) { co_await startGame(); }
+    table.player(playerId).readyCheckState = (state == ReadyCheckState::REQUESTED) ? ReadyCheckState::ACCEPTED : state;
+    const auto isEveryoneReady = [&] {
+        return std::size(table.players) == NumberOfPlayers
+            and rng::all_of(players(table), equalTo(ReadyCheckState::ACCEPTED), &Player::readyCheckState);
+    };
+    // Decided before the message is forwarded: the players may answer at the same moment,
+    // and only the answer that completes the check starts the game
+    const auto isCheckCompleted = isEveryoneReady();
+    co_await forwardToAllExcept(table, msg, playerId);
+    if (isCheckCompleted and isEveryoneReady()) { co_await startGame(table); }
 }
 
-auto handleBidding(const Message& msg) -> task<>
+auto handleBidding(Table& table, const Message& msg) -> task<>
 {
-    auto bidding = makeMethod<Bidding>(msg);
+    auto bidding = makeTableMethod<Bidding>(table, msg);
     if (not bidding) { co_return; }
     const auto playerId = bidding->player_id();
     auto& bid = *bidding->mutable_bid();
-    const auto playerName = ctx().playerName(playerId);
-    PREF_DI(playerName, playerId, bid);
-    ctx().player(playerId).bid = std::move(bid);
-    co_await forwardToAllExcept(msg, playerId);
-    updateStageGame();
-    if (ctx().passGame.now) { co_await sendOpenTalon(); }
-    advanceWhoseTurn(ctx().stage);
-    co_await sendPlayerTurn(decidePlayerTurn());
+    const auto playerName = table.playerName(playerId);
+    PREF_DI(table.id, playerName, playerId, bid);
+    table.player(playerId).bid = std::move(bid);
+    co_await forwardToAllExcept(table, msg, playerId);
+    updateStageGame(table);
+    if (table.passGame.now) { co_await sendOpenTalon(table); }
+    advanceWhoseTurn(table, table.stage);
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-auto startPlayingFromForehand() -> task<>;
-auto finishDeal(bool isDownThreeTricks = false) -> task<>;
+auto startPlayingFromForehand(Table& table) -> task<>;
+auto finishDeal(Table& table, bool isDownThreeTricks = false) -> task<>;
 
-auto handleDiscardTalon(const Message& msg) -> task<>
+auto handleDiscardTalon(Table& table, const Message& msg) -> task<>
 {
-    auto discardTalon = makeMethod<DiscardTalon>(msg);
+    auto discardTalon = makeTableMethod<DiscardTalon>(table, msg);
     if (not discardTalon) { co_return; }
     const auto playerId = discardTalon->player_id();
-    auto& declarer = ctx().player(playerId);
+    auto& declarer = table.player(playerId);
     if (const auto isDownThreeTricks = discardTalon->bid() == PREF_PASS; isDownThreeTricks) {
         declarer.tricksTaken = declarerReqTricks(makeContractLevel(declarer.bid)) - 3;
         assert(declarer.tricksTaken >= 3 and declarer.tricksTaken <= 7);
-        for (auto& p : players()) {
+        for (auto& p : players(table)) {
             if (p.bid == playerId) { continue; }
             p.whistingChoice = PREF_PASS;
         }
-        co_await finishDeal(true);
+        co_await finishDeal(table, true);
         co_return;
     }
     declarer.bid = std::move(*discardTalon->mutable_bid());
     const auto& bid = declarer.bid;
     for (auto& card : *discardTalon->mutable_cards()) {
-        ctx().talon.discardedCards.push_back(card);
-        removeCardFromHand(playerId, std::move(card));
+        table.talon.discardedCards.push_back(card);
+        removeCardFromHand(table, playerId, std::move(card));
     }
-    auto& discardedCards = ctx().talon.discardedCards;
-    const auto playerName = ctx().playerName(playerId);
-    PREF_DI(playerName, playerId, discardedCards, bid);
-    ctx().trump = getTrump(bid);
-    co_await sendBidding(playerId, bid); // final bid
-    ctx().stage = bid.contains(PREF_SIX) and bid.contains(PREF_SPADE) ? GameStage::PLAYING : GameStage::WHISTING;
-    if (ctx().stage == GameStage::PLAYING) { // Stalingrad
-        for (auto& p : getTwoPassers()) {
+    auto& discardedCards = table.talon.discardedCards;
+    const auto playerName = table.playerName(playerId);
+    PREF_DI(table.id, playerName, playerId, discardedCards, bid);
+    table.trump = getTrump(bid);
+    co_await sendBidding(table, playerId, bid); // final bid
+    table.stage = bid.contains(PREF_SIX) and bid.contains(PREF_SPADE) ? GameStage::PLAYING : GameStage::WHISTING;
+    if (table.stage == GameStage::PLAYING) { // Stalingrad
+        for (auto& p : getTwoPassers(table)) {
             p.get().whistingChoice = PREF_WHIST;
-            co_await sendWhisting(p.get().id, p.get().whistingChoice);
+            co_await sendWhisting(table, p.get().id, p.get().whistingChoice);
         }
-        co_await startPlayingFromForehand();
+        co_await startPlayingFromForehand(table);
         co_return;
     }
-    advanceWhoseTurn();
-    co_await sendPlayerTurn(decidePlayerTurn());
+    advanceWhoseTurn(table);
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
 auto handlePingPong(const Message& msg, const ChannelPtr& ch) -> task<>
@@ -937,191 +979,198 @@ auto handlePingPong(const Message& msg, const ChannelPtr& ch) -> task<>
     co_await sendPingPong(msg, ch);
 }
 
-auto finishDeal(const bool isDownThreeTricks) -> task<>
+auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
 {
-    const auto isGameOver = co_await dealFinished(isDownThreeTricks);
-    PREF_DI(isGameOver);
+    const auto isGameOver = co_await dealFinished(table, isDownThreeTricks);
+    PREF_DI(table.id, isGameOver);
     if (isGameOver) {
-        clearGameState();
+        clearGameState(table);
         co_return;
     }
-    co_await sleepFor(3s, ctx().ex);
-    co_await dealCards();
-    setNextDealTurn();
-    co_await sendForehand();
-    ctx().stage = GameStage::BIDDING;
-    co_await sendPlayerTurn(decidePlayerTurn());
+    const auto gameId = table.gameId;
+    co_await sleepFor(table.dealPause, table.ex);
+    // a player may have left during the pause: that game is over
+    if (table.stage == GameStage::UNKNOWN or table.gameId != gameId) { co_return; }
+    co_await dealCards(table);
+    setNextDealTurn(table);
+    co_await sendForehand(table);
+    table.stage = GameStage::BIDDING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-auto updateDeclarerTakenTricks() -> void
+auto updateDeclarerTakenTricks(Table& table) -> void
 {
-    auto& declarer = getDeclarer();
+    auto& declarer = getDeclarer(table);
     declarer.tricksTaken = declarerReqTricks(makeContractLevel(declarer.bid));
 }
 
-auto openCards() -> task<>
+auto openCards(Table& table) -> task<>
 {
-    const auto& [p0, p1] = getTwoPassers();
-    co_await sendDealCardsExcept(p0.get().id, p0.get().hand);
-    co_await sendDealCardsExcept(p1.get().id, p1.get().hand);
+    const auto& [p0, p1] = getTwoPassers(table);
+    co_await sendDealCardsExcept(table, p0.get().id, p0.get().hand);
+    co_await sendDealCardsExcept(table, p1.get().id, p1.get().hand);
 }
 
-auto startPlayingFromForehand() -> task<>
+auto startPlayingFromForehand(Table& table) -> task<>
 {
-    forehandsTurn();
-    ctx().stage = GameStage::PLAYING;
-    co_await sendPlayerTurn(decidePlayerTurn());
+    forehandsTurn(table);
+    table.stage = GameStage::PLAYING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-auto handleHowToPlayChoice(Player& player) -> task<>
+auto handleHowToPlayChoice(Table& table, Player& player) -> task<>
 {
-    if (player.howToPlayChoice == PREF_OPENLY) { co_await openCardsAndLetAnotherWhisterPlay(); }
-    co_await startPlayingFromForehand();
+    if (player.howToPlayChoice == PREF_OPENLY) { co_await openCardsAndLetAnotherWhisterPlay(table); }
+    co_await startPlayingFromForehand(table);
 }
 
-auto handleWhisting(const Message& msg) -> task<>
+auto handleWhisting(Table& table, const Message& msg) -> task<>
 {
     using enum WhistingChoice;
     using enum GameStage;
-    const auto whisting = makeMethod<Whisting>(msg);
+    const auto whisting = makeTableMethod<Whisting>(table, msg);
     if (not whisting) { co_return; }
     const auto playerId = whisting->player_id();
     const auto choice = whisting->choice();
-    const auto playerName = ctx().playerName(playerId);
-    PREF_DI(playerName, playerId, choice);
-    ctx().player(playerId).whistingChoice += choice; // Pass + Whist, Pass + Pass, etc.
-    co_await forwardToAllExcept(msg, playerId);
-    if (Context::isHalfWhistAfterPass()) {
-        advanceWhoseTurn(); // skip declarer
-        advanceWhoseTurn();
-        ctx().stage = WHISTING;
-        co_return co_await sendPlayerTurn(decidePlayerTurn());
+    const auto playerName = table.playerName(playerId);
+    PREF_DI(table.id, playerName, playerId, choice);
+    table.player(playerId).whistingChoice += choice; // Pass + Whist, Pass + Pass, etc.
+    co_await forwardToAllExcept(table, msg, playerId);
+    if (table.isHalfWhistAfterPass()) {
+        advanceWhoseTurn(table); // skip declarer
+        advanceWhoseTurn(table);
+        table.stage = WHISTING;
+        co_return co_await sendPlayerTurn(table, decidePlayerTurn(table));
     }
-    if (Context::isWhistAfterHalfWhist()) {
+    if (table.isWhistAfterHalfWhist()) {
         {
-            auto& whister = playerByWhistingChoice(ctx().players, HalfWhist);
+            auto& whister = playerByWhistingChoice(table.players, HalfWhist);
             whister.whistingChoice = PREF_PASS;
-            co_await sendWhisting(whister.id, whister.whistingChoice);
+            co_await sendWhisting(table, whister.id, whister.whistingChoice);
         }
         {
-            auto& whister = playerByWhistingChoice(ctx().players, PassWhist);
+            auto& whister = playerByWhistingChoice(table.players, PassWhist);
             whister.whistingChoice = PREF_WHIST;
         }
-        ctx().stage = HOW_TO_PLAY;
-        co_return co_await sendPlayerTurn(decidePlayerTurn());
+        table.stage = HOW_TO_PLAY;
+        co_return co_await sendPlayerTurn(table, decidePlayerTurn(table));
     }
-    if (Context::isPassAfterHalfWhist()) {
-        playerByWhistingChoice(ctx().players, PassPass).whistingChoice = PREF_PASS;
-        ctx().passGame.resetRound();
-        updateDeclarerTakenTricks();
-        co_return co_await finishDeal();
+    if (table.isPassAfterHalfWhist()) {
+        playerByWhistingChoice(table.players, PassPass).whistingChoice = PREF_PASS;
+        table.passGame.resetRound();
+        updateDeclarerTakenTricks(table);
+        co_return co_await finishDeal(table);
     }
-    if (Context::areWhistersPass()) {
-        const auto wasTrustCheckTieBreakPending = std::exchange(ctx().isTrustCheckTieBreakPending, false);
-        if (const auto& declarer = getDeclarer(); isMiserOrTenGame(declarer) and not wasTrustCheckTieBreakPending) {
-            co_return co_await restartTrustCheckDecision(playerId);
+    if (table.areWhistersPass()) {
+        const auto wasTrustCheckTieBreakPending = std::exchange(table.isTrustCheckTieBreakPending, false);
+        if (const auto& declarer = getDeclarer(table);
+            isMiserOrTenGame(declarer) and not wasTrustCheckTieBreakPending) {
+            co_return co_await restartTrustCheckDecision(table, playerId);
         }
-        ctx().passGame.resetRound();
-        updateDeclarerTakenTricks();
-        co_return co_await finishDeal();
+        table.passGame.resetRound();
+        updateDeclarerTakenTricks(table);
+        co_return co_await finishDeal(table);
     }
-    const auto& declarer = getDeclarer();
+    const auto& declarer = getDeclarer(table);
     const auto contractLevel = makeContractLevel(declarer.bid);
     const auto isMiser = declarer.bid.contains(PREF_MIS);
-    const auto oneWhist = Context::areWhistersPassAndWhist();
-    const auto bothWhist = Context::areWhistersWhist();
+    const auto oneWhist = table.areWhistersPassAndWhist();
+    const auto bothWhist = table.areWhistersWhist();
     const auto oneOrBothWhist = oneWhist or bothWhist;
     if (isMiser and oneOrBothWhist) [[unlikely]] {
-        if (ctx().forehandId == declarer.id) {
-            ctx().isDeclarerFirstMiserTurn = true;
-        } else if (Context::areWhistersWhist()) {
-            co_await openCards();
-            co_await sendMiserCards();
+        if (table.forehandId == declarer.id) {
+            table.isDeclarerFirstMiserTurn = true;
+        } else if (table.areWhistersWhist()) {
+            co_await openCards(table);
+            co_await sendMiserCards(table);
         } else {
-            assert(ctx().areWhistersPassAndWhist());
-            co_await openCardsAndLetAnotherWhisterPlay();
-            co_await sendMiserCards();
+            assert(table.areWhistersPassAndWhist());
+            co_await openCardsAndLetAnotherWhisterPlay(table);
+            co_await sendMiserCards(table);
         }
-        co_return co_await startPlayingFromForehand();
+        co_return co_await startPlayingFromForehand(table);
     }
     if (bothWhist) {
-        if (contractLevel == ContractLevel::Ten) { co_await openCards(); }
-        co_return co_await startPlayingFromForehand();
+        if (contractLevel == ContractLevel::Ten) { co_await openCards(table); }
+        co_return co_await startPlayingFromForehand(table);
     }
     if (oneWhist) {
-        if (choice != PREF_WHIST) { setWhoseTurn(playerByWhistingChoice(ctx().players, Whist).id); }
+        if (choice != PREF_WHIST) { setWhoseTurn(table, playerByWhistingChoice(table.players, Whist).id); }
         if (contractLevel == ContractLevel::Ten) {
-            auto& whister = playerByWhistingChoice(ctx().players, Whist);
+            auto& whister = playerByWhistingChoice(table.players, Whist);
             whister.howToPlayChoice = PREF_OPENLY;
-            co_await sendHowToPlay(whister.id, whister.howToPlayChoice);
-            co_return co_await handleHowToPlayChoice(whister);
+            co_await sendHowToPlay(table, whister.id, whister.howToPlayChoice);
+            co_return co_await handleHowToPlayChoice(table, whister);
         }
-        ctx().stage = HOW_TO_PLAY;
-        co_return co_await sendPlayerTurn(decidePlayerTurn());
+        table.stage = HOW_TO_PLAY;
+        co_return co_await sendPlayerTurn(table, decidePlayerTurn(table));
     }
-    advanceWhoseTurn();
-    ctx().stage = WHISTING;
-    co_return co_await sendPlayerTurn(decidePlayerTurn());
+    advanceWhoseTurn(table);
+    table.stage = WHISTING;
+    co_return co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-auto handleHowToPlay(const Message& msg) -> task<>
+auto handleHowToPlay(Table& table, const Message& msg) -> task<>
 {
-    auto howToPlay = makeMethod<HowToPlay>(msg);
+    auto howToPlay = makeTableMethod<HowToPlay>(table, msg);
     if (not howToPlay) { co_return; }
     const auto playerId = howToPlay->player_id();
     auto& choice = *howToPlay->mutable_choice();
-    const auto playerName = ctx().playerName(playerId);
-    PREF_DI(playerName, playerId, choice);
-    auto& player = ctx().player(playerId);
+    const auto playerName = table.playerName(playerId);
+    PREF_DI(table.id, playerName, playerId, choice);
+    auto& player = table.player(playerId);
     player.howToPlayChoice = std::move(choice);
-    co_await forwardToAllExcept(msg, playerId);
-    co_await handleHowToPlayChoice(player);
+    co_await forwardToAllExcept(table, msg, playerId);
+    co_await handleHowToPlayChoice(table, player);
 }
 
-auto resetPassGameIfNeeded() -> void
+auto resetPassGameIfNeeded(Table& table) -> void
 {
-    if (ctx().passGame.round != 0 and hasDeclarerFulfilledContract()) { ctx().passGame.resetRound(); }
+    if (table.passGame.round != 0 and hasDeclarerFulfilledContract(table)) { table.passGame.resetRound(); }
 }
 
-auto handleMakeOffer(const Message& msg) -> task<>
+auto handleMakeOffer(Table& table, const Message& msg) -> task<>
 {
-    const auto makeOffer = makeMethod<MakeOffer>(msg);
+    const auto makeOffer = makeTableMethod<MakeOffer>(table, msg);
     if (not makeOffer) { co_return; }
     const auto playerId = makeOffer->player_id();
     const auto offerRequest = makeOffer->offer();
     const auto requestedTricks = makeOffer->tricks();
-    PREF_I("{}, offer: {}, tricks: {}", PREF_V(playerId), Offer_Name(offerRequest), requestedTricks);
-    auto& player = ctx().player(playerId);
-    const auto isPassGame = ctx().passGame.now;
-    auto* declarer = isPassGame ? nullptr : &getDeclarer();
+    PREF_I(
+        "{}, {}, offer: {}, tricks: {}", PREF_V(table.id), PREF_V(playerId), Offer_Name(offerRequest), requestedTricks);
+    auto& player = table.player(playerId);
+    const auto isPassGame = table.passGame.now;
+    auto* declarer = isPassGame ? nullptr : &getDeclarer(table);
     const auto isMiser = declarer != nullptr and declarer->bid.contains(PREF_MIS);
     const auto isDeclarerOffer = declarer != nullptr and declarer->id == player.id;
     if (offerRequest == Offer::OFFER_REQUESTED) {
         if (player.offer != Offer::OFFER_REQUESTED) {
-            if (isDeclarerOffer) { co_await sendDealCardsExcept(player.id, player.hand); }
-            if (isMiser) { co_await sendMiserCards(); }
+            if (isDeclarerOffer) { co_await sendDealCardsExcept(table, player.id, player.hand); }
+            if (isMiser) { co_await sendMiserCards(table); }
         }
-        for (auto& offer : players() | rv::filter(notEqualTo(playerId), &Player::id) | rv::transform(&Player::offer)) {
+        for (auto& offer :
+             players(table) | rv::filter(notEqualTo(playerId), &Player::id) | rv::transform(&Player::offer)) {
             offer = Offer::NO_OFFER;
         }
         player.offerTricks = requestedTricks;
         if (isPassGame) {
-            const auto remainingTricks = TotalTricksPerDeal - sum(players() | rv::transform(&Player::tricksTaken));
+            const auto remainingTricks = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
             player.tricksTaken += remainingTricks;
-            PREF_DI(playerId, remainingTricks, player.tricksTaken);
-            for (const auto& p : players()) { co_await sendGameState(p.conn.ch); }
-            co_return co_await finishDeal();
+            PREF_DI(table.id, playerId, remainingTricks, player.tricksTaken);
+            for (const auto& p : players(table)) { co_await sendGameState(table, p.conn.ch); }
+            co_return co_await finishDeal(table);
         }
     }
-    co_await forwardToAllExcept(msg, playerId);
+    co_await forwardToAllExcept(table, msg, playerId);
     player.offer = offerRequest;
-    if (rng::count_if(players(), equalTo(Offer::OFFER_ACCEPTED), &Player::offer) == std::ssize(getOneOrTwoWhisters())) {
-        const auto requesterIt = rng::find_if(players(), equalTo(Offer::OFFER_REQUESTED), &Player::offer);
-        assert(requesterIt != players().end());
+    if (rng::count_if(players(table), equalTo(Offer::OFFER_ACCEPTED), &Player::offer)
+        == std::ssize(getOneOrTwoWhisters(table))) {
+        const auto requesterIt = rng::find_if(players(table), equalTo(Offer::OFFER_REQUESTED), &Player::offer);
+        assert(requesterIt != players(table).end());
         auto& requester = *requesterIt;
-        const auto remainingTricks = TotalTricksPerDeal - sum(players() | rv::transform(&Player::tricksTaken));
-        if (ctx().areWhistersWhist()) {
-            auto whisters = getOneOrTwoWhisters();
+        const auto remainingTricks = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
+        if (table.areWhistersWhist()) {
+            auto whisters = getOneOrTwoWhisters(table);
             assert(std::size(whisters) == 2);
             assert(declarer != nullptr);
             const auto declarerTricks = std::clamp(requester.offerTricks, 0, remainingTricks);
@@ -1129,128 +1178,110 @@ auto handleMakeOffer(const Message& msg) -> task<>
             const auto whisterTricks = remainingTricks - declarerTricks;
             whisters[0].get().tricksTaken += (whisterTricks / 2) + (whisterTricks % 2);
             whisters[1].get().tricksTaken += whisterTricks / 2;
-            PREF_DI(remainingTricks, declarerTricks, declarer->tricksTaken, whisterTricks);
-        } else if (isMiser or ctx().areWhistersPassAndWhist()) {
-            auto& whister = playerByWhistingChoice(ctx().players, WhistingChoice::Whist);
+            PREF_DI(table.id, remainingTricks, declarerTricks, declarer->tricksTaken, whisterTricks);
+        } else if (isMiser or table.areWhistersPassAndWhist()) {
+            auto& whister = playerByWhistingChoice(table.players, WhistingChoice::Whist);
             assert(declarer != nullptr);
             const auto declarerTricks = std::clamp(requester.offerTricks, 0, remainingTricks);
             declarer->tricksTaken += declarerTricks;
             whister.tricksTaken += remainingTricks - declarerTricks;
-            PREF_DI(remainingTricks, declarerTricks, declarer->tricksTaken, whister.tricksTaken);
+            PREF_DI(table.id, remainingTricks, declarerTricks, declarer->tricksTaken, whister.tricksTaken);
         } else {
             assert(declarer != nullptr);
             declarer->tricksTaken += remainingTricks;
-            PREF_DI(remainingTricks, declarer->tricksTaken);
+            PREF_DI(table.id, remainingTricks, declarer->tricksTaken);
         }
-        resetPassGameIfNeeded();
+        resetPassGameIfNeeded(table);
         // TODO: create GameState once
         // TODO: send only taken tricks
-        for (const auto& p : players()) { co_await sendGameState(p.conn.ch); }
-        co_await finishDeal();
+        for (const auto& p : players(table)) { co_await sendGameState(table, p.conn.ch); }
+        co_await finishDeal(table);
     }
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto handlePlayCard(const Message& msg) -> task<>
+auto handlePlayCard(Table& table, const Message& msg) -> task<>
 {
-    auto playCard = makeMethod<PlayCard>(msg);
+    auto playCard = makeTableMethod<PlayCard>(table, msg);
     if (not playCard) { co_return; }
     const auto playerId = playCard->player_id();
     auto& card = *playCard->mutable_card();
-    const auto playerName = ctx().playerName(playerId);
-    PREF_DI(playerName, playerId, card);
-    ctx().trick.emplace_back(std::string{playerId}, card);
-    removeCardFromHand(playerId, std::move(card));
-    co_await forwardToAll(msg);
-    if (ctx().isDeclarerFirstMiserTurn) {
-        ctx().isDeclarerFirstMiserTurn = false;
-        if (Context::areWhistersWhist()) {
-            co_await openCards();
+    const auto playerName = table.playerName(playerId);
+    PREF_DI(table.id, playerName, playerId, card);
+    table.trick.emplace_back(std::string{playerId}, card);
+    removeCardFromHand(table, playerId, std::move(card));
+    co_await forwardToAll(table, msg);
+    if (table.isDeclarerFirstMiserTurn) {
+        table.isDeclarerFirstMiserTurn = false;
+        if (table.areWhistersWhist()) {
+            co_await openCards(table);
         } else {
-            assert(Context::areWhistersPassAndWhist());
-            co_await openCardsAndLetAnotherWhisterPlay();
+            assert(table.areWhistersPassAndWhist());
+            co_await openCardsAndLetAnotherWhisterPlay(table);
         }
     }
-    if (const auto isNotTrickFinished = (std::size(ctx().trick) != 3); isNotTrickFinished) {
-        advanceWhoseTurn();
+    if (const auto isNotTrickFinished = (std::size(table.trick) != 3); isNotTrickFinished) {
+        advanceWhoseTurn(table);
     } else {
-        const auto winnerId = decideTrickWinner();
-        co_await sendTrickFinished();
-        if (const auto isDealFinished = rng::all_of(players(), &Hand::empty, &Player::hand); isDealFinished) {
-            resetPassGameIfNeeded();
-            co_return co_await finishDeal();
+        const auto winnerId = decideTrickWinner(table);
+        co_await sendTrickFinished(table);
+        if (const auto isDealFinished = rng::all_of(players(table), &Hand::empty, &Player::hand); isDealFinished) {
+            resetPassGameIfNeeded(table);
+            co_return co_await finishDeal(table);
         }
-        if (not ctx().passGame.now) {
-            setWhoseTurn(winnerId);
+        if (not table.passGame.now) {
+            setWhoseTurn(table, winnerId);
         } else {
-            ++ctx().talon.open;
-            if (ctx().talon.open == 1) {
-                co_await sendOpenTalon();
-                forehandsTurn();
-            } else if (ctx().talon.open == 2) {
-                forehandsTurn();
+            ++table.talon.open;
+            if (table.talon.open == 1) {
+                co_await sendOpenTalon(table);
+                forehandsTurn(table);
+            } else if (table.talon.open == 2) {
+                forehandsTurn(table);
             } else {
-                setWhoseTurn(winnerId);
+                setWhoseTurn(table, winnerId);
             }
         }
     }
-    if (const auto declarerId = findDeclarerId(); declarerId) {
-        const auto isMiser = ctx().player((*declarerId).get()).bid.contains(PREF_MIS);
-        if (isMiser and (*declarerId).get() == playerId) { co_await sendMiserCards(); }
+    if (const auto declarerId = findDeclarerId(table); declarerId) {
+        const auto isMiser = table.player((*declarerId).get()).bid.contains(PREF_MIS);
+        if (isMiser and (*declarerId).get() == playerId) { co_await sendMiserCards(table); }
     }
-    ctx().stage = GameStage::PLAYING;
-    co_await sendPlayerTurn(decidePlayerTurn());
+    table.stage = GameStage::PLAYING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
 
-auto handleLog(const Message& msg) -> void
+auto handleLog(const PlayerSession& session, const Message& msg) -> void
 {
     const auto log = makeMethod<Log>(msg);
     if (not log) { return; }
-    PREF_I("[client] {}, playerId: {}", log->text(), log->player_id());
+    PREF_I("{}, [client] {}, playerId: {}", PREF_V(session.tableId), log->text(), log->player_id());
 }
 
-auto handleSpeechBubble(const Message& msg) -> task<>
+auto handleSpeechBubble(Table& table, const Message& msg) -> task<>
 {
-    const auto speechBubble = makeMethod<SpeechBubble>(msg);
+    const auto speechBubble = makeTableMethod<SpeechBubble>(table, msg);
     if (not speechBubble) { co_return; }
     const auto playerId = speechBubble->player_id();
-    PREF_DI(playerId);
-    co_await forwardToAllExcept(msg, playerId);
+    PREF_DI(table.id, playerId);
+    co_await forwardToAllExcept(table, msg, playerId);
 }
 
-auto handleAudioSignal(const Message& msg) -> task<>
+auto handleAudioSignal(Table& table, const Message& msg) -> task<>
 {
     const auto audioSignal = makeMethod<AudioSignal>(msg);
     if (not audioSignal) { co_return; }
     const auto fromPlayerId = audioSignal->from_player_id();
     const auto toPlayerId = audioSignal->to_player_id();
-    PREF_DI(fromPlayerId, toPlayerId);
-    co_await forwardToOne(toPlayerId, msg);
+    PREF_DI(table.id, fromPlayerId, toPlayerId);
+    if (not table.players.contains(fromPlayerId) or not table.players.contains(toPlayerId)) {
+        PREF_W("{}, error: AudioSignal names a player who is not at the table", PREF_V(table.id));
+        co_return;
+    }
+    co_await forwardToOne(table, toPlayerId, msg);
 }
 
-auto dispatchMessage(const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg) -> task<>
-{ // clang-format off
-    if (not msg) { co_return; }
-    const auto method = msg->method();
-    if (method == "LoginRequest") { session = co_await handleLoginRequest(*msg, ch); co_return; }
-    if (method == "AuthRequest") { session = co_await handleAuthRequest(*msg, ch); co_return; }
-    if (session.id == 0) { co_return; }
-    if (method == "Logout") { co_await handleLogout(*msg); co_return; }
-    if (method == "ReadyCheck") { co_await handleReadyCheck(*msg); co_return; }
-    if (method == "Bidding") { co_await handleBidding(*msg); co_return; }
-    if (method == "DiscardTalon") { co_await handleDiscardTalon(*msg); co_return; }
-    if (method == "Whisting") { co_await handleWhisting(*msg); co_return; }
-    if (method == "HowToPlay") { co_await handleHowToPlay(*msg); co_return; }
-    if (method == "MakeOffer") { co_await handleMakeOffer(*msg); co_return; }
-    if (method == "PlayCard") { co_await handlePlayCard(*msg); co_return; }
-    if (method == "SpeechBubble") { co_await handleSpeechBubble(*msg); co_return; }
-    if (method == "PingPong") { co_await handlePingPong(*msg, ch); co_return; }
-    if (method == "Log") { handleLog(*msg); co_return; }
-    if (method == "AudioSignal") { co_await handleAudioSignal(*msg); co_return; }
-    PREF_W("error: unknown {}", PREF_V(method));
-} // clang-format on
-
-auto launchSession(Stream ws) -> task<>
+auto launchSession(Server& server, Stream ws) -> task<>
 {
     ws.binary(true);
     ws.set_option(web::stream_base::timeout::suggested(beast::role_type::server));
@@ -1265,9 +1296,9 @@ auto launchSession(Stream ws) -> task<>
     co_await (
 #ifdef PREF_SSL
         ws.next_layer().async_handshake(net::ssl::stream_base::server, netx::use_sender)
-        | stdx::let_value([&] { return ws.async_accept(netx::use_sender); })
+        | stdx::let_value([&] { return ws.async_accept(useSender(ws)); })
 #else // PREF_SSL
-        ws.async_accept(netx::use_sender)
+        ws.async_accept(useSender(ws))
 #endif // PREF_SSL
         | stdx::then([&] {
               static constexpr auto channelSize = 128;
@@ -1276,11 +1307,11 @@ auto launchSession(Stream ws) -> task<>
           })
         | stdx::let_value([&] {
               return ex::repeat_effect_until(
-                  ws.async_read(buf, netx::use_sender)
+                  ws.async_read(buf, useSender(ws))
                   | stdx::let_value([&](const std::uint64_t bytes) {
                         assert(bytes == buf.size());
                         auto _ = ex::scope_guard{[&] noexcept { buf.consume(buf.size()); }};
-                        return dispatchMessage(chn, ssn, makeMessage(buf.data().data(), buf.size()));
+                        return dispatchMessage(server, chn, ssn, makeMessage(buf.data().data(), buf.size()));
                     })
                   | stdx::then([&] { return ssn.id == 0; })
                   | stdx::upon_stopped([] {
@@ -1297,15 +1328,12 @@ auto launchSession(Stream ws) -> task<>
                   assert(chn->is_open());
                   scp.request_stop();
               }
-              const auto& playerId = ssn.playerId;
-              if (std::empty(playerId)
-                  or not ctx().players.contains(playerId)
-                  or ssn.id == 0
-                  or ssn.id != ctx().player(playerId).sessionId) {
-                  return;
-              }
+              // nothing to wait for when the player has left or another connection took the seat over
+              auto table = server.findTable(ssn.tableId);
+              if (ssn.id == 0 or not table or not table->isSeated(ssn)) { return; }
               stdx::start_detached(
-                  stdx::starts_on(sch, disconnected(playerId) | stdx::upon_error(Detached("disconnected"))));
+                  stdx::starts_on(
+                      sch, disconnected(server, std::move(table), ssn) | stdx::upon_error(Detached("disconnected"))));
           })
         | stdx::upon_error([](const std::exception_ptr& error) { PrintError("launchSession", error); }));
     co_await scp.on_empty();
@@ -1321,51 +1349,142 @@ Player::Player(Id aId, Name aName, PlayerSession::Id aSessionId, const ChannelPt
 {
 }
 
-auto Context::whoseTurnId() const -> Player::IdView
+auto Table::phase() const -> TablePhase
+{
+    using enum TablePhase;
+    if (isClosed) { return Closed; }
+    if (stage != GameStage::UNKNOWN) { return Game; }
+    return std::size(players) == NumberOfPlayers ? Seated : Lobby;
+}
+
+auto Table::isSeated(const PlayerSession& session) const -> bool
+{
+    const auto it = players.find(session.playerId);
+    return it != std::end(players) and it->second.sessionId == session.id;
+}
+
+auto Table::whoseTurnId() const -> Player::IdView
 { return whoseTurnPlayerId; }
 
-auto Context::player(const Player::IdView playerId) const -> Player&
+auto Table::player(const Player::IdView playerId) const -> Player&
 {
     assert(players.contains(playerId) and "player exists");
     return players.find(playerId)->second;
 }
 
-auto Context::playerName(const Player::IdView playerId) const -> Player::NameView
+auto Table::playerName(const Player::IdView playerId) const -> Player::NameView
 { return player(playerId).name; }
 
-auto Context::areWhistersPass() -> bool
+auto Table::areWhistersPass() const -> bool
 { return 2 == countWhistingChoice(WhistingChoice::Pass); }
 
-auto Context::areWhistersWhist() -> bool
+auto Table::areWhistersWhist() const -> bool
 { return 2 == countWhistingChoice(WhistingChoice::Whist); }
 
-auto Context::areWhistersPassAndWhist() -> bool
+auto Table::areWhistersPassAndWhist() const -> bool
 {
     return 1 == countWhistingChoice(WhistingChoice::Pass) //
         and 1 == countWhistingChoice(WhistingChoice::Whist);
 }
 
-auto Context::isHalfWhistAfterPass() -> bool
+auto Table::isHalfWhistAfterPass() const -> bool
 {
     return 1 == countWhistingChoice(WhistingChoice::Pass) //
         and 1 == countWhistingChoice(WhistingChoice::HalfWhist);
 }
 
-auto Context::isPassAfterHalfWhist() -> bool
+auto Table::isPassAfterHalfWhist() const -> bool
 { return 1 == countWhistingChoice(WhistingChoice::PassPass); }
 
-auto Context::isWhistAfterHalfWhist() -> bool
+auto Table::isWhistAfterHalfWhist() const -> bool
 { return 1 == countWhistingChoice(WhistingChoice::PassWhist); }
 
-auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
+auto Table::countWhistingChoice(const WhistingChoice choice) const -> std::ptrdiff_t
 {
-    const auto values = pref::players();
+    const auto values = pref::players(*this);
     return rng::count_if(
         values
             | rv::transform(&Player::whistingChoice)
             | rv::filter(rng::not_fn(&std::string::empty))
             | rv::transform(&makeWhistingChoice),
         equalTo(choice));
+}
+
+Server::Server(net::any_io_executor executor, GameStore gameStore)
+    : ex{std::move(executor)}
+    , store{std::move(gameStore)}
+    , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
+    , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store.data)}
+{
+}
+
+auto Server::findTable(const TableId tableId) const -> TablePtr
+{
+    const auto it = tables.find(tableId);
+    return it != std::end(tables) ? it->second : nullptr;
+}
+
+auto Server::findTableByPlayer(const Player::IdView playerId) const -> TablePtr
+{
+    const auto tableId = lobbies->findByPlayer(playerId);
+    return tableId ? findTable(*tableId) : nullptr;
+}
+
+auto Server::openTable() -> TablePtr
+{
+    const auto tableId = lobbies->create();
+    PREF_DI(tableId);
+    return tables.emplace(tableId, std::make_shared<Table>(tableId, ex, store, dealPause)).first->second;
+}
+
+auto Server::closeTable(Table& table) -> void
+{
+    PREF_DI(table.id);
+    assert(std::empty(table.players) and "nobody sits at the table");
+    table.isClosed = true;
+    lobbies->remove(table.id);
+    tables.erase(table.id);
+}
+
+auto Server::seat(const ChannelPtr& ch, const Player::IdView playerId, PlayerSession& session)
+    -> std::expected<Seat, std::string>
+{
+    if (auto table = findTableByPlayer(playerId)) { return Seat{.table = std::move(table), .isNew = false}; }
+    const auto decision = joinPolicy->decide(playerId, *lobbies);
+    if (const auto* reject = std::get_if<RejectJoin>(&decision)) { return std::unexpected{reject->error}; }
+    const auto* join = std::get_if<JoinLobby>(&decision);
+    auto table = join != nullptr ? findTable(join->id) : openTable();
+    // the lobby keeps the limit of players whatever the policy decides
+    if (not table or not lobbies->seat(table->id, playerId)) {
+        if (table and std::empty(table->players)) { closeTable(*table); }
+        return std::unexpected{std::string{PartyIsFull}};
+    }
+    session.id = nextSessionId();
+    session.playerId = playerId;
+    session.tableId = table->id;
+    PREF_DI(session.tableId, session.playerId, session.playerName, session.id);
+    table->players.emplace(session.playerId, Player{session.playerId, session.playerName, session.id, ch});
+    return Seat{.table = std::move(table), .isNew = true};
+}
+
+auto Server::unseat(Table& table, const Player::IdView playerId) -> void
+{
+    lobbies->unseat(playerId);
+    if (const auto it = table.players.find(playerId); it != std::end(table.players)) { table.players.erase(it); }
+    if (std::empty(table.players)) { closeTable(table); }
+}
+
+auto Server::nextSessionId() -> PlayerSession::Id
+{ return ++lastSessionId; }
+
+auto Server::shutdown() -> void
+{
+    const auto closing = std::exchange(tables, {});
+    for (const auto& [tableId, table] : closing) {
+        table->isClosed = true;
+        table->players.clear(); // the connections and the timers go while their executor is alive
+        lobbies->remove(tableId);
+    }
 }
 
 [[nodiscard]] auto beats(const Beat beat) -> bool
@@ -1379,19 +1498,20 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
     return candidateSuit == leadSuit;
 }
 
-[[nodiscard]] auto decideTrickWinner(const std::vector<PlayedCard>& trick, const std::string_view trump) -> Player::Id
+[[nodiscard]] auto decideTrickWinner(
+    const std::vector<PlayedCard>& trick, const std::string_view trump, const CardNameView talonCard) -> Player::Id
 { // clang-format off
     assert(std::size(trick) == NumberOfPlayers and "all players played cards");
     const auto& firstCard = trick.front();
-    const auto& leadSuit = cardSuit(not std::empty(ctx().talon.current) ? ctx().talon.current : firstCard.name);
-    ctx().talon.current.clear();
+    const auto& leadSuit = cardSuit(not std::empty(talonCard) ? talonCard : CardNameView{firstCard.name});
     return rng::accumulate(trick, firstCard, [&](const PlayedCard& best, const PlayedCard& candidate) {
         return beats({candidate.name, best.name, leadSuit, trump}) ? candidate : best; // NOLINT(modernize-use-designated-initializers)
     }).playerId;
 } // clang-format on
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-[[nodiscard]] auto calculateDealScore(const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore
+[[nodiscard]] auto calculateDealScore(
+    const ScoreSheet& scoreSheet, const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore
 {
     assert(std::size(whisters) == 2);
 
@@ -1411,10 +1531,10 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
     const auto whistersTakenTricks = w1.tricksTaken + w2.tricksTaken;
     assert(0 <= whistersTakenTricks and whistersTakenTricks <= TotalTricksPerDeal);
 
-    const auto totalPool = [](const Player::IdView playerId) {
+    const auto totalPool = [&](const Player::IdView playerId) {
         const auto key = std::string{playerId};
-        if (not ctx().scoreSheet.contains(key)) { return 0; }
-        const auto total = sum(ctx().scoreSheet.at(key).pool);
+        if (not scoreSheet.contains(key)) { return 0; }
+        const auto total = sum(scoreSheet.at(key).pool);
         assert(0 <= total and total <= ScoreTarget);
         return total;
     };
@@ -1503,15 +1623,49 @@ auto Context::countWhistingChoice(const WhistingChoice choice) -> std::ptrdiff_t
     return result;
 }
 
+auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg) -> task<>
+{ // clang-format off
+    if (not msg) { co_return; }
+    const auto method = msg->method();
+    if (method == "LoginRequest") { session = co_await handleLoginRequest(server, *msg, ch); co_return; }
+    if (method == "AuthRequest") { session = co_await handleAuthRequest(server, *msg, ch); co_return; }
+    if (session.id == 0) { co_return; }
+    if (method == "PingPong") { co_await handlePingPong(*msg, ch); co_return; }
+    if (method == "Log") { handleLog(session, *msg); co_return; }
+    // The message goes to the table of the connection and to no other one.
+    // The table is held until the message is handled: it may be closed in the meantime.
+    const auto tablePtr = server.findTable(session.tableId);
+    if (not tablePtr or not tablePtr->isSeated(session)) {
+        PREF_W(
+            "{}, error: {} from a player who is not at the table, {}",
+            PREF_V(session.tableId),
+            method,
+            PREF_V(session.playerId));
+        co_return;
+    }
+    auto& table = *tablePtr;
+    if (method == "Logout") { co_await handleLogout(server, table, *msg); co_return; }
+    if (method == "ReadyCheck") { co_await handleReadyCheck(table, *msg); co_return; }
+    if (method == "Bidding") { co_await handleBidding(table, *msg); co_return; }
+    if (method == "DiscardTalon") { co_await handleDiscardTalon(table, *msg); co_return; }
+    if (method == "Whisting") { co_await handleWhisting(table, *msg); co_return; }
+    if (method == "HowToPlay") { co_await handleHowToPlay(table, *msg); co_return; }
+    if (method == "MakeOffer") { co_await handleMakeOffer(table, *msg); co_return; }
+    if (method == "PlayCard") { co_await handlePlayCard(table, *msg); co_return; }
+    if (method == "SpeechBubble") { co_await handleSpeechBubble(table, *msg); co_return; }
+    if (method == "AudioSignal") { co_await handleAudioSignal(table, *msg); co_return; }
+    PREF_W("{}, error: unknown {}", PREF_V(table.id), PREF_V(method));
+} // clang-format on
+
 auto createAcceptor(
+    Server& server,
 #ifdef PREF_SSL
     net::ssl::context ssl,
 #endif // PREF_SSL
-    tcp::endpoint endpoint,
-    net::any_io_executor ex) -> task<>
+    tcp::endpoint endpoint) -> task<>
 {
     PREF_I();
-    auto acceptor = Acceptor{ex, endpoint};
+    auto acceptor = Acceptor{server.ex, endpoint};
     auto sch = co_await stdx::get_scheduler();
     co_await ex::repeat_effect_until(
         acceptor.async_accept()
@@ -1521,7 +1675,7 @@ auto createAcceptor(
 #else // PREF_SSL
               auto ws = Stream{std::move(socket)};
 #endif // PREF_SSL
-              stdx::start_detached(stdx::starts_on(sch, launchSession(std::move(ws))));
+              stdx::start_detached(stdx::starts_on(sch, launchSession(server, std::move(ws))));
               return false;
           })
         | stdx::upon_error([](const std::exception_ptr& error) {

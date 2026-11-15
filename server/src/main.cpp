@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <gsl/gsl>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,9 +37,9 @@ namespace {
 #define PREF_SSL_OPTS ""
 #endif // PREF_SSL
 
-auto handleSignals() -> task<>
+auto handleSignals(net::any_io_executor ex) -> task<>
 {
-    auto signals = SignalSet{ctx().ex, SIGINT, SIGTERM};
+    auto signals = SignalSet{std::move(ex), SIGINT, SIGTERM};
     const auto [result, signal] = co_await signals.async_wait();
     PREF_I("{}, signal: {} ({})", PREF_V(result), signal == SIGINT ? "SIGINT" : "SIGTERM", signal);
 }
@@ -61,33 +62,35 @@ auto main(const int argc, const char* const argv[]) -> int
         auto const address = net::ip::make_address(args.at("<address>").asString());
         auto const port = gsl::narrow<std::uint16_t>(args.at("<port>").asLong());
         spdlog::set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
-        auto pool = execpools::asio_thread_pool{1};
-        auto ex = pool.get_executor();
-        auto& ctx = pref::ctx(ex);
+        auto store = pref::GameStore{};
         if (args.contains("<data>") and args.at("<data>").isString()) {
-            ctx.gameDataPath = args.at("<data>").asString();
-            ctx.gameData = pref::loadGameData(ctx.gameDataPath);
+            store = pref::GameStore{args.at("<data>").asString()};
         } else {
             PREF_W("game data is not provided");
         }
-        ctx.gameId = pref::lastGameId(ctx.gameData);
-        PREF_I("season: {}, lastGameId: {}", pref::currentSeasonId(ctx.gameData), ctx.gameId);
+        PREF_I("season: {}, lastGameId: {}", pref::currentSeasonId(store.data), store.gameId);
+        // The server is declared before the pool to outlive it: the sessions run on the thread of the pool
+        auto server = std::optional<pref::Server>{};
+        auto pool = execpools::asio_thread_pool{1};
+        auto ex = pool.get_executor();
+        server.emplace(ex, std::move(store));
 #ifdef PREF_SSL
         auto accept = pref::createAcceptor(
+            *server,
             pref::loadCertificate(
                 args.at("--cert").asString(), args.at("--key").asString(), args.at("--dh").asString()),
-            {address, port},
-            std::move(ex));
+            {address, port});
 #else // PREF_SSL
-        auto accept = pref::createAcceptor({address, port}, std::move(ex));
+        auto accept = pref::createAcceptor(*server, {address, port});
 #endif // PREF_SSL
         auto sch = pool.get_scheduler();
         stdx::sync_wait(
             ex::when_any(
                 stdx::starts_on(sch, std::move(accept)), //
-                stdx::starts_on(sch, pref::handleSignals())));
+                stdx::starts_on(sch, pref::handleSignals(std::move(ex)))));
         PREF_I("shutdown");
-        ctx.shutdown();
+        // on the thread of the pool, as everything else that touches the tables
+        stdx::sync_wait(stdx::starts_on(sch, stdx::just() | stdx::then([&] { server->shutdown(); })));
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         PREF_DE(error);

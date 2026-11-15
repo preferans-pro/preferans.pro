@@ -5,6 +5,8 @@
 
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "game_data.hpp"
+#include "lobby.hpp"
 #include "proto/pref.pb.h"
 #include "transport.hpp"
 
@@ -13,11 +15,14 @@
 #include <range/v3/all.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
+#include <expected>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -30,9 +35,10 @@ using Hand = std::set<CardName>;
 struct PlayerSession {
     using Id = std::uint64_t;
 
-    Id id{};
+    Id id{}; // unique within the server, zero until the player is logged in
     std::string playerId;
     std::string playerName;
+    TableId tableId{};
 };
 
 struct Player {
@@ -170,24 +176,43 @@ struct PassGame {
     }
 };
 
-struct Context {
+// The state of the table is derived from who sits at it and from its game
+enum class TablePhase {
+    Lobby, // waits for the players
+    Seated, // all the players are in: ready check, or between the games
+    Game,
+    Closed, // the last player left
+};
+
+// A lobby and, once all the players are in, the table with its game. It owns all the state of one game, nothing of it
+// is shared with the other tables.
+struct Table {
     using Players = std::map<Player::Id, Player, std::less<>>;
 
-    explicit Context(net::any_io_executor executor)
-        : ex{std::move(executor)}
+    Table(
+        const TableId aId,
+        net::any_io_executor executor,
+        GameStore& gameStore,
+        const std::chrono::milliseconds pauseBetweenDeals)
+        : id{aId}
+        , ex{std::move(executor)}
+        , store{gameStore}
+        , dealPause{pauseBetweenDeals}
     {
     }
 
+    [[nodiscard]] auto phase() const -> TablePhase;
+    [[nodiscard]] auto isSeated(const PlayerSession& session) const -> bool;
     [[nodiscard]] auto whoseTurnId() const -> Player::IdView;
     [[nodiscard]] auto player(Player::IdView playerId) const -> Player&;
     [[nodiscard]] auto playerName(Player::IdView playerId) const -> Player::NameView;
-    [[nodiscard]] static auto areWhistersPass() -> bool;
-    [[nodiscard]] static auto areWhistersWhist() -> bool;
-    [[nodiscard]] static auto areWhistersPassAndWhist() -> bool;
-    [[nodiscard]] static auto isHalfWhistAfterPass() -> bool;
-    [[nodiscard]] static auto isPassAfterHalfWhist() -> bool;
-    [[nodiscard]] static auto isWhistAfterHalfWhist() -> bool;
-    [[nodiscard]] static auto countWhistingChoice(WhistingChoice choice) -> std::ptrdiff_t;
+    [[nodiscard]] auto areWhistersPass() const -> bool;
+    [[nodiscard]] auto areWhistersWhist() const -> bool;
+    [[nodiscard]] auto areWhistersPassAndWhist() const -> bool;
+    [[nodiscard]] auto isHalfWhistAfterPass() const -> bool;
+    [[nodiscard]] auto isPassAfterHalfWhist() const -> bool;
+    [[nodiscard]] auto isWhistAfterHalfWhist() const -> bool;
+    [[nodiscard]] auto countWhistingChoice(WhistingChoice choice) const -> std::ptrdiff_t;
 
     auto clear() -> void
     {
@@ -204,10 +229,11 @@ struct Context {
         for (auto&& [_, p] : players) { p.clear(); }
     }
 
-    auto shutdown() -> void
-    { players.clear(); }
-
+    TableId id{};
     net::any_io_executor ex;
+    GameStore& store; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+    std::chrono::milliseconds dealPause{};
+    bool isClosed{};
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
     Player::Id whoseTurnPlayerId;
@@ -222,8 +248,6 @@ struct Context {
     Player::Id forehandId;
     std::vector<Player::Id> tableOrder;
     ScoreSheet scoreSheet;
-    fs::path gameDataPath;
-    GameData gameData;
     bool isDeclarerFirstMiserTurn{};
     bool isTrustCheckTieBreakPending{};
 
@@ -233,14 +257,47 @@ struct Context {
     std::int32_t gameDuration{};
 };
 
-[[nodiscard]] inline auto ctx(net::any_io_executor ex = {}) -> Context&
-{
-    static auto ctx = Context{std::move(ex)};
-    return ctx;
-}
+// Whoever works with a table across suspension points holds it, a closed table included
+using TablePtr = std::shared_ptr<Table>;
 
-inline constexpr auto ToPlayerId = &Context::Players::value_type::first;
-inline constexpr auto ToPlayer = &Context::Players::value_type::second;
+struct Seat {
+    TablePtr table;
+    bool isNew{}; // the player has just sat down, otherwise they come back to their seat
+};
+
+// Everything the server runs: the persisted data, the lobby lookup, the join policy and the live tables.
+// It owns the lifecycle of the tables: a table is opened for its first player and closed when the last one leaves.
+struct Server {
+    Server(net::any_io_executor executor, GameStore gameStore);
+    Server(const Server&) = delete;
+    Server(Server&&) = delete;
+    auto operator=(const Server&) -> Server& = delete;
+    auto operator=(Server&&) -> Server& = delete;
+    ~Server() = default;
+
+    [[nodiscard]] auto findTable(TableId tableId) const -> TablePtr;
+    [[nodiscard]] auto findTableByPlayer(Player::IdView playerId) const -> TablePtr;
+    [[nodiscard]] auto openTable() -> TablePtr;
+    auto closeTable(Table& table) -> void;
+    // The seat of the player, taken with `session` when they don't have one: the join policy picks the lobby
+    [[nodiscard]] auto seat(const ChannelPtr& ch, Player::IdView playerId, PlayerSession& session)
+        -> std::expected<Seat, std::string>;
+    auto unseat(Table& table, Player::IdView playerId) -> void;
+    [[nodiscard]] auto nextSessionId() -> PlayerSession::Id;
+    auto shutdown() -> void;
+
+    net::any_io_executor ex;
+    GameStore store;
+    std::unique_ptr<LobbyDirectory> lobbies;
+    std::unique_ptr<JoinPolicy> joinPolicy;
+    std::map<TableId, TablePtr> tables;
+    std::chrono::milliseconds dealPause = 3s;
+    std::chrono::seconds reconnectTimeout = 60s;
+    PlayerSession::Id lastSessionId{};
+};
+
+inline constexpr auto ToPlayerId = &Table::Players::value_type::first;
+inline constexpr auto ToPlayer = &Table::Players::value_type::second;
 inline constexpr auto TotalTricksPerDeal = 10;
 using SeatingPermutation = std::array<std::size_t, NumberOfPlayers>;
 inline constexpr auto ThreePlayerTablePermutations = std::array<SeatingPermutation, 6>{{
@@ -264,14 +321,22 @@ struct Beat {
 
 [[nodiscard]] auto beats(Beat beat) -> bool;
 
-[[nodiscard]] auto decideTrickWinner(const std::vector<PlayedCard>& trick, std::string_view trump) -> Player::Id;
-[[nodiscard]] auto calculateDealScore(const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore;
+// `talonCard` is the open card of the talon, it leads the trick in a pass game
+[[nodiscard]] auto decideTrickWinner(
+    const std::vector<PlayedCard>& trick, std::string_view trump, CardNameView talonCard = {}) -> Player::Id;
+// `scoreSheet` is the score of the game before the deal
+[[nodiscard]] auto calculateDealScore(
+    const ScoreSheet& scoreSheet, const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore;
+
+// Handles a message of the connection `ch` that `session` belongs to
+auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg)
+    -> task<>;
 
 auto createAcceptor(
+    Server& server,
 #ifdef PREF_SSL
     net::ssl::context ssl,
 #endif // PREF_SSL
-    net::ip::tcp::endpoint endpoint,
-    net::any_io_executor ex) -> task<>;
+    net::ip::tcp::endpoint endpoint) -> task<>;
 
 }; // namespace pref

@@ -141,6 +141,7 @@ TEST_CASE("calculateDealScore")
                  { 9,  1,  90,  0},
                  {10,  0, 100,  0}}));
         const auto actual = calculateDealScore(
+            {},
             { .id = de, .contractLevel = ContractLevel::Miser, .tricksTaken = tricksDeclarer},
             {{.id = w1, .choice = Whist,                       .tricksTaken = tricksW1},
              {.id = w2, .choice = Whist,                       .tricksTaken = 0}});
@@ -162,6 +163,7 @@ TEST_CASE("calculateDealScore")
                      { Nine, 9, 1, 0, 1 *  8, 0 *  8, 8},
             }));
             const auto actual = calculateDealScore(
+                {},
                 {.id = de, .contractLevel = contractLevel, .tricksTaken = tricksDeclarer}, {
                 {.id = w1, .choice = Whist,                .tricksTaken = tricksW1},
                 {.id = w2, .choice = Whist,                .tricksTaken = tricksW2},
@@ -188,6 +190,7 @@ TEST_CASE("calculateDealScore")
                      {  Ten, 5 * 10,                         0,                          0 },
             }));
             const auto actual = calculateDealScore(
+                {},
                 {.id = de, .contractLevel = contractLevel, .tricksTaken = tricksDeclarer}, {
                 {.id = w1, .choice = Whist,                .tricksTaken = tricksW1},
                 {.id = w2, .choice = Whist,                .tricksTaken = tricksW2},
@@ -211,6 +214,7 @@ TEST_CASE("calculateDealScore")
                     {  Ten, 10,      0},
             }));
             const auto actual = calculateDealScore(
+                {},
                 {.id = de, .contractLevel = contractLevel, .tricksTaken = 10}, {
                 {.id = w1, .choice = Whist,                .tricksTaken = 0},
                 {.id = w2, .choice = Pass,                 .tricksTaken = 0},
@@ -226,6 +230,7 @@ TEST_CASE("calculateDealScore")
     SECTION("pass whister tricks are credited to the active whister")
     {
             const auto actual = calculateDealScore(
+                {},
                 {.id = de, .contractLevel = Six,   .tricksTaken = 7}, {
                 {.id = w1, .choice = Whist,        .tricksTaken = 1},
                 {.id = w2, .choice = Pass,         .tricksTaken = 2},
@@ -249,6 +254,7 @@ TEST_CASE("calculateDealScore")
                     { Ten, 10,      0},
             }));
             const auto actual = calculateDealScore(
+                {},
                 {.id = de, .contractLevel = contractLevel, .tricksTaken = 10}, {
                 {.id = w1, .choice = Whist, .tricksTaken = 0},
                 {.id = w2, .choice = Whist, .tricksTaken = 0},
@@ -263,13 +269,14 @@ TEST_CASE("calculateDealScore")
 
     SECTION("declarer with full pool helps an opponent with the largest pool")
     {
-        ctx().scoreSheet = {
+        const auto scoreSheet = ScoreSheet{
             {de, {.dump = {}, .pool = {10}, .whists = {}}},
             {w1, {.dump = {}, .pool = {4}, .whists = {}}},
             {w2, {.dump = {}, .pool = {2}, .whists = {}}},
         };
 
         const auto actual = calculateDealScore(
+            scoreSheet,
             {.id = de, .contractLevel = Six, .tricksTaken = 6},
             {{.id = w1, .choice = Whist, .tricksTaken = 2}, {.id = w2, .choice = Whist, .tricksTaken = 2}});
 
@@ -280,18 +287,18 @@ TEST_CASE("calculateDealScore")
         };
 
         REQUIRE(actual == expected);
-        ctx().scoreSheet.clear();
     }
 
     SECTION("overflow fills all pools and subtracts the remainder from declarer dump")
     {
-        ctx().scoreSheet = {
+        const auto scoreSheet = ScoreSheet{
             {de, {.dump = {10}, .pool = {8}, .whists = {}}},
             {w1, {.dump = {}, .pool = {8}, .whists = {}}},
             {w2, {.dump = {}, .pool = {8}, .whists = {}}},
         };
 
         const auto actual = calculateDealScore(
+            scoreSheet,
             {.id = de, .contractLevel = Ten, .tricksTaken = 10},
             {{.id = w1, .choice = Whist, .tricksTaken = 0}, {.id = w2, .choice = Whist, .tricksTaken = 0}});
 
@@ -302,7 +309,6 @@ TEST_CASE("calculateDealScore")
         };
 
         REQUIRE(actual == expected);
-        ctx().scoreSheet.clear();
     }
 }
 // clang-format on

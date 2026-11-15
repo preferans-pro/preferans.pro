@@ -532,4 +532,30 @@ inline auto storeGameData(const fs::path& path, const GameData& gameData) -> voi
     return result;
 }
 
+// The persisted data and the only state the tables share: users, finished games, seasons.
+// This is the seam for an external storage.
+struct GameStore {
+    GameStore() = default;
+    explicit GameStore(fs::path dataPath)
+        : path{std::move(dataPath)}
+        , data{loadGameData(path)}
+        , gameId{lastGameId(data)}
+    {
+    }
+
+    // Game IDs are unique and grow across all the tables: a season is a range of them
+    [[nodiscard]] auto nextGameId() -> std::int32_t
+    { return ++gameId; }
+
+    auto save() const -> void
+    {
+        if (std::empty(path)) { return; } // the server runs without a data file
+        storeGameData(path, data);
+    }
+
+    fs::path path;
+    GameData data;
+    std::int32_t gameId{}; // the last one given out
+};
+
 } // namespace pref
