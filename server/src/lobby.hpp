@@ -72,6 +72,8 @@ public:
     // Where a solo player who looks for a match goes: the match with a free seat that has the most players, the
     // oldest of such ones. None when a new one is to be opened.
     [[nodiscard]] virtual auto findOpenMatch() const -> std::optional<TableId> = 0;
+    // The matches with a free seat, the oldest first
+    [[nodiscard]] virtual auto openMatches() const -> std::vector<TableId> = 0;
     [[nodiscard]] virtual auto size() const -> std::size_t = 0;
 };
 
@@ -150,6 +152,9 @@ public:
         }
         return best;
     }
+
+    [[nodiscard]] auto openMatches() const -> std::vector<TableId> override
+    { return {std::begin(m_openMatches), std::end(m_openMatches)}; }
 
     [[nodiscard]] auto size() const -> std::size_t override
     { return std::size(m_lobbies); }

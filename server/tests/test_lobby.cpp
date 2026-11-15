@@ -382,6 +382,14 @@ struct TestServer {
     auto findMatch(Client& client) -> void
     { send(client, makeFrom<FindMatch>(client.id)); }
 
+    // What the client does when the server tells it that a seat is free in another match
+    auto retryFindMatch(Client& client) -> void
+    {
+        auto request = makeFrom<FindMatch>(client.id);
+        request.set_retry(true);
+        send(client, request);
+    }
+
     auto leaveParty(Client& client) -> void
     { send(client, makeFrom<LeaveParty>(client.id)); }
 
@@ -1394,6 +1402,91 @@ TEST_CASE("lobbies")
                     test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED));
                 }
                 REQUIRE(table->phase() == TablePhase::Game);
+            }
+
+            SECTION("a player who waits in another match takes the seat of the one who isn't ready")
+            {
+                // the match is full: the next ones wait in matches of their own
+                auto& dmitri = test.auth("dmitri");
+                test.findMatch(dmitri);
+                const auto dmitrisTable = test.tableOf("dmitri");
+                REQUIRE(dmitrisTable != table);
+                requireKind("dmitri", PartyKind::MATCH);
+                REQUIRE(std::empty(received<FindMatch>(dmitri)));
+
+                test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::DECLINED));
+                REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+                // the one who waits is told to look again, the ones of the match with the seat aren't
+                REQUIRE(std::size(received<FindMatch>(dmitri)) == 1);
+                for (const auto* client : {&anna, &boris, &clara}) {
+                    REQUIRE(std::empty(received<FindMatch>(*client)));
+                }
+                // the server moves nobody by itself
+                REQUIRE(test.tableOf("dmitri") == dmitrisTable);
+
+                SECTION("when their client looks again, and everyone is asked")
+                {
+                    test.retryFindMatch(dmitri);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "clara", "dmitri"}));
+                    REQUIRE(dmitri.session.tableId == table->id);
+                    REQUIRE(tableById(server, dmitrisTable->id) == nullptr);
+                    REQUIRE(idsIn(received<PartyState>(dmitri).back()) == idsOf({"anna", "clara", "dmitri"}));
+                    REQUIRE(askedTimes(anna) == 2);
+                    REQUIRE(askedTimes(dmitri) == 1);
+                    for (auto* client : {&anna, &clara, &dmitri}) {
+                        test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED));
+                    }
+                    REQUIRE(table->phase() == TablePhase::Game);
+                }
+
+                SECTION("unless they have stopped looking meanwhile: nothing starts the search again")
+                {
+                    test.leaveParty(dmitri);
+                    requireKind("dmitri", PartyKind::PARTY);
+                    const auto states = std::size(received<PartyState>(dmitri));
+                    test.retryFindMatch(dmitri);
+                    REQUIRE(test.tableOf("dmitri") == dmitrisTable);
+                    requireKind("dmitri", PartyKind::PARTY);
+                    REQUIRE(dmitrisTable->kind == PartyKind::PARTY);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+                    REQUIRE(std::size(received<PartyState>(dmitri)) == states); // and nobody is told anything
+                }
+
+                SECTION("the first of them to look again gets it")
+                {
+                    test.retryFindMatch(dmitri);
+                    // a late answer of a player who is in the fullest match already changes nothing
+                    test.retryFindMatch(anna);
+                    test.retryFindMatch(dmitri);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "clara", "dmitri"}));
+                    REQUIRE(std::size(server.shared.tables) == 2); // with the one of boris
+                }
+            }
+
+            SECTION("two matches with a free seat each become a full one")
+            {
+                // while the match is full, two more players find each other
+                auto& dmitri = test.auth("dmitri");
+                auto& elena = test.auth("elena");
+                test.findMatch(dmitri);
+                test.findMatch(elena);
+                const auto other = test.tableOf("dmitri");
+                REQUIRE(seatedIds(*other) == idsOf({"dmitri", "elena"}));
+
+                test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::DECLINED));
+                // both have two players: the ones of the younger are told
+                REQUIRE(std::size(received<FindMatch>(dmitri)) == 1);
+                REQUIRE(std::size(received<FindMatch>(elena)) == 1);
+                REQUIRE(std::empty(received<FindMatch>(anna)));
+
+                test.retryFindMatch(dmitri);
+                REQUIRE(seatedIds(*table) == idsOf({"anna", "clara", "dmitri"}));
+                REQUIRE(askedTimes(dmitri) == 1);
+                // the other one stays and waits: there is no seat to go to
+                test.retryFindMatch(elena);
+                REQUIRE(seatedIds(*other) == idsOf({"elena"}));
+                requireKind("elena", PartyKind::MATCH);
+                REQUIRE(server.shared.lobbies->findOpenMatch() == other->id);
             }
 
             SECTION("a player who comes back is asked, if they haven't answered")

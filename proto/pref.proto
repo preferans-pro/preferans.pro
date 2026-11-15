@@ -162,9 +162,12 @@ message LeaveParty {
   string player_id = 1;
 }
 
-// A solo player looks for a match with other solo players
+// A solo player looks for a match with other solo players. The server sends it, empty, to the players who wait in
+// a match when a seat opens in another one: their clients ask again, with `retry`, which only moves a player who
+// still looks for a match to a fuller one and never starts a search.
 message FindMatch {
   string player_id = 1;
+  bool retry = 2;
 }
 
 message Forehand {

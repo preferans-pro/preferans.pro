@@ -111,6 +111,10 @@ inline auto sendPartyStateToOne(const Table& table, const ChannelPtr& ch) -> tas
 inline auto sendPartyState(const Table& table) -> task<>
 { return sendToAll(table, makePartyState(table.id, table.kind, playersIdents(table))); }
 
+// A seat is free in another match: the players who wait in this one are told to look again
+inline auto sendFindMatchRetry(const Table& table) -> task<>
+{ return sendToAll(table, makeMessage(FindMatch{}).SerializeAsString()); }
+
 inline auto sendAuthError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeAuthError(std::move(error))); }
 

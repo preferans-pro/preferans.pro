@@ -516,6 +516,27 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed) -> task<
     co_await sendToAll(table, std::move(dealFinished));
 }
 
+// The players who wait in the match are told that a seat is free in another one: their clients look again
+auto promptMatchRetry(const TablePtr tablePtr) -> task<>
+{
+    const auto& table = *tablePtr;
+    const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
+    if (table.isClosed or table.kind != PartyKind::MATCH or isGameOn) { co_return; }
+    PREF_DD(table.id);
+    co_await sendFindMatchRetry(table);
+}
+
+// A player has left the match, so it has a free seat: the players who wait in the other matches, or in this one
+// when another is fuller, are told to look again. The server moves nobody by itself, see `changeTable`.
+auto seatOpened(const Table& table) -> task<>
+{
+    if (table.isClosed or table.kind != PartyKind::MATCH) { co_return; }
+    for (auto& waiting : co_await table.shared.matchesToRetry()) {
+        const auto sch = waiting->sch;
+        co_await stdx::starts_on(sch, promptMatchRetry(std::move(waiting)));
+    }
+}
+
 // The player leaves with the session that holds their seat. The game of the table, if any, is over.
 auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id sessionId) -> task<>
 {
@@ -529,6 +550,7 @@ auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id ses
     const auto unseated = co_await table.shared.unseat(table.id, playerId, sessionId);
     if (unseated == Unseated::NotSeated) { co_return; }
     co_await vacateSeat(table, std::move(playerId), unseated == Unseated::Closed);
+    co_await seatOpened(table);
 }
 
 // The player of the session goes to another table: into a party, to a match, or out of either. The seat
@@ -546,6 +568,10 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     auto moved = co_await table.shared.move(table.id, session.playerId, session.id, target);
     if (not moved) { co_return moved; }
     if (not moved->table) {
+        // a player who was told to look for a match again and has nowhere to go: nothing has changed
+        if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
+            co_return moved;
+        }
         table.kind = moved->kind;
         co_await sendPartyState(table);
         co_return moved;
@@ -553,6 +579,7 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     // The seat is of that session still: the shared state has just checked, and gives a newer one of the player the
     // seat at the other table. The one who leaves learns that the game is over from what the other table tells them.
     co_await vacateSeat(table, session.playerId, moved->isClosed);
+    co_await seatOpened(table);
     co_return moved;
 }
 
@@ -1631,8 +1658,9 @@ auto handlePartyInviteReply(Server& server, const ChannelPtr& ch, PlayerSession&
 
 auto handleFindMatch(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
 {
-    if (not makeSessionMethod<FindMatch>(session, msg, &FindMatch::player_id)) { co_return; }
-    co_await changeTable(server, ch, session, ToMatch{});
+    const auto request = makeSessionMethod<FindMatch>(session, msg, &FindMatch::player_id);
+    if (not request) { co_return; }
+    co_await changeTable(server, ch, session, ToMatch{.isRetry = request->retry()});
 }
 
 auto handleLeaveParty(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>

@@ -57,7 +57,12 @@ enum class Unseated {
 struct ToParty {
     PlayerId inviterId; // into the party of the player who invited them
 };
-struct ToMatch { }; // to the solo players who look for a match
+// To the solo players who look for a match
+struct ToMatch {
+    // The server has told the player, who waits in a match, that a seat is free in another one, and their client
+    // asks again: the player goes to a fuller match if there is one, and nothing changes otherwise
+    bool isRetry{};
+};
 struct ToSolo { }; // out of the party, or out of the match
 using MoveTarget = std::variant<ToParty, ToMatch, ToSolo>;
 
@@ -226,6 +231,18 @@ struct SharedState {
             notifyFriends(*lobbies->find(*partyId));
             co_return moved;
         }
+        if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
+            const auto stays = Moved{.table = nullptr, .kind = lobby->kind, .isClosed = false};
+            // the player doesn't look for a match anymore: what the server told them is out of date
+            if (lobby->kind != PartyKind::MATCH) { co_return stays; }
+            // the match with the most players: the one of the player, or one that is at least as full
+            const auto matchId = lobbies->findOpenMatch();
+            if (not matchId or *matchId == tableId) { co_return stays; }
+            auto moved = changeLobby(tableId, playerId, *matchId);
+            notifyFriends(*lobby);
+            notifyFriends(*lobbies->find(*matchId));
+            co_return moved;
+        }
         if (std::holds_alternative<ToMatch>(target)) {
             if (lobby->kind != PartyKind::PARTY or not isAlone) { co_return error(NotSolo); }
             if (const auto matchId = lobbies->findOpenMatch()) {
@@ -252,6 +269,21 @@ struct SharedState {
         assert(table);
         notifyFriends(*lobby);
         co_return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false};
+    }
+
+    // The matches whose players would better be in another one: when several have a free seat, all of them but the
+    // one that whoever looks for a match goes to. Asked when a seat opens in a match: the players of these are
+    // told to look again (`ToMatch::isRetry`).
+    [[nodiscard]] auto matchesToRetry() -> task<std::vector<TablePtr>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto result = std::vector<TablePtr>{};
+        const auto best = lobbies->findOpenMatch();
+        for (const auto id : lobbies->openMatches()) {
+            if (id == best) { continue; }
+            if (auto table = tableById(id)) { result.push_back(std::move(table)); }
+        }
+        co_return result;
     }
 
     auto subscribeFriends(const PlayerIdView playerId, const SessionId sessionId, const ChannelPtr ch) -> task<>

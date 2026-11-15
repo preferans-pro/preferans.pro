@@ -3004,10 +3004,11 @@ auto sendPartyInviteReply(const PlayerId& fromId, const PartyInviteState state) 
     sendMessage(ctx().ws, makeMessage(reply));
 }
 
-auto sendFindMatch() -> void
+auto sendFindMatch(const bool isRetry = false) -> void
 {
     auto request = FindMatch{};
     request.set_player_id(ctx().myPlayerId);
+    request.set_retry(isRetry);
     sendMessage(ctx().ws, makeMessage(request));
 }
 
@@ -3361,6 +3362,14 @@ auto showPartyNotice(std::string text) -> void
     if (error == "invitation expired") { return ctx().localizeText(GameText::InvitationExpired); }
     if (error == "server is full") { return ctx().localizeText(GameText::ServerIsFull); }
     return std::string{error};
+}
+
+// A seat is free in another match: a player who waits for one looks again. The server decides whether they go.
+auto handleFindMatch(const Message&) -> void
+{
+    if (ctx().partyKind != PartyKind::MATCH or ctx().areAllPlayersJoined()) { return; }
+    PREF_D("retry");
+    sendFindMatch(true);
 }
 
 auto handleFriendsRequest(const Message&) -> void
@@ -4135,6 +4144,7 @@ auto updateWindowSize() -> void
     PREF_X(Bidding) \
     PREF_X(DealCards) \
     PREF_X(DealFinished) \
+    PREF_X(FindMatch) \
     PREF_X(Forehand) \
     PREF_X(Friends) \
     PREF_X(FriendsRequest) \
