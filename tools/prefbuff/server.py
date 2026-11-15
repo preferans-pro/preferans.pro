@@ -277,6 +277,8 @@ def _visible_player_ids(data: dict[str, Any], viewer_id: str) -> frozenset[str]:
 
 # The data is an SQLite database in the WAL mode, see server/src/database.hpp: the tables follow GameData, a Deal is
 # stored whole, serialized, and the rows are read in the order they were added. Keep them in sync.
+# The games with their deals are most of the data and only grow: they are not loaded with the rest (as
+# `Games::None` there), the deals of a game are read when the game is asked for (`_load_game`, as `readGame`).
 DATABASE_VERSION = 1  # `PRAGMA user_version`
 
 
@@ -284,17 +286,32 @@ def _wal_path(data_path: Path) -> Path:
     return data_path.with_name(data_path.name + "-wal")
 
 
-def _load_game_data(data_path: Path) -> Any:
-    """The data of the database, as one view of it: the server may be writing meanwhile. The database is only read."""
-    game_data = PREF_PB2.GameData()
-    if os.stat(data_path).st_size == 0:
-        return game_data  # no data yet
+def _open_database(data_path: Path) -> sqlite3.Connection | None:
+    """The database, to be only read; nothing when the file is missing or empty, which is no data yet."""
+    try:
+        if os.stat(data_path).st_size == 0:
+            return None
+    except FileNotFoundError:
+        return None
     uri = "file:" + urllib.parse.quote(str(data_path)) + "?mode=ro"
     db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
     try:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version != DATABASE_VERSION:
             raise RuntimeError(f"{data_path} is not a database of the game: its version is {version}")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _load_game_data(data_path: Path) -> Any:
+    """The data of the database without the games, as one view of it: the server may be writing meanwhile."""
+    game_data = PREF_PB2.GameData()
+    db = _open_database(data_path)
+    if db is None:
+        return game_data  # no data yet
+    try:
         db.execute("BEGIN")
         users_by_id: dict[str, Any] = {}
         for player_id, player_name, password, user_version in db.execute(
@@ -329,22 +346,92 @@ def _load_game_data(data_path: Path) -> Any:
             "SELECT id, started, first_game_id FROM seasons ORDER BY id"
         ):
             game_data.seasons.add(id=season_id, started=started, first_game_id=first_game_id)
-        games_by_id: dict[int, Any] = {}
-
-        def game_of(game_id: int) -> Any:
-            game = games_by_id.get(game_id)
-            if game is None:
-                game = games_by_id[game_id] = game_data.games.add(id=game_id)
-            return game
-
-        for (game_id,) in db.execute("SELECT id FROM games ORDER BY rowid"):
-            game_of(game_id)
-        for game_id, deal in db.execute("SELECT game_id, data FROM deals ORDER BY rowid"):
-            game_of(game_id).deals.add().ParseFromString(deal)
         db.execute("COMMIT")
     finally:
         db.close()
     return game_data
+
+
+def _parse_game_id(text: str) -> int | None:
+    """A game ID as the server gives them out: a positive 32-bit number, written as it is printed."""
+    if not (text.isascii() and text.isdigit()) or len(text) > 10:
+        return None
+    game_id = int(text)
+    return game_id if str(game_id) == text and 0 < game_id < 2**31 else None
+
+
+def _load_game(data_path: Path, game_id: int) -> list[Any] | None:
+    """The deals of the game, in the order they were added; None when the database has no such game."""
+    db = _open_database(data_path)
+    if db is None:
+        return None
+    try:
+        db.execute("BEGIN")
+        is_known = db.execute("SELECT 1 FROM games WHERE id = ?", (game_id,)).fetchone() is not None
+        deals = []
+        for (data,) in db.execute("SELECT data FROM deals WHERE game_id = ? ORDER BY rowid", (game_id,)):
+            deal = PREF_PB2.Deal()
+            deal.ParseFromString(data)
+            deals.append(deal)
+        db.execute("COMMIT")
+    finally:
+        db.close()
+    return deals if is_known or deals else None
+
+
+def _game_players(deals: list[Any]) -> set[str]:
+    """Who the deals name: a game is also of the players whose own record of it was removed."""
+    players: set[str] = set()
+    for deal in deals:
+        players.update(deal.hands.keys())
+        players.update(deal.scores.keys())
+    return players
+
+
+def _game_payload(
+    game_id: int, deals: list[Any], players: set[str], user_names_by_id: dict[str, str]
+) -> dict[str, Any]:
+    result = []
+    for deal in sorted(deals, key=lambda d: d.id):
+        hands = {pid: sorted(list(cards.cards)) for pid, cards in sorted(deal.hands.items(), key=lambda kv: kv[0])}
+        decisions = dict(sorted(deal.decisions.items(), key=lambda kv: kv[0]))
+        tricks = dict(sorted(deal.tricks.items(), key=lambda kv: kv[0]))
+        scores = {
+            pid: {
+                "pool": int(score.pool),
+                "dump": int(score.dump),
+                "whists": int(score.whists),
+                "mmr": int(score.mmr),
+            }
+            for pid, score in sorted(deal.scores.items(), key=lambda kv: kv[0])
+        }
+        trick_history = [
+            {
+                "winner_player_id": trick.winner_player_id,
+                "plays": [{"player_id": play.player_id, "card": play.card} for play in trick.plays],
+            }
+            for trick in deal.trick_history
+        ]
+        result.append(
+            {
+                "id": deal.id,
+                "talon": sorted(list(deal.talon)),
+                "discarded_cards": sorted(list(deal.discarded_cards)),
+                "declarer_id": deal.declarer_id,
+                "declarer_name": user_names_by_id.get(deal.declarer_id, deal.declarer_id),
+                "contract": deal.contract,
+                "hands": hands,
+                "decisions": decisions,
+                "tricks": tricks,
+                "scores": scores,
+                "trick_history": trick_history,
+            }
+        )
+    return {
+        "id": game_id,
+        "deals": result,
+        "player_names": {pid: user_names_by_id.get(pid, pid) for pid in sorted(players)},
+    }
 
 
 def _mtime_ns(path: Path) -> int:
@@ -368,7 +455,7 @@ class DataStore:
             return {
                 "users": [],
                 "users_by_id": {},
-                "games": {},
+                "user_names_by_id": {},
                 "game_players": {},
                 "auth_tokens": {},
                 "friends": {},
@@ -431,68 +518,11 @@ class DataStore:
                 }
             )
 
-        games = {}
-        for game in sorted(game_data.games, key=lambda g: g.id, reverse=True):
-            players = game_players.setdefault(str(game.id), set())
-            for deal in game.deals:
-                players.update(deal.hands.keys())
-                players.update(deal.scores.keys())
-            deals = []
-            for deal in sorted(game.deals, key=lambda d: d.id):
-                hands = {
-                    pid: sorted(list(cards.cards))
-                    for pid, cards in sorted(deal.hands.items(), key=lambda kv: kv[0])
-                }
-                decisions = dict(sorted(deal.decisions.items(), key=lambda kv: kv[0]))
-                tricks = dict(sorted(deal.tricks.items(), key=lambda kv: kv[0]))
-                scores = {
-                    pid: {
-                        "pool": int(score.pool),
-                        "dump": int(score.dump),
-                        "whists": int(score.whists),
-                        "mmr": int(score.mmr),
-                    }
-                    for pid, score in sorted(deal.scores.items(), key=lambda kv: kv[0])
-                }
-                trick_history = [
-                    {
-                        "winner_player_id": trick.winner_player_id,
-                        "plays": [
-                            {
-                                "player_id": play.player_id,
-                                "card": play.card,
-                            }
-                            for play in trick.plays
-                        ],
-                    }
-                    for trick in deal.trick_history
-                ]
-                deals.append(
-                    {
-                        "id": deal.id,
-                        "talon": sorted(list(deal.talon)),
-                        "discarded_cards": sorted(list(deal.discarded_cards)),
-                        "declarer_id": deal.declarer_id,
-                        "declarer_name": user_names_by_id.get(deal.declarer_id, deal.declarer_id),
-                        "contract": deal.contract,
-                        "hands": hands,
-                        "decisions": decisions,
-                        "tricks": tricks,
-                        "scores": scores,
-                        "trick_history": trick_history,
-                    }
-                )
-            games[str(game.id)] = {
-                "id": game.id,
-                "deals": deals,
-                "player_names": {pid: user_names_by_id.get(pid, pid) for pid in sorted(players)},
-            }
-
         return {
             "seasons": seasons,
             "users": users,
             "users_by_id": {u["player_id"]: u for u in users},
-            "games": games,
+            "user_names_by_id": user_names_by_id,  # of everyone, the excluded ones as well
             "game_players": {gid: frozenset(pids) for gid, pids in game_players.items()},
             "auth_tokens": auth_tokens,
             "friends": friends,
@@ -654,11 +684,18 @@ def make_handler(store: DataStore):
                 return
 
             if path.startswith("/api/games/"):
+                # the deals are not in the data: the ones of this game are read from the database now
                 game_id = path.split("/")[-1]
-                if not (data["game_players"].get(game_id, frozenset()) & visible):
+                number = _parse_game_id(game_id)
+                deals = _load_game(store.data_path, number) if number is not None else None
+                players = set(data["game_players"].get(game_id, frozenset())) | _game_players(deals or [])
+                if not (players & visible):
                     _json_response(self, {"error": "Only friends can see each other's games"}, status=403)
                     return
-                _json_response(self, data["games"].get(game_id))
+                if deals is None:
+                    _json_response(self, None)  # the players have the game, the database has nothing of it
+                    return
+                _json_response(self, _game_payload(number, deals, players, data["user_names_by_id"]))
                 return
 
             _text_response(self, "Not found", status=404)

@@ -665,14 +665,6 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
     const auto tricks = players(table)
         | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
         | rng::to_vector;
-    addOrUpdateGameDeal(
-        table.store,
-        table.gameId,
-        table.dealId,
-        table.pendingDealHands,
-        table.pendingDealTalon,
-        table.talon.discardedCards);
-
     table.gameDuration = pref::durationInSec(table.gameStarted);
     PREF_I("{}, gameId: {} duration: {}", PREF_V(table.id), table.gameId, formatDuration(table.gameDuration));
     const auto lastDealScoreSheet = updateScoreSheetForDeal(table, isDownThreeTricks);
@@ -712,10 +704,11 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         table.store.recordUserGame(
             playerId, makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
-    const auto& deal = addOrUpdateGameDealResult(
-        table.store,
-        table.gameId,
+    const auto deal = makeDeal(
         table.dealId,
+        table.pendingDealHands,
+        table.pendingDealTalon,
+        table.talon.discardedCards,
         declarerId,
         contract,
         decisions,

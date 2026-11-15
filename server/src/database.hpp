@@ -9,6 +9,7 @@
 #include <common/common.hpp>
 #include <common/logger.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -25,10 +26,14 @@
 #include <variant>
 
 // The data on the disk: an SQLite database in the WAL mode, one file (with `<file>-wal` and `<file>-shm` next to it
-// while it is open). The server reads it all into GameData at startup and then only writes to it: every change of the
-// data is a `StoreChange`, and the changes made since the last write go in one transaction, so a write costs as much
-// as what has changed, and a crash leaves the transactions that were committed. A commit waits for the disk
-// (`synchronous = FULL`).
+// while it is open). The server reads it into GameData at startup, all but the games with their deals, and then only
+// writes to it: every change of the data is a `StoreChange`, and the changes made since the last write go in one
+// transaction, so a write costs as much as what has changed, and a crash leaves the transactions that were committed.
+// A commit waits for the disk (`synchronous = FULL`).
+//
+// The games with their deals are most of the data, and they only grow: nobody holds them all in the memory but who
+// asks for it (`Games::All`: tests). The server writes a deal when it is
+// over and never reads one; pref-cli and Prefbuff read the deals of the one game they show (`readGame`).
 //
 // The tables follow GameData, except that a Deal is stored whole, serialized, in one row. The rows are read in the
 // order they were added (`ORDER BY rowid`), which is the order of the repeated fields in GameData: a row that is
@@ -39,6 +44,13 @@ namespace pref {
 
 inline constexpr auto DatabaseVersion = 1; // `PRAGMA user_version`
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
+
+// Which games (GameData.games, with their deals) are read or written with the rest of the data. None: the games are
+// not read, and whoever writes the data leaves the ones of the database as they are.
+enum class Games : std::uint8_t {
+    All,
+    None,
+};
 
 // clang-format off
 inline constexpr auto DatabaseSchema = R"sql(
@@ -179,11 +191,51 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
     }
 }
 
-// The whole data, as one view of it: whoever writes meanwhile doesn't get in the way
-[[nodiscard]] inline auto readGameData(SQLite::Database& db) -> GameData
+namespace detail {
+
+[[nodiscard]] inline auto parseDeal(SQLite::Statement& query, const int column, const std::int32_t gameId) -> Deal
+{
+    auto deal = Deal{};
+    if (not deal.ParseFromString(query.getColumn(column).getString())) {
+        throw std::runtime_error{fmt::format("can't parse a deal of the game {}", gameId)};
+    }
+    return deal;
+}
+
+} // namespace detail
+
+// The latest game the database knows of, 0 when there are none: the games are not in the data read without them
+[[nodiscard]] inline auto lastStoredGameId(SQLite::Database& db) -> std::int32_t
+{
+    return std::max(
+        db.execAndGet("SELECT coalesce(max(id), 0) FROM games").getInt(),
+        db.execAndGet("SELECT coalesce(max(game_id), 0) FROM deals").getInt());
+}
+
+// The game with its deals, in the order they were added; nothing when the database has no such game
+[[nodiscard]] inline auto readGame(SQLite::Database& db, const std::int32_t gameId) -> std::optional<Game>
+{
+    auto transaction = SQLite::Transaction{db};
+    auto result = std::optional<Game>{};
+    auto known = SQLite::Statement{db, "SELECT 1 FROM games WHERE id = ?"};
+    known.bind(1, gameId);
+    if (known.executeStep()) { result.emplace().set_id(gameId); }
+    auto query = SQLite::Statement{db, "SELECT data FROM deals WHERE game_id = ? ORDER BY rowid"};
+    query.bind(1, gameId);
+    while (query.executeStep()) {
+        if (not result) { result.emplace().set_id(gameId); }
+        *result->add_deals() = detail::parseDeal(query, 0, gameId);
+    }
+    transaction.commit();
+    return result;
+}
+
+namespace detail {
+
+// In the transaction of the caller
+[[nodiscard]] inline auto readGameData(SQLite::Database& db, const Games which) -> GameData
 {
     auto result = GameData{};
-    auto transaction = SQLite::Transaction{db};
     auto users = std::unordered_map<std::string, User*>{};
     for (auto query = SQLite::Statement{db, "SELECT player_id, player_name, password, version FROM users ORDER BY id"};
          query.executeStep();) {
@@ -233,6 +285,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
         season.set_started(query.getColumn(1).getInt64());
         season.set_first_game_id(query.getColumn(2).getInt());
     }
+    if (which == Games::None) { return result; }
     auto games = std::unordered_map<std::int32_t, Game*>{};
     const auto gameOf = [&](const std::int32_t gameId) -> Game& {
         const auto [it, isNew] = games.try_emplace(gameId, nullptr);
@@ -245,27 +298,36 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
     for (auto query = SQLite::Statement{db, "SELECT id FROM games ORDER BY rowid"}; query.executeStep();) {
         std::ignore = gameOf(query.getColumn(0).getInt());
     }
-    for (auto query = SQLite::Statement{db, "SELECT game_id, deal_id, data FROM deals ORDER BY rowid"};
-         query.executeStep();) {
+    for (auto query = SQLite::Statement{db, "SELECT game_id, data FROM deals ORDER BY rowid"}; query.executeStep();) {
         const auto gameId = query.getColumn(0).getInt();
-        const auto dealId = query.getColumn(1).getInt();
-        auto deal = Deal{};
-        if (not deal.ParseFromString(query.getColumn(2).getString())) {
-            throw std::runtime_error{fmt::format("can't parse the deal {} of the game {}", dealId, gameId)};
-        }
-        *gameOf(gameId).add_deals() = std::move(deal);
+        *gameOf(gameId).add_deals() = parseDeal(query, 1, gameId);
     }
+    return result;
+}
+
+} // namespace detail
+
+// The data, as one view of it: whoever writes meanwhile doesn't get in the way
+[[nodiscard]] inline auto readGameData(SQLite::Database& db, const Games which = Games::All) -> GameData
+{
+    auto transaction = SQLite::Transaction{db};
+    auto result = detail::readGameData(db, which);
     transaction.commit();
     return result;
 }
 
-// Replaces whatever the database has with the data, in one transaction
-inline auto writeGameData(SQLite::Database& db, const GameData& data) -> void
+// Replaces whatever the database has with the data, in one transaction. Without the games (`Games::None`: the data
+// was read without them), the games and the deals of the database stay as they are.
+inline auto writeGameData(SQLite::Database& db, const GameData& data, const Games which = Games::All) -> void
 {
     using detail::run;
     auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
-    for (const auto* table : {"users", "auth_tokens", "friends", "user_games", "seasons", "games", "deals"}) {
+    for (const auto* table : {"users", "auth_tokens", "friends", "user_games", "seasons"}) {
         db.exec(fmt::format("DELETE FROM {}", table));
+    }
+    if (which == Games::All) {
+        db.exec("DELETE FROM games");
+        db.exec("DELETE FROM deals");
     }
     auto addUser
         = SQLite::Statement{db, "INSERT INTO users (player_id, player_name, password, version) VALUES (?, ?, ?, ?)"};
@@ -298,6 +360,10 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data) -> void
         }
     }
     for (const auto& season : data.seasons()) { run(addSeason, season.id(), season.started(), season.first_game_id()); }
+    if (which == Games::None) {
+        transaction.commit();
+        return;
+    }
     for (const auto& game : data.games()) {
         run(addGame, game.id());
         for (const auto& deal : game.deals()) {
@@ -307,6 +373,12 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data) -> void
     }
     transaction.commit();
 }
+
+// What the server has of the database in its memory: the data without the games, and the latest game ID
+struct StoredData {
+    GameData data;
+    std::int32_t lastGameId{};
+};
 
 // The database as the server writes it: one connection that stays open between the writes, used by one thread at a
 // time (the writer; the thread of the tables at startup and at shutdown).
@@ -320,11 +392,15 @@ public:
     }
 
     // Throws when the database can't be opened or read
-    [[nodiscard]] auto load(const fs::path& path) -> GameData
+    [[nodiscard]] auto load(const fs::path& path) -> StoredData
     {
         const auto lock = std::scoped_lock{m_mutex};
         try {
-            return readGameData(open(path).db);
+            auto& db = open(path).db;
+            auto transaction = SQLite::Transaction{db}; // one view of the data
+            auto result = StoredData{.data = detail::readGameData(db, Games::None), .lastGameId = lastStoredGameId(db)};
+            transaction.commit();
+            return result;
         } catch (...) {
             m_connection.reset();
             throw;

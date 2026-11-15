@@ -373,90 +373,46 @@ auto addOrUpdateUserGame(Data& data, const PlayerIdView playerId, const UserGame
     addOrUpdateUserGame(user->get(), newGame);
 }
 
-// The game with the ID, added when there is none: found by a scan of all the games, for pref-cli and tests. The
-// server finds it by the index of the store, see `GameStore::gameById`.
-[[nodiscard]] inline auto gameById(GameData& gameData, const std::int32_t gameId) -> Game&
-{
-    auto& games = *gameData.mutable_games();
-    const auto gameIt = rng::find(games, gameId, &Game::id);
-    auto& game = gameIt != rng::end(games) ? *gameIt : *gameData.add_games();
-    game.set_id(gameId);
-    return game;
-}
-
-// The deal of the game with the ID, added when there is none: a game has few deals
-[[nodiscard]] inline auto dealById(Game& game, const std::int32_t dealId) -> Deal&
-{
-    auto& deals = *game.mutable_deals();
-    const auto dealIt = rng::find(deals, dealId, &Deal::id);
-    auto& deal = dealIt != rng::end(deals) ? *dealIt : *game.add_deals();
-    deal.set_id(dealId);
-    return deal;
-}
-
-template<typename PlayerCardsRange>
-inline auto addOrUpdateGameDeal(
-    Game& game,
-    const std::int32_t dealId,
-    const PlayerCardsRange& playerCards,
-    const std::vector<CardName>& talon,
-    const std::vector<CardName>& discardedCards) -> void
-{
-    auto* deal = &dealById(game, dealId);
-    deal->clear_hands();
-    deal->clear_talon();
-    deal->clear_discarded_cards();
-    for (const auto& [playerId, cards] : playerCards) {
-        auto& series = (*deal->mutable_hands())[playerId];
-        for (const auto& card : cards) { series.add_cards(card); }
-    }
-    for (const auto& card : talon) { deal->add_talon(card); }
-    for (const auto& card : discardedCards) { deal->add_discarded_cards(card); }
-}
-
-template<typename PlayerCardsRange>
-inline auto addOrUpdateGameDeal(
-    GameData& gameData,
-    const std::int32_t gameId,
-    const std::int32_t dealId,
-    const PlayerCardsRange& playerCards,
-    const std::vector<CardName>& talon,
-    const std::vector<CardName>& discardedCards) -> void
-{ addOrUpdateGameDeal(gameById(gameData, gameId), dealId, playerCards, talon, discardedCards); }
-
+// A deal as it is stored, made when it is over: the server writes it (`GameStore::recordDeal`) and doesn't keep it
 template<
+    typename PlayerCardsRange,
     typename PlayerChoicesRange,
     typename PlayerTricksRange,
     typename PlayerScoresRange,
     typename TrickHistoryRange>
-inline auto addOrUpdateGameDealResult(
-    Game& game,
+[[nodiscard]] inline auto makeDeal(
     const std::int32_t dealId,
+    const PlayerCardsRange& playerCards,
+    const std::vector<CardName>& talon,
+    const std::vector<CardName>& discardedCards,
     const std::string_view declarerId,
     const std::string_view contract,
     const PlayerChoicesRange& playerChoices,
     const PlayerTricksRange& playerTricks,
     const PlayerScoresRange& playerScores,
-    const TrickHistoryRange& trickHistory) -> const Deal&
+    const TrickHistoryRange& trickHistory) -> Deal
 {
-    auto* deal = &dealById(game, dealId);
-    deal->set_declarer_id(std::string{declarerId});
-    deal->set_contract(std::string{contract});
-    deal->clear_decisions();
-    deal->clear_tricks();
-    deal->clear_scores();
-    deal->clear_trick_history();
-    for (const auto& [playerId, choice] : playerChoices) { (*deal->mutable_decisions())[playerId] = choice; }
-    for (const auto& [playerId, tricks] : playerTricks) { (*deal->mutable_tricks())[playerId] = tricks; }
+    auto deal = Deal{};
+    deal.set_id(dealId);
+    for (const auto& [playerId, cards] : playerCards) {
+        auto& series = (*deal.mutable_hands())[playerId];
+        for (const auto& card : cards) { series.add_cards(card); }
+    }
+    for (const auto& card : talon) { deal.add_talon(card); }
+    for (const auto& card : discardedCards) { deal.add_discarded_cards(card); }
+    deal.set_declarer_id(std::string{declarerId});
+    deal.set_contract(std::string{contract});
+    for (const auto& [playerId, choice] : playerChoices) { (*deal.mutable_decisions())[playerId] = choice; }
+    for (const auto& [playerId, tricks] : playerTricks) { (*deal.mutable_tricks())[playerId] = tricks; }
     for (const auto& [playerId, score] : playerScores) {
-        auto& dst = (*deal->mutable_scores())[playerId];
+        auto& dst = (*deal.mutable_scores())[playerId];
         dst.set_pool(score.pool());
         dst.set_dump(score.dump());
         dst.set_whists(score.whists());
         dst.set_mmr(score.mmr());
     }
     for (const auto& trick : trickHistory) {
-        auto* dstTrick = deal->add_trick_history();
+        auto* dstTrick = deal.add_trick_history();
         dstTrick->set_winner_player_id(trick.winnerPlayerId);
         for (const auto& play : trick.plays) {
             auto* dstPlay = dstTrick->add_plays();
@@ -464,34 +420,7 @@ inline auto addOrUpdateGameDealResult(
             dstPlay->set_card(play.card);
         }
     }
-    return *deal;
-}
-
-template<
-    typename PlayerChoicesRange,
-    typename PlayerTricksRange,
-    typename PlayerScoresRange,
-    typename TrickHistoryRange>
-inline auto addOrUpdateGameDealResult(
-    GameData& gameData,
-    const std::int32_t gameId,
-    const std::int32_t dealId,
-    const std::string_view declarerId,
-    const std::string_view contract,
-    const PlayerChoicesRange& playerChoices,
-    const PlayerTricksRange& playerTricks,
-    const PlayerScoresRange& playerScores,
-    const TrickHistoryRange& trickHistory) -> const Deal&
-{
-    return addOrUpdateGameDealResult(
-        gameById(gameData, gameId),
-        dealId,
-        declarerId,
-        contract,
-        playerChoices,
-        playerTricks,
-        playerScores,
-        trickHistory);
+    return deal;
 }
 
 // TODO: support token expiration
@@ -561,12 +490,13 @@ auto revokeAuthToken(Data& data, const PlayerIdView playerId, const std::string_
 }
 
 // Replaces whatever the database has with the data, in one transaction: for pref-cli and tests, not while the server
-// runs, which keeps writing the changes of the data it has in its memory.
-inline auto storeGameData(const fs::path& path, const GameData& gameData) -> bool
+// runs, which keeps writing the changes of the data it has in its memory. Data that was loaded without the games is
+// stored without them (`Games::None`): the games and the deals of the database stay as they are.
+inline auto storeGameData(const fs::path& path, const GameData& gameData, const Games which = Games::All) -> bool
 {
     try {
         auto db = openDatabase(path);
-        writeGameData(db, gameData);
+        writeGameData(db, gameData, which);
         return true;
     } catch (const std::exception& error) {
         PREF_E("error: {}, {}", error.what(), PREF_V(path));
@@ -574,29 +504,53 @@ inline auto storeGameData(const fs::path& path, const GameData& gameData) -> boo
     return false;
 }
 
-// The data of the database, which is only read. A missing or an empty file is no data yet; a file that can't be read
-// is an error, not to be taken for empty data.
-[[nodiscard]] inline auto loadGameData(const fs::path& path) -> GameData
+namespace detail {
+
+// The database to be only read; nothing when the file is missing or empty, which is no data yet
+[[nodiscard]] inline auto openDatabaseToRead(const fs::path& path) -> std::optional<SQLite::Database>
 {
-    PREF_DI(path);
     auto error = std::error_code{};
     if (not fs::exists(path, error)) {
         PREF_W("error: no such file, {}", PREF_V(path));
-        return {};
+        return std::nullopt;
     }
-    if (const auto size = fs::file_size(path, error); not error and size == 0) { return {}; }
+    if (const auto size = fs::file_size(path, error); not error and size == 0) { return std::nullopt; }
+    auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY, gsl::narrow<int>(DatabaseBusyTimeout.count())};
+    if (const auto version = db.execAndGet("PRAGMA user_version").getInt(); version != DatabaseVersion) {
+        throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
+    }
+    return db;
+}
+
+} // namespace detail
+
+// The data of the database, which is only read. A missing or an empty file is no data yet; a file that can't be read
+// is an error, not to be taken for empty data. The games with their deals are most of the data: whoever doesn't need
+// them all loads the data without them (`Games::None`) and the one game it needs with `loadGame`.
+[[nodiscard]] inline auto loadGameData(const fs::path& path, const Games which = Games::All) -> GameData
+{
+    PREF_DI(path);
     try {
-        auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY, gsl::narrow<int>(DatabaseBusyTimeout.count())};
-        if (const auto version = db.execAndGet("PRAGMA user_version").getInt(); version != DatabaseVersion) {
-            throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
-        }
-        return readGameData(db);
+        auto db = detail::openDatabaseToRead(path);
+        return db ? readGameData(*db, which) : GameData{};
     } catch (const std::exception& exception) {
         throw detail::databaseError(path, exception.what());
     }
 }
 
-// The persisted data and the only state the tables share: users, finished games, seasons.
+// The game with its deals; nothing when the database has no such game
+[[nodiscard]] inline auto loadGame(const fs::path& path, const std::int32_t gameId) -> std::optional<Game>
+{
+    try {
+        auto db = detail::openDatabaseToRead(path);
+        return db ? readGame(*db, gameId) : std::nullopt;
+    } catch (const std::exception& exception) {
+        throw detail::databaseError(path, exception.what());
+    }
+}
+
+// The persisted data and the only state the tables share: users with their games, seasons. Not the deals: a deal is
+// written when it is over (`recordDeal`) and is never read, so the memory doesn't grow with every deal played.
 // What the caches of the seasons are made for: pref-cli changes the seasons while the server is stopped, tests in
 // memory
 using SeasonsKey = std::pair<int, std::int32_t>; // how many, the first game of the latest
@@ -662,39 +616,6 @@ private:
     StringMap<int> m_byName;
 };
 
-// Where every game is in GameData.games, by ID, so that a lookup doesn't scan all the games ever played. The games are
-// not sorted by ID: a game gets its ID when it starts and is appended with its first deal, and many tables play at
-// once. The first game with an ID is the one found, as by a scan. Games are only appended and keep their ID: the new
-// ones are indexed with the next lookup. When the games are replaced or removed instead (tests do that in memory), the
-// index is built anew: on fewer games, or on a game found by a stale entry.
-class GameIndex {
-public:
-    [[nodiscard]] auto find(const GameData& data, const std::int32_t gameId) -> std::optional<int>
-    {
-        update(data);
-        auto it = m_byId.find(gameId);
-        if (it != std::end(m_byId) and data.games(it->second).id() != gameId) {
-            m_count = 0;
-            update(data);
-            it = m_byId.find(gameId);
-        }
-        return it != std::end(m_byId) ? std::optional{it->second} : std::nullopt;
-    }
-
-    // Indexes the games appended since. Whoever appends a game calls it, so that the next lookup has nothing to catch
-    // up with; so does the server at startup, rather than with the first deal.
-    auto update(const GameData& data) -> void
-    {
-        if (m_count > data.games_size()) { m_count = 0; }
-        if (m_count == 0) { m_byId.clear(); }
-        for (; m_count < data.games_size(); ++m_count) { m_byId.try_emplace(data.games(m_count).id(), m_count); }
-    }
-
-private:
-    int m_count{}; // the games indexed: the first ones in GameData.games
-    std::unordered_map<std::int32_t, int> m_byId;
-};
-
 // The current season of every user, so that what the server does after every deal (records the games, sends them and
 // the ladder) costs as much as the games of one player in this season, not as much as all the users and their history.
 struct CurrentSeason {
@@ -757,11 +678,12 @@ struct GameStore {
     GameStore() = default;
     explicit GameStore(fs::path dataPath)
         : path{std::move(dataPath)}
-        , data{db->load(path)}
-        , gameId{lastGameId(data)}
     {
+        auto stored = db->load(path);
+        data = std::move(stored.data);
+        // the games are not in the data: the latest one may be known to the database only
+        gameId = std::max(lastGameId(data), stored.lastGameId);
         prepareSeasons();
-        gameIndex.update(data); // once, at startup, rather than with the first deal
     }
 
     // Game IDs are unique and grow across all the tables: a season is a range of them
@@ -822,7 +744,7 @@ struct GameStore {
         recordChange(AuthTokenRevoked{.playerId = PlayerId{playerId}, .authToken = std::string{serverAuthToken}});
     }
 
-    // The deal of the game, already in the data (see `addOrUpdateGameDealResult`), has changed
+    // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals
     auto recordDeal(const std::int32_t dealGameId, const Deal& deal) -> void
     {
         if (std::empty(path)) { return; }
@@ -870,16 +792,6 @@ struct GameStore {
         recordChange(UserGameChange{.playerId = PlayerId{playerId}, .game = *game});
     }
 
-    // The game with the ID, added when there is none: as `gameById` of the data, by the index
-    [[nodiscard]] auto gameById(const std::int32_t id) -> Game&
-    {
-        if (const auto g = gameIndex.find(data, id)) { return *data.mutable_games(*g); }
-        auto& game = *data.add_games();
-        game.set_id(id);
-        gameIndex.update(data);
-        return game;
-    }
-
     // The position of the user in GameData.users, see `userByPlayerId`
     [[nodiscard]] auto findUser(const PlayerIdView playerId) const -> std::optional<int>
     { return userIndex.byPlayerId(data, playerId); }
@@ -888,7 +800,7 @@ struct GameStore {
     { return userIndex.byPlayerName(data, playerName); }
 
     fs::path path;
-    std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>(); // before the data, which is loaded from it
+    std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>();
     GameData data;
     std::int32_t gameId{}; // the last one given out
     bool isDirty{}; // there are changes to write
@@ -899,7 +811,6 @@ struct GameStore {
     SeasonsKey seasonAwardsKey;
     std::optional<CurrentSeason> season;
     mutable UserIndex userIndex; // a cache: it doesn't change the data
-    GameIndex gameIndex; // a cache as well
 
 private:
     auto recordChange(StoreChange change) -> void
@@ -972,37 +883,6 @@ private:
     -> std::optional<std::reference_wrapper<const User>>
 {
     return store.findUserByName(playerName).transform([&](const int u) { return std::cref(store.data.users(u)); });
-}
-
-// The deals of the server: their game is found in constant time, by the index of the store
-template<typename PlayerCardsRange>
-inline auto addOrUpdateGameDeal(
-    GameStore& store,
-    const std::int32_t gameId,
-    const std::int32_t dealId,
-    const PlayerCardsRange& playerCards,
-    const std::vector<CardName>& talon,
-    const std::vector<CardName>& discardedCards) -> void
-{ addOrUpdateGameDeal(store.gameById(gameId), dealId, playerCards, talon, discardedCards); }
-
-template<
-    typename PlayerChoicesRange,
-    typename PlayerTricksRange,
-    typename PlayerScoresRange,
-    typename TrickHistoryRange>
-inline auto addOrUpdateGameDealResult(
-    GameStore& store,
-    const std::int32_t gameId,
-    const std::int32_t dealId,
-    const std::string_view declarerId,
-    const std::string_view contract,
-    const PlayerChoicesRange& playerChoices,
-    const PlayerTricksRange& playerTricks,
-    const PlayerScoresRange& playerScores,
-    const TrickHistoryRange& trickHistory) -> const Deal&
-{
-    return addOrUpdateGameDealResult(
-        store.gameById(gameId), dealId, declarerId, contract, playerChoices, playerTricks, playerScores, trickHistory);
 }
 
 } // namespace pref

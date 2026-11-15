@@ -716,6 +716,16 @@ TEST_CASE("lobbies")
     {
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
+        // the deals go to the database only: the server doesn't keep them
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-lobbies-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        server.store.path = dir / "game.db";
+        server.saveDelay = 0ms;
+        REQUIRE(storeGameData(server.store.path, data));
         const auto firstClients = test.authAll({"anna", "boris", "clara"});
         const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
         const auto firstTable = test.tableOf("anna");
@@ -813,12 +823,15 @@ TEST_CASE("lobbies")
         }
 
         // each game is stored for its own players
-        REQUIRE(std::size(data.games()) == 2);
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+        REQUIRE(std::empty(data.games()));
+        const auto stored = loadGameData(server.store.path);
+        REQUIRE(std::size(stored.games()) == 2);
         const auto requireStored = [&](const Table& table, const std::set<PlayerId>& ids, const PlayerId& declarer) {
-            const auto game = pref::find(data.games(), table.gameId, &Game::id);
+            const auto game = loadGame(server.store.path, table.gameId);
             REQUIRE(game);
-            REQUIRE(std::size(game->get().deals()) == 1);
-            const auto& deal = game->get().deals().Get(0);
+            REQUIRE(std::size(game->deals()) == 1);
+            const auto& deal = game->deals().Get(0);
             REQUIRE(toSet(deal.hands() | rv::keys) == ids);
             REQUIRE(toSet(deal.tricks() | rv::keys) == ids);
             REQUIRE(sum(deal.tricks() | rv::values) == 10);
@@ -834,6 +847,7 @@ TEST_CASE("lobbies")
         requireStored(second, secondIds, declarerId);
 
         requireNoLeaks();
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
     }
 
     SECTION("a message of a table doesn't reach or change another table")
@@ -1165,8 +1179,11 @@ TEST_CASE("the database")
                 game.MergeFrom(makeUserGame(gameId, 60 * gameId, gameId, -gameId, 10 * gameId, name[0] - gameId));
                 addOrUpdateUserGame(gameData, idOf(name), game);
             }
+            auto& storedGame = *gameData.add_games();
+            storedGame.set_id(gameId);
             for (const auto dealId : {1, 2}) {
-                auto& deal = dealById(gameById(gameData, gameId), dealId);
+                auto& deal = *storedGame.add_deals();
+                deal.set_id(dealId);
                 deal.set_declarer_id(idOf("anna"));
                 deal.set_contract(fmt::format("{}S", 5 + dealId));
                 deal.add_talon("7S");
@@ -1189,9 +1206,6 @@ TEST_CASE("the database")
         REQUIRE(storeGameData(path, data));
         REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
         REQUIRE(rng::equal(loadGameData(path).games() | rv::transform(&Game::id), std::array{3, 1, 2}));
-        const auto store = GameStore{path};
-        REQUIRE(bytesOf(store.data) == bytesOf(data));
-        REQUIRE(store.gameId == 3);
 
         // stored again, the data replaces what was there
         data.mutable_users()->DeleteSubrange(0, 1);
@@ -1200,6 +1214,61 @@ TEST_CASE("the database")
         REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
         REQUIRE(countOf("users") == 2);
         REQUIRE(countOf("deals") == 2);
+    }
+
+    SECTION("the games are read and written only when asked for")
+    {
+        fill(data);
+        REQUIRE(storeGameData(path, data));
+        auto withoutGames = data;
+        withoutGames.clear_games();
+
+        // the server has everything but the games, and gives the next game the next ID
+        {
+            const auto store = GameStore{path};
+            REQUIRE(std::empty(store.data.games()));
+            REQUIRE(bytesOf(store.data) == bytesOf(withoutGames));
+            REQUIRE(store.gameId == 3);
+        }
+        REQUIRE(bytesOf(loadGameData(path, Games::None)) == bytesOf(withoutGames));
+
+        // one game, with its deals in the order they were added
+        const auto game = loadGame(path, 1);
+        REQUIRE(game);
+        REQUIRE(game->id() == 1);
+        const auto dataOf = [](const Game& one) {
+            auto result = GameData{};
+            *result.add_games() = one;
+            return result;
+        };
+        REQUIRE(bytesOf(dataOf(*game)) == bytesOf(dataOf(data.games(1))));
+        REQUIRE(rng::equal(game->deals() | rv::transform(&Deal::id), std::array{1, 2}));
+        REQUIRE_FALSE(loadGame(path, 4));
+        REQUIRE_FALSE(loadGame(dir / "missing.db", 1));
+
+        // the data stored without the games, as pref-cli does: the games of the database stay
+        withoutGames.mutable_users()->DeleteSubrange(1, 1); // boris
+        startNewSeason(withoutGames, 6000);
+        REQUIRE(storeGameData(path, withoutGames, Games::None));
+        REQUIRE(countOf("users") == 2);
+        REQUIRE(countOf("seasons") == 3);
+        REQUIRE(countOf("games") == 3);
+        REQUIRE(countOf("deals") == 6);
+        auto expected = withoutGames;
+        *expected.mutable_games() = data.games();
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(expected));
+
+        // a game that no user has any more is still the latest one: its ID is not given out again
+        for (auto& user : *withoutGames.mutable_users()) { user.clear_games(); }
+        withoutGames.clear_seasons();
+        REQUIRE(storeGameData(path, withoutGames, Games::None));
+        REQUIRE(countOf("user_games") == 0);
+        REQUIRE(GameStore{path}.gameId == 3);
+        // a game without deals as well
+        openDatabase(path).exec("INSERT INTO games (id) VALUES (9)");
+        REQUIRE(GameStore{path}.gameId == 9);
+        REQUIRE(loadGame(path, 9));
+        REQUIRE(std::empty(loadGame(path, 9)->deals()));
     }
 
     SECTION("the changes are written in the background")
@@ -1260,7 +1329,7 @@ TEST_CASE("the database")
         REQUIRE(fs::file_size(walPath) == 0);
     }
 
-    SECTION("a game is in the database as it is in the memory")
+    SECTION("a game is in the database, its deals only there")
     {
         auto test = TestServer{};
         auto& server = test.server;
@@ -1282,16 +1351,22 @@ TEST_CASE("the database")
         test.send(*clients[2], logout);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
 
-        const auto& stored = server.store.data;
+        // the deal is in the database only: the server doesn't keep the deals
+        const auto& kept = server.store.data;
+        REQUIRE(std::empty(kept.games()));
+        REQUIRE(std::size(userByPlayerId(kept, idOf("anna"))->get().games()) == 1);
+        REQUIRE(std::size(userByPlayerId(kept, idOf("anna"))->get().auth_tokens()) == 1);
+        REQUIRE(std::empty(userByPlayerId(kept, idOf("clara"))->get().auth_tokens()));
+        const auto expected = bytesOf(kept);
+        REQUIRE(bytesOf(loadGameData(path, Games::None)) == expected);
+        const auto stored = loadGameData(path);
         REQUIRE(std::size(stored.games()) == 1);
+        REQUIRE(stored.games(0).id() == table->gameId);
         REQUIRE(std::size(stored.games(0).deals()) == 1);
+        REQUIRE(stored.games(0).deals(0).id() == 1);
+        REQUIRE(std::size(stored.games(0).deals(0).hands()) == 3);
         REQUIRE(std::size(stored.games(0).deals(0).trick_history()) == 10);
-        REQUIRE(std::size(userByPlayerId(stored, idOf("anna"))->get().games()) == 1);
-        REQUIRE(std::size(userByPlayerId(stored, idOf("anna"))->get().auth_tokens()) == 1);
-        REQUIRE(std::empty(userByPlayerId(stored, idOf("clara"))->get().auth_tokens()));
-        const auto expected = bytesOf(stored);
-        REQUIRE(bytesOf(loadGameData(path)) == expected);
-        // a deal is written when it is dealt and when it is over, the game of a user after every deal: one row each
+        // a deal is written when it is over, the game of a user when it starts and after every deal: one row each
         REQUIRE(countOf("games") == 1);
         REQUIRE(countOf("deals") == 1);
         REQUIRE(countOf("user_games") == 3);
@@ -1364,7 +1439,7 @@ TEST_CASE("the database")
         REQUIRE(store.db->write(path, changes));
         REQUIRE(bytesOf(loadGameData(path)) == once);
         REQUIRE(countOf("deals") == 1);
-        REQUIRE(loadGameData(path).games(0).deals(0).contract() == "6S");
+        REQUIRE(loadGame(path, 7)->deals(0).contract() == "6S");
     }
 
     SECTION("a file that can't be read isn't taken for empty data")
@@ -1534,7 +1609,8 @@ private:
     return result;
 }
 
-// The history of a server that has been running for a while: finished seasons, games with their deals.
+// The history of a server that has been running for a while: finished seasons, games with their deals. The games
+// are in the data only to be stored: the server doesn't have them.
 // Through the store, by its indexes: with a scan per game the history would take the square of its size to make.
 auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::int32_t games) -> void
 {
@@ -1573,7 +1649,6 @@ auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::i
             entry.winnerPlayerId = players[trick % 3];
         }
         const auto talon = std::vector{deck[30], deck[31]};
-        addOrUpdateGameDeal(store, gameId, 1, hands, talon, talon);
         auto scores = std::vector<std::pair<PlayerId, DealPlayerScore>>{};
         auto tricks = std::vector<std::pair<PlayerId, int>>{};
         auto choices = std::vector<std::pair<PlayerId, std::string>>{};
@@ -1588,8 +1663,10 @@ auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::i
             game.set_duration(600);
             addOrUpdateUserGame(store, players[i], game);
         }
-        addOrUpdateGameDealResult(
-            store, gameId, 1, players[0], PREF_SIX PREF_SPADE, choices, tricks, scores, trickHistory);
+        auto& game = *data.add_games();
+        game.set_id(gameId);
+        *game.add_deals()
+            = makeDeal(1, hands, talon, talon, players[0], PREF_SIX PREF_SPADE, choices, tricks, scores, trickHistory);
     }
 }
 
@@ -1650,7 +1727,17 @@ TEST_CASE("many tables", "[.benchmark]")
     server.store.gameId = lastGameId(data);
     server.store.prepareSeasons(); // as when the data is loaded
     REQUIRE(storeGameData(server.store.path, data));
+    data.clear_games(); // as when the data is loaded: the server doesn't have the games
     const auto initialSize = fs::file_size(server.store.path);
+    // what a start of the server costs with this history
+    const auto loadStart = Clock::now();
+    {
+        const auto loaded = StoreDatabase{}.load(server.store.path);
+        REQUIRE(std::empty(loaded.data.games()));
+        REQUIRE(loaded.data.users_size() == data.users_size());
+        REQUIRE(loaded.lastGameId == HistoryGames);
+    }
+    const auto loadWall = std::chrono::duration<double>{Clock::now() - loadStart};
 
     auto clients = std::vector<Client*>{};
     const auto step = [&](Client& client, const auto& method, const std::size_t table) {
@@ -1741,16 +1828,24 @@ TEST_CASE("many tables", "[.benchmark]")
     probe.reset();
     stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
 
-    const auto stored = loadGameData(server.store.path);
-    REQUIRE(static_cast<std::size_t>(stored.games_size()) == static_cast<std::size_t>(HistoryGames) + Tables);
+    REQUIRE(std::empty(server.store.data.games())); // the deals played are in the database only
+    {
+        auto db = SQLite::Database{server.store.path.string(), SQLite::OPEN_READONLY};
+        const auto storedGames = db.execAndGet("SELECT count(*) FROM games").getInt64();
+        REQUIRE(static_cast<std::size_t>(storedGames) == static_cast<std::size_t>(HistoryGames) + Tables);
+        const auto storedDeals = db.execAndGet("SELECT count(*) FROM deals").getInt64();
+        REQUIRE(static_cast<std::size_t>(storedDeals) == static_cast<std::size_t>(HistoryGames) + Tables);
+    }
     fmt::println(
         stderr,
         "\n{} tables benchmark, {} games of history\n"
-        "database: {:.2f} MB -> {:.2f} MB\n{}\n{:>6}: wall {:7.3f} s\nstalls of the server thread: {}\n",
+        "database: {:.2f} MB -> {:.2f} MB, loaded in {:.3f} s\n{}\n{:>6}: wall {:7.3f} s\n"
+        "stalls of the server thread: {}\n",
         Tables,
         HistoryGames,
         static_cast<double>(initialSize) / 1e6,
         static_cast<double>(fs::file_size(server.store.path)) / 1e6,
+        loadWall.count(),
         fmt::join(results, "\n"),
         "total",
         totalWall.count(),

@@ -183,7 +183,7 @@ auto showGames(const GameData& data, const PlayerIdView playerId) -> void
     });
 }
 
-auto showGame(const GameData& data, const std::int32_t gameId) -> void
+auto showGame(const GameData& data, const Game& game) -> void
 {
     constexpr auto RedSuitAnsi = "\x1b[38;2;255;85;85m";
     constexpr auto AnsiReset = "\x1b[0m";
@@ -226,13 +226,8 @@ auto showGame(const GameData& data, const std::int32_t gameId) -> void
         const auto rhsRank = rankValue(cardRank(rhs));
         return std::tie(lhsSuit, lhsRank) < std::tie(rhsSuit, rhsRank);
     };
-    const auto gameIt = rng::find(data.games(), gameId, &Game::id);
-    if (gameIt == rng::end(data.games())) {
-        PREF_W("{} not found", PREF_V(gameId));
-        return;
-    }
-    std::println("Game #{} | deals: {}", gameIt->id(), gameIt->deals_size());
-    for (const auto& deal : gameIt->deals()) {
+    std::println("Game #{} | deals: {}", game.id(), game.deals_size());
+    for (const auto& deal : game.deals()) {
         std::println("  Deal #{}", deal.id());
         const auto visibleLen = [](const std::string_view text) -> std::size_t {
             auto len = std::size_t{};
@@ -442,7 +437,7 @@ auto main(int argc, char** argv) -> int
     try {
         const auto args = docopt::docopt(std::string{pref::Usage}, {std::next(argv), std::next(argv, argc)});
         const auto path = args.at("<path>").asString();
-        auto data = pref::loadGameData(path);
+        auto data = pref::loadGameData(path, pref::Games::None);
         const auto parseInt32 = [](const std::string& value) -> std::optional<std::int32_t> {
             auto number = std::int32_t{};
             const auto first = std::data(value);
@@ -465,8 +460,13 @@ auto main(int argc, char** argv) -> int
                 pref::showGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
                 const auto game = args.at("<game>").asString();
-                if (const auto gameId = parseInt32(game)) {
-                    pref::showGame(data, *gameId);
+                if (const auto parsed = parseInt32(game)) {
+                    const auto gameId = *parsed;
+                    if (const auto stored = pref::loadGame(path, gameId)) {
+                        pref::showGame(data, *stored);
+                    } else {
+                        PREF_W("{} not found", PREF_V(gameId));
+                    }
                 } else {
                     PREF_W("Invalid {}", PREF_V(game));
                     return 1;
@@ -494,7 +494,7 @@ auto main(int argc, char** argv) -> int
                     return 1;
                 }
             }
-            pref::storeGameData(path, data);
+            pref::storeGameData(path, data, pref::Games::None);
         } else if (args.at("add").asBool()) {
             if (args.at("--user").asBool()) {
                 pref::addUser(data, args.at("<name>").asString(), args.at("<password>").asString());
@@ -503,7 +503,7 @@ auto main(int argc, char** argv) -> int
             } else if (args.at("--season").asBool()) {
                 pref::addSeason(data);
             }
-            pref::storeGameData(path, data);
+            pref::storeGameData(path, data, pref::Games::None);
         }
         return 1;
     } catch (const std::exception& error) {

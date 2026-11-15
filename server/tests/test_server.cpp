@@ -789,75 +789,8 @@ TEST_CASE("the store finds the users as a scan does")
     }
 }
 
-TEST_CASE("the store finds the games as a scan does")
+TEST_CASE("a deal is made as it is stored")
 {
-    auto store = GameStore{};
-    auto& data = store.data;
-    const auto add = [&](const std::int32_t id) { data.add_games()->set_id(id); };
-    const auto positionOf = [&](const std::int32_t id) -> std::optional<int> {
-        const auto byStore = store.gameIndex.find(data, id);
-        const auto byScan = rng::find(data.games(), id, &Game::id);
-        REQUIRE(byStore.has_value() == (byScan != rng::end(data.games())));
-        if (not byStore) { return std::nullopt; }
-        REQUIRE(*byStore == static_cast<int>(rng::distance(rng::begin(data.games()), byScan)));
-        return byStore;
-    };
-    // many tables play at once: a game that started earlier may get its first deal later
-    add(3);
-    add(1);
-    add(5);
-    add(2);
-    add(3); // the first one is found
-    REQUIRE(positionOf(3) == 0);
-    REQUIRE(positionOf(1) == 1);
-    REQUIRE(positionOf(5) == 2);
-    REQUIRE(positionOf(2) == 3);
-    REQUIRE_FALSE(positionOf(4));
-
-    SECTION("a game added later is found")
-    {
-        add(4);
-        REQUIRE(positionOf(4) == 5);
-        REQUIRE(&store.gameById(4) == &data.games(5));
-        REQUIRE(std::size(data.games()) == 6);
-    }
-
-    SECTION("a game added through the store is found")
-    {
-        auto& game = store.gameById(7);
-        REQUIRE(game.id() == 7);
-        REQUIRE(&game == &data.games(5));
-        REQUIRE(positionOf(7) == 5);
-        REQUIRE(&store.gameById(7) == &game); // not added again
-        REQUIRE(store.gameById(6).id() == 6);
-        REQUIRE(positionOf(6) == 6);
-        REQUIRE(&store.gameById(1) == &data.games(1));
-        REQUIRE(std::size(data.games()) == 7);
-    }
-
-    SECTION("the games replaced or removed are noticed")
-    {
-        data.mutable_games()->DeleteSubrange(0, 1); // fewer games
-        REQUIRE(positionOf(1) == 0);
-        REQUIRE(positionOf(3) == 3); // the former fifth one
-        data.clear_games();
-        REQUIRE_FALSE(positionOf(1));
-        for (const auto id : {1, 2, 3, 5}) { add(id); }
-        REQUIRE(positionOf(5) == 3);
-        // as many games, other ones: the entries are stale
-        data.clear_games();
-        for (const auto id : {5, 3, 2, 1}) { add(id); }
-        REQUIRE(positionOf(5) == 0);
-        REQUIRE(positionOf(1) == 3);
-        REQUIRE(&store.gameById(2) == &data.games(2));
-        REQUIRE(std::size(data.games()) == 4);
-    }
-}
-
-TEST_CASE("the store records the deals as the functions of the data do")
-{
-    auto store = GameStore{};
-    auto data = GameData{};
     const auto hands = std::vector<std::pair<PlayerId, std::vector<CardName>>>{
         {"alice", {"7_of_spades", "8_of_spades"}}, {"bob", {"9_of_spades"}}, {"carol", {"ace_of_hearts"}}};
     const auto talon = std::vector<CardName>{"king_of_clubs", "queen_of_clubs"};
@@ -869,48 +802,38 @@ TEST_CASE("the store records the deals as the functions of the data do")
     scores[1].second.set_whists(4);
     scores[1].second.set_mmr(-3);
     const auto trickHistory = std::vector<DealTrickEntry>{
-        {.plays = {{"alice", "7_of_spades"}, {"bob", "9_of_spades"}}, .winnerPlayerId = "bob"}};
-    // the same bytes for the same data, whatever the order of the maps
-    const auto bytesOf = [](const auto& message) {
-        auto result = std::string{};
-        {
-            auto out = google::protobuf::io::StringOutputStream{&result};
-            auto coded = google::protobuf::io::CodedOutputStream{&out};
-            coded.SetSerializationDeterministic(true);
-            REQUIRE(message.SerializeToCodedStream(&coded));
-        }
-        return result;
-    };
-    const auto start = [&](const std::int32_t gameId, const std::int32_t dealId) {
-        addOrUpdateGameDeal(store, gameId, dealId, hands, talon, {});
-        addOrUpdateGameDeal(data, gameId, dealId, hands, talon, {});
-    };
-    const auto finish = [&](const std::int32_t gameId, const std::int32_t dealId) {
-        addOrUpdateGameDeal(store, gameId, dealId, hands, talon, discarded);
-        addOrUpdateGameDeal(data, gameId, dealId, hands, talon, discarded);
-        const auto& byStore
-            = addOrUpdateGameDealResult(store, gameId, dealId, "alice", "6S", choices, tricks, scores, trickHistory);
-        const auto& byData
-            = addOrUpdateGameDealResult(data, gameId, dealId, "alice", "6S", choices, tricks, scores, trickHistory);
-        REQUIRE(bytesOf(byStore) == bytesOf(byData));
-        REQUIRE(&byStore == &*rng::find(rng::find(store.data.games(), gameId, &Game::id)->deals(), dealId, &Deal::id));
-    };
-    // the deals of three tables, taking turns; the game #2 gets its first deal after the game #3
-    start(3, 1);
-    start(1, 1);
-    finish(3, 1);
-    start(2, 1);
-    start(3, 2);
-    finish(1, 1);
-    finish(2, 1);
-    start(1, 2);
-    finish(3, 2);
-    finish(3, 2); // again: nothing is added
-    finish(4, 1); // a result without the deal recorded first
+        {.plays = {{"alice", "7_of_spades"}, {"bob", "9_of_spades"}}, .winnerPlayerId = "bob"},
+        {.plays = {{"bob", "9_of_spades"}}, .winnerPlayerId = "alice"}};
 
-    REQUIRE(rng::equal(store.data.games() | rv::transform(&Game::id), std::array{3, 1, 2, 4}));
-    REQUIRE(std::size(store.data.games(0).deals()) == 2);
-    REQUIRE(bytesOf(store.data) == bytesOf(data));
+    const auto deal = makeDeal(2, hands, talon, discarded, "alice", "6S", choices, tricks, scores, trickHistory);
+    REQUIRE(deal.id() == 2);
+    REQUIRE(std::size(deal.hands()) == 3);
+    REQUIRE(rng::equal(deal.hands().at("alice").cards(), hands[0].second));
+    REQUIRE(rng::equal(deal.hands().at("carol").cards(), hands[2].second));
+    REQUIRE(rng::equal(deal.talon(), talon));
+    REQUIRE(rng::equal(deal.discarded_cards(), discarded));
+    REQUIRE(deal.declarer_id() == "alice");
+    REQUIRE(deal.contract() == "6S");
+    REQUIRE(std::size(deal.decisions()) == 2);
+    REQUIRE(deal.decisions().at("bob") == "pass");
+    REQUIRE(std::size(deal.tricks()) == 3);
+    REQUIRE(deal.tricks().at("alice") == 6);
+    REQUIRE(std::size(deal.scores()) == 2);
+    REQUIRE(deal.scores().at("alice").pool() == 2);
+    REQUIRE(deal.scores().at("bob").whists() == 4);
+    REQUIRE(deal.scores().at("bob").mmr() == -3);
+    REQUIRE(std::size(deal.trick_history()) == 2);
+    REQUIRE(deal.trick_history(0).winner_player_id() == "bob");
+    REQUIRE(std::size(deal.trick_history(0).plays()) == 2);
+    REQUIRE(deal.trick_history(0).plays(1).player_id() == "bob");
+    REQUIRE(deal.trick_history(0).plays(1).card() == "9_of_spades");
+    REQUIRE(deal.trick_history(1).winner_player_id() == "alice");
+
+    // a deal that was passed out has no declarer
+    const auto passed = makeDeal(1, hands, talon, {}, "", "", choices, tricks, scores, trickHistory);
+    REQUIRE(std::empty(passed.declarer_id()));
+    REQUIRE(std::empty(passed.contract()));
+    REQUIRE(std::empty(passed.discarded_cards()));
 }
 
 TEST_CASE("the store keeps the current season up to date")
