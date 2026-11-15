@@ -838,6 +838,13 @@ struct FriendsPanel {
     std::uint64_t viewerTableId{};
     static constexpr auto AnswerTimeout = 30.0; // seconds
     static constexpr auto MaxRows = 19uz; // more friends than that are scrolled
+    static constexpr auto windowBoxW = VirtualW / 5.5f;
+    bool isVisible{};
+    bool moving{};
+    bool positioned{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{};
+    r::Rectangle windowBox{};
     std::size_t firstRow{}; // the friend the shown rows start with
     std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
     double requestedAt = -RefreshPeriod;
@@ -4868,6 +4875,7 @@ auto drawLoginScreen() -> void
         and mousePos.CheckCollision(ctx().ladderMenu.windowBox)) {
         return true;
     }
+    if (ctx().friendsPanel.isVisible and mousePos.CheckCollision(ctx().friendsPanel.windowBox)) { return true; }
     if (ctx().scoreSheet.isVisible and mousePos.CheckCollision(scoreSheetRect())) { return true; }
     if (ctx().logoutMessage.isVisible and mousePos.CheckCollision(logoutMessageRect())) { return true; }
     if (ctx().talonDiscardPopUp.isVisible and mousePos.CheckCollision(talonDiscardPopUpRect())) { return true; }
@@ -5206,16 +5214,27 @@ auto drawConnectedPlayers() -> void
         return;
     }
     // Everyone is ready: the game is about to start, nobody leaves it anymore
-    if (not isReadyCheckSucceeded()
-        and GuiButton(leaveButton, ctx().localizeText(isMatch ? GameText::LEAVE : GameText::LEAVEPARTY).c_str())) {
+    if (not isMatch and not isReadyCheckSucceeded()
+        and GuiButton(leaveButton, ctx().localizeText(GameText::LEAVEPARTY).c_str())) {
         sendLeaveParty();
         return;
     }
     // FIXME: After reconnection, startGameButton is incorectly always visible
-    if (ctx().startGameButton.isVisible
+    if (not isMatch and ctx().startGameButton.isVisible
         and (r::Keyboard::IsKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         startReadyCheck(ctx().myPlayerId);
+        return;
+    }
+    // After accepting, a player can still cancel while waiting for the others.
+    if (not ctx().readyCheckPopUp.isVisible and not ctx().startGameButton.isVisible
+        and isReadyCheckAccepted(ctx().myPlayerId) and not isReadyCheckSucceeded()) {
+        if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)
+            or GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) {
+            ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
+            sendReadyCheck(ReadyCheckState::DECLINED);
+            evaluateReadyCheck(ctx().myPlayerId);
+        }
         return;
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
@@ -5247,7 +5266,7 @@ auto drawFriendsPanel() -> void
     static constexpr auto pad = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.6f;
     static constexpr auto dotR = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.22f;
     static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
-    static constexpr auto panelW = VirtualW / 5.5f;
+    static constexpr auto panelW = FriendsPanel::windowBoxW;
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
     // only who has no party asks to be let into one
@@ -5259,7 +5278,12 @@ auto drawFriendsPanel() -> void
         const auto maxFirstRow = std::size(panel.friends) - std::min(std::size(panel.friends), shownRows);
         const auto rowCount = static_cast<float>(shownRows);
         const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
-        const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f, panelW, panelH};
+        if (not panel.positioned) {
+            panel.windowBoxPos = r::Vector2{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f};
+            panel.positioned = true;
+        }
+        const auto bounds = r::Rectangle{panel.windowBoxPos.x, panel.windowBoxPos.y, panelW, panelH};
+        panel.windowBox = bounds;
         GuiPanel(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
         const auto top = bounds.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
         if (std::empty(panel.friends)) {
@@ -5369,7 +5393,7 @@ auto drawFriendsPanel() -> void
 auto drawPartyPopUp(const std::string& message, const std::string& buttons) -> int
 {
     const auto rect = partyPopUpRect();
-    const auto title = ctx().localizeText(GameText::Party);
+    const auto title = ctx().localizeText(GameText::PARTY);
     return withGuiFont(
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
 }
@@ -8425,11 +8449,14 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateMusic(ctx().sound.soundTrack);
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
+    ctx().friendsPanel.isVisible = ctx().isLoggedIn and not ctx().isGameStarted;
+    if (not ctx().friendsPanel.isVisible) { ctx().friendsPanel.moving = false; }
     if (GuiIsLocked()
         and not ctx().settingsMenu.moving
         and not ctx().speechBubbleMenu.moving
         and not ctx().overallScoreboard.moving
         and not ctx().ladderMenu.moving
+        and not ctx().friendsPanel.moving
         and not ctx().logoutMessage.moving
         and not ctx().talonDiscardPopUp.moving) {
         GuiUnlock();
@@ -8439,6 +8466,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateMenuPosition(ctx().speechBubbleMenu);
     updateMenuPosition(ctx().overallScoreboard);
     updateMenuPosition(ctx().ladderMenu);
+    if (ctx().friendsPanel.positioned) { updateMenuPosition(ctx().friendsPanel); }
     updateMenuPosition(ctx().logoutMessage);
     updateMenuPosition(ctx().talonDiscardPopUp);
 

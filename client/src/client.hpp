@@ -301,7 +301,7 @@ enum class GameLang : std::size_t {
     PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
     PREF_X(NoFriends, "No friends yet", "Друзів ще немає", "Друзей пока нет")                                          \
     PREF_X(PLAY, "PLAY", "ГРАТИ", "ИГРАТЬ")                                                                            \
-    PREF_X(Party, "Party", "Група", "Группа")                                                                          \
+    PREF_X(PARTY, "PARTY", "ГРУПА", "ГРУППА")                                                                          \
     PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
