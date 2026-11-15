@@ -269,7 +269,7 @@ struct Seat {
 // Everything the server runs: the persisted data, the lobby lookup, the join policy and the live tables.
 // It owns the lifecycle of the tables: a table is opened for its first player and closed when the last one leaves.
 struct Server {
-    // `passwordCheckerExecutor` checks the passwords and `writerExecutor` writes the data file, off the thread of the
+    // `passwordCheckerExecutor` checks the passwords and `writerExecutor` writes the database, off the thread of the
     // tables; without them that work runs on `executor`
     Server(
         net::any_io_executor executor,
@@ -291,9 +291,9 @@ struct Server {
         -> std::expected<Seat, std::string>;
     auto unseat(Table& table, Player::IdView playerId) -> void;
     [[nodiscard]] auto nextSessionId() -> PlayerSession::Id;
-    // Writes the data in the background, unless a write is already on its way: it writes again when it's done
+    // Writes the changes in the background, unless a write is already on its way: it writes again when it's done
     auto scheduleSave() -> void;
-    // Closes the tables and writes the latest data
+    // Closes the tables and writes the whole data
     auto shutdown() -> task<>;
 
     net::any_io_executor ex;

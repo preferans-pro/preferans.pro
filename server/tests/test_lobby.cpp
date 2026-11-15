@@ -14,6 +14,8 @@
 #include <exec/async_scope.hpp>
 #include <exec/scope.hpp>
 #include <execpools/asio/asio_thread_pool.hpp>
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <range/v3/all.hpp>
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/ostream_sink.h>
@@ -28,12 +30,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -283,7 +287,7 @@ struct TestServer {
     {
         auto& client = connect(name);
         client.authToken = bytes2hex(generateToken());
-        addAuthToken(server.store.data, client.id, hashToken(hex2bytes(client.authToken)));
+        server.store.addAuthToken(client.id, hashToken(hex2bytes(client.authToken)));
         send(client, makeAuthRequest(client));
         return client;
     }
@@ -1096,7 +1100,7 @@ TEST_CASE("the limit of tables")
     REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
 }
 
-TEST_CASE("the data file")
+TEST_CASE("the database")
 {
     const auto dir = fs::temp_directory_path() / fmt::format("pref-test-data-{}", ::getpid());
     fs::create_directories(dir);
@@ -1104,14 +1108,98 @@ TEST_CASE("the data file")
         auto error = std::error_code{};
         fs::remove_all(dir, error);
     }};
-    const auto path = dir / "game.dat";
-    auto tmpPath = path;
-    tmpPath += ".tmp";
+    const auto path = dir / "game.db";
+    auto walPath = path;
+    walPath += "-wal"; // the write-ahead log of the database
     auto data = GameData{};
     for (const auto* name : {"anna", "boris"}) { addUser(data, name); }
     REQUIRE(storeGameData(path, data));
     const auto hasToken
         = [](const GameData& gameData) { return verifyPlayerIdAndAuthToken(gameData, idOf("anna"), "token"); };
+    // The same bytes for the same data, whatever the order of the maps. A column of the database has a value, be it
+    // zero or empty, where a field of a message may be not set at all: every field that is a column is set here.
+    const auto bytesOf = [](GameData gameData) {
+        for (auto& user : *gameData.mutable_users()) {
+            user.set_player_id(std::string{user.player_id()});
+            user.set_player_name(std::string{user.player_name()});
+            user.set_password(std::string{user.password()});
+            user.set_version(user.version());
+            for (auto& game : *user.mutable_games()) {
+                game.set_id(game.id());
+                game.set_game_type(game.game_type());
+                game.set_timestamp(game.timestamp());
+                game.set_duration(game.duration());
+                game.set_pool(game.pool());
+                game.set_dump(game.dump());
+                game.set_whists(game.whists());
+                game.set_mmr(game.mmr());
+            }
+        }
+        for (auto& season : *gameData.mutable_seasons()) {
+            season.set_id(season.id());
+            season.set_started(season.started());
+            season.set_first_game_id(season.first_game_id());
+        }
+        for (auto& game : *gameData.mutable_games()) { game.set_id(game.id()); }
+        auto result = std::string{};
+        {
+            auto out = google::protobuf::io::StringOutputStream{&result};
+            auto coded = google::protobuf::io::CodedOutputStream{&out};
+            coded.SetSerializationDeterministic(true);
+            REQUIRE(gameData.SerializeToCodedStream(&coded));
+        }
+        return result;
+    };
+    const auto countOf = [&](const std::string_view table) {
+        auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY};
+        return db.execAndGet(fmt::format("SELECT count(*) FROM {}", table)).getInt();
+    };
+    // everything the data can have, with the games out of the order of their IDs
+    const auto fill = [](GameData& gameData) {
+        addUser(gameData, "clara").set_password("hash");
+        befriend(gameData, {"anna", "boris", "clara"});
+        for (const auto gameId : {3, 1, 2}) {
+            for (const auto* name : {"clara", "anna"}) {
+                auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+                game.MergeFrom(makeUserGame(gameId, 60 * gameId, gameId, -gameId, 10 * gameId, name[0] - gameId));
+                addOrUpdateUserGame(gameData, idOf(name), game);
+            }
+            for (const auto dealId : {1, 2}) {
+                auto& deal = dealById(gameById(gameData, gameId), dealId);
+                deal.set_declarer_id(idOf("anna"));
+                deal.set_contract(fmt::format("{}S", 5 + dealId));
+                deal.add_talon("7S");
+                (*deal.mutable_tricks())[idOf("anna")] = gameId;
+                (*deal.mutable_tricks())[idOf("clara")] = dealId;
+                (*deal.mutable_hands())[idOf("boris")].add_cards("8H");
+                deal.add_trick_history()->set_winner_player_id(idOf("clara"));
+            }
+        }
+        startNewSeason(gameData, 5000);
+        addAuthToken(gameData, idOf("clara"), "second");
+        addAuthToken(gameData, idOf("clara"), "first");
+        addAuthToken(gameData, idOf("anna"), "token");
+    };
+
+    SECTION("the data is read as it was stored")
+    {
+        fill(data);
+        REQUIRE(std::size(data.seasons()) == 2);
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+        REQUIRE(rng::equal(loadGameData(path).games() | rv::transform(&Game::id), std::array{3, 1, 2}));
+        const auto store = GameStore{path};
+        REQUIRE(bytesOf(store.data) == bytesOf(data));
+        REQUIRE(store.gameId == 3);
+
+        // stored again, the data replaces what was there
+        data.mutable_users()->DeleteSubrange(0, 1);
+        data.mutable_games()->DeleteSubrange(1, 2);
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+        REQUIRE(countOf("users") == 2);
+        REQUIRE(countOf("deals") == 2);
+    }
 
     SECTION("the changes are written in the background")
     {
@@ -1124,10 +1212,12 @@ TEST_CASE("the data file")
         const auto onServer = [&](auto work) {
             stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), stdx::just() | stdx::then(std::move(work))));
         };
+        const auto waitForSaves
+            = [&] { stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty())); };
         auto isSaving = false;
         auto isWrittenAtOnce = true;
         onServer([&] {
-            addAuthToken(server.store.data, idOf("anna"), "token");
+            server.store.addAuthToken(idOf("anna"), "token");
             server.store.save();
             server.store.save();
             isSaving = server.isSaving;
@@ -1135,54 +1225,183 @@ TEST_CASE("the data file")
         });
         REQUIRE(isSaving);
         REQUIRE_FALSE(isWrittenAtOnce); // not by the thread of the tables
-        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+        waitForSaves();
         REQUIRE_FALSE(server.isSaving);
         REQUIRE_FALSE(server.store.isDirty);
+        REQUIRE(std::empty(server.store.pendingChanges));
+        REQUIRE_FALSE(server.store.writing);
         REQUIRE(hasToken(loadGameData(path)));
-        REQUIRE_FALSE(fs::exists(tmpPath));
+        REQUIRE(countOf("auth_tokens") == 1);
 
-        // a change that comes too late for the background is written by the shutdown
-        server.saveDelay = 1h;
+        // the next changes follow it
         onServer([&] {
-            addAuthToken(server.store.data, idOf("boris"), "token");
+            server.store.revokeAuthToken(idOf("anna"), "token");
+            server.store.addAuthToken(idOf("boris"), "another");
             server.store.save();
         });
+        waitForSaves();
+        REQUIRE(countOf("auth_tokens") == 1);
+        REQUIRE_FALSE(hasToken(loadGameData(path)));
+        REQUIRE(verifyPlayerIdAndAuthToken(loadGameData(path), idOf("boris"), "another"));
+
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.store.data));
+
+        // a change that comes too late for the background is written by the shutdown, which empties the log
+        server.saveDelay = 1h;
+        onServer([&] {
+            server.store.addAuthToken(idOf("boris"), "token");
+            server.store.save();
+        });
+        REQUIRE(fs::file_size(walPath) > 0);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
         REQUIRE(verifyPlayerIdAndAuthToken(loadGameData(path), idOf("boris"), "token"));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(server.store.data));
+        REQUIRE(fs::file_size(walPath) == 0);
     }
 
-    SECTION("a failed write keeps the old file and is retried")
+    SECTION("a game is in the database as it is in the memory")
+    {
+        auto test = TestServer{};
+        auto& server = test.server;
+        for (const auto* name : {"clara"}) { addUser(data, name); }
+        befriend(data, {"anna", "boris", "clara"});
+        REQUIRE(storeGameData(path, data));
+        server.store.path = path;
+        server.store.data = loadGameData(path);
+        server.saveDelay = 0ms;
+        const auto clients = test.authAll({"anna", "boris", "clara"});
+        const auto table = test.tableOf("anna");
+        test.readyCheck(clients);
+        REQUIRE(table->dealId == 1);
+        test.playSixOfSpades(*table);
+        for (auto i = 0; i < 30 and table->dealId == 1; ++i) { test.playCard(*table); }
+        REQUIRE(table->dealId == 2);
+        auto logout = makeFrom<Logout>(idOf("clara"));
+        logout.set_auth_token(clients[2]->authToken);
+        test.send(*clients[2], logout);
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.saves.on_empty()));
+
+        const auto& stored = server.store.data;
+        REQUIRE(std::size(stored.games()) == 1);
+        REQUIRE(std::size(stored.games(0).deals()) == 1);
+        REQUIRE(std::size(stored.games(0).deals(0).trick_history()) == 10);
+        REQUIRE(std::size(userByPlayerId(stored, idOf("anna"))->get().games()) == 1);
+        REQUIRE(std::size(userByPlayerId(stored, idOf("anna"))->get().auth_tokens()) == 1);
+        REQUIRE(std::empty(userByPlayerId(stored, idOf("clara"))->get().auth_tokens()));
+        const auto expected = bytesOf(stored);
+        REQUIRE(bytesOf(loadGameData(path)) == expected);
+        // a deal is written when it is dealt and when it is over, the game of a user after every deal: one row each
+        REQUIRE(countOf("games") == 1);
+        REQUIRE(countOf("deals") == 1);
+        REQUIRE(countOf("user_games") == 3);
+        REQUIRE(countOf("auth_tokens") == 2);
+
+        // a server that starts again, after a crash as well, has the data
+        auto restarted = GameStore{path};
+        REQUIRE(bytesOf(restarted.data) == expected);
+        REQUIRE(restarted.gameId == table->gameId);
+        REQUIRE(restarted.currentSeasonMmr(idOf("anna")) == server.store.currentSeasonMmr(idOf("anna")));
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+    }
+
+    SECTION("a failed write is retried")
     {
         auto store = GameStore{path};
-        addAuthToken(store.data, idOf("anna"), "token");
-        store.save();
-        fs::create_directory(tmpPath); // the temporary file can't be written
-        REQUIRE_FALSE(store.flush());
+        const auto write = [&] {
+            const auto changes = store.takeChanges();
+            const auto isWritten = writeStoreChanges(path, *store.db, *changes);
+            store.onWritten();
+            return isWritten;
+        };
+        store.addAuthToken(idOf("anna"), "token");
         REQUIRE(store.isDirty);
-        const auto old = loadGameData(path);
-        REQUIRE(std::size(old.users()) == 2);
-        REQUIRE_FALSE(hasToken(old));
-
-        fs::remove(tmpPath);
-        REQUIRE(store.flush());
+        // another process holds the database for longer than the write waits: none of the write is there
+        store.db->setBusyTimeout(0ms);
+        auto other = openDatabase(path);
+        other.exec("BEGIN IMMEDIATE");
+        REQUIRE_FALSE(write());
+        REQUIRE(store.isDirty);
+        REQUIRE_FALSE(hasToken(loadGameData(path)));
+        store.addAuthToken(idOf("boris"), "token"); // goes after the one that is retried
+        REQUIRE(std::size(store.pendingChanges) == 2);
+        REQUIRE(std::get<AuthTokenAdded>(store.pendingChanges.front()).playerId == idOf("anna"));
+        other.exec("ROLLBACK");
+        REQUIRE(write());
         REQUIRE_FALSE(store.isDirty);
+        REQUIRE(std::empty(store.pendingChanges));
         REQUIRE(hasToken(loadGameData(path)));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(store.data));
+
+        // a write that never ran, as when the stop of the server cuts it off, is made by the next one
+        store.revokeAuthToken(idOf("anna"), "token");
+        std::ignore = store.takeChanges();
+        REQUIRE_FALSE(store.isDirty);
+        REQUIRE(store.flush());
+        REQUIRE_FALSE(hasToken(loadGameData(path)));
+        REQUIRE(fs::file_size(walPath) == 0); // the log is emptied into the database file
+
+        // and one that ran, with only its result cut off, is not made again
+        store.addAuthToken(idOf("anna"), "one more");
+        REQUIRE(writeStoreChanges(path, *store.db, *store.takeChanges()));
+        REQUIRE(store.flush());
+        REQUIRE(std::empty(store.pendingChanges));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(store.data));
+
+        // the changes written again change nothing
+        auto deal = Deal{};
+        deal.set_id(1);
+        deal.set_contract("6S");
+        const auto changes = std::vector<StoreChange>{
+            AuthTokenAdded{.playerId = idOf("anna"), .authToken = "one more"},
+            AuthTokenRevoked{.playerId = idOf("boris"), .authToken = "token"},
+            UserGameChange{.playerId = idOf("anna"), .game = makeUserGame(7, GameType::RANKED, 1)},
+            DealChange{.gameId = 7, .dealId = 1, .deal = deal.SerializeAsString()},
+        };
+        REQUIRE(store.db->write(path, changes));
+        const auto once = bytesOf(loadGameData(path));
+        REQUIRE(once != bytesOf(store.data));
+        REQUIRE(store.db->write(path, changes));
+        REQUIRE(bytesOf(loadGameData(path)) == once);
+        REQUIRE(countOf("deals") == 1);
+        REQUIRE(loadGameData(path).games(0).deals(0).contract() == "6S");
     }
 
     SECTION("a file that can't be read isn't taken for empty data")
     {
+        // a serialized message, not a database
         {
             auto out = std::ofstream{path, std::ios::binary | std::ios::trunc};
-            out << "\x0f\x0f\x0f"; // a field of an unknown wire type
+            REQUIRE(data.SerializeToOstream(&out));
         }
         REQUIRE_THROWS(GameStore{path});
+        REQUIRE_THROWS(loadGameData(path));
+        REQUIRE_FALSE(storeGameData(path, data));
+        {
+            auto out = std::ofstream{path, std::ios::binary | std::ios::trunc};
+            out << "\x0f\x0f\x0f";
+        }
+        REQUIRE_THROWS(GameStore{path});
+        REQUIRE_THROWS(loadGameData(path));
 
         // a missing file is no data yet, and an empty one is empty data
         fs::remove(path);
+        REQUIRE(std::empty(loadGameData(path).users()));
+        REQUIRE_FALSE(fs::exists(path)); // only read
         REQUIRE(std::empty(GameStore{path}.data.users()));
+        fs::remove(path);
         std::ofstream{path}.close();
+        REQUIRE(std::empty(loadGameData(path).users()));
         REQUIRE(std::empty(GameStore{path}.data.users()));
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(std::size(GameStore{path}.data.users()) == 2);
+
+        // a database of another version
+        openDatabase(path).exec("PRAGMA user_version = 2");
+        REQUIRE_THROWS(GameStore{path});
+        REQUIRE_THROWS(loadGameData(path));
+        REQUIRE_FALSE(storeGameData(path, data));
     }
+
 }
 
 TEST_CASE("the password is checked off the thread of the tables")
@@ -1294,9 +1513,26 @@ private:
     return std::get<0>(*result);
 }
 
-// The history of a server that has been running for a while: finished seasons, games with their deals
-auto addHistory(GameData& data, const std::vector<PlayerId>& ids, const std::int32_t games) -> void
+// A count of the benchmark, from the environment: a positive integer
+[[nodiscard]] auto benchCount(const char* const variable, const std::int32_t byDefault) -> std::int32_t
 {
+    const auto* const text = std::getenv(variable); // NOLINT(concurrency-mt-unsafe)
+    if (text == nullptr) { return byDefault; }
+    const auto value = std::string_view{text};
+    auto result = std::int32_t{};
+    const auto [end, error] = std::from_chars(std::data(value), std::data(value) + std::size(value), result);
+    if (error != std::errc{} or end != std::data(value) + std::size(value) or result <= 0) {
+        FAIL(variable << " must be a positive integer, up to " << std::numeric_limits<std::int32_t>::max()
+                      << ", not \"" << value << "\"");
+    }
+    return result;
+}
+
+// The history of a server that has been running for a while: finished seasons, games with their deals.
+// Through the store, by its indexes: with a scan per game the history would take the square of its size to make.
+auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::int32_t games) -> void
+{
+    auto& data = store.data;
     for (const auto& [id, firstGameId] :
          {std::pair{1, 1}, std::pair{2, (games / 3) + 1}, std::pair{3, (2 * games / 3) + 1}}) {
         auto& season = *data.add_seasons();
@@ -1331,7 +1567,7 @@ auto addHistory(GameData& data, const std::vector<PlayerId>& ids, const std::int
             entry.winnerPlayerId = players[trick % 3];
         }
         const auto talon = std::vector{deck[30], deck[31]};
-        addOrUpdateGameDeal(data, gameId, 1, hands, talon, talon);
+        addOrUpdateGameDeal(store, gameId, 1, hands, talon, talon);
         auto scores = std::vector<std::pair<PlayerId, DealPlayerScore>>{};
         auto tricks = std::vector<std::pair<PlayerId, int>>{};
         auto choices = std::vector<std::pair<PlayerId, std::string>>{};
@@ -1344,24 +1580,26 @@ auto addHistory(GameData& data, const std::vector<PlayerId>& ids, const std::int
             auto game = makeUserGame(gameId, GameType::RANKED, 1'700'000'000 + gameId);
             game.set_mmr(mmr);
             game.set_duration(600);
-            addOrUpdateUserGame(data, players[i], game);
+            addOrUpdateUserGame(store, players[i], game);
         }
         addOrUpdateGameDealResult(
-            data, gameId, 1, players[0], PREF_SIX PREF_SPADE, choices, tricks, scores, trickHistory);
+            store, gameId, 1, players[0], PREF_SIX PREF_SPADE, choices, tricks, scores, trickHistory);
     }
 }
 
 } // namespace
 
-// The server with 1024 tables in a game each, a production-sized data file and a few password logins.
-// Hidden: `test_server "[.benchmark]"`. The log goes to a file in the temporary directory, as a server's log goes
-// to a file or a journal.
-TEST_CASE("1024 tables", "[.benchmark]")
+// The server with many tables in a game each, a production-sized database and a few password logins.
+// Hidden: `test_server "[.benchmark]"`. The tables are as many as PREF_BENCH_TABLES says (1024 by default), the
+// games of the history as many as PREF_BENCH_HISTORY_GAMES (1000): Catch2 passes no options to a test case.
+// The log goes to a file in the temporary directory, as a server's log goes to a file or a journal.
+// Nothing here may take the square of the number of tables: 32768 of them are 98304 clients.
+TEST_CASE("many tables", "[.benchmark]")
 {
     using Clock = std::chrono::steady_clock;
-    static constexpr auto Tables = 1024uz;
     static constexpr auto PasswordLoginEvery = 32uz; // the first player of every 32nd table logs in with a password
-    static constexpr auto HistoryGames = 1000;
+    const auto Tables = static_cast<std::size_t>(benchCount("PREF_BENCH_TABLES", 1024));
+    const auto HistoryGames = benchCount("PREF_BENCH_HISTORY_GAMES", 1000);
     const auto dir = fs::temp_directory_path() / fmt::format("pref-bench-{}", ::getpid());
     fs::create_directories(dir);
     auto _ = ex::scope_guard{[&] noexcept {
@@ -1375,11 +1613,12 @@ TEST_CASE("1024 tables", "[.benchmark]")
     spdlog::set_default_logger(logger);
     auto restoreLogger = ex::scope_guard{[&] noexcept { spdlog::set_default_logger(previousLogger); }};
 
-    // as in the server: Argon2 on the password checkers, the data file written by the writer
+    // as in the server: Argon2 on the password checkers, the database written by the writer
     auto passwordCheckers = execpools::asio_thread_pool{2};
     auto writer = execpools::asio_thread_pool{1};
     auto test = TestServer{passwordCheckers.get_executor(), writer.get_executor()};
     auto& server = test.server;
+    server.maxTables = std::max(server.maxTables, Tables); // as `--max-tables` of the server
     auto& data = server.store.data;
     auto names = std::vector<std::string>{};
     auto ids = std::vector<PlayerId>{};
@@ -1387,18 +1626,21 @@ TEST_CASE("1024 tables", "[.benchmark]")
         names.push_back(fmt::format("u{:04}", i));
         ids.emplace_back(addUser(data, names.back()).player_id());
     }
+    // the users are where they were added: `addFriends` and `userByPlayerId` of the data scan them all
+    const auto userAt = [&](const std::size_t i) -> User& { return *data.mutable_users(static_cast<int>(i)); };
     for (auto t = 0uz; t < Tables; ++t) {
         const auto base = t * NumberOfPlayers;
-        REQUIRE(addFriends(data, ids[base], ids[base + 1]));
-        REQUIRE(addFriends(data, ids[base], ids[base + 2]));
-        REQUIRE(addFriends(data, ids[base + 1], ids[base + 2]));
+        for (auto i = 0uz; i < NumberOfPlayers; ++i) {
+            for (auto j = 0uz; j < NumberOfPlayers; ++j) {
+                if (i != j) { userAt(base + i).add_friends(ids[base + j]); }
+            }
+        }
     }
-    addHistory(data, ids, HistoryGames);
+    addHistory(server.store, ids, HistoryGames);
     const auto password = std::string{"secret"};
-    for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) {
-        userByPlayerId(data, ids[t * NumberOfPlayers])->get().set_password(hashPassword(password));
-    }
-    server.store.path = dir / "game.dat";
+    const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
+    for (auto t = 0uz; t < Tables; t += PasswordLoginEvery) { userAt(t * NumberOfPlayers).set_password(passwordHash); }
+    server.store.path = dir / "game.db";
     server.store.gameId = lastGameId(data);
     server.store.prepareSeasons(); // as when the data is loaded
     REQUIRE(storeGameData(server.store.path, data));
@@ -1440,7 +1682,8 @@ TEST_CASE("1024 tables", "[.benchmark]")
                     step(client, makeLoginRequest(client, password), t);
                 } else {
                     client.authToken = bytes2hex(generateToken());
-                    addAuthToken(data, client.id, hashToken(hex2bytes(client.authToken)));
+                    // by the index of the store: not a scan of the users per login
+                    addAuthToken(server.store, client.id, hashToken(hex2bytes(client.authToken)));
                     step(client, makeAuthRequest(client), t);
                 }
                 REQUIRE(client.session.id != 0);
@@ -1493,11 +1736,13 @@ TEST_CASE("1024 tables", "[.benchmark]")
     stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); // the final write
 
     const auto stored = loadGameData(server.store.path);
-    REQUIRE(std::size(stored.games()) == HistoryGames + Tables);
+    REQUIRE(static_cast<std::size_t>(stored.games_size()) == static_cast<std::size_t>(HistoryGames) + Tables);
     fmt::println(
         stderr,
-        "\n1024 tables benchmark\n"
-        "data file: {:.2f} MB -> {:.2f} MB\n{}\n{:>6}: wall {:7.3f} s\nstalls of the server thread: {}\n",
+        "\n{} tables benchmark, {} games of history\n"
+        "database: {:.2f} MB -> {:.2f} MB\n{}\n{:>6}: wall {:7.3f} s\nstalls of the server thread: {}\n",
+        Tables,
+        HistoryGames,
         static_cast<double>(initialSize) / 1e6,
         static_cast<double>(fs::file_size(server.store.path)) / 1e6,
         fmt::join(results, "\n"),

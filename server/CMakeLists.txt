@@ -26,6 +26,7 @@ if(CMAKE_BUILD_TYPE STREQUAL Debug)
 endif()
 
 find_package(Microsoft.GSL REQUIRED)
+find_package(SQLiteCpp REQUIRED)
 find_package(boost_headers REQUIRED)
 find_package(botan REQUIRED)
 find_package(date REQUIRED)
@@ -85,6 +86,7 @@ target_link_libraries(
            proto-objects
            protobuf::libprotobuf-lite
            range-v3::range-v3
+           SQLiteCpp
            STDEXEC::stdexec
 )
 

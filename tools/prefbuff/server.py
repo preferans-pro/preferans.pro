@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simple web viewer for preferans game.dat."""
+"""Simple web viewer for the database of preferans (SQLite, see server/src/database.hpp)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ import argparse
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -273,6 +275,85 @@ def _visible_player_ids(data: dict[str, Any], viewer_id: str) -> frozenset[str]:
     return frozenset({viewer_id}) | data["friends"].get(viewer_id, frozenset())
 
 
+# The data is an SQLite database in the WAL mode, see server/src/database.hpp: the tables follow GameData, a Deal is
+# stored whole, serialized, and the rows are read in the order they were added. Keep them in sync.
+DATABASE_VERSION = 1  # `PRAGMA user_version`
+
+
+def _wal_path(data_path: Path) -> Path:
+    return data_path.with_name(data_path.name + "-wal")
+
+
+def _load_game_data(data_path: Path) -> Any:
+    """The data of the database, as one view of it: the server may be writing meanwhile. The database is only read."""
+    game_data = PREF_PB2.GameData()
+    if os.stat(data_path).st_size == 0:
+        return game_data  # no data yet
+    uri = "file:" + urllib.parse.quote(str(data_path)) + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != DATABASE_VERSION:
+            raise RuntimeError(f"{data_path} is not a database of the game: its version is {version}")
+        db.execute("BEGIN")
+        users_by_id: dict[str, Any] = {}
+        for player_id, player_name, password, user_version in db.execute(
+            "SELECT player_id, player_name, password, version FROM users ORDER BY id"
+        ):
+            user = game_data.users.add(
+                player_id=player_id, player_name=player_name, password=password, version=user_version
+            )
+            users_by_id.setdefault(player_id, user)
+        for player_id, token in db.execute("SELECT player_id, token FROM auth_tokens ORDER BY rowid"):
+            if (user := users_by_id.get(player_id)) is not None:
+                user.auth_tokens.append(token)
+        for player_id, friend_id in db.execute("SELECT player_id, friend_id FROM friends ORDER BY rowid"):
+            if (user := users_by_id.get(player_id)) is not None:
+                user.friends.append(friend_id)
+        for player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr in db.execute(
+            "SELECT player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
+            "FROM user_games ORDER BY rowid"
+        ):
+            if (user := users_by_id.get(player_id)) is not None:
+                user.games.add(
+                    id=game_id,
+                    game_type=game_type,
+                    timestamp=timestamp,
+                    duration=duration,
+                    pool=pool,
+                    dump=dump,
+                    whists=whists,
+                    mmr=mmr,
+                )
+        for season_id, started, first_game_id in db.execute(
+            "SELECT id, started, first_game_id FROM seasons ORDER BY id"
+        ):
+            game_data.seasons.add(id=season_id, started=started, first_game_id=first_game_id)
+        games_by_id: dict[int, Any] = {}
+
+        def game_of(game_id: int) -> Any:
+            game = games_by_id.get(game_id)
+            if game is None:
+                game = games_by_id[game_id] = game_data.games.add(id=game_id)
+            return game
+
+        for (game_id,) in db.execute("SELECT id FROM games ORDER BY rowid"):
+            game_of(game_id)
+        for game_id, deal in db.execute("SELECT game_id, data FROM deals ORDER BY rowid"):
+            game_of(game_id).deals.add().ParseFromString(deal)
+        db.execute("COMMIT")
+    finally:
+        db.close()
+    return game_data
+
+
+def _mtime_ns(path: Path) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
 @dataclass
 class DataStore:
     data_path: Path
@@ -282,7 +363,7 @@ class DataStore:
 
     def get(self) -> dict[str, Any]:
         try:
-            current_mtime = os.stat(self.data_path).st_mtime_ns
+            os.stat(self.data_path)
         except FileNotFoundError:
             return {
                 "users": [],
@@ -295,24 +376,22 @@ class DataStore:
                 "error": f"Data file not found: {self.data_path}",
             }
         with self._lock:
+            current_mtime = self.version()  # before the load: a change during it is picked up by the next one
             if self._mtime_ns != current_mtime:
                 self._payload = self._load()
                 self._mtime_ns = current_mtime
             return self._payload
 
     def version(self) -> int:
-        try:
-            return os.stat(self.data_path).st_mtime_ns
-        except FileNotFoundError:
-            return 0
+        # The data changes with the write-ahead log, which a commit is appended to, or with the database file, which
+        # the log is moved into: whichever is the latest.
+        return max(_mtime_ns(self.data_path), _mtime_ns(_wal_path(self.data_path)))
 
     def _load(self) -> dict[str, Any]:
         global PREF_PB2
         if PREF_PB2 is None:
             PREF_PB2 = _load_pref_pb2()
-        game_data = PREF_PB2.GameData()
-        with self.data_path.open("rb") as f:
-            game_data.ParseFromString(f.read())
+        game_data = _load_game_data(self.data_path)
 
         seasons = _load_seasons(game_data)
         awards = _load_awards(game_data, seasons)
@@ -671,8 +750,8 @@ def make_handler(store: DataStore):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Preferans game.dat viewer")
-    parser.add_argument("data", help="Path to game.dat")
+    parser = argparse.ArgumentParser(description="Preferans database viewer")
+    parser.add_argument("data", help="Path to the database (game.db)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()

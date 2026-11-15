@@ -5,25 +5,23 @@
 
 #include "auth.hpp"
 #include "common/time.hpp"
+#include "database.hpp"
 #include "proto/pref.pb.h"
 
 #include <common/common.hpp>
 #include <common/logger.hpp>
-#include <fcntl.h>
 #include <range/v3/all.hpp>
-#include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
+#include <atomic>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -350,15 +348,18 @@ inline auto removeLastSeason(GameData& data) -> bool
     return true;
 }
 
-inline auto addOrUpdateUserGame(User& user, const UserGame& newGame) -> void
+// Returns the game as it is now
+inline auto addOrUpdateUserGame(User& user, const UserGame& newGame) -> UserGame&
 {
     auto& games = *user.mutable_games();
     const auto gameIt = rng::find(games, newGame.id(), &UserGame::id);
     if (gameIt != rng::end(games)) {
         gameIt->MergeFrom(newGame);
-    } else {
-        user.add_games()->CopyFrom(newGame);
+        return *gameIt;
     }
+    auto& game = *user.add_games();
+    game.CopyFrom(newGame);
+    return game;
 }
 
 template<Users Data>
@@ -372,23 +373,36 @@ auto addOrUpdateUserGame(Data& data, const PlayerIdView playerId, const UserGame
     addOrUpdateUserGame(user->get(), newGame);
 }
 
+// The game with the ID, added when there is none: found by a scan of all the games, for pref-cli and tests. The
+// server finds it by the index of the store, see `GameStore::gameById`.
+[[nodiscard]] inline auto gameById(GameData& gameData, const std::int32_t gameId) -> Game&
+{
+    auto& games = *gameData.mutable_games();
+    const auto gameIt = rng::find(games, gameId, &Game::id);
+    auto& game = gameIt != rng::end(games) ? *gameIt : *gameData.add_games();
+    game.set_id(gameId);
+    return game;
+}
+
+// The deal of the game with the ID, added when there is none: a game has few deals
+[[nodiscard]] inline auto dealById(Game& game, const std::int32_t dealId) -> Deal&
+{
+    auto& deals = *game.mutable_deals();
+    const auto dealIt = rng::find(deals, dealId, &Deal::id);
+    auto& deal = dealIt != rng::end(deals) ? *dealIt : *game.add_deals();
+    deal.set_id(dealId);
+    return deal;
+}
+
 template<typename PlayerCardsRange>
 inline auto addOrUpdateGameDeal(
-    GameData& gameData,
-    const std::int32_t gameId,
+    Game& game,
     const std::int32_t dealId,
     const PlayerCardsRange& playerCards,
     const std::vector<CardName>& talon,
     const std::vector<CardName>& discardedCards) -> void
 {
-    auto& games = *gameData.mutable_games();
-    const auto gameIt = rng::find(games, gameId, &Game::id);
-    auto* game = gameIt != rng::end(games) ? &(*gameIt) : gameData.add_games();
-    game->set_id(gameId);
-    auto& deals = *game->mutable_deals();
-    const auto dealIt = rng::find(deals, dealId, &Deal::id);
-    auto* deal = dealIt != rng::end(deals) ? &(*dealIt) : game->add_deals();
-    deal->set_id(dealId);
+    auto* deal = &dealById(game, dealId);
     deal->clear_hands();
     deal->clear_talon();
     deal->clear_discarded_cards();
@@ -400,30 +414,32 @@ inline auto addOrUpdateGameDeal(
     for (const auto& card : discardedCards) { deal->add_discarded_cards(card); }
 }
 
+template<typename PlayerCardsRange>
+inline auto addOrUpdateGameDeal(
+    GameData& gameData,
+    const std::int32_t gameId,
+    const std::int32_t dealId,
+    const PlayerCardsRange& playerCards,
+    const std::vector<CardName>& talon,
+    const std::vector<CardName>& discardedCards) -> void
+{ addOrUpdateGameDeal(gameById(gameData, gameId), dealId, playerCards, talon, discardedCards); }
+
 template<
     typename PlayerChoicesRange,
     typename PlayerTricksRange,
     typename PlayerScoresRange,
     typename TrickHistoryRange>
 inline auto addOrUpdateGameDealResult(
-    GameData& gameData,
-    const std::int32_t gameId,
+    Game& game,
     const std::int32_t dealId,
     const std::string_view declarerId,
     const std::string_view contract,
     const PlayerChoicesRange& playerChoices,
     const PlayerTricksRange& playerTricks,
     const PlayerScoresRange& playerScores,
-    const TrickHistoryRange& trickHistory) -> void
+    const TrickHistoryRange& trickHistory) -> const Deal&
 {
-    auto& games = *gameData.mutable_games();
-    const auto gameIt = rng::find(games, gameId, &Game::id);
-    auto* game = gameIt != rng::end(games) ? &(*gameIt) : gameData.add_games();
-    game->set_id(gameId);
-    auto& deals = *game->mutable_deals();
-    const auto dealIt = rng::find(deals, dealId, &Deal::id);
-    auto* deal = dealIt != rng::end(deals) ? &(*dealIt) : game->add_deals();
-    deal->set_id(dealId);
+    auto* deal = &dealById(game, dealId);
     deal->set_declarer_id(std::string{declarerId});
     deal->set_contract(std::string{contract});
     deal->clear_decisions();
@@ -448,6 +464,34 @@ inline auto addOrUpdateGameDealResult(
             dstPlay->set_card(play.card);
         }
     }
+    return *deal;
+}
+
+template<
+    typename PlayerChoicesRange,
+    typename PlayerTricksRange,
+    typename PlayerScoresRange,
+    typename TrickHistoryRange>
+inline auto addOrUpdateGameDealResult(
+    GameData& gameData,
+    const std::int32_t gameId,
+    const std::int32_t dealId,
+    const std::string_view declarerId,
+    const std::string_view contract,
+    const PlayerChoicesRange& playerChoices,
+    const PlayerTricksRange& playerTricks,
+    const PlayerScoresRange& playerScores,
+    const TrickHistoryRange& trickHistory) -> const Deal&
+{
+    return addOrUpdateGameDealResult(
+        gameById(gameData, gameId),
+        dealId,
+        declarerId,
+        contract,
+        playerChoices,
+        playerTricks,
+        playerScores,
+        trickHistory);
 }
 
 // TODO: support token expiration
@@ -516,73 +560,40 @@ auto revokeAuthToken(Data& data, const PlayerIdView playerId, const std::string_
     return result;
 }
 
-// Writes the file so that a crash leaves either the old content or the new one: the bytes go to `<path>.tmp`, which
-// replaces the file once it is on the disk. The old file stays when anything fails.
-[[nodiscard]] inline auto writeFileAtomically(const fs::path& path, const std::string_view bytes) -> bool
-{
-    auto tmpPath = path;
-    tmpPath += ".tmp";
-    const auto fail = [&](const std::string_view operation, const int error) {
-        PREF_E("error: {}: {}, {}", operation, std::strerror(error), PREF_V(path));
-        ::unlink(tmpPath.c_str());
-        return false;
-    };
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    const auto fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (fd < 0) { return fail("open", errno); }
-    auto written = std::size_t{};
-    while (written < std::size(bytes)) {
-        const auto result = ::write(fd, std::data(bytes) + written, std::size(bytes) - written);
-        if (result < 0 and errno == EINTR) { continue; }
-        if (result < 0) {
-            const auto error = errno;
-            ::close(fd);
-            return fail("write", error);
-        }
-        written += static_cast<std::size_t>(result);
-    }
-    if (::fsync(fd) != 0) {
-        const auto error = errno;
-        ::close(fd);
-        return fail("fsync", error);
-    }
-    if (::close(fd) != 0) { return fail("close", errno); }
-    if (::rename(tmpPath.c_str(), path.c_str()) != 0) { return fail("rename", errno); }
-    // the new name of the file is durable once its directory is on the disk too
-    const auto dirPath = path.has_parent_path() ? path.parent_path() : fs::path{"."};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    if (const auto dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dirFd >= 0) {
-        if (::fsync(dirFd) != 0) { PREF_W("error: fsync: {}, {}", std::strerror(errno), PREF_V(dirPath)); }
-        ::close(dirFd);
-    }
-    return true;
-}
-
+// Replaces whatever the database has with the data, in one transaction: for pref-cli and tests, not while the server
+// runs, which keeps writing the changes of the data it has in its memory.
 inline auto storeGameData(const fs::path& path, const GameData& gameData) -> bool
 {
-    auto bytes = std::string{};
-    if (not gameData.SerializeToString(&bytes)) {
-        PREF_E("error: failed to serialize GameData, {}", PREF_V(path));
-        return false;
+    try {
+        auto db = openDatabase(path);
+        writeGameData(db, gameData);
+        return true;
+    } catch (const std::exception& error) {
+        PREF_E("error: {}, {}", error.what(), PREF_V(path));
     }
-    return writeFileAtomically(path, bytes);
+    return false;
 }
 
-// A missing file is no data yet; a file that can't be read is an error, not to be overwritten with empty data
+// The data of the database, which is only read. A missing or an empty file is no data yet; a file that can't be read
+// is an error, not to be taken for empty data.
 [[nodiscard]] inline auto loadGameData(const fs::path& path) -> GameData
 {
     PREF_DI(path);
-    if (auto error = std::error_code{}; not fs::exists(path, error)) {
+    auto error = std::error_code{};
+    if (not fs::exists(path, error)) {
         PREF_W("error: no such file, {}", PREF_V(path));
         return {};
     }
-    auto in = std::ifstream{path, std::ios::binary};
-    if (not in) { throw std::runtime_error{fmt::format("can't open {}: {}", path.string(), std::strerror(errno))}; }
-    auto result = GameData{};
-    if (not result.ParseFromIstream(&in)) {
-        throw std::runtime_error{fmt::format("can't parse GameData from {}", path.string())};
+    if (const auto size = fs::file_size(path, error); not error and size == 0) { return {}; }
+    try {
+        auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY, gsl::narrow<int>(DatabaseBusyTimeout.count())};
+        if (const auto version = db.execAndGet("PRAGMA user_version").getInt(); version != DatabaseVersion) {
+            throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
+        }
+        return readGameData(db);
+    } catch (const std::exception& exception) {
+        throw detail::databaseError(path, exception.what());
     }
-    return result;
 }
 
 // The persisted data and the only state the tables share: users, finished games, seasons.
@@ -651,6 +662,39 @@ private:
     StringMap<int> m_byName;
 };
 
+// Where every game is in GameData.games, by ID, so that a lookup doesn't scan all the games ever played. The games are
+// not sorted by ID: a game gets its ID when it starts and is appended with its first deal, and many tables play at
+// once. The first game with an ID is the one found, as by a scan. Games are only appended and keep their ID: the new
+// ones are indexed with the next lookup. When the games are replaced or removed instead (tests do that in memory), the
+// index is built anew: on fewer games, or on a game found by a stale entry.
+class GameIndex {
+public:
+    [[nodiscard]] auto find(const GameData& data, const std::int32_t gameId) -> std::optional<int>
+    {
+        update(data);
+        auto it = m_byId.find(gameId);
+        if (it != std::end(m_byId) and data.games(it->second).id() != gameId) {
+            m_count = 0;
+            update(data);
+            it = m_byId.find(gameId);
+        }
+        return it != std::end(m_byId) ? std::optional{it->second} : std::nullopt;
+    }
+
+    // Indexes the games appended since. Whoever appends a game calls it, so that the next lookup has nothing to catch
+    // up with; so does the server at startup, rather than with the first deal.
+    auto update(const GameData& data) -> void
+    {
+        if (m_count > data.games_size()) { m_count = 0; }
+        if (m_count == 0) { m_byId.clear(); }
+        for (; m_count < data.games_size(); ++m_count) { m_byId.try_emplace(data.games(m_count).id(), m_count); }
+    }
+
+private:
+    int m_count{}; // the games indexed: the first ones in GameData.games
+    std::unordered_map<std::int32_t, int> m_byId;
+};
+
 // The current season of every user, so that what the server does after every deal (records the games, sends them and
 // the ladder) costs as much as the games of one player in this season, not as much as all the users and their history.
 struct CurrentSeason {
@@ -685,14 +729,40 @@ struct CurrentSeason {
     return result;
 }
 
+// What goes to the disk with one write: the changes made since the previous one. The writer marks the write as
+// written, and the store keeps it until it learns how it went: the changes of a write that failed, or whose result
+// never came back (the stop of the server cuts it off), are written again.
+struct StoreWrite {
+    std::vector<StoreChange> changes;
+    std::atomic_bool isWritten;
+};
+
+using StoreWritePtr = std::shared_ptr<StoreWrite>;
+
+// Writes the changes, all of them or none: for the writer thread, one write at a time
+inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrite& write) -> bool
+{
+    const auto isWritten = db.write(path, write.changes);
+    write.isWritten = isWritten;
+    return isWritten;
+}
+
 // This is the seam for an external storage.
+//
+// On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
+// functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`):
+// what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
+// as everything ever played.
 struct GameStore {
     GameStore() = default;
     explicit GameStore(fs::path dataPath)
         : path{std::move(dataPath)}
-        , data{loadGameData(path)}
+        , data{db->load(path)}
         , gameId{lastGameId(data)}
-    { prepareSeasons(); }
+    {
+        prepareSeasons();
+        gameIndex.update(data); // once, at startup, rather than with the first deal
+    }
 
     // Game IDs are unique and grow across all the tables: a season is a range of them
     [[nodiscard]] auto nextGameId() -> std::int32_t
@@ -701,30 +771,62 @@ struct GameStore {
     // The data has changed: it is written later, in the background, see `onSave`
     auto save() -> void
     {
-        if (std::empty(path)) { return; } // the server runs without a data file
-        isDirty = true;
+        if (not isDirty) { return; } // nothing is recorded, or the server runs without a database
         if (onSave) { onSave(); }
     }
 
-    // The bytes to write: from now on the data counts as saved, until it changes again or the write fails
-    [[nodiscard]] auto takeSnapshot() -> std::string
+    // What to write: from now on the data counts as saved, until it changes again or the write fails.
+    // One write at a time: the previous one is over.
+    [[nodiscard]] auto takeChanges() -> StoreWritePtr
     {
+        onWritten(); // a write whose result never came back
         isDirty = false;
-        return data.SerializeAsString();
+        writing = std::make_shared<StoreWrite>();
+        writing->changes = std::exchange(pendingChanges, {});
+        return writing;
     }
 
-    auto onWritten(const bool isWritten) -> void
+    // The write taken with `takeChanges` is over
+    auto onWritten() -> void
     {
-        if (not isWritten) { isDirty = true; } // the next write retries
+        const auto write = std::exchange(writing, nullptr);
+        if (not write or write->isWritten or std::empty(write->changes)) { return; }
+        // the next write retries, the changes stay in their order
+        pendingChanges.insert(
+            std::begin(pendingChanges),
+            std::make_move_iterator(std::begin(write->changes)),
+            std::make_move_iterator(std::end(write->changes)));
+        isDirty = true;
     }
 
-    // Writes the data now, if it has changed
+    // Writes the changes now, and empties the write-ahead log into the database file
     auto flush() -> bool
     {
-        if (not isDirty) { return true; }
-        const auto isWritten = writeFileAtomically(path, takeSnapshot());
-        onWritten(isWritten);
+        if (std::empty(path)) { return true; }
+        const auto write = takeChanges();
+        const auto isWritten = writeStoreChanges(path, *db, *write);
+        onWritten();
+        if (isWritten) { db->checkpoint(path); }
         return isWritten;
+    }
+
+    auto addAuthToken(const PlayerIdView playerId, std::string serverAuthToken) -> void
+    {
+        recordChange(AuthTokenAdded{.playerId = PlayerId{playerId}, .authToken = serverAuthToken});
+        pref::addAuthToken(*this, playerId, std::move(serverAuthToken));
+    }
+
+    auto revokeAuthToken(const PlayerIdView playerId, const std::string_view serverAuthToken) -> void
+    {
+        pref::revokeAuthToken(*this, playerId, serverAuthToken);
+        recordChange(AuthTokenRevoked{.playerId = PlayerId{playerId}, .authToken = std::string{serverAuthToken}});
+    }
+
+    // The deal of the game, already in the data (see `addOrUpdateGameDealResult`), has changed
+    auto recordDeal(const std::int32_t dealGameId, const Deal& deal) -> void
+    {
+        if (std::empty(path)) { return; }
+        recordChange(DealChange{.gameId = dealGameId, .dealId = deal.id(), .deal = deal.SerializeAsString()});
     }
 
     // The awards of the finished seasons. They change only with the seasons, so they are computed once.
@@ -763,29 +865,19 @@ struct GameStore {
     // As addOrUpdateUserGame, keeping the current season up to date
     auto recordUserGame(const PlayerIdView playerId, const UserGame& newGame) -> void
     {
-        auto* player = currentSeasonPlayer(playerId);
-        if (not player) {
-            PREF_W("error: {} not found", PREF_V(playerId));
-            return;
-        }
-        if (seasonIdByGameId(data, newGame.id()) != currentSeason().id) {
-            addOrUpdateUserGame(*data.mutable_users(player->user), newGame); // nothing of the current season changes
-            return;
-        }
-        auto& games = *data.mutable_users(player->user)->mutable_games();
-        // a game is recorded when it starts and updated after each deal: it is one of the latest
-        const auto known
-            = rng::find_if(player->games | rv::reverse, [&](const int g) { return games.Get(g).id() == newGame.id(); });
-        if (known != rng::end(player->games | rv::reverse)) {
-            auto& game = *games.Mutable(*known);
-            player->mmr -= game.mmr();
-            game.MergeFrom(newGame);
-            player->mmr += game.mmr();
-            return;
-        }
-        *games.Add() = newGame;
-        player->mmr += newGame.mmr();
-        player->games.push_back(games.size() - 1);
+        const auto* game = updateUserGame(playerId, newGame);
+        if (not game or std::empty(path)) { return; }
+        recordChange(UserGameChange{.playerId = PlayerId{playerId}, .game = *game});
+    }
+
+    // The game with the ID, added when there is none: as `gameById` of the data, by the index
+    [[nodiscard]] auto gameById(const std::int32_t id) -> Game&
+    {
+        if (const auto g = gameIndex.find(data, id)) { return *data.mutable_games(*g); }
+        auto& game = *data.add_games();
+        game.set_id(id);
+        gameIndex.update(data);
+        return game;
     }
 
     // The position of the user in GameData.users, see `userByPlayerId`
@@ -796,16 +888,57 @@ struct GameStore {
     { return userIndex.byPlayerName(data, playerName); }
 
     fs::path path;
+    std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>(); // before the data, which is loaded from it
     GameData data;
     std::int32_t gameId{}; // the last one given out
-    bool isDirty{};
+    bool isDirty{}; // there are changes to write
+    std::vector<StoreChange> pendingChanges; // the changes not written yet, in their order
+    StoreWritePtr writing; // the write on its way
     std::function<void()> onSave; // schedules the write
     std::optional<std::map<PlayerId, SeasonAwards>> seasonAwards;
     SeasonsKey seasonAwardsKey;
     std::optional<CurrentSeason> season;
     mutable UserIndex userIndex; // a cache: it doesn't change the data
+    GameIndex gameIndex; // a cache as well
 
 private:
+    auto recordChange(StoreChange change) -> void
+    {
+        if (std::empty(path)) { return; } // the server runs without a database
+        pendingChanges.push_back(std::move(change));
+        isDirty = true;
+    }
+
+    // Returns the game as it is now
+    [[nodiscard]] auto updateUserGame(const PlayerIdView playerId, const UserGame& newGame) -> const UserGame*
+    {
+        auto* player = currentSeasonPlayer(playerId);
+        if (not player) {
+            PREF_W("error: {} not found", PREF_V(playerId));
+            return nullptr;
+        }
+        if (seasonIdByGameId(data, newGame.id()) != currentSeason().id) {
+            // nothing of the current season changes
+            return &addOrUpdateUserGame(*data.mutable_users(player->user), newGame);
+        }
+        auto& games = *data.mutable_users(player->user)->mutable_games();
+        // a game is recorded when it starts and updated after each deal: it is one of the latest
+        const auto known
+            = rng::find_if(player->games | rv::reverse, [&](const int g) { return games.Get(g).id() == newGame.id(); });
+        if (known != rng::end(player->games | rv::reverse)) {
+            auto& game = *games.Mutable(*known);
+            player->mmr -= game.mmr();
+            game.MergeFrom(newGame);
+            player->mmr += game.mmr();
+            return &game;
+        }
+        auto& game = *games.Add();
+        game = newGame;
+        player->mmr += newGame.mmr();
+        player->games.push_back(games.size() - 1);
+        return &game;
+    }
+
     [[nodiscard]] auto currentSeason() -> CurrentSeason&
     {
         if (not season or season->seasons != seasonsKey(data) or season->usersCount != data.users_size()) {
@@ -839,6 +972,37 @@ private:
     -> std::optional<std::reference_wrapper<const User>>
 {
     return store.findUserByName(playerName).transform([&](const int u) { return std::cref(store.data.users(u)); });
+}
+
+// The deals of the server: their game is found in constant time, by the index of the store
+template<typename PlayerCardsRange>
+inline auto addOrUpdateGameDeal(
+    GameStore& store,
+    const std::int32_t gameId,
+    const std::int32_t dealId,
+    const PlayerCardsRange& playerCards,
+    const std::vector<CardName>& talon,
+    const std::vector<CardName>& discardedCards) -> void
+{ addOrUpdateGameDeal(store.gameById(gameId), dealId, playerCards, talon, discardedCards); }
+
+template<
+    typename PlayerChoicesRange,
+    typename PlayerTricksRange,
+    typename PlayerScoresRange,
+    typename TrickHistoryRange>
+inline auto addOrUpdateGameDealResult(
+    GameStore& store,
+    const std::int32_t gameId,
+    const std::int32_t dealId,
+    const std::string_view declarerId,
+    const std::string_view contract,
+    const PlayerChoicesRange& playerChoices,
+    const PlayerTricksRange& playerTricks,
+    const PlayerScoresRange& playerScores,
+    const TrickHistoryRange& trickHistory) -> const Deal&
+{
+    return addOrUpdateGameDealResult(
+        store.gameById(gameId), dealId, declarerId, contract, playerChoices, playerTricks, playerScores, trickHistory);
 }
 
 } // namespace pref

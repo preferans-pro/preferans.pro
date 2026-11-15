@@ -22,3 +22,6 @@ tests/pref_pb2.py
 tools/prefbuff/__pycache__/
 tools/prefbuff/_generated/
 game_viewer.log
+benchmark-results/
+merge-perf.py
+perf.sh

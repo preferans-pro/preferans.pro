@@ -63,7 +63,7 @@ For Release:
 
 ```
 cmake --build <build> --target pref-cli
-./<build>/bin/pref-cli ./server/data/game.dat add --user <name> <password>
+./<build>/bin/pref-cli ./server/data/game.db add --user <name> <password>
 ```
 
 ### Add Friends
@@ -72,9 +72,9 @@ Players see each other's stats in Prefbuff only if they are friends. Friendship
 is mutual and can only be managed with `pref-cli`.
 
 ```
-./<build>/bin/pref-cli ./server/data/game.dat add --friend <id> <friend-id>
-./<build>/bin/pref-cli ./server/data/game.dat show --friends <id>
-./<build>/bin/pref-cli ./server/data/game.dat remove --friend <id> <friend-id>
+./<build>/bin/pref-cli ./server/data/game.db add --friend <id> <friend-id>
+./<build>/bin/pref-cli ./server/data/game.db show --friends <id>
+./<build>/bin/pref-cli ./server/data/game.db remove --friend <id> <friend-id>
 ```
 
 ### Seasons
@@ -83,9 +83,9 @@ The rating (MMR) is counted per season. Starting a new season finishes the curre
 from zero MMR again. The winner of a finished season gets a star next to the name, the runner-up gets half a star.
 
 ```
-./<build>/bin/pref-cli ./server/data/game.dat add --season     # finish the current season, start a new one
-./<build>/bin/pref-cli ./server/data/game.dat show --seasons   # seasons with their standings and stars
-./<build>/bin/pref-cli ./server/data/game.dat remove --season  # undo: merge the latest season into the previous one
+./<build>/bin/pref-cli ./server/data/game.db add --season     # finish the current season, start a new one
+./<build>/bin/pref-cli ./server/data/game.db show --seasons   # seasons with their standings and stars
+./<build>/bin/pref-cli ./server/data/game.db remove --season  # undo: merge the latest season into the previous one
 ```
 
 ### Run
@@ -110,15 +110,21 @@ nginx
 ```
 * Start the WebSocket and HTTP server:
 ```
-nohup ./<build>/bin/server <ip-address> 8080 ./server/data/game.dat \
+nohup ./<build>/bin/server <ip-address> 8080 ./server/data/game.db \
     --cert=/path/to/fullchain.pem \
     --key=/path/to/privkey.pem \
     --dh=/path/to/ssl-dhparams.pem &
 ```
 ```
-python3 ./tools/prefbuff/server.py ./server/data/game.dat \
+python3 ./tools/prefbuff/server.py ./server/data/game.db \
     --host 127.0.0.1 --port 8081  > prefbuff.log 2>&1 &
 ```
+
+### Data
+
+The data is an SQLite database (`./server/data/game.db`), created when it is missing. Back it up with
+`sqlite3 ./server/data/game.db ".backup <copy>"`.
+
 
 ### Test
 
@@ -147,6 +153,7 @@ cmake --build <build> --target test_server
 * [raylib-cpp](https://robloach.github.io/raylib-cpp/)
 * [raylib](https://www.raylib.com)
 * [spdlog](https://gabime.github.io/spdlog/)
+* [sqlite](https://sqlite.org) and [SQLiteCpp](https://github.com/SRombauts/SQLiteCpp)
 * [stdexec](https://github.com/NVIDIA/stdexec)
 * [wasm](https://webassembly.org)
 * [webrtc](https://webrtc.org/)

@@ -666,7 +666,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
         | rng::to_vector;
     addOrUpdateGameDeal(
-        table.store.data,
+        table.store,
         table.gameId,
         table.dealId,
         table.pendingDealHands,
@@ -712,8 +712,8 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         table.store.recordUserGame(
             playerId, makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
-    addOrUpdateGameDealResult(
-        table.store.data,
+    const auto& deal = addOrUpdateGameDealResult(
+        table.store,
         table.gameId,
         table.dealId,
         declarerId,
@@ -722,6 +722,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         tricks,
         playerDealScores,
         table.trickHistory);
+    table.store.recordDeal(table.gameId, deal);
     PREF_DI(table.id, finalResult);
     table.store.save();
     co_await sendUserGames(table);
@@ -823,7 +824,7 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     }
     auto& table = *seat->table;
     auto authToken = generateClientAuthToken();
-    addAuthToken(store, playerId, toServerAuthToken(authToken));
+    store.addAuthToken(playerId, toServerAuthToken(authToken));
     server.store.save();
     PREF_DI(table.id, session.playerName, playerId);
     co_await sendLoginResponse(table, ch, playerId, std::move(authToken));
@@ -891,7 +892,7 @@ auto handleLogout(Server& server, Table& table, const Message& msg) -> task<>
     if (not logout) { co_return; }
     auto& playerId = *logout->mutable_player_id();
     PREF_DI(table.id, playerId);
-    revokeAuthToken(server.store, playerId, toServerAuthToken(logout->auth_token()));
+    server.store.revokeAuthToken(playerId, toServerAuthToken(logout->auth_token()));
     server.store.save();
     co_await removePlayer(server, table, std::move(playerId));
 }
@@ -1352,12 +1353,12 @@ auto saveInBackground(Server& server) -> task<>
     while (store.isDirty and not server.isStopping) {
         co_await sleepFor(server.saveDelay, server.ex);
         if (server.isStopping) { break; } // the final write is the one of the shutdown
-        // the snapshot is taken here, on the thread of the tables, the writer gets only the bytes
-        const auto isWritten
-            = co_await runOn(server.writerEx, server.ex, [path = store.path, bytes = store.takeSnapshot()] {
-                  return writeFileAtomically(path, bytes);
-              });
-        store.onWritten(isWritten);
+        // The changes are taken here, on the thread of the tables, the writer gets only them: the ones made since
+        // the last write, which go to the database in one transaction. The whole data is never written.
+        co_await runOn(server.writerEx, server.ex, [path = store.path, db = store.db, write = store.takeChanges()] {
+            return writeStoreChanges(path, *db, *write);
+        });
+        store.onWritten();
     }
     server.isSaving = false;
 }
@@ -1530,10 +1531,7 @@ auto Server::shutdown() -> task<>
     }
     saves.request_stop(); // cuts the delay before a write short
     co_await saves.on_empty(); // the write on its way is older than the final one
-    if (not std::empty(store.path)) {
-        store.isDirty = true; // the stop may have cut the result of the last write off
-        store.flush();
-    }
+    store.flush(); // what is left, with the last write again if the stop has cut its result off
 }
 
 [[nodiscard]] auto beats(const Beat beat) -> bool

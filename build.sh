@@ -21,7 +21,6 @@ fi
 cmake -S server -B $SERVER_DIR -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE $( [[ "$WS_PROTOCOL" == "wss" ]] && echo "-DPREF_SSL=ON" )
 cmake --build $SERVER_DIR --target server pref-cli
 mkdir -p ./server/data
-touch ./server/data/game.dat
 
 source /etc/profile.d/emscripten.sh
 emcmake cmake -S client -B $CLIENT_DIR -G "Unix Makefiles"  -DCMAKE_BUILD_TYPE=$BUILD_TYPE -Dprotobuf_BUILD_TESTS=OFF -DPLATFORM=Web -DCMAKE_PREF_HOST=$WS_HOST -DCMAKE_WEBSOCKET_URL=$WS_PROTOCOL://$WS_HOST:$WS_PORT -DCMAKE_POLICY_VERSION_MINIMUM=3.5

@@ -65,7 +65,7 @@ Options:
 // what wrong passwords can cost at 128 MiB and two cores: the thread of the tables keeps its own. Most reconnects use
 // the auth token and need no check at all.
 constexpr auto PasswordCheckerThreads = 2U;
-// One write at a time is all there is: the writes of the data file are coalesced, and a second writer would only race
+// One write at a time is all there is: the writes of the database are coalesced, and a second writer would only wait
 // for the same file.
 constexpr auto WriterThreads = 1U;
 
@@ -109,7 +109,7 @@ auto stopLogging() -> void
     }
     PREF_I("file descriptors, soft limit: {} (was {}), hard limit: {}", limit.rlim_cur, soft, limit.rlim_max);
     if (limit.rlim_cur == RLIM_INFINITY) { return maxTables; }
-    // the listening socket, the data file, the log, the connections that haven't taken a seat yet
+    // the listening socket, the database (with its log and index), the log, the connections that haven't taken a seat yet
     static constexpr auto MinReserve = rlim_t{64};
     const auto reserve = std::max(MinReserve, limit.rlim_cur / 10);
     const auto fit = limit.rlim_cur > reserve ? (limit.rlim_cur - reserve) / NumberOfPlayers : 0;

@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2025 Oleksandr Kozlov
+
+#pragma once
+
+#include "proto/pref.pb.h"
+
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <common/common.hpp>
+#include <common/logger.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <gsl/gsl>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+
+// The data on the disk: an SQLite database in the WAL mode, one file (with `<file>-wal` and `<file>-shm` next to it
+// while it is open). The server reads it all into GameData at startup and then only writes to it: every change of the
+// data is a `StoreChange`, and the changes made since the last write go in one transaction, so a write costs as much
+// as what has changed, and a crash leaves the transactions that were committed. A commit waits for the disk
+// (`synchronous = FULL`).
+//
+// The tables follow GameData, except that a Deal is stored whole, serialized, in one row. The rows are read in the
+// order they were added (`ORDER BY rowid`), which is the order of the repeated fields in GameData: a row that is
+// updated keeps its place, as an element that is replaced does. Prefbuff reads the same tables (`_load_game_data` in
+// tools/prefbuff/server.py): keep them in sync.
+
+namespace pref {
+
+inline constexpr auto DatabaseVersion = 1; // `PRAGMA user_version`
+inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
+
+// clang-format off
+inline constexpr auto DatabaseSchema = R"sql(
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    player_id TEXT NOT NULL UNIQUE,
+    player_name TEXT NOT NULL,
+    password TEXT NOT NULL,
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    player_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    UNIQUE (player_id, token)
+);
+CREATE TABLE IF NOT EXISTS friends (
+    player_id TEXT NOT NULL,
+    friend_id TEXT NOT NULL,
+    UNIQUE (player_id, friend_id)
+);
+CREATE TABLE IF NOT EXISTS user_games (
+    player_id TEXT NOT NULL,
+    game_id INTEGER NOT NULL,
+    game_type INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL,
+    duration INTEGER NOT NULL,
+    pool INTEGER NOT NULL,
+    dump INTEGER NOT NULL,
+    whists INTEGER NOT NULL,
+    mmr INTEGER NOT NULL,
+    UNIQUE (player_id, game_id)
+);
+CREATE TABLE IF NOT EXISTS seasons (
+    id INTEGER PRIMARY KEY,
+    started INTEGER NOT NULL,
+    first_game_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS games (
+    id INTEGER NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS deals (
+    game_id INTEGER NOT NULL,
+    deal_id INTEGER NOT NULL,
+    data BLOB NOT NULL, -- a serialized Deal
+    UNIQUE (game_id, deal_id)
+);
+)sql";
+// clang-format on
+
+// One change of GameData. A change holds what it changes as a whole, so writing it again changes nothing.
+struct UserGameChange {
+    PlayerId playerId;
+    UserGame game; // replaces the game of the user with this ID, or is added
+};
+
+struct DealChange {
+    std::int32_t gameId{}; // the game is added when there isn't one
+    std::int32_t dealId{};
+    std::string deal; // a serialized Deal: replaces the deal of the game with this ID, or is added
+};
+
+struct AuthTokenAdded {
+    PlayerId playerId;
+    std::string authToken;
+};
+
+struct AuthTokenRevoked {
+    PlayerId playerId;
+    std::string authToken;
+};
+
+using StoreChange = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked>;
+
+namespace detail {
+
+struct Blob {
+    std::string_view bytes;
+};
+
+inline auto bindValue(SQLite::Statement& statement, const int index, const std::int32_t value) -> void
+{ statement.bind(index, value); }
+
+inline auto bindValue(SQLite::Statement& statement, const int index, const std::int64_t value) -> void
+{ statement.bind(index, value); }
+
+inline auto bindValue(SQLite::Statement& statement, const int index, const std::string_view value) -> void
+{ statement.bind(index, std::string{value}); }
+
+inline auto bindValue(SQLite::Statement& statement, const int index, const Blob value) -> void
+{ statement.bind(index, std::data(value.bytes), gsl::narrow<int>(std::size(value.bytes))); }
+
+// Runs a statement that returns no rows, with its parameters in their order
+template<typename... Args>
+auto run(SQLite::Statement& statement, const Args&... args) -> void
+{
+    statement.tryReset(); // whatever the previous run has left: its error is not of this one
+    auto index = 0;
+    (bindValue(statement, ++index, args), ...);
+    statement.exec();
+}
+
+template<typename... Args>
+auto run(SQLite::Database& db, const char* const query, const Args&... args) -> void
+{
+    auto statement = SQLite::Statement{db, query};
+    run(statement, args...);
+}
+
+[[nodiscard]] inline auto databaseError(const fs::path& path, const std::string_view what) -> std::runtime_error
+{ return std::runtime_error{fmt::format("{} is not a database of the game: {}", path.string(), what)}; }
+
+} // namespace detail
+
+// Opens the database for reading and writing, as the server and whoever stores the data do. A missing or an empty file
+// becomes an empty database. A file that isn't a database of the game is an error.
+[[nodiscard]] inline auto openDatabase(
+    const fs::path& path, const std::chrono::milliseconds busyTimeout = DatabaseBusyTimeout) -> SQLite::Database
+{
+    try {
+        auto db = SQLite::Database{
+            path.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE, gsl::narrow<int>(busyTimeout.count())};
+        if (const auto mode = db.execAndGet("PRAGMA journal_mode = WAL").getString(); mode != "wal") {
+            throw std::runtime_error{fmt::format("the journal mode is {}, not wal", mode)};
+        }
+        db.exec("PRAGMA synchronous = FULL");
+        const auto version = db.execAndGet("PRAGMA user_version").getInt();
+        if (version == 0) {
+            auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
+            db.exec(DatabaseSchema);
+            db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
+            transaction.commit();
+        } else if (version != DatabaseVersion) {
+            throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
+        }
+        return db;
+    } catch (const std::exception& error) {
+        throw detail::databaseError(path, error.what());
+    }
+}
+
+// The whole data, as one view of it: whoever writes meanwhile doesn't get in the way
+[[nodiscard]] inline auto readGameData(SQLite::Database& db) -> GameData
+{
+    auto result = GameData{};
+    auto transaction = SQLite::Transaction{db};
+    auto users = std::unordered_map<std::string, User*>{};
+    for (auto query = SQLite::Statement{db, "SELECT player_id, player_name, password, version FROM users ORDER BY id"};
+         query.executeStep();) {
+        auto& user = *result.add_users();
+        user.set_player_id(query.getColumn(0).getString());
+        user.set_player_name(query.getColumn(1).getString());
+        user.set_password(query.getColumn(2).getString());
+        user.set_version(query.getColumn(3).getInt());
+        users.try_emplace(std::string{user.player_id()}, &user);
+    }
+    const auto userOf = [&](const std::string& playerId) -> User* {
+        const auto it = users.find(playerId);
+        if (it == std::end(users)) { PREF_W("error: database: {} not found", PREF_V(playerId)); }
+        return it != std::end(users) ? it->second : nullptr;
+    };
+    for (auto query = SQLite::Statement{db, "SELECT player_id, token FROM auth_tokens ORDER BY rowid"};
+         query.executeStep();) {
+        if (auto* user = userOf(query.getColumn(0).getString())) {
+            user->add_auth_tokens(query.getColumn(1).getString());
+        }
+    }
+    for (auto query = SQLite::Statement{db, "SELECT player_id, friend_id FROM friends ORDER BY rowid"};
+         query.executeStep();) {
+        if (auto* user = userOf(query.getColumn(0).getString())) { user->add_friends(query.getColumn(1).getString()); }
+    }
+    for (auto query = SQLite::Statement{
+             db,
+             "SELECT player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
+             "FROM user_games ORDER BY rowid"};
+         query.executeStep();) {
+        if (auto* user = userOf(query.getColumn(0).getString())) {
+            auto& game = *user->add_games();
+            game.set_id(query.getColumn(1).getInt());
+            game.set_game_type(static_cast<GameType>(query.getColumn(2).getInt()));
+            game.set_timestamp(query.getColumn(3).getInt64());
+            game.set_duration(query.getColumn(4).getInt());
+            game.set_pool(query.getColumn(5).getInt());
+            game.set_dump(query.getColumn(6).getInt());
+            game.set_whists(query.getColumn(7).getInt());
+            game.set_mmr(query.getColumn(8).getInt());
+        }
+    }
+    for (auto query = SQLite::Statement{db, "SELECT id, started, first_game_id FROM seasons ORDER BY id"};
+         query.executeStep();) {
+        auto& season = *result.add_seasons();
+        season.set_id(query.getColumn(0).getInt());
+        season.set_started(query.getColumn(1).getInt64());
+        season.set_first_game_id(query.getColumn(2).getInt());
+    }
+    auto games = std::unordered_map<std::int32_t, Game*>{};
+    const auto gameOf = [&](const std::int32_t gameId) -> Game& {
+        const auto [it, isNew] = games.try_emplace(gameId, nullptr);
+        if (isNew) {
+            it->second = result.add_games();
+            it->second->set_id(gameId);
+        }
+        return *it->second;
+    };
+    for (auto query = SQLite::Statement{db, "SELECT id FROM games ORDER BY rowid"}; query.executeStep();) {
+        std::ignore = gameOf(query.getColumn(0).getInt());
+    }
+    for (auto query = SQLite::Statement{db, "SELECT game_id, deal_id, data FROM deals ORDER BY rowid"};
+         query.executeStep();) {
+        const auto gameId = query.getColumn(0).getInt();
+        const auto dealId = query.getColumn(1).getInt();
+        auto deal = Deal{};
+        if (not deal.ParseFromString(query.getColumn(2).getString())) {
+            throw std::runtime_error{fmt::format("can't parse the deal {} of the game {}", dealId, gameId)};
+        }
+        *gameOf(gameId).add_deals() = std::move(deal);
+    }
+    transaction.commit();
+    return result;
+}
+
+// Replaces whatever the database has with the data, in one transaction
+inline auto writeGameData(SQLite::Database& db, const GameData& data) -> void
+{
+    using detail::run;
+    auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
+    for (const auto* table : {"users", "auth_tokens", "friends", "user_games", "seasons", "games", "deals"}) {
+        db.exec(fmt::format("DELETE FROM {}", table));
+    }
+    auto addUser
+        = SQLite::Statement{db, "INSERT INTO users (player_id, player_name, password, version) VALUES (?, ?, ?, ?)"};
+    // a token or a friend that is there twice is there once
+    auto addToken = SQLite::Statement{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
+    auto addFriend = SQLite::Statement{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
+    auto addUserGame = SQLite::Statement{
+        db,
+        "INSERT INTO user_games (player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"};
+    auto addSeason = SQLite::Statement{db, "INSERT INTO seasons (id, started, first_game_id) VALUES (?, ?, ?)"};
+    auto addGame = SQLite::Statement{db, "INSERT INTO games (id) VALUES (?)"};
+    auto addDeal = SQLite::Statement{db, "INSERT INTO deals (game_id, deal_id, data) VALUES (?, ?, ?)"};
+    for (const auto& user : data.users()) {
+        const auto playerId = std::string_view{user.player_id()};
+        run(addUser, playerId, std::string_view{user.player_name()}, std::string_view{user.password()}, user.version());
+        for (const auto& token : user.auth_tokens()) { run(addToken, playerId, std::string_view{token}); }
+        for (const auto& friendId : user.friends()) { run(addFriend, playerId, std::string_view{friendId}); }
+        for (const auto& game : user.games()) {
+            run(addUserGame,
+                playerId,
+                game.id(),
+                static_cast<std::int32_t>(game.game_type()),
+                game.timestamp(),
+                game.duration(),
+                game.pool(),
+                game.dump(),
+                game.whists(),
+                game.mmr());
+        }
+    }
+    for (const auto& season : data.seasons()) { run(addSeason, season.id(), season.started(), season.first_game_id()); }
+    for (const auto& game : data.games()) {
+        run(addGame, game.id());
+        for (const auto& deal : game.deals()) {
+            const auto bytes = deal.SerializeAsString();
+            run(addDeal, game.id(), deal.id(), detail::Blob{bytes});
+        }
+    }
+    transaction.commit();
+}
+
+// The database as the server writes it: one connection that stays open between the writes, used by one thread at a
+// time (the writer; the thread of the tables at startup and at shutdown).
+class StoreDatabase {
+public:
+    // How long a write waits for the lock when another process holds it
+    auto setBusyTimeout(const std::chrono::milliseconds timeout) -> void
+    {
+        const auto lock = std::scoped_lock{m_mutex};
+        m_busyTimeout = timeout;
+    }
+
+    // Throws when the database can't be opened or read
+    [[nodiscard]] auto load(const fs::path& path) -> GameData
+    {
+        const auto lock = std::scoped_lock{m_mutex};
+        try {
+            return readGameData(open(path).db);
+        } catch (...) {
+            m_connection.reset();
+            throw;
+        }
+    }
+
+    // Writes the changes in one transaction, all of them or none, and waits for them to reach the disk
+    [[nodiscard]] auto write(const fs::path& path, const std::span<const StoreChange> changes) -> bool
+    {
+        if (std::empty(changes)) { return true; }
+        const auto lock = std::scoped_lock{m_mutex};
+        try {
+            auto& connection = open(path);
+            auto transaction = SQLite::Transaction{connection.db, SQLite::TransactionBehavior::IMMEDIATE};
+            for (const auto& change : changes) {
+                std::visit([&](const auto& value) { connection.apply(value); }, change);
+            }
+            transaction.commit();
+            return true;
+        } catch (const std::exception& error) {
+            PREF_E("error: {}, {}", error.what(), PREF_V(path));
+        }
+        m_connection.reset(); // the next write starts with a connection of its own
+        return false;
+    }
+
+    // Moves what the write-ahead log has into the database file and empties the log
+    auto checkpoint(const fs::path& path) -> bool
+    {
+        const auto lock = std::scoped_lock{m_mutex};
+        try {
+            auto query = SQLite::Statement{open(path).db, "PRAGMA wal_checkpoint(TRUNCATE)"};
+            // busy: a reader holds the log, it is emptied by whoever closes the database last
+            return query.executeStep() and query.getColumn(0).getInt() == 0;
+        } catch (const std::exception& error) {
+            PREF_W("error: {}, {}", error.what(), PREF_V(path));
+        }
+        return false;
+    }
+
+private:
+    struct Connection {
+        explicit Connection(SQLite::Database database)
+            : db{std::move(database)}
+        {
+        }
+
+        auto apply(const UserGameChange& change) -> void
+        {
+            const auto& game = change.game;
+            detail::run(
+                upsertUserGame,
+                std::string_view{change.playerId},
+                game.id(),
+                static_cast<std::int32_t>(game.game_type()),
+                game.timestamp(),
+                game.duration(),
+                game.pool(),
+                game.dump(),
+                game.whists(),
+                game.mmr());
+        }
+
+        auto apply(const DealChange& change) -> void
+        {
+            detail::run(addGame, change.gameId);
+            detail::run(upsertDeal, change.gameId, change.dealId, detail::Blob{change.deal});
+        }
+
+        auto apply(const AuthTokenAdded& change) -> void
+        { detail::run(addToken, std::string_view{change.playerId}, std::string_view{change.authToken}); }
+
+        auto apply(const AuthTokenRevoked& change) -> void
+        { detail::run(revokeToken, std::string_view{change.playerId}, std::string_view{change.authToken}); }
+
+        SQLite::Database db;
+        SQLite::Statement upsertUserGame{
+            db,
+            "INSERT INTO user_games (player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (player_id, game_id) DO UPDATE SET game_type = excluded.game_type, "
+            "timestamp = excluded.timestamp, duration = excluded.duration, pool = excluded.pool, "
+            "dump = excluded.dump, whists = excluded.whists, mmr = excluded.mmr"};
+        SQLite::Statement addGame{db, "INSERT OR IGNORE INTO games (id) VALUES (?)"};
+        SQLite::Statement upsertDeal{
+            db,
+            "INSERT INTO deals (game_id, deal_id, data) VALUES (?, ?, ?) "
+            "ON CONFLICT (game_id, deal_id) DO UPDATE SET data = excluded.data"};
+        SQLite::Statement addToken{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
+        SQLite::Statement revokeToken{db, "DELETE FROM auth_tokens WHERE player_id = ? AND token = ?"};
+    };
+
+    [[nodiscard]] auto open(const fs::path& path) -> Connection&
+    {
+        if (not m_connection or m_path != path) {
+            m_connection.reset();
+            m_connection.emplace(openDatabase(path, m_busyTimeout));
+            m_path = path;
+        }
+        m_connection->db.setBusyTimeout(gsl::narrow<int>(m_busyTimeout.count()));
+        return *m_connection;
+    }
+
+    std::mutex m_mutex;
+    std::chrono::milliseconds m_busyTimeout = DatabaseBusyTimeout;
+    fs::path m_path;
+    std::optional<Connection> m_connection;
+};
+
+} // namespace pref

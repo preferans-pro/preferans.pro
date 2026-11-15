@@ -20,6 +20,7 @@ RUN pacman -Syu --noconfirm \
     protobuf \
     range-v3 \
     spdlog \
+    sqlite \
     sudo \
     && pacman -Scc --noconfirm \
     && ln -sf /usr/share/zoneinfo/Europe/Berlin /etc/localtime
@@ -64,11 +65,14 @@ RUN useradd -m -G wheel archuser \
 
 USER archuser
 
+# The packages of the AUR are installed with yay, which doesn't run as root
 RUN cd /tmp \
-    && git clone --depth=1 https://aur.archlinux.org/cmake-format.git \
-    && cd cmake-format \
+    && git clone --depth=1 https://aur.archlinux.org/yay-bin.git \
+    && cd yay-bin \
     && makepkg -si --noconfirm \
     && cd - \
-    && rm -rf cmake-format
+    && rm -rf yay-bin \
+    && yay -S --noconfirm cmake-format sqlitecpp \
+    && yay -Scc --noconfirm
 
 CMD ["/bin/bash"]

@@ -369,9 +369,9 @@ auto removeFriend(GameData& data, const PlayerIdView playerId, const PlayerIdVie
     PREF_I("Removed friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
 }
 
-// The server reads the data file only at startup and rewrites it as a whole afterwards
+// The server reads the database only at startup and keeps writing the changes of what it has in its memory
 auto printServerNote() -> void
-{ std::println("Note: the server must be stopped while seasons are changed, otherwise it overwrites the data file"); }
+{ std::println("Note: the server must be stopped while seasons are changed, otherwise it doesn't see the change"); }
 
 auto addSeason(GameData& data) -> void
 {
