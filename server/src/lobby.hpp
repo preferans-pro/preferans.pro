@@ -26,14 +26,25 @@
 namespace pref {
 
 inline constexpr auto PartyIsFull = std::string_view{"party is full"};
+inline constexpr auto InvitationExpired = std::string_view{"invitation expired"};
+inline constexpr auto NotFriends = std::string_view{"not a friend"};
+inline constexpr auto PlayerIsOffline = std::string_view{"player is offline"};
+inline constexpr auto PlayerIsBusy = std::string_view{"player is busy"};
+inline constexpr auto GameIsOn = std::string_view{"the game is on"};
+inline constexpr auto NotSolo = std::string_view{"only a solo player looks for a match"};
+inline constexpr auto NotSeated = std::string_view{"not at the table"};
 // The server has as many tables as it may run: nobody opens a new one until another closes
 inline constexpr auto ServerIsFull = std::string_view{"server is full"};
 inline constexpr auto DefaultMaxTables = std::size_t{1024};
 
-// What the lobby lookup knows about a lobby: who sits in it, nothing about its game
+// What the lobby lookup knows about a lobby: who sits in it and what they are, nothing about its game.
+// A party (`PartyKind::PARTY`) is entered by an invitation only, and a solo player is a party of one. The players of
+// a match (`PartyKind::MATCH`) are solo players who look for a game: it takes whoever looks for one while it has a
+// free seat.
 struct LobbyInfo {
     TableId id{};
     std::vector<PlayerId> players;
+    PartyKind kind = PartyKind::PARTY;
 
     [[nodiscard]] auto isFull() const noexcept -> bool
     { return std::size(players) >= NumberOfPlayers; }
@@ -57,6 +68,10 @@ public:
     virtual auto unseat(PlayerIdView playerId) -> void = 0;
     [[nodiscard]] virtual auto find(TableId id) const -> std::optional<LobbyInfo> = 0;
     [[nodiscard]] virtual auto findByPlayer(PlayerIdView playerId) const -> std::optional<TableId> = 0;
+    virtual auto setKind(TableId id, PartyKind kind) -> void = 0;
+    // Where a solo player who looks for a match goes: the match with a free seat that has the most players, the
+    // oldest of such ones. None when a new one is to be opened.
+    [[nodiscard]] virtual auto findOpenMatch() const -> std::optional<TableId> = 0;
     [[nodiscard]] virtual auto size() const -> std::size_t = 0;
 };
 
@@ -65,7 +80,7 @@ public:
     [[nodiscard]] auto create() -> TableId override
     {
         const auto id = ++m_lastId;
-        m_lobbies.emplace(id, LobbyInfo{.id = id, .players = {}});
+        m_lobbies.emplace(id, LobbyInfo{.id = id, .players = {}, .kind = PartyKind::PARTY});
         return id;
     }
 
@@ -74,6 +89,7 @@ public:
         const auto it = m_lobbies.find(id);
         if (it == std::end(m_lobbies)) { return; }
         for (const auto& playerId : it->second.players) { m_tableIdByPlayerId.erase(playerId); }
+        m_openMatches.erase(id);
         m_lobbies.erase(it);
     }
 
@@ -85,6 +101,7 @@ public:
         }
         it->second.players.emplace_back(playerId);
         m_tableIdByPlayerId.emplace(playerId, id);
+        updateOpenMatch(it->second);
         return true;
     }
 
@@ -92,8 +109,10 @@ public:
     {
         const auto it = m_tableIdByPlayerId.find(playerId);
         if (it == std::end(m_tableIdByPlayerId)) { return; }
-        std::erase(m_lobbies.at(it->second).players, playerId);
+        auto& lobby = m_lobbies.at(it->second);
+        std::erase(lobby.players, playerId);
         m_tableIdByPlayerId.erase(it);
+        updateOpenMatch(lobby);
     }
 
     [[nodiscard]] auto find(const TableId id) const -> std::optional<LobbyInfo> override
@@ -108,86 +127,47 @@ public:
         return it != std::end(m_tableIdByPlayerId) ? std::optional{it->second} : std::nullopt;
     }
 
+    auto setKind(const TableId id, const PartyKind kind) -> void override
+    {
+        const auto it = m_lobbies.find(id);
+        if (it == std::end(m_lobbies)) { return; }
+        it->second.kind = kind;
+        updateOpenMatch(it->second);
+    }
+
+    // The matches with a free seat are few at a time, since whoever looks for a match fills them first: looking
+    // through them doesn't grow with the number of lobbies
+    [[nodiscard]] auto findOpenMatch() const -> std::optional<TableId> override
+    {
+        auto best = std::optional<TableId>{};
+        auto bestSize = std::size_t{};
+        for (const auto id : m_openMatches) { // the oldest first
+            const auto size = std::size(m_lobbies.at(id).players);
+            if (not best or size > bestSize) {
+                best = id;
+                bestSize = size;
+            }
+        }
+        return best;
+    }
+
     [[nodiscard]] auto size() const -> std::size_t override
     { return std::size(m_lobbies); }
 
 private:
+    auto updateOpenMatch(const LobbyInfo& lobby) -> void
+    {
+        if (lobby.kind == PartyKind::MATCH and not lobby.isFull()) {
+            m_openMatches.insert(lobby.id);
+        } else {
+            m_openMatches.erase(lobby.id);
+        }
+    }
+
     TableId m_lastId{};
     std::map<TableId, LobbyInfo> m_lobbies;
     std::map<PlayerId, TableId, std::less<>> m_tableIdByPlayerId;
-};
-
-struct JoinLobby {
-    TableId id{};
-
-    [[nodiscard]] auto operator==(const JoinLobby&) const -> bool = default;
-};
-
-struct CreateLobby {
-    [[nodiscard]] auto operator==(const CreateLobby&) const -> bool = default;
-};
-
-struct RejectJoin {
-    std::string error;
-
-    [[nodiscard]] auto operator==(const RejectJoin&) const -> bool = default;
-};
-
-using JoinDecision = std::variant<JoinLobby, CreateLobby, RejectJoin>;
-
-// The one place that decides where a player who doesn't sit anywhere yet goes: into a lobby, into a new one, or
-// nowhere. The lobbies and the tables don't depend on the rule, so matchmaking can replace or extend it.
-class JoinPolicy {
-public:
-    JoinPolicy() = default;
-    JoinPolicy(const JoinPolicy&) = delete;
-    JoinPolicy(JoinPolicy&&) = delete;
-    auto operator=(const JoinPolicy&) -> JoinPolicy& = delete;
-    auto operator=(JoinPolicy&&) -> JoinPolicy& = delete;
-    virtual ~JoinPolicy() = default;
-
-    [[nodiscard]] virtual auto decide(PlayerIdView playerId, const LobbyDirectory& lobbies) const -> JoinDecision = 0;
-};
-
-// Only friends play together: a player joins a lobby whose players are all their friends, the fullest one first and
-// then the oldest. They are rejected when such lobbies are all full, and wait in a new lobby when there are none.
-class FriendsOnlyJoinPolicy final : public JoinPolicy {
-public:
-    explicit FriendsOnlyJoinPolicy(const GameStore& store)
-        : m_store{store}
-    {
-    }
-
-    [[nodiscard]] auto decide(const PlayerIdView playerId, const LobbyDirectory& lobbies) const -> JoinDecision override
-    {
-        const auto isFriend = [&](const PlayerIdView otherId) {
-            // NOLINTNEXTLINE(readability-suspicious-call-argument)
-            return areFriends(m_store, playerId, otherId) and areFriends(m_store, otherId, playerId);
-        };
-        auto friendsLobbies = std::set<TableId>{}; // the oldest first
-        userByPlayerId(m_store, playerId) | OnValue([&](const User& user) {
-            for (const auto& friendId : user.friends()) {
-                if (const auto tableId = lobbies.findByPlayer(friendId)) { friendsLobbies.insert(*tableId); }
-            }
-        });
-        auto best = std::optional<LobbyInfo>{};
-        auto isFull = false;
-        for (const auto tableId : friendsLobbies) {
-            auto lobby = lobbies.find(tableId);
-            if (not lobby or not rng::all_of(lobby->players, isFriend)) { continue; }
-            if (lobby->isFull()) {
-                isFull = true;
-            } else if (not best or std::size(lobby->players) > std::size(best->players)) {
-                best = std::move(lobby);
-            }
-        }
-        if (best) { return JoinLobby{best->id}; }
-        if (isFull) { return RejectJoin{std::string{PartyIsFull}}; }
-        return CreateLobby{};
-    }
-
-private:
-    const GameStore& m_store; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+    std::set<TableId> m_openMatches; // the matches with a free seat
 };
 
 } // namespace pref

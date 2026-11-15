@@ -15,6 +15,7 @@
 #include <exec/async_scope.hpp>
 #include <stdexec/execution.hpp>
 
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -24,9 +25,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pref {
@@ -50,6 +53,28 @@ enum class Unseated {
     Closed, // the last player left: the table is closed
 };
 
+// Where a player who changes the table goes
+struct ToParty {
+    PlayerId inviterId; // into the party of the player who invited them
+};
+struct ToMatch { }; // to the solo players who look for a match
+struct ToSolo { }; // out of the party, or out of the match
+using MoveTarget = std::variant<ToParty, ToMatch, ToSolo>;
+
+// A player has changed the table, or what their table is
+struct Moved {
+    TablePtr table; // the table they go to; none when they stay where they are, and only its kind has changed
+    PartyKind kind = PartyKind::PARTY; // what the table they are at from now on is
+    bool isClosed{}; // the table they left is closed: they were the last one there
+};
+
+struct FriendData {
+    PlayerId id;
+    PlayerName name;
+    bool isOnline{};
+    std::int32_t partySize{}; // the players of their party, them included; zero when offline or looking for a match
+};
+
 // What a login is checked against
 struct Login {
     PlayerId playerId;
@@ -63,9 +88,9 @@ struct LadderData {
     std::int32_t season{};
 };
 
-// Everything the tables share: the persisted data, the lobby lookup, the join policy, the live tables and the writes
-// in flight. A table owns the rest (see `Table`), so this is all that tables running on different threads would have
-// in common.
+// Everything the tables share: the persisted data, the lobby lookup, the invitations to the parties, the live tables
+// and the writes in flight. A table owns the rest (see `Table`), so this is all that tables running on different
+// threads would have in common.
 //
 // It runs on a strand of its own (`ex`), as every table does on its one. The tables and the connections reach it only
 // through its coroutines, which hop to its strand and, when they are done, back to where they were called: the
@@ -83,7 +108,6 @@ struct SharedState {
         , writerEx{std::move(writerExecutor)}
         , store{std::move(gameStore)}
         , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
-        , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store)}
     {
         store.onSave = [this] { scheduleSave(); };
     }
@@ -126,29 +150,17 @@ struct SharedState {
         store.save();
     }
 
-    // The seat of the player: the one they have, or one taken in the lobby the join policy picks. A table is opened
-    // for its first player. The caller brings the player to the table with the session ID they got here, and the
-    // table tells a new player from one who comes back: two connections of a player get there in any order.
+    // The seat of the player: the one they have, or one at a new table, where they are solo. The caller brings the
+    // player to the table with the session ID they got here, and the table tells a new player from one who comes
+    // back: two connections of a player get there in any order.
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (auto table = tableByPlayer(playerId)) {
             co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
         }
-        const auto decision = joinPolicy->decide(playerId, *lobbies);
-        if (const auto* reject = std::get_if<RejectJoin>(&decision)) { co_return std::unexpected{reject->error}; }
-        const auto* join = std::get_if<JoinLobby>(&decision);
-        // the limit of tables is kept whatever the policy decides
-        if (join == nullptr and std::size(tables) >= maxTables) {
-            co_return std::unexpected{std::string{ServerIsFull}};
-        }
-        const auto tableId = join != nullptr ? join->id : lobbies->create();
-        auto table = join != nullptr ? tableById(tableId) : openTable(tableId);
-        // the lobby keeps the limit of players whatever the policy decides
-        if (not table or not lobbies->seat(tableId, playerId)) {
-            if (join == nullptr) { closeTable(tableId); }
-            co_return std::unexpected{std::string{PartyIsFull}};
-        }
+        auto table = openTableFor(playerId);
+        if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
         co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
     }
 
@@ -159,16 +171,149 @@ struct SharedState {
         -> task<Unseated>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        const auto it = sessions.find(playerId);
-        if (it == std::end(sessions) or it->second != sessionId or lobbies->findByPlayer(playerId) != tableId) {
-            co_return Unseated::NotSeated;
-        }
-        sessions.erase(it);
-        lobbies->unseat(playerId);
+        if (not holdsSeat(tableId, playerId, sessionId)) { co_return Unseated::NotSeated; }
+        sessions.erase(sessions.find(playerId));
+        dropInvitesOf(playerId);
+        co_return leaveLobby(tableId, playerId) ? Unseated::Closed : Unseated::Left;
+    }
+
+    // The player, who sits at the table with that session, goes to another one: into the party they were invited
+    // to, to the solo players who look for a match, or out of either to be solo again. The seat changes here, at
+    // once: the caller then takes the player from the table they left and brings them to the one they got, with the
+    // same session. A player who is alone and whose table only becomes something else (a solo player is the first
+    // to look for a match, or the last to stop) stays at it.
+    [[nodiscard]] auto move(
+        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const MoveTarget target)
+        -> task<std::expected<Moved, std::string>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
         const auto lobby = lobbies->find(tableId);
-        if (lobby and not std::empty(lobby->players)) { co_return Unseated::Left; }
-        closeTable(tableId);
-        co_return Unseated::Closed;
+        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return error(NotSeated); }
+        const auto isAlone = std::size(lobby->players) == 1;
+        if (const auto* toParty = std::get_if<ToParty>(&target)) {
+            const auto partyId = lobbies->findByPlayer(toParty->inviterId);
+            // an invitation is answered once
+            if (not partyId or not takeInvite(playerId, *partyId) or *partyId == tableId) {
+                co_return error(InvitationExpired);
+            }
+            const auto party = lobbies->find(*partyId);
+            if (not party or party->kind != PartyKind::PARTY) { co_return error(InvitationExpired); }
+            if (party->isFull()) { co_return error(PartyIsFull); }
+            co_return changeLobby(tableId, playerId, *partyId);
+        }
+        if (std::holds_alternative<ToMatch>(target)) {
+            if (lobby->kind != PartyKind::PARTY or not isAlone) { co_return error(NotSolo); }
+            if (const auto matchId = lobbies->findOpenMatch()) { co_return changeLobby(tableId, playerId, *matchId); }
+            // nobody waits for a match: the others come to this table. Nobody is invited to it anymore.
+            lobbies->setKind(tableId, PartyKind::MATCH);
+            dropInvitesTo(tableId);
+            co_return Moved{.table = nullptr, .kind = PartyKind::MATCH, .isClosed = false};
+        }
+        if (isAlone) {
+            lobbies->setKind(tableId, PartyKind::PARTY);
+            co_return Moved{.table = nullptr, .kind = PartyKind::PARTY, .isClosed = false};
+        }
+        // the others stay, so one more table is needed
+        if (std::size(tables) >= maxTables) { co_return error(ServerIsFull); }
+        lobbies->unseat(playerId);
+        auto table = openTableFor(playerId);
+        assert(table);
+        co_return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false};
+    }
+
+    // The friends of the player. The ones who have a seat are online: a friend whose connection is gone is, while
+    // their seat waits for them.
+    [[nodiscard]] auto friends(const PlayerIdView playerId) -> task<std::vector<FriendData>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto result = std::vector<FriendData>{};
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user) { co_return result; }
+        for (const auto& friendId : user->get().friends()) {
+            userByPlayerId(std::as_const(store), friendId) | OnValue([&](const User& friendUser) {
+                const auto tableId = lobbies->findByPlayer(friendId);
+                const auto lobby = tableId ? lobbies->find(*tableId) : std::nullopt;
+                const auto isParty = lobby and lobby->kind == PartyKind::PARTY;
+                result.push_back(
+                    FriendData{
+                        .id = PlayerId{friendId},
+                        .name = PlayerName{friendUser.player_name()},
+                        .isOnline = tableId.has_value(),
+                        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                        .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0});
+            });
+        }
+        co_return result;
+    }
+
+    // The player, who sits at the table with that session, invites a friend to their party. Returns the table of the
+    // friend, where the invitation is passed on to them. Whoever is in the party invites their own friends: the
+    // invited one doesn't have to be a friend of the others.
+    [[nodiscard]] auto invite(
+        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const PlayerIdView friendId)
+        -> task<std::expected<TablePtr, std::string>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return error(NotSeated); }
+        // NOLINTNEXTLINE(readability-suspicious-call-argument)
+        if (not areFriends(store, playerId, friendId) or not areFriends(store, friendId, playerId)) {
+            co_return error(NotFriends);
+        }
+        if (lobby->kind != PartyKind::PARTY) { co_return error(NotSolo); }
+        if (lobby->isFull()) { co_return error(PartyIsFull); }
+        const auto friendTableId = lobbies->findByPlayer(friendId);
+        auto table = friendTableId ? tableById(*friendTableId) : nullptr;
+        if (not table) { co_return error(PlayerIsOffline); }
+        if (friendTableId == tableId) { co_return error(PlayerIsBusy); } // is in the party already
+        invites[PlayerId{friendId}].insert(tableId);
+        invitesByTable[tableId].insert(PlayerId{friendId});
+        co_return table;
+    }
+
+    // The player, who sits alone at the table with that session, asks a friend to be let into the party of the
+    // friend. Returns the table of the friend, where they are asked. Nothing is kept: the friend lets the player in
+    // by inviting them.
+    [[nodiscard]] auto requestJoin(
+        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const PlayerIdView friendId)
+        -> task<std::expected<TablePtr, std::string>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return error(NotSeated); }
+        // NOLINTNEXTLINE(readability-suspicious-call-argument)
+        if (not areFriends(store, playerId, friendId) or not areFriends(store, friendId, playerId)) {
+            co_return error(NotFriends);
+        }
+        // who has a party invites, and who looks for a match has stopped looking first
+        if (lobby->kind != PartyKind::PARTY or std::size(lobby->players) != 1) { co_return error(NotSolo); }
+        const auto partyId = lobbies->findByPlayer(friendId);
+        const auto party = partyId ? lobbies->find(*partyId) : std::nullopt;
+        if (not party) { co_return error(PlayerIsOffline); }
+        if (party->kind != PartyKind::PARTY) { co_return error(PlayerIsBusy); }
+        if (party->isFull()) { co_return error(PartyIsFull); }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        auto table = tableById(*partyId);
+        if (not table) { co_return error(PlayerIsOffline); }
+        co_return table;
+    }
+
+    // The invitation of the player into the party of the one who invited them is no more: it is declined, or didn't
+    // reach them. So is declined a request of the one named as who invited to be let into the party of the player,
+    // of which nothing is kept. Returns the table of the one who invited or asked, to tell them, if the invitation
+    // was there or the two are friends.
+    [[nodiscard]] auto dropInvite(const PlayerIdView inviterId, const PlayerIdView playerId) -> task<TablePtr>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto partyId = lobbies->findByPlayer(inviterId);
+        if (not partyId) { co_return nullptr; }
+        // NOLINTNEXTLINE(readability-suspicious-call-argument)
+        const auto isFriend = areFriends(store, playerId, inviterId) and areFriends(store, inviterId, playerId);
+        if (not takeInvite(playerId, *partyId) and not isFriend) { co_return nullptr; }
+        co_return tableById(*partyId);
     }
 
     [[nodiscard]] auto findTable(const TableId tableId) -> task<TablePtr>
@@ -238,6 +383,8 @@ struct SharedState {
         auto closing = std::exchange(tables, {});
         for (const auto& [tableId, _] : closing) { lobbies->remove(tableId); }
         sessions.clear();
+        invites.clear();
+        invitesByTable.clear();
         co_return closing;
     }
 
@@ -267,7 +414,10 @@ struct SharedState {
     net::any_io_executor writerEx;
     GameStore store;
     std::unique_ptr<LobbyDirectory> lobbies;
-    std::unique_ptr<JoinPolicy> joinPolicy;
+    // The parties a player is invited to, and who is invited to a party. An invitation is to the party, whoever of
+    // it invited: it lasts until it is answered, the party is no more, or the invited player is gone.
+    std::map<PlayerId, std::set<TableId>, std::less<>> invites;
+    std::map<TableId, std::set<PlayerId>> invitesByTable;
     std::map<TableId, TablePtr> tables;
     std::function<TablePtr(TableId)> makeTable; // the shared state doesn't know what a table is made of
     std::size_t maxTables = DefaultMaxTables;
@@ -307,8 +457,88 @@ private:
     auto closeTable(const TableId tableId) -> void
     {
         PREF_DD(tableId);
+        dropInvitesTo(tableId);
         lobbies->remove(tableId);
         tables.erase(tableId);
+    }
+
+    [[nodiscard]] auto holdsSeat(const TableId tableId, const PlayerIdView playerId, const SessionId sessionId) const
+        -> bool
+    {
+        const auto it = sessions.find(playerId);
+        return it != std::end(sessions) and it->second == sessionId and lobbies->findByPlayer(playerId) == tableId;
+    }
+
+    // A new table with the player, who has no seat, alone at it. None when the server has as many as it may run.
+    [[nodiscard]] auto openTableFor(const PlayerIdView playerId) -> TablePtr
+    {
+        if (std::size(tables) >= maxTables) { return nullptr; }
+        const auto tableId = lobbies->create();
+        auto table = openTable(tableId);
+        [[maybe_unused]] const auto isSeated = lobbies->seat(tableId, playerId);
+        assert(isSeated);
+        return table;
+    }
+
+    // The player leaves the lobby, which is closed with its last player: returns whether it is
+    auto leaveLobby(const TableId tableId, const PlayerIdView playerId) -> bool
+    {
+        lobbies->unseat(playerId);
+        const auto lobby = lobbies->find(tableId);
+        if (lobby and not std::empty(lobby->players)) { return false; }
+        closeTable(tableId);
+        return true;
+    }
+
+    // The player goes from a lobby to another one, which has a free seat
+    [[nodiscard]] auto changeLobby(const TableId fromId, const PlayerIdView playerId, const TableId toId) -> Moved
+    {
+        const auto isClosed = leaveLobby(fromId, playerId);
+        [[maybe_unused]] const auto isSeated = lobbies->seat(toId, playerId);
+        assert(isSeated);
+        const auto lobby = lobbies->find(toId);
+        assert(lobby);
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        return Moved{.table = tableById(toId), .kind = lobby->kind, .isClosed = isClosed};
+    }
+
+    // Whether the player was invited to the party: the invitation is gone then
+    auto takeInvite(const PlayerIdView playerId, const TableId partyId) -> bool
+    {
+        const auto it = invites.find(playerId);
+        if (it == std::end(invites) or it->second.erase(partyId) == 0) { return false; }
+        if (std::empty(it->second)) { invites.erase(it); }
+        if (const auto byTable = invitesByTable.find(partyId); byTable != std::end(invitesByTable)) {
+            byTable->second.erase(PlayerId{playerId});
+            if (std::empty(byTable->second)) { invitesByTable.erase(byTable); }
+        }
+        return true;
+    }
+
+    auto dropInvitesTo(const TableId partyId) -> void
+    {
+        const auto byTable = invitesByTable.find(partyId);
+        if (byTable == std::end(invitesByTable)) { return; }
+        for (const auto& playerId : byTable->second) {
+            const auto it = invites.find(playerId);
+            if (it == std::end(invites)) { continue; }
+            it->second.erase(partyId);
+            if (std::empty(it->second)) { invites.erase(it); }
+        }
+        invitesByTable.erase(byTable);
+    }
+
+    auto dropInvitesOf(const PlayerIdView playerId) -> void
+    {
+        const auto it = invites.find(playerId);
+        if (it == std::end(invites)) { return; }
+        for (const auto partyId : it->second) {
+            const auto byTable = invitesByTable.find(partyId);
+            if (byTable == std::end(invitesByTable)) { continue; }
+            byTable->second.erase(PlayerId{playerId});
+            if (std::empty(byTable->second)) { invitesByTable.erase(byTable); }
+        }
+        invites.erase(it);
     }
 
     auto saveInBackground() -> task<>

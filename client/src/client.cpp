@@ -34,11 +34,14 @@
 #include <cmath>
 #include <concepts>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <gsl/gsl>
 #include <list>
 #include <mdspan>
 #include <numbers>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -820,6 +823,54 @@ struct PassGameTalon {
     }
 };
 
+struct FriendEntry {
+    PlayerId id;
+    PlayerName name;
+    bool isOnline{};
+    int partySize{}; // the players of the party of the friend, the friend included: more than one when not solo
+};
+
+// The friends of the player, whom they invite to the party or ask to be let into theirs
+struct FriendsPanel {
+    static constexpr auto RefreshPeriod = 5.0; // seconds
+    std::vector<FriendEntry> friends;
+    static constexpr auto AnswerTimeout = 30.0; // seconds
+    static constexpr auto MaxRows = 19uz; // more friends than that are scrolled
+    std::size_t firstRow{}; // the friend the shown rows start with
+    std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
+    double requestedAt = -RefreshPeriod;
+
+    auto clear() -> void
+    {
+        friends.clear();
+        invited.clear();
+        requestedAt = -RefreshPeriod;
+    }
+};
+
+struct PartyInvitation {
+    PlayerId fromId;
+    PlayerName fromName;
+    bool isJoinRequest{}; // the friend asks to be let into the party of the player
+};
+
+// The invitations to the parties of the friends, the oldest is shown
+struct PartyInvitePopUp {
+    std::deque<PartyInvitation> invitations;
+};
+
+// A short message about the party or the match, shown for a while
+struct PartyNotice {
+    std::string text;
+    double visibleUntil{};
+
+    auto clear() -> void
+    {
+        text.clear();
+        visibleUntil = {};
+    }
+};
+
 struct StartGameButton {
     bool isVisible{};
 };
@@ -1009,6 +1060,11 @@ struct Context {
     PlayerLeftPopUp playerLeftPopUp;
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
+    PartyKind partyKind = PartyKind::PARTY; // a party, or solo players who look for a match
+    FriendsPanel friendsPanel;
+    PartyInvitePopUp partyInvitePopUp;
+    PartyNotice partyNotice;
+    float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
     TalonDiscardPopUp talonDiscardPopUp;
     OfferButton offerButton;
     OfferPopUp offerPopUp;
@@ -2850,6 +2906,47 @@ auto sendLogout() -> void
 auto sendReadyCheck(const ReadyCheckState state) -> void
 { sendMessage(ctx().ws, makeMessage(makeReadyCheck(ctx().myPlayerId, state))); }
 
+auto sendFriendsRequest() -> void
+{
+    auto request = FriendsRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
+// Invites the friend to the party of the player, asks the friend to let the player into theirs, or lets in the
+// friend who has asked
+auto sendPartyInvite(const PlayerId& friendId, const PartyInviteKind kind = PartyInviteKind::INVITE) -> void
+{
+    auto invite = PartyInvite{};
+    invite.set_kind(kind);
+    invite.set_from_player_id(ctx().myPlayerId);
+    invite.set_to_player_id(friendId);
+    sendMessage(ctx().ws, makeMessage(invite));
+}
+
+auto sendPartyInviteReply(const PlayerId& fromId, const PartyInviteState state) -> void
+{
+    auto reply = PartyInviteReply{};
+    reply.set_from_player_id(fromId);
+    reply.set_to_player_id(ctx().myPlayerId);
+    reply.set_state(state);
+    sendMessage(ctx().ws, makeMessage(reply));
+}
+
+auto sendFindMatch() -> void
+{
+    auto request = FindMatch{};
+    request.set_player_id(ctx().myPlayerId);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
+auto sendLeaveParty() -> void
+{
+    auto request = LeaveParty{};
+    request.set_player_id(ctx().myPlayerId);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
 auto sendBidding(const std::string& bid) -> void
 { sendMessage(ctx().ws, makeMessage(makeBidding(ctx().myPlayerId, bid))); }
 
@@ -2942,7 +3039,8 @@ auto repeatPingPong() -> void
     shedulePingPong();
 }
 
-auto finishLogin(auto& response) -> void
+// The players of the table the player is at: the party, or the solo players who look for a match
+auto setParty(const auto& response) -> void
 {
     ctx().players.clear();
     ctx().tableOrder.clear();
@@ -2953,7 +3051,18 @@ auto finishLogin(auto& response) -> void
         if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
-    if (ctx().areAllPlayersJoined()) { ctx().startGameButton.isVisible = true; }
+    ctx().partyKind = response.kind();
+    ctx().readyCheckPopUp.isVisible = false;
+    // the server asks the players of a match itself
+    ctx().startGameButton.isVisible = ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
+}
+
+auto finishLogin(auto& response) -> void
+{
+    setParty(response);
+    ctx().friendsPanel.clear();
+    ctx().partyInvitePopUp.invitations.clear();
+    ctx().partyNotice.clear();
     repeatPingPong();
     ctx().isLoggedIn = true;
     ctx().isLoginInProgress = false;
@@ -2990,11 +3099,12 @@ auto resetReadyCheck() -> void
     for (auto& player : players()) { player.readyCheckState = ReadyCheckState::NOT_REQUESTED; }
 }
 
+// Nobody has asked when it is the server that does, for the players of a match: nobody is ready yet then
 auto startReadyCheck(const PlayerId& playerId) -> void
 {
     ctx().startGameButton.isVisible = false;
     resetReadyCheck();
-    ctx().player(playerId).readyCheckState = ReadyCheckState::ACCEPTED;
+    if (not std::empty(playerId)) { ctx().player(playerId).readyCheckState = ReadyCheckState::ACCEPTED; }
     if (playerId == ctx().myPlayerId) {
         playSound(ctx().sound.readyCheckRequested);
     } else {
@@ -3054,13 +3164,15 @@ auto handleReadyCheck(const Message& msg) -> void
     const auto readyCheck = makeMethod<ReadyCheck>(msg);
     if (not readyCheck) { return; }
     const auto playerId = std::string{readyCheck->player_id()};
-    ctx().player(playerId).readyCheckState = readyCheck->state();
-    PREF_D("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(ctx().player(playerId).readyCheckState));
-    if (ctx().player(playerId).readyCheckState == ReadyCheckState::REQUESTED) {
+    PREF_D("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(readyCheck->state()));
+    if (readyCheck->state() == ReadyCheckState::REQUESTED) {
+        if (not std::empty(playerId) and not ctx().players.contains(playerId)) { return; }
         ctx().readyCheckPopUp.isVisible = true;
         startReadyCheck(playerId);
         return;
     }
+    if (not ctx().players.contains(playerId)) { return; }
+    ctx().player(playerId).readyCheckState = readyCheck->state();
     evaluateReadyCheck(playerId);
 }
 
@@ -3097,8 +3209,10 @@ auto handlePlayerJoined(const Message& msg) -> void
     auto player = Player{playerId, std::move(playerName)};
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
     if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
+    ctx().friendsPanel.invited.erase(playerId);
     ctx().players.insert_or_assign(std::move(playerId), std::move(player));
-    if (ctx().areAllPlayersJoined()) { ctx().startGameButton.isVisible = true; }
+    // the server asks the players of a match itself
+    if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY) { ctx().startGameButton.isVisible = true; }
     syncAudioPeers();
 }
 
@@ -3115,6 +3229,114 @@ auto handlePlayerLeft(const Message& msg) -> void
     }
     ctx().players.erase(playerId);
     std::erase(ctx().tableOrder, playerId);
+    // nobody is asked whether they are ready until there are three again
+    ctx().startGameButton.isVisible = false;
+    ctx().readyCheckPopUp.isVisible = false;
+    resetReadyCheck();
+    syncAudioPeers();
+}
+
+auto showPartyNotice(std::string text) -> void
+{
+    static constexpr auto ShownFor = 4.0; // seconds
+    ctx().partyNotice.text = std::move(text);
+    ctx().partyNotice.visibleUntil = ctx().window.GetTime() + ShownFor;
+}
+
+// What the server says when a player can't be invited or a table can't be changed, in the language of the player
+[[nodiscard]] auto localizePartyError(const std::string_view error) -> std::string
+{
+    if (error == "party is full") { return ctx().localizeText(GameText::PartyIsFull); }
+    if (error == "player is offline") { return ctx().localizeText(GameText::PlayerIsOffline); }
+    if (error == "player is busy") { return ctx().localizeText(GameText::PlayerIsBusy); }
+    if (error == "invitation expired") { return ctx().localizeText(GameText::InvitationExpired); }
+    if (error == "server is full") { return ctx().localizeText(GameText::ServerIsFull); }
+    return std::string{error};
+}
+
+auto handleFriends(const Message& msg) -> void
+{
+    const auto friends = makeMethod<Friends>(msg);
+    if (not friends) { return; }
+    auto& panel = ctx().friendsPanel;
+    panel.friends.clear();
+    for (const auto& f : friends->friends()) {
+        panel.friends.push_back(
+            {.id = PlayerId{f.player_id()},
+             .name = PlayerName{f.player_name()},
+             .isOnline = f.status() == FriendStatus::ONLINE,
+             .partySize = f.party_size()});
+    }
+    // online first, then by the name
+    rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
+        return std::tie(rhs.isOnline, lhs.name) < std::tie(lhs.isOnline, rhs.name);
+    });
+    // a friend who has gone doesn't answer, nor does one who has taken too long
+    const auto now = ctx().window.GetTime();
+    std::erase_if(panel.invited, [&](const auto& entry) {
+        const auto& [id, askedAt] = entry;
+        return now - askedAt >= FriendsPanel::AnswerTimeout
+            or not rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == id and f.isOnline; });
+    });
+}
+
+auto handlePartyInvite(const Message& msg) -> void
+{
+    const auto invite = makeMethod<PartyInvite>(msg);
+    if (not invite) { return; }
+    auto& invitations = ctx().partyInvitePopUp.invitations;
+    const auto fromId = PlayerId{invite->from_player_id()};
+    PREF_DD(fromId);
+    // the friend lets the player into their party, as the player has asked: nothing to ask the player about
+    if (invite->kind() == PartyInviteKind::JOIN_ACCEPTED and ctx().friendsPanel.invited.contains(fromId)) {
+        sendPartyInviteReply(fromId, PartyInviteState::INVITE_ACCEPTED);
+        return;
+    }
+    if (rng::contains(invitations, fromId, &PartyInvitation::fromId)) { return; }
+    invitations.push_back(
+        {.fromId = fromId,
+         .fromName = PlayerName{invite->from_player_name()},
+         .isJoinRequest = invite->kind() == PartyInviteKind::JOIN_REQUEST});
+}
+
+// The friend has declined the invitation, or it hasn't reached them
+auto handlePartyInviteReply(const Message& msg) -> void
+{
+    const auto reply = makeMethod<PartyInviteReply>(msg);
+    if (not reply) { return; }
+    const auto friendId = PlayerId{reply->to_player_id()};
+    PREF_D("{}, state: {}, error: {}", PREF_V(friendId), PartyInviteState_Name(reply->state()), reply->error());
+    auto& panel = ctx().friendsPanel;
+    panel.invited.erase(friendId);
+    if (reply->state() == PartyInviteState::INVITE_DECLINED) {
+        const auto it = rng::find(panel.friends, friendId, &FriendEntry::id);
+        const auto name = it != std::end(panel.friends) ? it->name : PlayerName{};
+        showPartyNotice(fmt::format("{} {}", name, ctx().localizeText(GameText::DeclinedInvitation)));
+    } else if (reply->state() == PartyInviteState::INVITE_FAILED) {
+        showPartyNotice(localizePartyError(reply->error()));
+    }
+}
+
+// The player is at another table now, or their table has become something else. With an error nothing has changed.
+auto handlePartyState(const Message& msg) -> void
+{
+    const auto state = makeMethod<PartyState>(msg);
+    if (not state) { return; }
+    if (const auto& error = state->error(); not std::empty(error)) {
+        PREF_DW(error);
+        showPartyNotice(localizePartyError(error));
+        return;
+    }
+    PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
+    // the game the player has left is over for them
+    if (ctx().isGameStarted) {
+        ctx().sound.stopAllMusic();
+        ctx().clear();
+        ctx().scoreSheet.clear();
+        ctx().isGameStarted = false;
+    }
+    setParty(*state);
+    ctx().friendsPanel.invited.clear();
     syncAudioPeers();
 }
 
@@ -3777,6 +3999,7 @@ auto updateWindowSize() -> void
     PREF_X(DealCards) \
     PREF_X(DealFinished) \
     PREF_X(Forehand) \
+    PREF_X(Friends) \
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
@@ -3785,6 +4008,9 @@ auto updateWindowSize() -> void
     PREF_X(MiserCards) \
     PREF_X(OpenTalon) \
     PREF_X(OpenWhistPlay) \
+    PREF_X(PartyInvite) \
+    PREF_X(PartyInviteReply) \
+    PREF_X(PartyState) \
     PREF_X(PingPong) \
     PREF_X(PlayCard) \
     PREF_X(PlayerJoined) \
@@ -4566,6 +4792,22 @@ auto drawLoginScreen() -> void
 [[nodiscard]] constexpr auto hasArea(const r::Rectangle& rect) noexcept -> bool
 { return rect.width > 0.f and rect.height > 0.f; }
 
+// The pop-up of an invitation or of a notice about the party: under the name of the game, and above the players of
+// the lobby, whose title it doesn't cover however large their tiles are (they grow with the names)
+[[nodiscard]] auto partyPopUpRect() -> r::Rectangle
+{
+    static constexpr auto top = VirtualH * 0.105f;
+    static constexpr auto gap = VirtualH * 0.01f;
+    static constexpr auto minH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT
+        + RAYGUI_MESSAGEBOX_BUTTON_HEIGHT * 2.f
+        + RAYGUI_MESSAGEBOX_BUTTON_PADDING; // the title, a line of text and the buttons
+    auto rect = makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f});
+    const auto bottom = std::min(rect.y + rect.height, ctx().lobbyTop - gap);
+    rect.y = std::min(rect.y, std::max(top, bottom - rect.height));
+    rect.height = std::max(minH, bottom - rect.y);
+    return rect;
+}
+
 [[nodiscard]] auto isMouseOverBlockingOverlay(const r::Vector2 mousePos = r::Mouse::GetPosition()) -> bool
 {
     if (ctx().settingsMenu.isVisible
@@ -4595,6 +4837,9 @@ auto drawLoginScreen() -> void
         and mousePos.CheckCollision(makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f}))) {
         return true;
     }
+    const auto isPartyPopUpVisible = not ctx().isGameStarted
+        and (not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text));
+    if (isPartyPopUpVisible and mousePos.CheckCollision(partyPopUpRect())) { return true; }
     return false;
 }
 
@@ -4808,10 +5053,6 @@ auto drawConnectedPlayers() -> void
     static const auto& fontAvatar = ctx().fontL;
     static const auto fontNameSize = ctx().fontSizeM();
     static const auto fontAvatarSize = ctx().fontSizeL() * 1.2f;
-    static const auto badgeGap = fontNameSize * 0.25f;
-    const auto makeBadge = [](const PlayerId& id) {
-        return makeStarsBadge(fontName, fontNameSize, totalHalfStars(ctx().player(id).awards));
-    };
     const auto [rectColorDefault, textColorDefault] = std::invoke([&] -> std::pair<r::Color, r::Color> {
         const auto& scheme = ctx().settingsMenu.loadedColorScheme;
         if (scheme == "genesis") { return {getGuiColor(BORDER_COLOR_DISABLED), getGuiColor(TEXT_COLOR_FOCUSED)}; }
@@ -4826,19 +5067,31 @@ auto drawConnectedPlayers() -> void
     static constexpr auto avatars = std::array{PREF_MOUSE_FACE, PREF_MONKEY_FACE, PREF_COW_FACE, PREF_CAT_FACE};
     const auto players = rv::zip(
         pref::players() | rv::transform([](const auto& player) { return std::pair{player.id, player.name}; }), avatars);
-    auto contentSizes = std::vector<r::Vector2>(std::size(players));
-    auto maxSide = 0.0f;
-    for (auto&& [i, playerWithAvatar] : players | rv::enumerate) {
-        const auto& [player, avatar] = playerWithAvatar;
-        const auto& [id, name] = player;
-        const auto nameSize = fontName.MeasureText(name, fontNameSize, FontSpacing);
-        const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
-        const auto contentWidth = std::max(nameSize.x + starsBadgeRoom(makeBadge(id), badgeGap), avatarSize.x);
-        const auto contentHeight = nameSize.y + avatarSize.y + pad * 1.5f;
-        const auto requiredSide = std::max(contentWidth, contentHeight) + pad * 2.0f;
-        contentSizes[i] = r::Vector2{contentWidth, contentHeight};
-        maxSide = std::max(maxSide, requiredSide);
-    }
+    // The tiles, and the buttons under them, have one size whoever is at the table, so that they don't change as
+    // players come and go: as high as the avatar and the name. A long name is drawn smaller to fit the tile.
+    const auto maxSide = std::invoke([&] {
+        const auto nameH = fontName.MeasureText("Ag", fontNameSize, FontSpacing).y;
+        const auto avatarH = fontAvatar.MeasureText(PREF_MOUSE_FACE, fontAvatarSize, FontSpacing).y;
+        return nameH + avatarH + pad * 1.5f + pad * 2.0f;
+    });
+    struct FittedName {
+        float size{}; // of the font, of the name and of its badge
+        StarsBadge badge;
+        r::Vector2 textSize;
+        float width{}; // the name with the badge
+    };
+    const auto fitName = [&](const PlayerId& id, const PlayerName& name) {
+        const auto available = maxSide - pad * 2.0f;
+        auto fitted = FittedName{.size = fontNameSize};
+        for (auto i = 0; i < 2; ++i) {
+            fitted.badge = makeStarsBadge(fontName, fitted.size, totalHalfStars(ctx().player(id).awards));
+            fitted.textSize = fontName.MeasureText(name, fitted.size, FontSpacing);
+            fitted.width = fitted.textSize.x + starsBadgeRoom(fitted.badge, fitted.size * 0.25f);
+            if (fitted.width <= available) { break; }
+            fitted.size *= available / fitted.width; // the badge scales with the size, the gap and the spacing nearly
+        }
+        return fitted;
+    };
     const auto playerSize = static_cast<float>(std::size(players));
     const auto totalWidth = maxSide * playerSize + fontSpacingX * (playerSize - 1.0f);
     const auto startX = (VirtualW - totalWidth) / 2.0f;
@@ -4869,13 +5122,12 @@ auto drawConnectedPlayers() -> void
             return {rectColorDefault, textColorDefault};
         });
         drawRectangleWithBorder({x, y, maxSide, maxSide}, rectColor, textColor);
-        const auto nameSize = fontName.MeasureText(name, fontNameSize, FontSpacing);
-        const auto badge = makeBadge(id);
-        const auto nameWithBadgeW = nameSize.x + starsBadgeRoom(badge, badgeGap);
+        const auto [fontSize, badge, nameSize, nameWithBadgeW] = fitName(id, name);
+        const auto gap = fontSize * 0.25f;
         const auto namePos = r::Vector2{x + (maxSide - nameWithBadgeW) / 2.0f, y + maxSide - pad - nameSize.y};
-        fontName.DrawText(name, namePos, fontNameSize, FontSpacing, textColor);
+        fontName.DrawText(name, namePos, fontSize, FontSpacing, textColor);
         const auto badgeRect
-            = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + badgeGap, namePos.y + nameSize.y * 0.5f);
+            = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + gap, namePos.y + nameSize.y * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
         if (not isMouseOverBlockingOverlay()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
         const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
@@ -4883,27 +5135,57 @@ auto drawConnectedPlayers() -> void
         fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
         x += maxSide + fontSpacingX;
     }
-    drawGuiLabelCentered(ctx().localizeText(GameText::CurrentPlayers), {VirtualW * 0.5f, y - ctx().fontSizeM()});
-    static const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
+    const auto isFull = ctx().areAllPlayersJoined();
+    const auto isMatch = ctx().partyKind == PartyKind::MATCH;
+    // solo players who look for a match see how many of them there are
+    const auto title = isMatch and not isFull
+        ? fmt::format(
+              "{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), std::size(ctx().players), NumberOfPlayers)
+        : ctx().localizeText(GameText::CurrentPlayers);
+    drawGuiLabelCentered(title, {VirtualW * 0.5f, y - ctx().fontSizeM()});
+    ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
+    // Of this frame: the tiles are as wide as the longest name of the players who are here now, and the buttons are
+    // as wide as three of them, whoever comes or leaves
+    const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
         + (fontSpacingX * (static_cast<float>(NumberOfPlayers) - 1.f));
-    static const auto buttonH = maxSide * 0.5f;
-    static const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
-    static const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
+    const auto buttonH = maxSide * 0.5f;
+    const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
+    const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
 
+    const auto mainButton = r::Rectangle{(VirtualW * 0.5f) - (buttonW * 0.5f), buttonY, buttonW, buttonH};
+    const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + fontSpacingX, buttonW, buttonH * 0.6f};
+    if (not isFull) {
+        // Three play: a solo player looks for a match, and stops looking; two invite one more friend
+        if (isMatch) {
+            if (GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) { sendLeaveParty(); }
+        } else if (std::size(ctx().players) == 1) {
+            if (GuiButton(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str())) { sendFindMatch(); }
+        } else {
+            drawGuiLabelCentered(
+                ctx().localizeText(GameText::InviteOneMoreFriend), {VirtualW * 0.5f, buttonY + buttonH * 0.5f});
+            if (GuiButton(leaveButton, ctx().localizeText(GameText::LEAVEPARTY).c_str())) { sendLeaveParty(); }
+        }
+        return;
+    }
+    // Everyone is ready: the game is about to start, nobody leaves it anymore
+    if (not isReadyCheckSucceeded()
+        and GuiButton(leaveButton, ctx().localizeText(isMatch ? GameText::LEAVE : GameText::LEAVEPARTY).c_str())) {
+        sendLeaveParty();
+        return;
+    }
     // FIXME: After reconnection, startGameButton is incorectly always visible
     if (ctx().startGameButton.isVisible
-        and (r::Keyboard::IsKeyPressed(KEY_ENTER) or GuiButton(
-            {(VirtualW * 0.5f) - (buttonW * 0.5f), buttonY, buttonW, buttonH},
-            ctx().localizeText(GameText::PLAY).c_str()))) {
+        and (r::Keyboard::IsKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         startReadyCheck(ctx().myPlayerId);
         return;
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
     const auto isAccepted = r::Keyboard::IsKeyPressed(KEY_ENTER)
-        or GuiButton({startX, buttonY, acceptDenyButtonsW, buttonH}, ctx().localizeText(GameText::ACCEPT).c_str());
+        or GuiButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
+                     ctx().localizeText(GameText::ACCEPT).c_str());
     const auto isDeclined = r::Keyboard::IsKeyPressed(KEY_ESCAPE)
-        or GuiButton({startX + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
+        or GuiButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
                      ctx().localizeText(GameText::DECLINE).c_str());
     if (not isAccepted and not isDeclined) { return; }
     ctx().readyCheckPopUp.isVisible = false;
@@ -4912,6 +5194,165 @@ auto drawConnectedPlayers() -> void
         : ReadyCheckState::DECLINED;
     sendReadyCheck(ctx().myPlayer().readyCheckState);
     evaluateReadyCheck(ctx().myPlayerId);
+}
+
+// The friends of the player in the lobby: who is online, and `+`, which invites a friend to the party
+auto drawFriendsPanel() -> void
+{
+    if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
+    auto& panel = ctx().friendsPanel;
+    if (const auto now = ctx().window.GetTime(); now - panel.requestedAt >= FriendsPanel::RefreshPeriod) {
+        panel.requestedAt = now;
+        sendFriendsRequest();
+    }
+    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
+    static constexpr auto pad = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.6f;
+    static constexpr auto dotR = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.22f;
+    static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+    static constexpr auto panelW = VirtualW / 5.5f;
+    // the party is full, or the player looks for a match: nobody is invited
+    const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
+    // only who has no party asks to be let into one
+    const auto isSolo = std::size(ctx().players) == 1 and ctx().partyKind == PartyKind::PARTY;
+    withGuiFont(ctx().fontS, [&] {
+        // The panel is as high as the friends it shows, `MaxRows` at most: the rest is scrolled to, with the wheel or
+        // by the bar at the right edge
+        const auto shownRows = std::clamp(std::size(panel.friends), 1uz, FriendsPanel::MaxRows);
+        const auto maxFirstRow = std::size(panel.friends) - std::min(std::size(panel.friends), shownRows);
+        const auto rowCount = static_cast<float>(shownRows);
+        const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
+        const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f, panelW, panelH};
+        GuiPanel(bounds, ctx().localizeText(GameText::Friends).c_str());
+        const auto top = bounds.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
+        if (std::empty(panel.friends)) {
+            withGuiState(STATE_DISABLED, true, [&] {
+                GuiLabel(
+                    {bounds.x + pad, top, panelW - pad * 2.f, rowH}, ctx().localizeText(GameText::NoFriends).c_str());
+            });
+            return;
+        }
+        const auto mousePos = r::Mouse::GetPosition();
+        if (maxFirstRow > 0) {
+            const auto trackH = rowH * rowCount;
+            // as wide as the other scroll bars of the game, at the right edge inside the border
+            const auto barW = static_cast<float>(ScrollBarWidth);
+            const auto track = r::Rectangle{bounds.x + panelW - barW - 1.f, top, barW, trackH};
+            const auto thumbH = trackH * rowCount / static_cast<float>(std::size(panel.friends));
+            // the bar is grabbed a little beside it as well, between the buttons and the edge of the panel
+            const auto grab = r::Rectangle{track.x - pad * 0.3f, track.y, track.width + pad * 0.3f, trackH};
+            if (r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) and mousePos.CheckCollision(grab)) {
+                const auto part = std::clamp((mousePos.y - track.y - thumbH * 0.5f) / (trackH - thumbH), 0.f, 1.f);
+                panel.firstRow = static_cast<std::size_t>(std::lround(part * static_cast<float>(maxFirstRow)));
+            } else if (const auto wheel = r::Mouse::GetWheelMove(); wheel != 0.f and mousePos.CheckCollision(bounds)) {
+                const auto row = static_cast<std::ptrdiff_t>(panel.firstRow) - (wheel > 0.f ? 1 : -1);
+                panel.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
+            }
+            panel.firstRow = std::min(panel.firstRow, maxFirstRow);
+            const auto thumbY
+                = track.y + (trackH - thumbH) * static_cast<float>(panel.firstRow) / static_cast<float>(maxFirstRow);
+            DrawRectangleRec(track, Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.35f));
+            DrawRectangleRec({track.x, thumbY, track.width, thumbH}, getGuiColor(BORDER_COLOR_NORMAL));
+        } else {
+            panel.firstRow = 0;
+        }
+        for (auto&& [i, f] : panel.friends | rv::drop(panel.firstRow) | rv::take(shownRows) | rv::enumerate) {
+            const auto rowTop = top + rowH * static_cast<float>(i);
+            const auto centerY = rowTop + rowH * 0.5f;
+            const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
+            if (f.isOnline) {
+                DrawCircleV(dot, dotR, greenColor());
+            } else {
+                DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+            }
+            const auto nameX = dot.x + dotR + pad * 0.5f;
+            // the button moves left just enough to leave room for the scroll bar
+            static constexpr auto barGap = 8.f;
+            const auto rightEdge = maxFirstRow > 0
+                ? std::min(panelW - pad, panelW - static_cast<float>(ScrollBarWidth) - 1.f - barGap)
+                : panelW - pad;
+            const auto button
+                = r::Rectangle{bounds.x + rightEdge - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
+            // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
+            const auto isInParty = f.partySize > 1 and not ctx().players.contains(f.id);
+            const auto name
+                = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
+            withGuiState(STATE_DISABLED, not f.isOnline, [&] {
+                GuiLabel({nameX, rowTop, button.x - nameX - pad * 0.5f, rowH}, name.c_str());
+            });
+            if (not f.isOnline or ctx().players.contains(f.id)) { continue; }
+            if (panel.invited.contains(f.id)) {
+                withGuiState(STATE_DISABLED, true, [&] { GuiLabel(button, "..."); });
+                continue;
+            }
+            // `+` invites a solo friend to the party of the player at once, and asks a friend who has a party to let
+            // the player, who is solo, into it
+            const auto canAct = isInParty ? (isSolo and f.partySize < static_cast<int>(NumberOfPlayers)) : canInvite;
+            const auto isClicked = withGuiState(STATE_DISABLED, not canAct, [&] { return GuiButton(button, "+"); });
+            if (isClicked and canAct) {
+                sendPartyInvite(f.id, isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE);
+                panel.invited.insert_or_assign(f.id, ctx().window.GetTime());
+            } else if (canAct and mousePos.CheckCollision(button)) {
+                ctx().tooltip = ctx().localizeText(isInParty ? GameText::AskToJoinParty : GameText::InviteToParty);
+            }
+        }
+    });
+}
+
+auto drawPartyPopUp(const std::string& message, const std::string& buttons) -> int
+{
+    const auto rect = partyPopUpRect();
+    const auto title = ctx().localizeText(GameText::Party);
+    return withGuiFont(
+        ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
+}
+
+// A friend invites the player to their party: the player accepts or declines
+auto drawPartyInvitePopUp() -> void
+{
+    auto& invitations = ctx().partyInvitePopUp.invitations;
+    if (not ctx().isLoggedIn) {
+        invitations.clear();
+        return;
+    }
+    // not during a game: the server doesn't pass invitations on then, and the ones that came before wait
+    if (std::empty(invitations) or ctx().isGameStarted) { return; }
+    const auto& [fromId, fromName, isJoinRequest] = invitations.front();
+    const auto message = fmt::format(
+        "{} {}", fromName, ctx().localizeText(isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty));
+    const auto buttons
+        = fmt::format("{};{}", ctx().localizeText(GameText::ACCEPT), ctx().localizeText(GameText::DECLINE));
+    const auto clicked = drawPartyPopUp(message, buttons);
+    if (clicked == PREF_NO_CLICK) { return; }
+    // the first button accepts; the second one and the cross of the window decline
+    const auto isAccepted = clicked == PREF_OK_CLICK;
+    if (isJoinRequest and isAccepted) {
+        // the friend who has asked is let in by an invitation, which their side accepts by itself
+        sendPartyInvite(fromId, PartyInviteKind::JOIN_ACCEPTED);
+    } else if (isJoinRequest) {
+        auto reply = PartyInviteReply{}; // of the one who was asked to the one who asked
+        reply.set_from_player_id(fromId);
+        reply.set_to_player_id(ctx().myPlayerId);
+        reply.set_state(PartyInviteState::INVITE_DECLINED);
+        sendMessage(ctx().ws, makeMessage(reply));
+    } else {
+        sendPartyInviteReply(
+            fromId, isAccepted ? PartyInviteState::INVITE_ACCEPTED : PartyInviteState::INVITE_DECLINED);
+    }
+    invitations.pop_front();
+}
+
+auto drawPartyNotice() -> void
+{
+    auto& notice = ctx().partyNotice;
+    if (std::empty(notice.text)) { return; }
+    if (not ctx().isLoggedIn or ctx().window.GetTime() >= notice.visibleUntil) {
+        notice.clear();
+        return;
+    }
+    // an invitation is answered first
+    if (not std::empty(ctx().partyInvitePopUp.invitations) and not ctx().isGameStarted) { return; }
+    if (PREF_NO_CLICK == drawPartyPopUp(notice.text, ctx().localizeText(GameText::Ok))) { return; }
+    notice.clear();
 }
 
 [[nodiscard]] auto isCardPlayable(const std::list<const Card*>& hand, const CardNameView clickedCardName) -> bool
@@ -7961,6 +8402,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawGoDownButton();
     } else {
         drawConnectedPlayers();
+        drawFriendsPanel();
     }
     if (ctx().isLoggedIn) {
         drawOverallScoreboardButton();
@@ -7981,6 +8423,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     drawSettingsMenu();
     drawLogoutMessage();
     drawPlayerLeftPopUp();
+    drawPartyInvitePopUp();
+    drawPartyNotice();
     drawPendingTooltip();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();

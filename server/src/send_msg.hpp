@@ -90,7 +90,7 @@ inline auto sendLoginResponse(
     const Table& table, const ChannelPtr& ch, const Player::IdView playerId, std::string authToken) -> task<>
 {
     co_await sendToOne(
-        ch, makeLoginResponse(table.id, table.stage, playerId, std::move(authToken), playersIdents(table)));
+        ch, makeLoginResponse(table.id, table.stage, table.kind, playerId, std::move(authToken), playersIdents(table)));
 }
 
 // A player who isn't let in learns nothing about the tables
@@ -98,7 +98,15 @@ inline auto sendLoginError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeLoginError(std::move(error))); }
 
 inline auto sendAuthResponse(const Table& table, const ChannelPtr& ch, const Player::NameView playerName) -> task<>
-{ co_await sendToOne(ch, makeAuthResponse(table.id, table.stage, playerName, playersIdents(table))); }
+{ co_await sendToOne(ch, makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table))); }
+
+// To a player who has come from another table
+inline auto sendPartyStateToOne(const Table& table, const ChannelPtr& ch) -> task<>
+{ co_await sendToOne(ch, makePartyState(table.id, table.kind, playersIdents(table))); }
+
+// The table has become something else
+inline auto sendPartyState(const Table& table) -> task<>
+{ return sendToAll(table, makePartyState(table.id, table.kind, playersIdents(table))); }
 
 inline auto sendAuthError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeAuthError(std::move(error))); }
@@ -112,6 +120,10 @@ inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
 inline auto sendReadyCheckToOne(
     const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const ReadyCheckState state) -> task<>
 { co_await sendToOne(ch, makeReadyCheck(table.id, playerId, state)); }
+
+// The server asks everyone at the table whether they are ready: nobody has asked, so nobody is ready yet
+inline auto sendReadyCheckOfServer(const Table& table) -> task<>
+{ return sendToAll(table, makeReadyCheck(table.id, {}, ReadyCheckState::REQUESTED)); }
 
 inline auto sendForehand(const Table& table) -> task<>
 { return sendToAll(table, makeForehand(table.id, table.forehandId)); }

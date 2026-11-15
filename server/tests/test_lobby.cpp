@@ -151,6 +151,28 @@ template<typename Method>
     return result;
 }
 
+[[nodiscard]] auto makePartyInvite(
+    const Player::IdView fromId, const Player::IdView toId, const PartyInviteKind kind = PartyInviteKind::INVITE)
+    -> PartyInvite
+{
+    auto result = PartyInvite{};
+    result.set_from_player_id(std::string{fromId});
+    result.set_to_player_id(std::string{toId});
+    result.set_kind(kind);
+    return result;
+}
+
+// The answer of the invited player
+[[nodiscard]] auto makePartyInviteReply(
+    const Player::IdView fromId, const Player::IdView toId, const PartyInviteState state) -> PartyInviteReply
+{
+    auto result = PartyInviteReply{};
+    result.set_from_player_id(std::string{fromId});
+    result.set_to_player_id(std::string{toId});
+    result.set_state(state);
+    return result;
+}
+
 [[nodiscard]] auto makeBidding(const Player::IdView playerId, const std::string_view bid) -> Bidding
 {
     auto result = makeFrom<Bidding>(playerId);
@@ -236,17 +258,6 @@ private:
     const auto rest = std::string_view{end, last};
     return std::empty(rest) or rest.starts_with(", ") ? std::optional{id} : std::nullopt;
 }
-
-// Joins the first lobby whoever sits in it
-class FirstLobbyJoinPolicy final : public JoinPolicy {
-public:
-    [[nodiscard]] auto decide(const PlayerIdView /*playerId*/, const LobbyDirectory& lobbies) const
-        -> JoinDecision override
-    {
-        if (lobbies.find(1)) { return JoinLobby{1}; }
-        return CreateLobby{};
-    }
-};
 
 // The tables as the shared state has them: read directly, while the server idles
 [[nodiscard]] auto tableById(const Server& server, const TableId tableId) -> TablePtr
@@ -336,6 +347,41 @@ struct TestServer {
     {
         auto result = std::vector<Client*>{};
         for (const auto name : names) { result.push_back(&auth(name)); }
+        return result;
+    }
+
+    auto invite(Client& from, const Client& to) -> void
+    { send(from, makePartyInvite(from.id, to.id)); }
+
+    auto answer(const Client& from, Client& to, const PartyInviteState state) -> void
+    { send(to, makePartyInviteReply(from.id, to.id, state)); }
+
+    // The player invites a friend, who accepts
+    auto join(Client& from, Client& to) -> void
+    {
+        invite(from, to);
+        answer(from, to, PartyInviteState::INVITE_ACCEPTED);
+    }
+
+    // The players, friends of the first one, come and make a party: the first one invites the others
+    auto party(const std::initializer_list<std::string_view> names) -> std::vector<Client*>
+    {
+        auto result = authAll(names);
+        for (auto* client : result | rv::drop(1)) { join(*result.front(), *client); }
+        return result;
+    }
+
+    auto findMatch(Client& client) -> void
+    { send(client, makeFrom<FindMatch>(client.id)); }
+
+    auto leaveParty(Client& client) -> void
+    { send(client, makeFrom<LeaveParty>(client.id)); }
+
+    // The players come and look for a match, each one alone: they get to one table
+    auto match(const std::initializer_list<std::string_view> names) -> std::vector<Client*>
+    {
+        auto result = authAll(names);
+        for (auto* client : result) { findMatch(*client); }
         return result;
     }
 
@@ -457,73 +503,57 @@ TEST_CASE("lobby directory")
     }
 }
 
-TEST_CASE("friends-only join policy")
+TEST_CASE("the matches of the lobby directory")
 {
-    auto store = GameStore{};
-    auto& data = store.data;
-    for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena"}) { addUser(data, name); }
     auto lobbies = InMemoryLobbyDirectory{};
-    const auto policy = FriendsOnlyJoinPolicy{store};
-    const auto decide = [&](const std::string_view name) { return policy.decide(idOf(name), lobbies); };
-    const auto lobbyOf = [&](const std::initializer_list<std::string_view> names) {
+    const auto lobbyOf = [&](const PartyKind kind, const std::initializer_list<std::string_view> ids) {
         const auto id = lobbies.create();
-        for (const auto name : names) { REQUIRE(lobbies.seat(id, idOf(name))); }
+        lobbies.setKind(id, kind);
+        for (const auto playerId : ids) { REQUIRE(lobbies.seat(id, playerId)); }
         return id;
     };
 
-    SECTION("a player whose friends aren't in a lobby waits in a new one")
+    SECTION("a lobby is a party until it is made a match")
     {
-        befriend(data, {"anna", "boris"});
-        REQUIRE(decide("anna") == JoinDecision{CreateLobby{}});
-        lobbyOf({"clara"});
-        REQUIRE(decide("anna") == JoinDecision{CreateLobby{}});
-        REQUIRE(decide("unknown") == JoinDecision{CreateLobby{}});
+        const auto id = lobbies.create();
+        REQUIRE(lobbies.find(id)->kind == PartyKind::PARTY);
+        REQUIRE_FALSE(lobbies.findOpenMatch());
+        lobbies.setKind(id, PartyKind::MATCH);
+        REQUIRE(lobbies.find(id)->kind == PartyKind::MATCH);
+        REQUIRE(lobbies.findOpenMatch() == id);
+        lobbies.setKind(id, PartyKind::PARTY);
+        REQUIRE_FALSE(lobbies.findOpenMatch());
     }
 
-    SECTION("a player joins the lobby of the friends")
+    SECTION("a party is never a match to join, however many seats it has")
     {
-        befriend(data, {"anna", "boris", "clara"});
-        lobbyOf({"dmitri"});
-        const auto id = lobbyOf({"anna"});
-        REQUIRE(decide("boris") == JoinDecision{JoinLobby{id}});
-        REQUIRE(lobbies.seat(id, idOf("boris")));
-        REQUIRE(decide("clara") == JoinDecision{JoinLobby{id}});
+        lobbyOf(PartyKind::PARTY, {"a"});
+        lobbyOf(PartyKind::PARTY, {"b", "c"});
+        REQUIRE_FALSE(lobbies.findOpenMatch());
     }
 
-    SECTION("a player must be friends with everyone in the lobby")
+    SECTION("the match with two players goes first, then the one with one, then an empty one")
     {
-        befriend(data, {"anna", "boris"});
-        befriend(data, {"anna", "clara"});
-        lobbyOf({"anna", "boris"});
-        REQUIRE(decide("clara") == JoinDecision{CreateLobby{}});
+        const auto empty = lobbyOf(PartyKind::MATCH, {});
+        REQUIRE(lobbies.findOpenMatch() == empty);
+        const auto one = lobbyOf(PartyKind::MATCH, {"a"});
+        REQUIRE(lobbies.findOpenMatch() == one);
+        const auto two = lobbyOf(PartyKind::MATCH, {"b", "c"});
+        REQUIRE(lobbies.findOpenMatch() == two);
+        REQUIRE(lobbies.seat(two, "d")); // full
+        REQUIRE(lobbies.findOpenMatch() == one);
+        lobbies.unseat("d"); // has a free seat again
+        REQUIRE(lobbies.findOpenMatch() == two);
+        lobbies.remove(two);
+        lobbies.remove(one);
+        REQUIRE(lobbies.findOpenMatch() == empty);
     }
 
-    SECTION("friendship is mutual")
+    SECTION("of the matches with as many players the oldest goes first")
     {
-        userByPlayerId(data, idOf("boris"))->get().add_friends(idOf("anna"));
-        lobbyOf({"anna"});
-        REQUIRE(decide("boris") == JoinDecision{CreateLobby{}});
-        lobbyOf({"boris"});
-        REQUIRE(decide("anna") == JoinDecision{CreateLobby{}});
-    }
-
-    SECTION("the fullest lobby of the friends goes first, then the oldest one")
-    {
-        befriend(data, {"anna", "boris", "clara", "dmitri", "elena"});
-        const auto oldest = lobbyOf({"boris"});
-        const auto fullest = lobbyOf({"clara", "dmitri"});
-        REQUIRE(decide("anna") == JoinDecision{JoinLobby{fullest}});
-        REQUIRE(lobbies.seat(oldest, idOf("elena")));
-        REQUIRE(decide("anna") == JoinDecision{JoinLobby{oldest}});
-    }
-
-    SECTION("a player is rejected when the lobby of the friends is full")
-    {
-        befriend(data, {"anna", "boris", "clara", "dmitri", "elena"});
-        lobbyOf({"anna", "boris", "clara"});
-        REQUIRE(decide("dmitri") == JoinDecision{RejectJoin{"party is full"}});
-        const auto id = lobbyOf({"elena"});
-        REQUIRE(decide("dmitri") == JoinDecision{JoinLobby{id}});
+        const auto older = lobbyOf(PartyKind::MATCH, {"a"});
+        lobbyOf(PartyKind::MATCH, {"b"});
+        REQUIRE(lobbies.findOpenMatch() == older);
     }
 }
 
@@ -534,12 +564,58 @@ TEST_CASE("lobbies")
     auto& data = server.shared.store.data;
     for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena", "fedor", "greta"}) { addUser(data, name); }
 
-    SECTION("friend groups get separate lobbies")
+    const auto authResponseOf = [&](const Client& client) {
+        const auto responses = received<AuthResponse>(client);
+        REQUIRE(std::size(responses) == 1);
+        REQUIRE(std::empty(responses.front().error()));
+        return responses.front();
+    };
+    const auto idsIn
+        = [](const auto& message) { return toSet(message.players() | rv::transform(&PPlayer::player_id)); };
+    const auto joinedTo = [&](const Client& client) {
+        const auto joined = received<PlayerJoined>(client);
+        return toSet(joined | rv::transform(&PlayerJoined::player_id));
+    };
+    const auto lobbyOf = [&](const std::string_view name) {
+        const auto lobby = server.shared.lobbies->find(test.tableOf(name)->id);
+        REQUIRE(lobby);
+        return *lobby;
+    };
+    // the table and the lobby lookup say the same
+    const auto requireKind = [&](const std::string_view name, const PartyKind kind) {
+        REQUIRE(lobbyOf(name).kind == kind);
+        REQUIRE(test.tableOf(name)->kind == kind);
+    };
+
+    SECTION("everyone starts solo, friends too")
+    {
+        befriend(data, {"anna", "boris", "clara", "dmitri"});
+        const auto clients = test.authAll({"anna", "boris", "clara", "dmitri"});
+        REQUIRE(std::size(server.shared.tables) == 4);
+        for (const auto* client : clients) {
+            const auto table = tableByPlayer(server, client->id);
+            REQUIRE(seatedIds(*table) == std::set{client->id});
+            REQUIRE(table->phase() == TablePhase::Lobby);
+            REQUIRE(client->session.tableId == table->id);
+            const auto response = authResponseOf(*client);
+            REQUIRE(idsIn(response) == std::set{client->id});
+            REQUIRE(response.kind() == PartyKind::PARTY);
+            REQUIRE(std::empty(received<PlayerJoined>(*client)));
+            requireKind(client->name, PartyKind::PARTY);
+        }
+    }
+
+    SECTION("parties get separate tables")
     {
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
-        // the groups come in turns
+        // the parties are made in turns
         const auto clients = test.authAll({"anna", "dmitri", "boris", "elena", "clara", "fedor", "greta"});
+        const auto client = [&](const std::string_view name) -> Client& { return test.clientOf(idOf(name)); };
+        test.join(client("anna"), client("boris"));
+        test.join(client("dmitri"), client("elena"));
+        test.join(client("anna"), client("clara"));
+        test.join(client("dmitri"), client("fedor"));
         const auto firstTable = test.tableOf("anna");
         const auto secondTable = test.tableOf("dmitri");
         const auto thirdTable = test.tableOf("greta");
@@ -553,53 +629,40 @@ TEST_CASE("lobbies")
         REQUIRE(firstTable->phase() == TablePhase::Seated);
         REQUIRE(secondTable->phase() == TablePhase::Seated);
         REQUIRE(thirdTable->phase() == TablePhase::Lobby);
-        for (const auto* client : clients) {
-            REQUIRE(client->session.id != 0);
-            REQUIRE(client->session.tableId == tableByPlayer(server, client->id)->id);
+        for (const auto* c : clients) {
+            REQUIRE(c->session.id != 0);
+            REQUIRE(c->session.tableId == tableByPlayer(server, c->id)->id);
         }
 
-        // a player is told about the players of the lobby they join, and about those who join it afterwards
-        const auto playersOf = [&](const std::string_view name) {
-            const auto responses = received<AuthResponse>(test.clientOf(idOf(name)));
-            REQUIRE(std::size(responses) == 1);
-            REQUIRE(std::empty(responses.front().error()));
-            return toSet(responses.front().players() | rv::transform(&PPlayer::player_id));
+        // a player is told about the players of the party they join, and about those who join it afterwards
+        const auto partyOf = [&](const std::string_view name) {
+            const auto states = received<PartyState>(client(name));
+            REQUIRE(std::size(states) == 1);
+            REQUIRE(std::empty(states.front().error()));
+            REQUIRE(states.front().kind() == PartyKind::PARTY);
+            return idsIn(states.front());
         };
-        const auto joinedTo = [&](const std::string_view name) {
-            const auto joined = received<PlayerJoined>(test.clientOf(idOf(name)));
-            return toSet(joined | rv::transform(&PlayerJoined::player_id));
-        };
-        REQUIRE(playersOf("anna") == idsOf({"anna"}));
-        REQUIRE(playersOf("boris") == idsOf({"anna", "boris"}));
-        REQUIRE(playersOf("clara") == idsOf({"anna", "boris", "clara"}));
-        REQUIRE(playersOf("fedor") == idsOf({"dmitri", "elena", "fedor"}));
-        REQUIRE(playersOf("greta") == idsOf({"greta"}));
-        REQUIRE(joinedTo("anna") == idsOf({"boris", "clara"}));
-        REQUIRE(joinedTo("dmitri") == idsOf({"elena", "fedor"}));
-        REQUIRE(std::empty(joinedTo("clara")));
-        REQUIRE(std::empty(joinedTo("greta")));
+        REQUIRE(std::empty(received<PartyState>(client("anna"))));
+        REQUIRE(partyOf("boris") == idsOf({"anna", "boris"}));
+        REQUIRE(partyOf("clara") == idsOf({"anna", "boris", "clara"}));
+        REQUIRE(partyOf("fedor") == idsOf({"dmitri", "elena", "fedor"}));
+        REQUIRE(joinedTo(client("anna")) == idsOf({"boris", "clara"}));
+        REQUIRE(joinedTo(client("dmitri")) == idsOf({"elena", "fedor"}));
+        REQUIRE(joinedTo(client("boris")) == idsOf({"clara"}));
+        REQUIRE(std::empty(joinedTo(client("clara"))));
+        REQUIRE(std::empty(joinedTo(client("greta"))));
 
-        // nothing about a lobby reaches the players of another one
-        for (const auto* client : clients) {
+        // nothing about a party reaches the players of another one
+        for (const auto* c : clients) {
             for (const auto* other : clients) {
-                if (tableByPlayer(server, client->id) == tableByPlayer(server, other->id)) { continue; }
-                INFO(client->name << " is told about " << other->name);
-                REQUIRE_FALSE(mentions(*client, *other));
+                if (tableByPlayer(server, c->id) == tableByPlayer(server, other->id)) { continue; }
+                INFO(c->name << " is told about " << other->name);
+                REQUIRE_FALSE(mentions(*c, *other));
             }
         }
     }
 
-    SECTION("a player joins only a lobby of their friends")
-    {
-        befriend(data, {"anna", "boris"});
-        befriend(data, {"anna", "clara"}); // clara isn't a friend of boris
-        test.authAll({"anna", "boris", "clara"});
-        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "boris"}));
-        REQUIRE(seatedIds(*test.tableOf("clara")) == idsOf({"clara"}));
-        REQUIRE(std::empty(received<PlayerJoined>(test.clientOf(idOf("clara")))));
-    }
-
-    SECTION("a player logs in with the password into the lobby of the friends")
+    SECTION("a player logs in with the password, solo")
     {
         befriend(data, {"anna", "boris"});
         userByPlayerId(data, idOf("boris"))->get().set_password(hashPassword("secret"));
@@ -610,109 +673,751 @@ TEST_CASE("lobbies")
         REQUIRE(boris.session.id == 0);
         REQUIRE_FALSE(std::empty(received<LoginResponse>(boris).back().error()));
         REQUIRE(std::empty(received<LoginResponse>(boris).back().players()));
-        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna"}));
+        REQUIRE_FALSE(server.shared.lobbies->findByPlayer(boris.id));
 
         test.send(boris, makeLoginRequest(boris, "secret"));
         const auto response = received<LoginResponse>(boris).back();
         REQUIRE(std::empty(response.error()));
         REQUIRE(response.player_id() == boris.id);
         REQUIRE_FALSE(std::empty(response.auth_token()));
-        REQUIRE(toSet(response.players() | rv::transform(&PPlayer::player_id)) == idsOf({"anna", "boris"}));
-        REQUIRE(boris.session.tableId == test.tableOf("anna")->id);
-        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "boris"}));
+        REQUIRE(idsIn(response) == idsOf({"boris"}));
+        REQUIRE(response.kind() == PartyKind::PARTY);
+        REQUIRE(boris.session.tableId == test.tableOf("boris")->id);
+        REQUIRE(test.tableOf("boris") != test.tableOf("anna"));
+        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna"}));
     }
 
-    SECTION("a lobby takes three players at most")
+    SECTION("the friends of a player, with who is online")
     {
-        befriend(data, {"anna", "boris", "clara", "greta"});
-        userByPlayerId(data, idOf("greta"))->get().set_password(hashPassword("secret"));
-        const auto clients = test.authAll({"anna", "boris", "clara"});
-        const auto table = test.tableOf("anna");
-        const auto inboxSizes = [&] {
-            return clients
-                | rv::transform([](const Client* client) { return std::size(client->inbox); })
-                | rng::to_vector;
+        befriend(data, {"anna", "boris"});
+        befriend(data, {"anna", "clara"});
+        auto& anna = test.auth("anna");
+        test.auth("clara");
+        auto& dmitri = test.auth("dmitri");
+        const auto friendsOf = [&](Client& client) {
+            test.send(client, makeFrom<FriendsRequest>(client.id));
+            auto result = std::map<PlayerId, std::pair<PlayerName, FriendStatus>>{};
+            for (const auto& f : received<Friends>(client).back().friends()) {
+                result.emplace(f.player_id(), std::pair{PlayerName{f.player_name()}, f.status()});
+            }
+            return result;
         };
-        const auto sizes = inboxSizes();
-        const auto requireUntouched = [&] {
-            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
-            REQUIRE(
-                server.shared.lobbies->find(table->id)->players
-                == std::vector{idOf("anna"), idOf("boris"), idOf("clara")});
-            REQUIRE_FALSE(server.shared.lobbies->findByPlayer(idOf("greta")));
+        REQUIRE(
+            friendsOf(anna)
+            == std::map<PlayerId, std::pair<PlayerName, FriendStatus>>{
+                {idOf("boris"), {"boris", FriendStatus::OFFLINE}},
+                {idOf("clara"), {"clara", FriendStatus::ONLINE}},
+            });
+        REQUIRE(std::empty(friendsOf(dmitri)));
+        test.auth("boris");
+        REQUIRE(friendsOf(anna).at(idOf("boris")).second == FriendStatus::ONLINE);
+        // nobody asks for the friends of somebody else
+        const auto size = std::size(dmitri.inbox);
+        test.send(dmitri, makeFrom<FriendsRequest>(anna.id));
+        REQUIRE(std::size(dmitri.inbox) == size);
+    }
+
+    SECTION("a friend is invited to the party")
+    {
+        befriend(data, {"anna", "boris"});
+        befriend(data, {"boris", "clara"}); // clara isn't a friend of anna
+        befriend(data, {"anna", "dmitri"});
+        befriend(data, {"anna", "elena"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        const auto annasTable = test.tableOf("anna");
+        const auto borissTable = test.tableOf("boris");
+        const auto failureOf = [&](const Client& client) {
+            const auto replies = received<PartyInviteReply>(client);
+            REQUIRE_FALSE(std::empty(replies));
+            REQUIRE(replies.back().state() == PartyInviteState::INVITE_FAILED);
+            return std::string{replies.back().error()};
+        };
+        const auto errorOf = [&](const Client& client) {
+            const auto states = received<PartyState>(client);
+            REQUIRE_FALSE(std::empty(states));
+            return std::string{states.back().error()};
+        };
+
+        SECTION("the friend is asked, and nothing changes until they answer")
+        {
+            test.invite(anna, boris);
+            const auto invites = received<PartyInvite>(boris);
+            REQUIRE(std::size(invites) == 1);
+            REQUIRE(invites.front().from_player_id() == anna.id);
+            REQUIRE(invites.front().from_player_name() == "anna");
+            REQUIRE(invites.front().to_player_id() == boris.id);
+            REQUIRE(std::empty(received<PartyInviteReply>(anna)));
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna"}));
+            REQUIRE(seatedIds(*borissTable) == idsOf({"boris"}));
+        }
+
+        SECTION("the friend accepts and is in the party")
+        {
+            test.join(anna, boris);
+            REQUIRE(test.tableOf("boris") == annasTable);
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris"}));
+            REQUIRE(lobbyOf("anna").players == std::vector{idOf("anna"), idOf("boris")});
+            REQUIRE(boris.session.tableId == annasTable->id);
+            REQUIRE(boris.session.id == annasTable->player(boris.id).sessionId);
+            REQUIRE(annasTable->phase() == TablePhase::Lobby); // two don't play
+            requireKind("anna", PartyKind::PARTY);
+            // the table the friend was alone at is closed
+            REQUIRE(borissTable->phase() == TablePhase::Closed);
+            REQUIRE(std::empty(borissTable->players));
             REQUIRE(std::size(server.shared.tables) == 1);
-            REQUIRE(inboxSizes() == sizes); // nobody is told about the fourth player
+            const auto states = received<PartyState>(boris);
+            REQUIRE(std::size(states) == 1);
+            REQUIRE(idsIn(states.front()) == idsOf({"anna", "boris"}));
+            REQUIRE(joinedTo(anna) == idsOf({"boris"}));
+            REQUIRE(std::empty(received<PartyInviteReply>(anna)));
+            // the messages of the friend go to the party from now on
+            test.send(boris, makeFrom<SpeechBubble>(boris.id));
+            REQUIRE(std::size(received<SpeechBubble>(anna)) == 1);
+
+            SECTION("an invitation is answered once")
+            {
+                test.leaveParty(boris);
+                REQUIRE(test.tableOf("boris") != annasTable);
+                test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+                REQUIRE(errorOf(boris) == InvitationExpired);
+                REQUIRE(seatedIds(*annasTable) == idsOf({"anna"}));
+            }
+
+            SECTION("who is in the party isn't invited to it")
+            {
+                test.invite(anna, boris);
+                REQUIRE(failureOf(anna) == PlayerIsBusy);
+                REQUIRE(std::size(received<PartyInvite>(boris)) == 1);
+            }
+        }
+
+        SECTION("the friend declines and stays where they are")
+        {
+            test.invite(anna, boris);
+            test.answer(anna, boris, PartyInviteState::INVITE_DECLINED);
+            const auto replies = received<PartyInviteReply>(anna);
+            REQUIRE(std::size(replies) == 1);
+            REQUIRE(replies.front().state() == PartyInviteState::INVITE_DECLINED);
+            REQUIRE(replies.front().from_player_id() == anna.id);
+            REQUIRE(replies.front().to_player_id() == boris.id);
+            REQUIRE(test.tableOf("boris") == borissTable);
+            REQUIRE(std::empty(received<PartyState>(boris)));
+            // the invitation is gone
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(errorOf(boris) == InvitationExpired);
+            REQUIRE(test.tableOf("boris") == borissTable);
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna"}));
+        }
+
+        SECTION("nobody joins a party they weren't invited to")
+        {
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(errorOf(boris) == InvitationExpired);
+            REQUIRE(test.tableOf("boris") == borissTable);
+            REQUIRE(boris.session.tableId == borissTable->id);
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna"}));
+            REQUIRE(std::empty(joinedTo(anna)));
+        }
+
+        SECTION("only a friend is invited")
+        {
+            auto& clara = test.auth("clara");
+            test.invite(anna, clara);
+            REQUIRE(failureOf(anna) == NotFriends);
+            REQUIRE(std::empty(received<PartyInvite>(clara)));
+            // friendship is mutual
+            userByPlayerId(data, idOf("anna"))->get().add_friends(idOf("clara"));
+            test.invite(anna, clara);
+            REQUIRE(failureOf(anna) == NotFriends);
+            test.invite(clara, anna);
+            REQUIRE(failureOf(clara) == NotFriends);
+            REQUIRE(std::empty(received<PartyInvite>(clara)));
+            REQUIRE(std::empty(received<PartyInvite>(anna)));
+        }
+
+        SECTION("a friend who isn't there isn't invited")
+        {
+            auto& dmitri = test.connect("dmitri");
+            test.invite(anna, dmitri);
+            REQUIRE(failureOf(anna) == PlayerIsOffline);
+        }
+
+        SECTION("nobody invites in the name of somebody else")
+        {
+            test.send(boris, makePartyInvite(anna.id, boris.id));
+            auto& dmitri = test.auth("dmitri");
+            test.send(boris, makePartyInvite(anna.id, dmitri.id));
+            REQUIRE(std::empty(received<PartyInvite>(dmitri)));
+            REQUIRE(std::empty(received<PartyInvite>(boris)));
+            // nor answers
+            test.invite(anna, dmitri);
+            test.answer(anna, dmitri, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(test.tableOf("dmitri") == annasTable);
+            test.send(dmitri, makePartyInviteReply(anna.id, boris.id, PartyInviteState::INVITE_ACCEPTED));
+            REQUIRE(test.tableOf("boris") == borissTable);
+        }
+
+        SECTION("whoever is in the party invites their own friends")
+        {
+            auto& clara = test.auth("clara");
+            test.join(anna, boris);
+            test.join(boris, clara); // clara isn't a friend of anna
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "clara"}));
+            REQUIRE(annasTable->phase() == TablePhase::Seated);
+            REQUIRE(joinedTo(anna) == idsOf({"boris", "clara"}));
+            REQUIRE(std::size(server.shared.tables) == 1);
+            // and the game of the party starts by the ready check
+            test.readyCheck({&anna, &boris, &clara});
+            REQUIRE(annasTable->phase() == TablePhase::Game);
+        }
+
+        SECTION("a party takes three players at most")
+        {
+            auto& dmitri = test.auth("dmitri");
+            auto& elena = test.auth("elena");
+            test.join(anna, boris);
+            test.invite(anna, dmitri);
+            test.invite(anna, elena); // while there is a seat
+            REQUIRE(std::size(received<PartyInvite>(elena)) == 1);
+            test.answer(anna, dmitri, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri"}));
+            const auto sizes = std::array{std::size(anna.inbox), std::size(boris.inbox), std::size(dmitri.inbox)};
+
+            // the one who was invited in time
+            const auto elenasTable = test.tableOf("elena");
+            test.answer(anna, elena, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(errorOf(elena) == PartyIsFull);
+            REQUIRE(test.tableOf("elena") == elenasTable);
+            REQUIRE(elena.session.tableId == elenasTable->id);
+            // and nobody else is invited
+            test.leaveParty(elena); // nothing to leave
+            test.invite(anna, elena);
+            REQUIRE(failureOf(anna) == PartyIsFull);
+            REQUIRE(std::size(received<PartyInvite>(elena)) == 1);
+
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri"}));
+            REQUIRE(lobbyOf("anna").players == std::vector{idOf("anna"), idOf("boris"), idOf("dmitri")});
+            // the players of the party are told about the failed invitation only
+            REQUIRE(std::size(anna.inbox) == sizes[0] + 1);
+            REQUIRE(std::size(boris.inbox) == sizes[1]);
+            REQUIRE(std::size(dmitri.inbox) == sizes[2]);
+
+            SECTION("the seat of a player who left is free")
+            {
+                test.leaveParty(boris);
+                test.join(anna, elena);
+                REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "dmitri", "elena"}));
+                REQUIRE(annasTable->phase() == TablePhase::Seated);
+            }
+        }
+
+        SECTION("a friend who plays is busy")
+        {
+            befriend(data, {"dmitri", "elena", "fedor"});
+            const auto players = test.party({"dmitri", "elena", "fedor"});
+            test.readyCheck(players);
+            REQUIRE(test.tableOf("dmitri")->phase() == TablePhase::Game);
+            const auto size = std::size(players[0]->inbox);
+            test.invite(anna, *players[0]);
+            REQUIRE(failureOf(anna) == PlayerIsBusy);
+            REQUIRE(std::size(players[0]->inbox) == size);
+            REQUIRE(std::empty(server.shared.invites));
+            REQUIRE(std::empty(server.shared.invitesByTable));
+        }
+
+        SECTION("an invitation is gone with the party and with the invited player")
+        {
+            auto& dmitri = test.auth("dmitri");
+            test.invite(anna, boris);
+            test.invite(anna, dmitri);
+            REQUIRE(std::size(server.shared.invites) == 2);
+            const auto logout = [&](Client& client) {
+                auto request = makeFrom<Logout>(client.id);
+                request.set_auth_token(client.authToken);
+                test.send(client, request);
+            };
+            logout(dmitri);
+            REQUIRE(std::size(server.shared.invites) == 1);
+            logout(anna);
+            REQUIRE(std::empty(server.shared.invites));
+            REQUIRE(std::empty(server.shared.invitesByTable));
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(errorOf(boris) == InvitationExpired);
+            REQUIRE(test.tableOf("boris") == borissTable);
+        }
+    }
+
+    SECTION("a player asks to be let into the party of a friend")
+    {
+        befriend(data, {"anna", "boris", "clara"}); // the party of boris and clara, both friends of anna
+        befriend(data, {"dmitri", "boris"}); // dmitri knows boris only
+        befriend(data, {"boris", "elena"});
+        const auto party = test.party({"boris", "clara"});
+        auto& boris = *party[0];
+        auto& clara = *party[1];
+        auto& anna = test.auth("anna");
+        auto& dmitri = test.auth("dmitri");
+        const auto table = test.tableOf("boris");
+        const auto ask = [&](Client& from, const Client& to) {
+            test.send(from, makePartyInvite(from.id, to.id, PartyInviteKind::JOIN_REQUEST));
+        };
+        // the friend lets the player in by an invitation that answers the request
+        const auto letIn = [&](Client& from, const Client& to) {
+            test.send(from, makePartyInvite(from.id, to.id, PartyInviteKind::JOIN_ACCEPTED));
+        };
+        const auto failureOf = [&](const Client& client) {
+            const auto replies = received<PartyInviteReply>(client);
+            REQUIRE_FALSE(std::empty(replies));
+            REQUIRE(replies.back().state() == PartyInviteState::INVITE_FAILED);
+            return std::string{replies.back().error()};
+        };
+        const auto partySizes = [&](Client& client) {
+            test.send(client, makeFrom<FriendsRequest>(client.id));
+            auto result = std::map<PlayerId, int>{};
+            for (const auto& f : received<Friends>(client).back().friends()) {
+                result.emplace(f.player_id(), f.party_size());
+            }
+            return result;
         };
 
-        SECTION("the fourth player is rejected by the token")
+        SECTION("who sees that the friend is in a party, with whomever")
         {
-            const auto& greta = test.auth("greta");
-            const auto responses = received<AuthResponse>(greta);
-            REQUIRE(std::size(responses) == 1);
-            REQUIRE(responses.front().error() == "party is full");
-            REQUIRE(std::empty(responses.front().players()));
-            REQUIRE(greta.session.id == 0);
-            requireUntouched();
+            REQUIRE(partySizes(anna) == std::map<PlayerId, int>{{idOf("boris"), 2}, {idOf("clara"), 2}});
+            REQUIRE(partySizes(dmitri) == std::map<PlayerId, int>{{idOf("boris"), 2}}); // with somebody
+            // a solo friend is a party of one, one who looks for a match or is away is none
+            REQUIRE(partySizes(boris).at(anna.id) == 1);
+            test.findMatch(anna);
+            REQUIRE(partySizes(boris).at(anna.id) == 0);
+            REQUIRE(partySizes(boris).at(idOf("elena")) == 0);
         }
 
-        SECTION("the fourth player is rejected by the password")
+        SECTION("the friend is asked, and nothing changes until they answer")
         {
-            auto& greta = test.connect("greta");
-            test.send(greta, makeLoginRequest(greta, "secret"));
-            const auto responses = received<LoginResponse>(greta);
-            REQUIRE(std::size(responses) == 1);
-            REQUIRE(responses.front().error() == "party is full");
-            REQUIRE(std::empty(responses.front().player_id()));
-            REQUIRE(std::empty(responses.front().auth_token()));
-            REQUIRE(std::empty(responses.front().players()));
-            REQUIRE(greta.session.id == 0);
-            requireUntouched();
+            ask(dmitri, boris);
+            const auto requests = received<PartyInvite>(boris);
+            REQUIRE(std::size(requests) == 1);
+            REQUIRE(requests.front().kind() == PartyInviteKind::JOIN_REQUEST);
+            REQUIRE(requests.front().from_player_id() == dmitri.id);
+            REQUIRE(requests.front().from_player_name() == "dmitri");
+            // only the friend who was asked: the other one has the invitation that brought them to the party
+            REQUIRE(std::size(received<PartyInvite>(clara)) == 1);
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+            REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+            REQUIRE(std::empty(server.shared.invites)); // a request isn't an invitation
+            // the one who asks can't let themselves in
+            test.answer(boris, dmitri, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(received<PartyState>(dmitri).back().error() == InvitationExpired);
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
         }
 
-        SECTION("the fourth player is rejected during the game as well")
+        SECTION("the friend lets them in: they join the party, the others of which they may not know")
+        {
+            ask(dmitri, boris);
+            letIn(boris, dmitri);
+            const auto invites = received<PartyInvite>(dmitri);
+            REQUIRE(std::size(invites) == 1);
+            REQUIRE(invites.front().kind() == PartyInviteKind::JOIN_ACCEPTED);
+            REQUIRE(invites.front().from_player_id() == boris.id);
+            test.answer(boris, dmitri, PartyInviteState::INVITE_ACCEPTED); // what the client does by itself
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara", "dmitri"}));
+            REQUIRE(dmitri.session.tableId == table->id);
+            REQUIRE(table->phase() == TablePhase::Seated);
+            REQUIRE(received<PlayerJoined>(clara).back().player_id() == dmitri.id);
+        }
+
+        SECTION("any friend in the party is asked, and any of them invites as well")
+        {
+            ask(anna, clara);
+            REQUIRE(received<PartyInvite>(clara).back().kind() == PartyInviteKind::JOIN_REQUEST);
+            REQUIRE(std::empty(received<PartyInvite>(boris)));
+            // meanwhile the other friend invites
+            test.join(boris, anna);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+            // the party is full by the time the friend who was asked answers
+            const auto size = std::size(anna.inbox);
+            letIn(clara, anna);
+            REQUIRE(failureOf(clara) == PartyIsFull);
+            REQUIRE(std::size(anna.inbox) == size);
+        }
+
+        SECTION("the friend declines: the one who asked is told and stays")
+        {
+            ask(dmitri, boris);
+            test.answer(dmitri, boris, PartyInviteState::INVITE_DECLINED);
+            const auto replies = received<PartyInviteReply>(dmitri);
+            REQUIRE(std::size(replies) == 1);
+            REQUIRE(replies.front().state() == PartyInviteState::INVITE_DECLINED);
+            REQUIRE(replies.front().from_player_id() == dmitri.id);
+            REQUIRE(replies.front().to_player_id() == boris.id);
+            REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+            // only a friend is told anything
+            const auto size = std::size(dmitri.inbox);
+            test.answer(dmitri, clara, PartyInviteState::INVITE_DECLINED);
+            REQUIRE(std::size(dmitri.inbox) == size);
+        }
+
+        SECTION("only a friend is asked, and only by a solo player, while the party has a seat")
+        {
+            ask(dmitri, clara); // not a friend
+            REQUIRE(failureOf(dmitri) == NotFriends);
+            REQUIRE(std::size(received<PartyInvite>(clara)) == 1); // the one that brought them to the party
+
+            auto& elena = test.connect("elena"); // not there
+            ask(boris, elena);
+            REQUIRE(failureOf(boris) == NotSolo); // has a party to invite to
+            auto& elenaIn = test.auth("elena");
+            ask(elenaIn, boris);
+            REQUIRE(std::size(received<PartyInvite>(boris)) == 1);
+
+            test.findMatch(dmitri); // looks for a match
+            ask(dmitri, boris);
+            REQUIRE(failureOf(dmitri) == NotSolo);
+            befriend(data, {"anna", "dmitri"});
+            ask(anna, dmitri); // nor is one who looks for a match asked
+            REQUIRE(failureOf(anna) == PlayerIsBusy);
+
+            test.join(boris, anna); // full
+            ask(elenaIn, boris);
+            REQUIRE(failureOf(elenaIn) == PartyIsFull);
+            REQUIRE(std::size(received<PartyInvite>(boris)) == 1);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+        }
+
+        SECTION("a solo friend is asked too: the one who asks comes to them")
+        {
+            ask(dmitri, boris);
+            auto& elena = test.auth("elena");
+            ask(boris, elena); // boris has a party
+            ask(anna, elena);
+            REQUIRE(failureOf(anna) == NotFriends);
+            test.leaveParty(boris);
+            ask(boris, elena);
+            REQUIRE(received<PartyInvite>(elena).back().kind() == PartyInviteKind::JOIN_REQUEST);
+            letIn(elena, boris);
+            test.answer(elena, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(seatedIds(*test.tableOf("elena")) == idsOf({"boris", "elena"}));
+        }
+    }
+
+    SECTION("two players neither start a game nor look for a match")
+    {
+        befriend(data, {"anna", "boris"});
+        const auto clients = test.party({"anna", "boris"});
+        auto& anna = *clients[0];
+        auto& boris = *clients[1];
+        const auto table = test.tableOf("anna");
+        const auto sizes = std::array{std::size(anna.inbox), std::size(boris.inbox)};
+
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        REQUIRE(table->phase() == TablePhase::Lobby);
+        REQUIRE(table->player(anna.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+        REQUIRE(table->player(boris.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+        REQUIRE(std::empty(received<ReadyCheck>(boris)));
+        REQUIRE(std::empty(received<ReadyCheck>(anna)));
+
+        test.findMatch(anna);
+        REQUIRE(received<PartyState>(anna).back().error() == NotSolo);
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+        requireKind("anna", PartyKind::PARTY);
+        REQUIRE_FALSE(server.shared.lobbies->findOpenMatch());
+        REQUIRE(std::size(anna.inbox) == sizes[0] + 1);
+
+        // nor does a third one who looks for a match get to them
+        auto& greta = test.auth("greta");
+        test.findMatch(greta);
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+        REQUIRE(seatedIds(*test.tableOf("greta")) == idsOf({"greta"}));
+        REQUIRE(joinedTo(anna) == idsOf({"boris"}));
+    }
+
+    SECTION("a player leaves the party")
+    {
+        befriend(data, {"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
+        auto& boris = *clients[1];
+        const auto table = test.tableOf("anna");
+
+        SECTION("and is solo again")
+        {
+            test.leaveParty(boris);
+            const auto borissTable = test.tableOf("boris");
+            REQUIRE(borissTable != table);
+            REQUIRE(seatedIds(*borissTable) == idsOf({"boris"}));
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+            REQUIRE(boris.session.tableId == borissTable->id);
+            REQUIRE(table->phase() == TablePhase::Lobby);
+            requireKind("boris", PartyKind::PARTY);
+            const auto state = received<PartyState>(boris).back();
+            REQUIRE(std::empty(state.error()));
+            REQUIRE(idsIn(state) == idsOf({"boris"}));
+            for (const auto* client : {clients[0], clients[2]}) {
+                REQUIRE(received<PlayerLeft>(*client).back().player_id() == boris.id);
+            }
+            // nothing of the player reaches the party anymore
+            const auto size = std::size(clients[0]->inbox);
+            test.send(boris, makeFrom<SpeechBubble>(boris.id));
+            REQUIRE(std::size(clients[0]->inbox) == size);
+            // and they are invited again
+            test.join(*clients[2], boris);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+            REQUIRE(borissTable->phase() == TablePhase::Closed);
+        }
+
+        SECTION("during the ready check, which is over then")
+        {
+            test.send(*clients[0], makeReadyCheck(clients[0]->id, ReadyCheckState::REQUESTED));
+            test.leaveParty(boris);
+            REQUIRE(table->player(clients[0]->id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+            test.send(*clients[2], makeReadyCheck(clients[2]->id, ReadyCheckState::ACCEPTED));
+            REQUIRE(table->phase() == TablePhase::Lobby);
+        }
+
+        SECTION("during the game, which is over for everyone")
         {
             test.readyCheck(clients);
             REQUIRE(table->phase() == TablePhase::Game);
-            const auto gameSizes = inboxSizes();
-            const auto& greta = test.auth("greta");
-            REQUIRE(received<AuthResponse>(greta).front().error() == "party is full");
-            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
-            REQUIRE(inboxSizes() == gameSizes);
+            test.leaveParty(boris);
+            REQUIRE(table->phase() == TablePhase::Lobby);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+            REQUIRE(seatedIds(*test.tableOf("boris")) == idsOf({"boris"}));
+            for (const auto* client : {clients[0], clients[2]}) {
+                REQUIRE(received<DealFinished>(*client).back().is_game_over());
+            }
+            // the one who left is told where they are now instead
+            REQUIRE(std::empty(received<DealFinished>(boris)));
+            REQUIRE(idsIn(received<PartyState>(boris).back()) == idsOf({"boris"}));
         }
 
-        SECTION("the seat of a player who left is free")
+        SECTION("but not for a table the server has no room for")
         {
-            auto logout = makeFrom<Logout>(clients[0]->id);
-            logout.set_auth_token(clients[0]->authToken);
-            test.send(*clients[0], logout);
-            REQUIRE(table->phase() == TablePhase::Lobby);
-            const auto& greta = test.auth("greta");
-            REQUIRE(std::empty(received<AuthResponse>(greta).front().error()));
-            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara", "greta"}));
-            REQUIRE(table->phase() == TablePhase::Seated);
+            server.shared.maxTables = 1;
+            test.leaveParty(boris);
+            REQUIRE(received<PartyState>(boris).back().error() == ServerIsFull);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+            REQUIRE(boris.session.tableId == table->id);
+            REQUIRE(std::empty(received<PlayerLeft>(*clients[0])));
         }
     }
 
-    SECTION("the limit of a lobby doesn't depend on the join policy")
+    SECTION("a solo player who leaves the party stays where they are")
     {
-        // nobody is a friend of anybody: the policy alone decides who plays together
-        server.shared.joinPolicy = std::make_unique<FirstLobbyJoinPolicy>();
-        test.authAll({"anna", "dmitri", "greta"});
+        auto& anna = test.auth("anna");
         const auto table = test.tableOf("anna");
-        REQUIRE(seatedIds(*table) == idsOf({"anna", "dmitri", "greta"}));
-
-        const auto& boris = test.auth("boris");
-        REQUIRE(received<AuthResponse>(boris).front().error() == "party is full");
-        REQUIRE(boris.session.id == 0);
-        REQUIRE(seatedIds(*table) == idsOf({"anna", "dmitri", "greta"}));
+        test.leaveParty(anna);
+        REQUIRE(test.tableOf("anna") == table);
         REQUIRE(std::size(server.shared.tables) == 1);
+        const auto state = received<PartyState>(anna).back();
+        REQUIRE(std::empty(state.error()));
+        REQUIRE(state.kind() == PartyKind::PARTY);
+        REQUIRE(idsIn(state) == idsOf({"anna"}));
+    }
+
+    SECTION("solo players are matched")
+    {
+        // nobody is a friend of anybody
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        const auto table = test.tableOf("anna");
+        // whom the server has asked whether they are ready
+        const auto askedTimes = [&](const Client& client) {
+            return rng::count_if(received<ReadyCheck>(client), [](const ReadyCheck& check) {
+                return std::empty(check.player_id()) and check.state() == ReadyCheckState::REQUESTED;
+            });
+        };
+
+        SECTION("the first one waits at their table")
+        {
+            test.findMatch(anna);
+            REQUIRE(test.tableOf("anna") == table);
+            requireKind("anna", PartyKind::MATCH);
+            REQUIRE(std::size(server.shared.tables) == 3);
+            const auto state = received<PartyState>(anna).back();
+            REQUIRE(state.kind() == PartyKind::MATCH);
+            REQUIRE(idsIn(state) == idsOf({"anna"}));
+
+            SECTION("until they stop looking")
+            {
+                test.leaveParty(anna);
+                REQUIRE(test.tableOf("anna") == table);
+                requireKind("anna", PartyKind::PARTY);
+                REQUIRE(received<PartyState>(anna).back().kind() == PartyKind::PARTY);
+                REQUIRE_FALSE(server.shared.lobbies->findOpenMatch());
+                test.findMatch(boris);
+                REQUIRE(seatedIds(*table) == idsOf({"anna"}));
+            }
+
+            SECTION("they aren't found twice")
+            {
+                test.findMatch(anna);
+                REQUIRE(received<PartyState>(anna).back().error() == NotSolo);
+                requireKind("anna", PartyKind::MATCH);
+            }
+        }
+
+        SECTION("the others come to the table, and the server asks all three whether they are ready")
+        {
+            test.findMatch(anna);
+            test.findMatch(boris);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+            REQUIRE(boris.session.tableId == table->id);
+            REQUIRE(std::size(server.shared.tables) == 2);
+            REQUIRE(table->phase() == TablePhase::Lobby);
+            REQUIRE(received<PartyState>(boris).back().kind() == PartyKind::MATCH);
+            REQUIRE(idsIn(received<PartyState>(boris).back()) == idsOf({"anna", "boris"}));
+            REQUIRE(joinedTo(anna) == idsOf({"boris"}));
+            REQUIRE(askedTimes(anna) == 0);
+
+            test.findMatch(clara);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+            REQUIRE(std::size(server.shared.tables) == 1);
+            REQUIRE(table->phase() == TablePhase::Seated);
+            requireKind("anna", PartyKind::MATCH);
+            REQUIRE_FALSE(server.shared.lobbies->findOpenMatch());
+            for (const auto* client : {&anna, &boris, &clara}) { REQUIRE(askedTimes(*client) == 1); }
+            // the players the last one is told about come before the question
+            REQUIRE(clara.inbox.back().method() == "ReadyCheck");
+
+            SECTION("the game starts when all three are")
+            {
+                for (auto* client : {&anna, &boris}) {
+                    test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED));
+                }
+                REQUIRE(table->phase() == TablePhase::Seated);
+                test.send(clara, makeReadyCheck(clara.id, ReadyCheckState::ACCEPTED));
+                REQUIRE(table->phase() == TablePhase::Game);
+                // nobody new is found for a full table, nor during the game
+                auto& dmitri = test.auth("dmitri");
+                test.findMatch(dmitri);
+                REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+            }
+
+            SECTION("the one who isn't ready is solo again, the others go on looking")
+            {
+                test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::ACCEPTED));
+                test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::DECLINED));
+                const auto borissTable = test.tableOf("boris");
+                REQUIRE(borissTable != table);
+                REQUIRE(seatedIds(*borissTable) == idsOf({"boris"}));
+                requireKind("boris", PartyKind::PARTY);
+                REQUIRE(boris.session.tableId == borissTable->id);
+                REQUIRE(received<PartyState>(boris).back().kind() == PartyKind::PARTY);
+                REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+                requireKind("anna", PartyKind::MATCH);
+                REQUIRE(server.shared.lobbies->findOpenMatch() == table->id);
+                // the others have seen the answer, and that the player has left
+                for (const auto* client : {&anna, &clara}) {
+                    REQUIRE(received<ReadyCheck>(*client).back().state() == ReadyCheckState::DECLINED);
+                    REQUIRE(received<PlayerLeft>(*client).back().player_id() == boris.id);
+                }
+                REQUIRE(table->player(anna.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+
+                // the next one takes the seat, and everyone is asked again
+                auto& dmitri = test.auth("dmitri");
+                test.findMatch(dmitri);
+                REQUIRE(seatedIds(*table) == idsOf({"anna", "clara", "dmitri"}));
+                REQUIRE(askedTimes(anna) == 2);
+                REQUIRE(askedTimes(dmitri) == 1);
+                REQUIRE(askedTimes(boris) == 1);
+                for (auto* client : {&anna, &clara, &dmitri}) {
+                    test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED));
+                }
+                REQUIRE(table->phase() == TablePhase::Game);
+            }
+
+            SECTION("a player who comes back is asked, if they haven't answered")
+            {
+                test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::ACCEPTED));
+                const auto& claraAgain = test.auth("clara");
+                REQUIRE(received<AuthResponse>(claraAgain).front().kind() == PartyKind::MATCH);
+                REQUIRE(askedTimes(claraAgain) == 1);
+                const auto& annaAgain = test.auth("anna");
+                REQUIRE(askedTimes(annaAgain) == 0);
+            }
+        }
+
+        SECTION("a player who stops looking leaves the others at the table")
+        {
+            test.findMatch(anna);
+            test.findMatch(boris);
+            test.leaveParty(anna); // the one whose table it was
+            REQUIRE(seatedIds(*table) == idsOf({"boris"}));
+            requireKind("boris", PartyKind::MATCH);
+            REQUIRE(test.tableOf("anna") != table);
+            requireKind("anna", PartyKind::PARTY);
+            REQUIRE(received<PlayerLeft>(boris).back().player_id() == anna.id);
+            test.findMatch(clara);
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+        }
+
+        SECTION("the table with two players is filled first, then the one with one, then a new one")
+        {
+            auto& dmitri = test.auth("dmitri");
+            auto& elena = test.auth("elena");
+            auto& fedor = test.auth("fedor");
+            auto& greta = test.auth("greta");
+            for (auto* client : {&anna, &boris, &clara}) { test.findMatch(*client); }
+            test.findMatch(dmitri); // the first table is full
+            const auto second = test.tableOf("dmitri");
+            REQUIRE(second != table);
+            REQUIRE(seatedIds(*second) == idsOf({"dmitri"}));
+            test.leaveParty(clara); // two at the older table, one at the newer
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+
+            test.findMatch(elena);
+            REQUIRE(test.tableOf("elena") == table);
+            test.findMatch(fedor);
+            REQUIRE(test.tableOf("fedor") == second);
+            test.findMatch(greta);
+            REQUIRE(test.tableOf("greta") == second);
+            test.findMatch(clara);
+            REQUIRE(seatedIds(*test.tableOf("clara")) == idsOf({"clara"}));
+            requireKind("clara", PartyKind::MATCH);
+            REQUIRE(std::size(server.shared.tables) == 3);
+        }
+
+        SECTION("friends who look for a match at the same time may get to one table")
+        {
+            befriend(data, {"anna", "boris"});
+            test.findMatch(anna);
+            test.findMatch(boris);
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+        }
+
+        SECTION("who looks for a match has no party to invite to, but is invited to one")
+        {
+            befriend(data, {"anna", "boris"});
+            test.invite(boris, anna);
+            test.findMatch(anna);
+            test.invite(anna, boris);
+            REQUIRE(received<PartyInviteReply>(anna).back().error() == NotSolo);
+            REQUIRE(std::empty(received<PartyInvite>(boris)));
+            // the invitation they got before stays
+            test.answer(boris, anna, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(seatedIds(*test.tableOf("boris")) == idsOf({"anna", "boris"}));
+            REQUIRE(table->phase() == TablePhase::Closed);
+            REQUIRE_FALSE(server.shared.lobbies->findOpenMatch());
+        }
+
+        SECTION("an invitation to a table that has become a match is gone")
+        {
+            befriend(data, {"anna", "boris"});
+            test.invite(anna, boris);
+            test.findMatch(anna);
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(received<PartyState>(boris).back().error() == InvitationExpired);
+            REQUIRE(seatedIds(*table) == idsOf({"anna"}));
+        }
     }
 
     SECTION("a table is opened for its first player and closed when the last one leaves")
     {
         befriend(data, {"anna", "boris", "clara"});
         REQUIRE(std::empty(server.shared.tables));
-        const auto clients = test.authAll({"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
         REQUIRE(table->phase() == TablePhase::Seated);
         test.readyCheck(clients);
@@ -766,8 +1471,8 @@ TEST_CASE("lobbies")
         server.shared.store.path = dir / "game.db";
         server.shared.saveDelay = 0ms;
         REQUIRE(storeGameData(server.shared.store.path, data));
-        const auto firstClients = test.authAll({"anna", "boris", "clara"});
-        const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
+        const auto firstClients = test.party({"anna", "boris", "clara"});
+        const auto secondClients = test.party({"dmitri", "elena", "fedor"});
         const auto firstTable = test.tableOf("anna");
         const auto secondTable = test.tableOf("dmitri");
         auto& first = *firstTable;
@@ -894,8 +1599,8 @@ TEST_CASE("lobbies")
     {
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
-        const auto firstClients = test.authAll({"anna", "boris", "clara"});
-        const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
+        const auto firstClients = test.party({"anna", "boris", "clara"});
+        const auto secondClients = test.party({"dmitri", "elena", "fedor"});
         test.readyCheck(firstClients);
         test.readyCheck(secondClients);
         const auto firstTable = test.tableOf("anna");
@@ -941,7 +1646,7 @@ TEST_CASE("lobbies")
     SECTION("the game starts once when the players are ready at the same moment")
     {
         befriend(data, {"anna", "boris", "clara"});
-        const auto clients = test.authAll({"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
 
         SECTION("a player alone in a lobby can't start a game")
@@ -977,8 +1682,8 @@ TEST_CASE("lobbies")
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
         server.dealPause = 300ms;
-        const auto clients = test.authAll({"anna", "boris", "clara"});
-        const auto otherClients = test.authAll({"dmitri", "elena", "fedor"});
+        const auto clients = test.party({"anna", "boris", "clara"});
+        const auto otherClients = test.party({"dmitri", "elena", "fedor"});
         test.readyCheck(clients);
         test.readyCheck(otherClients);
         const auto tablePtr = test.tableOf("anna");
@@ -1018,13 +1723,14 @@ TEST_CASE("lobbies")
     {
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
-        const auto log = LogCapture{};
-        const auto firstClients = test.authAll({"anna", "boris", "clara"});
-        const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
+        const auto firstClients = test.party({"anna", "boris", "clara"});
+        const auto secondClients = test.party({"dmitri", "elena", "fedor"});
         const auto firstTable = test.tableOf("anna");
         const auto secondTable = test.tableOf("dmitri");
         auto& first = *firstTable;
         auto& second = *secondTable;
+        // from now on: the players were alone at tables of their own before
+        const auto log = LogCapture{};
 
         // two different deals, a card of one table after a card of the other; one of the deals is played to the end
         test.readyCheck(firstClients);
@@ -1079,8 +1785,8 @@ TEST_CASE("lobbies")
     {
         befriend(data, {"anna", "boris", "clara"});
         befriend(data, {"dmitri", "elena", "fedor"});
-        const auto firstClients = test.authAll({"anna", "boris", "clara"});
-        const auto secondClients = test.authAll({"dmitri", "elena", "fedor"});
+        const auto firstClients = test.party({"anna", "boris", "clara"});
+        const auto secondClients = test.party({"dmitri", "elena", "fedor"});
         test.readyCheck(firstClients);
         const auto table = test.tableOf("anna");
         auto& stale = *firstClients[0];
@@ -1120,39 +1826,49 @@ TEST_CASE("the limit of tables")
     auto test = TestServer{};
     auto& server = test.server;
     auto& data = server.shared.store.data;
-    server.shared.maxTables = 1;
+    server.shared.maxTables = 2;
     for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
     befriend(data, {"anna", "boris", "clara"});
-    const auto& anna = test.auth("anna");
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
     const auto table = test.tableOf("anna");
 
-    // a player who would open a table is rejected, no table is opened
+    // a player who comes needs a table: they are rejected, no table is opened
     const auto& dmitri = test.auth("dmitri");
     REQUIRE(received<AuthResponse>(dmitri).front().error() == "server is full");
     REQUIRE(dmitri.session.id == 0);
-    REQUIRE(std::size(server.shared.tables) == 1);
+    REQUIRE(std::size(server.shared.tables) == 2);
     REQUIRE_FALSE(server.shared.lobbies->findByPlayer(idOf("dmitri")));
 
-    // the friends still join the table, and a player comes back to their seat
-    const auto& boris = test.auth("boris");
-    REQUIRE(std::empty(received<AuthResponse>(boris).front().error()));
+    // a friend still joins the party, a player comes back to their seat, and a solo player looks for a match
+    test.join(anna, boris);
     REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+    REQUIRE(std::size(server.shared.tables) == 1);
     auto& annaAgain = test.connect("anna");
     annaAgain.authToken = anna.authToken;
     test.send(annaAgain, makeAuthRequest(annaAgain));
     REQUIRE(std::empty(received<AuthResponse>(annaAgain).front().error()));
     REQUIRE(annaAgain.session.tableId == table->id);
 
-    // the closed table frees its place
-    for (auto* client : {&annaAgain, &test.clientOf(idOf("boris"))}) {
+    // the closed table of the friend has freed its place
+    auto& dmitriAgain = test.auth("dmitri");
+    REQUIRE(std::empty(received<AuthResponse>(dmitriAgain).front().error()));
+    REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+    test.findMatch(dmitriAgain);
+    REQUIRE(test.tableOf("dmitri")->kind == PartyKind::MATCH);
+    REQUIRE(std::size(server.shared.tables) == 2);
+    // but nobody leaves a party for a table of their own
+    test.leaveParty(boris);
+    REQUIRE(received<PartyState>(boris).back().error() == "server is full");
+    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris"}));
+
+    for (auto* client : {&annaAgain, &boris, &dmitriAgain}) {
         auto logout = makeFrom<Logout>(client->id);
         logout.set_auth_token(client->authToken);
         test.send(*client, logout);
     }
     REQUIRE(std::empty(server.shared.tables));
-    const auto& dmitriAgain = test.auth("dmitri");
-    REQUIRE(std::empty(received<AuthResponse>(dmitriAgain).front().error()));
-    REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+    REQUIRE(server.shared.lobbies->size() == 0);
 }
 
 TEST_CASE("the database")
@@ -1499,7 +2215,7 @@ TEST_CASE("the database")
         server.shared.store.path = path;
         server.shared.store.data = loadGameData(path);
         server.shared.saveDelay = 0ms;
-        const auto clients = test.authAll({"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
         test.readyCheck(clients);
         REQUIRE(table->dealId == 1);
@@ -1648,7 +2364,7 @@ TEST_CASE("the password is checked off the thread of the tables")
     for (const auto* name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
     befriend(data, {"anna", "boris", "clara"});
     userByPlayerId(data, idOf("dmitri"))->get().set_password(hashPassword("secret"));
-    const auto clients = test.authAll({"anna", "boris", "clara"});
+    const auto clients = test.party({"anna", "boris", "clara"});
     test.readyCheck(clients);
     const auto table = test.tableOf("anna");
     REQUIRE(table->stage == GameStage::BIDDING);
@@ -1713,6 +2429,7 @@ auto requireConsistent(const Server& server) -> void
         const auto lobby = shared.lobbies->find(tableId);
         REQUIRE(lobby);
         REQUIRE(toSet(lobby->players) == seatedIds(*table));
+        REQUIRE(lobby->kind == table->kind);
         for (const auto& [playerId, player] : table->players) {
             INFO("player " << playerId);
             REQUIRE(shared.sessions.contains(playerId));
@@ -1837,6 +2554,13 @@ TEST_CASE("the strands")
                 for (auto i = 0uz; i < NumberOfPlayers; ++i) { drainQuietly(clientAt(i)); }
             };
             for (auto i = 0uz; i < NumberOfPlayers; ++i) { co_await send(clientAt(i), makeAuthRequest(clientAt(i))); }
+            // the first one invites the others, who leave the tables they were alone at
+            for (auto i = 1uz; i < NumberOfPlayers; ++i) {
+                co_await send(clientAt(0), makePartyInvite(clientAt(0).id, clientAt(i).id));
+                co_await send(
+                    clientAt(i),
+                    makePartyInviteReply(clientAt(0).id, clientAt(i).id, PartyInviteState::INVITE_ACCEPTED));
+            }
             for (auto i = 0uz; i < NumberOfPlayers; ++i) {
                 using enum ReadyCheckState;
                 co_await send(clientAt(i), makeReadyCheck(clientAt(i).id, i == 0 ? REQUESTED : ACCEPTED));
@@ -1906,6 +2630,7 @@ TEST_CASE("the strands")
             for (auto i = 0uz; i < NumberOfPlayers; ++i) {
                 clients.push_back(&connectWithToken(test, nameOf(t, i)));
                 test.send(*clients.back(), makeAuthRequest(*clients.back()));
+                if (i != 0) { test.join(*clients[t * NumberOfPlayers], *clients.back()); }
             }
         }
         REQUIRE(std::size(server.shared.tables) == Tables);
@@ -1933,6 +2658,153 @@ TEST_CASE("the strands")
             REQUIRE(std::size(received<TableOrder>(*client)) == 1);
             REQUIRE(std::size(received<DealCards>(*client)) == 1);
             REQUIRE(std::size(server.shared.store.currentSeasonGames(client->id).games()) == 1);
+        }
+    }
+
+    SECTION("solo players look for a match at once: every table is filled")
+    {
+        loadStore(); // nobody has friends
+        auto clients = std::vector<Client*>{};
+        for (auto p = 0uz; p < Tables * NumberOfPlayers; ++p) {
+            clients.push_back(&connectWithToken(test, nameOf(p / NumberOfPlayers, p % NumberOfPlayers)));
+            test.send(*clients.back(), makeAuthRequest(*clients.back()));
+        }
+        REQUIRE(std::size(server.shared.tables) == Tables * NumberOfPlayers);
+        auto work = std::vector<task<>>{};
+        for (auto* client : clients) { work.push_back(test.dispatch(*client, makeFrom<FindMatch>(client->id))); }
+        test.runAll(std::move(work));
+        for (auto* client : clients) { TestServer::drain(*client); }
+
+        // whoever came first to a table: nobody waits while there are three to play
+        requireConsistent(server);
+        REQUIRE(std::size(server.shared.tables) == Tables);
+        REQUIRE_FALSE(server.shared.lobbies->findOpenMatch());
+        for (const auto& [tableId, table] : server.shared.tables) {
+            INFO("table " << tableId);
+            REQUIRE(table->kind == PartyKind::MATCH);
+            REQUIRE(table->phase() == TablePhase::Seated);
+        }
+        for (const auto* client : clients) {
+            INFO(client->name);
+            REQUIRE(std::empty(client->closeReason));
+            const auto table = tableByPlayer(server, client->id);
+            REQUIRE(table);
+            REQUIRE(table->id == client->session.tableId);
+            REQUIRE(table->isSeated(client->session));
+            REQUIRE(table->player(client->id).conn.ch == client->ch);
+            // the server has asked everyone once whether they are ready, after the last one came
+            const auto checks = received<ReadyCheck>(*client);
+            REQUIRE(std::size(checks) == 1);
+            REQUIRE(std::empty(checks.front().player_id()));
+            // and everyone knows the two others
+            const auto states = received<PartyState>(*client);
+            REQUIRE_FALSE(std::empty(states));
+            const auto joined = received<PlayerJoined>(*client);
+            auto known = toSet(states.back().players() | rv::transform(&PPlayer::player_id));
+            for (const auto& other : joined) { known.insert(PlayerId{other.player_id()}); }
+            REQUIRE(known == seatedIds(*table));
+        }
+        // they all are: a game per table
+        work.clear();
+        for (auto* client : clients) {
+            work.push_back(test.dispatch(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED)));
+        }
+        test.runAll(std::move(work));
+        for (auto* client : clients) { TestServer::drain(*client); }
+        requireConsistent(server);
+        REQUIRE(server.shared.store.gameId == static_cast<std::int32_t>(Tables));
+        for (const auto& [tableId, table] : server.shared.tables) {
+            INFO("table " << tableId);
+            REQUIRE(table->phase() == TablePhase::Game);
+        }
+    }
+
+    SECTION("players come to parties and leave them at once")
+    {
+        befriendTables();
+        loadStore();
+        auto clients = std::vector<Client*>{};
+        for (auto p = 0uz; p < Tables * NumberOfPlayers; ++p) {
+            clients.push_back(&connectWithToken(test, nameOf(p / NumberOfPlayers, p % NumberOfPlayers)));
+            test.send(*clients.back(), makeAuthRequest(*clients.back()));
+        }
+        // the first of the friends invites the two others, who answer while the first one leaves and comes back:
+        // an invitation is to the table, so whoever accepts gets to it or stays
+        const auto clientAt
+            = [&](const std::size_t t, const std::size_t i) -> Client& { return *clients[(t * NumberOfPlayers) + i]; };
+        for (auto t = 0uz; t < Tables; ++t) {
+            for (auto i = 1uz; i < NumberOfPlayers; ++i) { test.invite(clientAt(t, 0), clientAt(t, i)); }
+        }
+        const auto accept = [&](const std::size_t t, const std::size_t i) -> task<> {
+            auto& client = clientAt(t, i);
+            co_await test.dispatch(
+                client, makePartyInviteReply(clientAt(t, 0).id, client.id, PartyInviteState::INVITE_ACCEPTED));
+            co_await test.dispatch(client, makeFrom<LeaveParty>(client.id));
+        };
+        const auto wander = [&](const std::size_t t) -> task<> {
+            auto& client = clientAt(t, 0);
+            co_await test.dispatch(client, makeFrom<FindMatch>(client.id));
+            co_await test.dispatch(client, makeFrom<LeaveParty>(client.id));
+        };
+        auto work = std::vector<task<>>{};
+        for (auto t = 0uz; t < Tables; ++t) {
+            work.push_back(wander(t));
+            for (auto i = 1uz; i < NumberOfPlayers; ++i) { work.push_back(accept(t, i)); }
+        }
+        test.runAll(std::move(work));
+        for (auto* client : clients) { TestServer::drain(*client); }
+
+        // everyone is solo again, at a table of their own, with the connection they had
+        requireConsistent(server);
+        REQUIRE(std::size(server.shared.tables) == Tables * NumberOfPlayers);
+        REQUIRE(std::empty(server.shared.invites));
+        REQUIRE(std::empty(server.shared.invitesByTable));
+        for (const auto* client : clients) {
+            INFO(client->name);
+            REQUIRE(std::empty(client->closeReason));
+            const auto table = tableByPlayer(server, client->id);
+            REQUIRE(table);
+            REQUIRE(table->kind == PartyKind::PARTY);
+            REQUIRE(seatedIds(*table) == std::set<PlayerId>{client->id});
+            REQUIRE(table->id == client->session.tableId);
+            REQUIRE(table->isSeated(client->session));
+            REQUIRE(table->player(client->id).conn.ch == client->ch);
+        }
+    }
+
+    SECTION("a player changes the table while another connection of theirs comes: the latest one keeps the seat")
+    {
+        loadStore(); // nobody has friends
+        static constexpr auto Players = Tables;
+        auto before = std::vector<Client*>{};
+        auto after = std::vector<Client*>{};
+        for (auto p = 0uz; p < Players; ++p) {
+            before.push_back(&connectWithToken(test, nameOf(p, 0)));
+            test.send(*before.back(), makeAuthRequest(*before.back()));
+        }
+        auto work = std::vector<task<>>{};
+        for (auto p = 0uz; p < Players; ++p) {
+            work.push_back(test.dispatch(*before[p], makeFrom<FindMatch>(before[p]->id)));
+            after.push_back(&connectWithToken(test, nameOf(p, 0)));
+            work.push_back(test.dispatch(*after.back(), makeAuthRequest(*after.back())));
+        }
+        test.runAll(std::move(work));
+        for (auto* client : before) { TestServer::drain(*client); }
+        for (auto* client : after) { TestServer::drain(*client); }
+
+        // wherever the player is now, they sit there once, with the new connection
+        requireConsistent(server);
+        for (auto p = 0uz; p < Players; ++p) {
+            INFO(after[p]->name);
+            REQUIRE(after[p]->session.id != 0);
+            REQUIRE(std::empty(after[p]->closeReason));
+            const auto table = tableByPlayer(server, after[p]->id);
+            REQUIRE(table);
+            REQUIRE(table->id == after[p]->session.tableId);
+            REQUIRE(table->isSeated(after[p]->session));
+            REQUIRE(table->player(after[p]->id).conn.ch == after[p]->ch);
+            REQUIRE(before[p]->closeReason == AnotherTabConnected);
+            REQUIRE_FALSE(table->isSeated(before[p]->session));
         }
     }
 
@@ -2183,7 +3055,8 @@ struct BenchServer {
         , test{passwordCheckers.get_executor(), writer.get_executor(), Threads}
         , server{test.server}
     {
-        server.shared.maxTables = std::max(server.shared.maxTables, Tables); // as `--max-tables` of the server
+        // as `--max-tables` of the server: a player is alone at a table until the party is made
+        server.shared.maxTables = std::max(server.shared.maxTables, Tables * NumberOfPlayers);
         auto& data = server.shared.store.data;
         for (auto i = 0uz; i < Tables * NumberOfPlayers; ++i) {
             names.push_back(fmt::format("u{:04}", i));
@@ -2305,6 +3178,20 @@ struct BenchServer {
                     auto& client = clientAt(t, i);
                     return withPassword(t) ? test.dispatch(client, makeLoginRequest(client, password))
                                            : test.dispatch(client, makeAuthRequest(client));
+                });
+            }
+        });
+        REQUIRE(rng::all_of(clients, [](const Client* client) { return client->session.id != 0; }));
+        // The first of the friends invites the two others, who accept: a party per table
+        measure("party", [&] {
+            for (auto i = 1uz; i < NumberOfPlayers; ++i) {
+                round([&](const std::size_t t) {
+                    return test.dispatch(clientAt(t, 0), makePartyInvite(clientAt(t, 0).id, clientAt(t, i).id));
+                });
+                round([&](const std::size_t t) {
+                    return test.dispatch(
+                        clientAt(t, i),
+                        makePartyInviteReply(clientAt(t, 0).id, clientAt(t, i).id, PartyInviteState::INVITE_ACCEPTED));
                 });
             }
         });

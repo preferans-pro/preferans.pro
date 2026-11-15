@@ -244,6 +244,9 @@ struct Table {
     std::chrono::seconds reconnectTimeout{};
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
+    // A party, or solo players who look for a match: as the lobby lookup has it, which whoever changes it tells the
+    // table
+    PartyKind kind = PartyKind::PARTY;
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
     Player::Id whoseTurnPlayerId;

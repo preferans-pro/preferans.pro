@@ -87,7 +87,7 @@ PASSWORD = 'password'
 
 
 def make_database(cli, path, names):
-    """A database with a user per name, all friends of each other (they are seated in one lobby)."""
+    """A database with a user per name, all friends of each other (they can invite each other to a party)."""
     def run(*args):
         return subprocess.run([str(cli), str(path), *args], check=True,
                                capture_output=True, text=True)

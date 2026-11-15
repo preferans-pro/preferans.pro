@@ -229,10 +229,13 @@ enum class GameLang : std::size_t {
     PREF_X(Alternative, "Alternative", "Альтернативна", "Альтернативный")                                              \
     PREF_X(Amber, "Amber", "Бурштин", "Янтарь")                                                                        \
     PREF_X(Arithmetic123, "Arithmetic (1, 2, 3)", "Арифметична (1, 2, 3)", "Арифметическая (1, 2, 3)")                 \
+    PREF_X(AskToJoinParty, "Ask to join the party", "Попроситися до групи", "Попроситься в группу")                    \
+    PREF_X(AsksToJoinParty, "asks to join the party.", "просить прийняти до групи.", "просит принять в группу.")       \
     PREF_X(Assistance, "Assistance", "Допомога", "Помощь")                                                             \
     PREF_X(Atlas, "Atlas", "Атласна", "Атласная")                                                                      \
     PREF_X(Bluish, "Bluish", "Блакитний", "Голубоватый")                                                               \
     PREF_X(Catch, PREF_CATCH, "Ловлю", "Ловлю")                                                                        \
+    PREF_X(CANCEL, "CANCEL", "СКАСУВАТИ", "ОТМЕНА")                                                                    \
     PREF_X(Check, PREF_CHECK, "Перевіряю", "Проверяю")                                                                 \
     PREF_X(Checked, "Checked", "Перевіряється", "Проверяется")                                                         \
     PREF_X(Closed, "Closed", "У темну", "Втёмную")                                                                     \
@@ -242,6 +245,7 @@ enum class GameLang : std::size_t {
     PREF_X(CurrentPlayers, "Current players:", "Поточні гравці:", "Текущие игроки:")                                   \
     PREF_X(Cyber, "Cyber", "Кібер", "Кибер")                                                                           \
     PREF_X(DECLINE, "DECLINE", "ВІДХИЛИТИ", "ОТКЛОНИТЬ")                                                               \
+    PREF_X(DeclinedInvitation, "declined the invitation.", "відхилив(ла) запрошення.", "отклонил(а) приглашение.")     \
     PREF_X(DPW, "D/P/W", "Г/П/В", "Г/П/В")                                                                             \
     PREF_X(Dark, "Dark", "Темний", "Тёмный")                                                                           \
     PREF_X(Date, "DATE", "ДАТА", "ДАТА")                                                                               \
@@ -287,13 +291,26 @@ enum class GameLang : std::size_t {
     PREF_X(Openly, PREF_OPENLY, "У світлу", "В светлую")                                                               \
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \
     PREF_X(OverallScoreboard, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
+    PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
+    PREF_X(Friends, "Friends", "Друзі", "Друзья")                                                                      \
+    PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
+    PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
+    PREF_X(InviteToParty, "Invite to Party", "Запросити до групи", "Пригласить в группу")                              \
+    PREF_X(InvitesYouToParty, "invites you to a party.", "запрошує вас до групи.", "приглашает вас в группу.")         \
+    PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \
+    PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
+    PREF_X(NoFriends, "No friends yet", "Друзів ще немає", "Друзей пока нет")                                          \
     PREF_X(PLAY, "PLAY", "ГРАТИ", "ИГРАТЬ")                                                                            \
+    PREF_X(Party, "Party", "Група", "Группа")                                                                          \
+    PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \
     PREF_X(Phrases, "PHRASES", "ФРАЗИ", "ФРАЗЫ")                                                                       \
     PREF_X(PlayerLeftTheGame, "left the game.", "покинув(а) гру.", "покинул(ла) игру.")                                \
+    PREF_X(PlayerIsBusy, "The player is busy.", "Гравець зайнятий.", "Игрок занят.")                                   \
+    PREF_X(PlayerIsOffline, "The player is offline.", "Гравець не в мережі.", "Игрок не в сети.")                      \
     PREF_X(Poker, "Poker", "Покерна", "Покерная")                                                                      \
     PREF_X(PoolLength, "Pool length", "Довжина пульки", "Длина пульки")                                                \
     PREF_X(Preferans, "PREFERANS", "ПРЕФЕРАНС", "ПРЕФЕРАНС")                                                           \
@@ -302,10 +319,12 @@ enum class GameLang : std::size_t {
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
     PREF_X(Reveals, "Reveals", "Відкривається", "Открывается")                                                         \
+    PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
     PREF_X(SeasonRunnerUp, "Season {}: runner-up", "Сезон {}: друге місце", "Сезон {}: второе место")                  \
     PREF_X(SeasonWinner, "Season {}: winner", "Сезон {}: переможець", "Сезон {}: победитель")                          \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
+    PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(Settings, "SETTINGS", "НАЛАШТУВАННЯ", "НАСТРОЙКИ")                                                          \
     PREF_X(SevenPlayed, "7 (played)", "7 (зіграною)", "7 (сыгранной)")                                                 \
     PREF_X(Music, "Music", "Музика", "Музыка")                                                                          \

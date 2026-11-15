@@ -68,8 +68,11 @@ cmake --build <build> --target pref-cli
 
 ### Add Friends
 
-Players see each other's stats in Prefbuff only if they are friends. Friendship
-is mutual and can only be managed with `pref-cli`.
+A player invites friends to their party (up to 3 players, who then play
+together), and players see each other's stats in Prefbuff only if they are
+friends. Friendship is mutual and can only be managed with `pref-cli`. A
+player without a party finds a game with FIND MATCH, which seats solo players
+together whoever they are.
 
 ```
 ./<build>/bin/pref-cli ./server/data/game.db add --friend <id> <friend-id>

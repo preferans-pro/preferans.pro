@@ -368,6 +368,13 @@ PREF_DEFINE_METHOD_NAME(TrickFinished)
 PREF_DEFINE_METHOD_NAME(UserGames)
 PREF_DEFINE_METHOD_NAME(Whisting)
 PREF_DEFINE_METHOD_NAME(AudioSignal)
+PREF_DEFINE_METHOD_NAME(FindMatch)
+PREF_DEFINE_METHOD_NAME(Friends)
+PREF_DEFINE_METHOD_NAME(FriendsRequest)
+PREF_DEFINE_METHOD_NAME(LeaveParty)
+PREF_DEFINE_METHOD_NAME(PartyInvite)
+PREF_DEFINE_METHOD_NAME(PartyInviteReply)
+PREF_DEFINE_METHOD_NAME(PartyState)
 
 template<typename Method>
 [[nodiscard]] auto makeMessage(const Method& method) -> Message

@@ -25,6 +25,7 @@ message LoginResponse {
    string auth_token = 3;
    repeated PPlayer players = 4;
    GameStage stage = 5;
+   PartyKind kind = 6;
 }
 
 message AuthRequest {
@@ -37,6 +38,7 @@ message AuthResponse {
   string player_name = 2;
   repeated PPlayer players = 3;
   GameStage stage = 4;
+  PartyKind kind = 5;
 }
 
 message Logout {
@@ -63,6 +65,83 @@ enum ReadyCheckState {
 message ReadyCheck {
   string player_id = 1;
   ReadyCheckState state = 2;
+}
+
+// What the players of a table are: a party of friends (a solo player is a party of one), or solo players who look
+// for a match
+enum PartyKind {
+  PARTY = 0;
+  MATCH = 1;
+}
+
+// The table of the player has changed: sent to a player who came to another table (the players are the ones of that
+// table, the player included), and to everyone when the kind of the table changes. With `error`, nothing has changed.
+message PartyState {
+  repeated PPlayer players = 1;
+  PartyKind kind = 2;
+  string error = 3;
+}
+
+enum FriendStatus {
+  OFFLINE = 0;
+  ONLINE = 1;
+}
+
+message Friend {
+  string player_id = 1;
+  string player_name = 2;
+  FriendStatus status = 3;
+  // How many players the party of the friend has, the friend included: more than one when they aren't solo. Zero
+  // when the friend is offline or looks for a match.
+  int32 party_size = 4;
+}
+
+message FriendsRequest {
+  string player_id = 1;
+}
+
+message Friends {
+  repeated Friend friends = 1;
+}
+
+enum PartyInviteKind {
+  INVITE = 0; // come to my party
+  JOIN_REQUEST = 1; // let me into yours: nothing changes until the friend answers with `JOIN_ACCEPTED`
+  JOIN_ACCEPTED = 2; // an invitation that answers the request of the friend, who then accepts it without being asked
+}
+
+// A player invites a friend to their party, or asks to be let into the party of the friend: the server passes it on
+// to the friend, with the name. A request is declined with `PartyInviteReply`, and accepted with an invitation back.
+message PartyInvite {
+  string from_player_id = 1;
+  string from_player_name = 2;
+  string to_player_id = 3;
+  PartyInviteKind kind = 4;
+}
+
+enum PartyInviteState {
+  INVITE_ACCEPTED = 0;
+  INVITE_DECLINED = 1;
+  INVITE_FAILED = 2; // the server couldn't pass the invitation on, see `error`
+}
+
+// The answer of the invited player, which the server passes on to the one who invited when it is declined. The
+// server also answers with it when an invitation fails.
+message PartyInviteReply {
+  string from_player_id = 1; // who invited
+  string to_player_id = 2; // who was invited
+  PartyInviteState state = 3;
+  string error = 4;
+}
+
+// The player leaves the party, or stops looking for a match, and is solo again
+message LeaveParty {
+  string player_id = 1;
+}
+
+// A solo player looks for a match with other solo players
+message FindMatch {
+  string player_id = 1;
 }
 
 message Forehand {

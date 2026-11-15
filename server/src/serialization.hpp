@@ -39,6 +39,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 [[nodiscard]] inline auto makeLoginResponse(
     const TableId tableId,
     const GameStage stage,
+    const PartyKind kind,
     const PlayerIdView playerId,
     std::string authToken,
     const PlayersIdentsView players) -> std::string
@@ -46,6 +47,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(players), PREF_V(playerId));
     auto result = LoginResponse{};
     result.set_stage(stage);
+    result.set_kind(kind);
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
     for (const auto& [id, name] : players) {
@@ -67,12 +69,16 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 [[nodiscard]] inline auto makeAuthResponse(
-    const TableId tableId, const GameStage stage, const PlayerNameView playerName, const PlayersIdentsView players)
-    -> std::string
+    const TableId tableId,
+    const GameStage stage,
+    const PartyKind kind,
+    const PlayerNameView playerName,
+    const PlayersIdentsView players) -> std::string
 {
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(playerName), PREF_V(players));
     auto result = AuthResponse{};
     result.set_stage(stage);
+    result.set_kind(kind);
     result.set_player_name(playerName);
     for (const auto& [id, name] : players) {
         auto* p = result.add_players();
@@ -88,6 +94,68 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     auto result = AuthResponse{};
     result.set_stage(GameStage::UNKNOWN);
     result.set_error(std::move(error));
+    return makeMessage(result).SerializeAsString();
+}
+
+// The table the player is at from now on, or what their table has become
+[[nodiscard]] inline auto makePartyState(const TableId tableId, const PartyKind kind, const PlayersIdentsView players)
+    -> std::string
+{
+    PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
+    auto result = PartyState{};
+    result.set_kind(kind);
+    for (const auto& [id, name] : players) {
+        auto* p = result.add_players();
+        p->set_player_id(id);
+        p->set_player_name(name);
+    }
+    return makeMessage(result).SerializeAsString();
+}
+
+// The player stays where they are
+[[nodiscard]] inline auto makePartyError(const TableId tableId, std::string error) -> std::string
+{
+    PREF_DD(tableId, error);
+    auto result = PartyState{};
+    result.set_error(std::move(error));
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makePartyInvite(
+    const TableId tableId,
+    const PlayerIdView fromId,
+    const PlayerNameView fromName,
+    const PlayerIdView toId,
+    const PartyInviteKind kind) -> std::string
+{
+    PREF_D("{}, {}, {}, kind: {}", PREF_V(tableId), PREF_V(fromId), PREF_V(toId), PartyInviteKind_Name(kind));
+    auto result = PartyInvite{};
+    result.set_kind(kind);
+    result.set_from_player_id(fromId);
+    result.set_from_player_name(fromName);
+    result.set_to_player_id(toId);
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makePartyInviteReply(
+    const TableId tableId,
+    const PlayerIdView fromId,
+    const PlayerIdView toId,
+    const PartyInviteState state,
+    const std::string_view error = {}) -> std::string
+{
+    PREF_D(
+        "{}, {}, {}, state: {}, {}",
+        PREF_V(tableId),
+        PREF_V(fromId),
+        PREF_V(toId),
+        PartyInviteState_Name(state),
+        PREF_V(error));
+    auto result = PartyInviteReply{};
+    result.set_from_player_id(fromId);
+    result.set_to_player_id(toId);
+    result.set_state(state);
+    result.set_error(error);
     return makeMessage(result).SerializeAsString();
 }
 
