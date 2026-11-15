@@ -903,7 +903,12 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     co_await shared.addAuthToken(playerId, toServerAuthToken(authToken));
     auto seat = co_await shared.seat(playerId);
     if (not seat) {
-        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        // a full party is the usual answer to a player whose friends' lobbies are all full, not a fault
+        if (seat.error() == PartyIsFull) {
+            PREF_I("{}, {}", seat.error(), PREF_V(playerId));
+        } else {
+            PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        }
         co_await sendLoginError(ch, std::move(seat.error()));
         co_return PlayerSession{};
     }
@@ -928,7 +933,12 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
     }
     auto seat = co_await shared.seat(playerId);
     if (not seat) {
-        PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        // a full party is the usual answer to a player whose friends' lobbies are all full, not a fault
+        if (seat.error() == PartyIsFull) {
+            PREF_I("{}, {}", seat.error(), PREF_V(playerId));
+        } else {
+            PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
+        }
         co_await sendAuthError(ch, std::move(seat.error()));
         co_return PlayerSession{};
     }

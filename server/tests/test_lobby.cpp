@@ -172,6 +172,14 @@ template<typename Method>
     return result;
 }
 
+// The log of the tests has the pattern of the server (with the function), not the default one of spdlog
+struct LogPattern : Catch::EventListenerBase {
+    using EventListenerBase::EventListenerBase;
+    void testRunStarting(const Catch::TestRunInfo&) override
+    { spdlog::set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v"); }
+};
+CATCH_REGISTER_LISTENER(LogPattern)
+
 // Collects the log while it is alive: the file and the message of every line
 class LogCapture {
 public:

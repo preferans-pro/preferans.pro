@@ -46,6 +46,11 @@ if(PREF_SSL)
 endif()
 
 add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto)
+if(ENABLE_SANITIZERS)
+    # The generated code is built without ASan: with it, the has-bit check of the protobuf headers, which they turn on
+    # under ASan, crashes in the system libprotobuf-lite on every message (`TcParser::VerifyHasBitConsistency`).
+    target_compile_options(proto-objects PRIVATE -fno-sanitize=address)
+endif()
 protobuf_generate(
     TARGET
     proto-objects
