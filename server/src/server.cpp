@@ -684,7 +684,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<bool>
         auto prevDump = 0;
         auto prevWhists = 0;
         auto prevMmr = 0;
-        userByPlayerId(table.store.data, playerId) | OnValue([&](const User& user) {
+        userByPlayerId(table.store, playerId) | OnValue([&](const User& user) {
             const auto gameIt = rng::find(user.games(), table.gameId, &UserGame::id);
             if (gameIt == rng::end(user.games())) { return; }
             prevPool = gameIt->pool();
@@ -794,10 +794,10 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     if (not loginRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     auto& playerName = *loginRequest->mutable_player_name();
-    auto& data = server.store.data;
+    auto& store = server.store;
     PREF_DI(playerName);
     auto isValid = false;
-    if (auto hash = playerPasswordHash(data, playerName)) {
+    if (auto hash = playerPasswordHash(store, playerName)) {
         // Argon2 takes tens of milliseconds and 64 MiB: the other tables don't wait for it.
         // The checker gets copies: the data may change meanwhile.
         isValid = co_await runOn(
@@ -811,9 +811,9 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
         co_await sendLoginError(ch, std::move(error));
         co_return session;
     }
-    assert(userPlayerId(data, playerName));
+    assert(userPlayerId(store, playerName));
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerId = *userPlayerId(data, playerName);
+    const auto playerId = *userPlayerId(store, playerName);
     session.playerName = std::move(playerName);
     auto seat = server.seat(ch, playerId, session);
     if (not seat) {
@@ -823,7 +823,7 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     }
     auto& table = *seat->table;
     auto authToken = generateClientAuthToken();
-    addAuthToken(data, playerId, toServerAuthToken(authToken));
+    addAuthToken(store, playerId, toServerAuthToken(authToken));
     server.store.save();
     PREF_DI(table.id, session.playerName, playerId);
     co_await sendLoginResponse(table, ch, playerId, std::move(authToken));
@@ -843,16 +843,16 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
     if (not authRequest) { co_return PlayerSession{}; }
     auto session = PlayerSession{};
     const auto playerId = authRequest->player_id();
-    const auto& data = server.store.data;
-    if (not verifyPlayerIdAndAuthToken(data, playerId, toServerAuthToken(authRequest->auth_token()))) {
+    const auto& store = server.store;
+    if (not verifyPlayerIdAndAuthToken(store, playerId, toServerAuthToken(authRequest->auth_token()))) {
         auto error = fmt::format("unknown {} or wrong auth token", PREF_V(playerId));
         PREF_DW(error);
         co_await sendAuthError(ch, std::move(error));
         co_return session;
     }
-    assert(userByPlayerId(data, playerId));
+    assert(userByPlayerId(store, playerId));
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    const auto playerName = userByPlayerId(data, playerId)->get().player_name();
+    const auto playerName = userByPlayerId(store, playerId)->get().player_name();
     session.playerName = playerName;
     auto seat = server.seat(ch, playerId, session);
     if (not seat) {
@@ -891,7 +891,7 @@ auto handleLogout(Server& server, Table& table, const Message& msg) -> task<>
     if (not logout) { co_return; }
     auto& playerId = *logout->mutable_player_id();
     PREF_DI(table.id, playerId);
-    revokeAuthToken(server.store.data, playerId, toServerAuthToken(logout->auth_token()));
+    revokeAuthToken(server.store, playerId, toServerAuthToken(logout->auth_token()));
     server.store.save();
     co_await removePlayer(server, table, std::move(playerId));
 }
@@ -1443,7 +1443,7 @@ Server::Server(
     , writerEx{writerExecutor ? std::move(writerExecutor) : ex}
     , store{std::move(gameStore)}
     , lobbies{std::make_unique<InMemoryLobbyDirectory>()}
-    , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store.data)}
+    , joinPolicy{std::make_unique<FriendsOnlyJoinPolicy>(store)}
 {
     store.onSave = [this] { scheduleSave(); };
 }

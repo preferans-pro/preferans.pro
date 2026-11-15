@@ -735,6 +735,58 @@ TEST_CASE("seasons")
     }
 }
 
+TEST_CASE("the store finds the users as a scan does")
+{
+    auto store = GameStore{};
+    auto& data = store.data;
+    const auto add = [&](const std::string_view id, const std::string_view name) {
+        auto& user = *data.add_users();
+        user.set_player_id(std::string{id});
+        user.set_player_name(std::string{name});
+    };
+    const auto idOf = [&](const PlayerIdView id) -> std::optional<int> {
+        const auto byStore = userByPlayerId(std::as_const(store), id);
+        const auto byScan = userByPlayerId(std::as_const(data), id);
+        REQUIRE(byStore.has_value() == byScan.has_value());
+        if (not byStore) { return std::nullopt; }
+        REQUIRE(&byStore->get() == &byScan->get());
+        return static_cast<int>(rng::distance(
+            rng::begin(data.users()), rng::find(data.users(), &byStore->get(), [](const User& u) { return &u; })));
+    };
+    add("id-a", "anna");
+    add("id-b", "boris");
+    add("id-a", "anna-2"); // the first one is found
+    REQUIRE(idOf("id-a") == 0);
+    REQUIRE(idOf("id-b") == 1);
+    REQUIRE_FALSE(idOf("id-c"));
+    REQUIRE(userPlayerId(store, "boris") == "id-b");
+    REQUIRE(userPlayerId(store, "anna-2") == "id-a");
+    REQUIRE_FALSE(userPlayerId(store, "clara"));
+
+    SECTION("a user added later is found")
+    {
+        add("id-c", "clara");
+        REQUIRE(idOf("id-c"));
+        REQUIRE(userPlayerId(store, "clara") == "id-c");
+        userByPlayerId(store, "id-c")->get().set_password("hash");
+        REQUIRE(playerPasswordHash(store, "clara") == "hash");
+    }
+
+    SECTION("the users replaced or removed are noticed")
+    {
+        data.mutable_users()->DeleteSubrange(0, 1);
+        REQUIRE(idOf("id-b"));
+        REQUIRE(idOf("id-a")); // the former third one
+        data.clear_users();
+        add("id-d", "dmitri");
+        add("id-e", "elena");
+        add("id-f", "fedir");
+        REQUIRE_FALSE(idOf("id-b"));
+        REQUIRE(idOf("id-d"));
+        REQUIRE(idOf("id-f"));
+    }
+}
+
 TEST_CASE("the store keeps the current season up to date")
 {
     auto store = GameStore{};

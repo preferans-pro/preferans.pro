@@ -153,8 +153,8 @@ public:
 // then the oldest. They are rejected when such lobbies are all full, and wait in a new lobby when there are none.
 class FriendsOnlyJoinPolicy final : public JoinPolicy {
 public:
-    explicit FriendsOnlyJoinPolicy(const GameData& data)
-        : m_data{data}
+    explicit FriendsOnlyJoinPolicy(const GameStore& store)
+        : m_store{store}
     {
     }
 
@@ -162,10 +162,10 @@ public:
     {
         const auto isFriend = [&](const PlayerIdView otherId) {
             // NOLINTNEXTLINE(readability-suspicious-call-argument)
-            return areFriends(m_data, playerId, otherId) and areFriends(m_data, otherId, playerId);
+            return areFriends(m_store, playerId, otherId) and areFriends(m_store, otherId, playerId);
         };
         auto friendsLobbies = std::set<TableId>{}; // the oldest first
-        userByPlayerId(m_data, playerId) | OnValue([&](const User& user) {
+        userByPlayerId(m_store, playerId) | OnValue([&](const User& user) {
             for (const auto& friendId : user.friends()) {
                 if (const auto tableId = lobbies.findByPlayer(friendId)) { friendsLobbies.insert(*tableId); }
             }
@@ -187,7 +187,7 @@ public:
     }
 
 private:
-    const GameData& m_data; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+    const GameStore& m_store; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
 };
 
 } // namespace pref

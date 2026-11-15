@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -77,25 +79,37 @@ namespace pref {
         fmt::join(users, "\n"));
 }
 
-template<typename GameDataT>
-// NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward)
-[[nodiscard]] auto userByPlayerId(GameDataT&& data, const PlayerIdView playerId)
+struct GameStore;
+
+// The users are looked up in the data itself (pref-cli, tests: a scan) or in the store (the server: an index)
+template<typename T>
+concept Users = std::same_as<std::remove_const_t<T>, GameData> or std::same_as<std::remove_const_t<T>, GameStore>;
+
+// A scan: the first user with the ID
+[[nodiscard]] inline auto userByPlayerId(const GameData& data, const PlayerIdView playerId)
+{ return pref::find(data.users(), playerId, &User::player_id); }
+
+[[nodiscard]] inline auto userByPlayerId(GameData& data, const PlayerIdView playerId)
+{ return pref::find(*data.mutable_users(), playerId, &User::player_id); }
+
+[[nodiscard]] inline auto userByPlayerName(const GameData& data, const PlayerNameView playerName)
+{ return pref::find(data.users(), playerName, &User::player_name); }
+
+template<Users Data>
+[[nodiscard]] auto userPlayerId(const Data& data, const PlayerNameView playerName)
 {
-    if constexpr (std::is_const_v<std::remove_reference_t<GameDataT>>) {
-        return pref::find(data.users(), playerId, &User::player_id);
-    } else {
-        return pref::find(*data.mutable_users(), playerId, &User::player_id);
-    }
+    return userByPlayerName(data, playerName).transform([](const User& user) { return user.player_id(); });
 }
 
-[[nodiscard]] inline auto userPlayerId(const GameData& data, const PlayerNameView playerName)
-{ return pref::find_value(data.users(), playerName, &User::player_name, &User::player_id); }
+template<Users Data>
+[[nodiscard]] auto playerPasswordHash(const Data& data, const PlayerNameView playerName)
+{
+    return userByPlayerName(data, playerName).transform([](const User& user) { return user.password(); });
+}
 
-[[nodiscard]] inline auto playerPasswordHash(const GameData& data, const PlayerNameView playerName)
-{ return pref::find_value(data.users(), playerName, &User::player_name, &User::password); }
-
-[[nodiscard]] inline auto verifyPlayerIdAndAuthToken(
-    const GameData& data, const PlayerIdView playerId, const std::string_view authToken) -> bool
+template<Users Data>
+[[nodiscard]] auto verifyPlayerIdAndAuthToken(
+    const Data& data, const PlayerIdView playerId, const std::string_view authToken) -> bool
 {
     PREF_DI(playerId);
     return userByPlayerId(data, playerId)
@@ -103,8 +117,8 @@ template<typename GameDataT>
         .value_or(false);
 }
 
-[[nodiscard]] inline auto areFriends(const GameData& data, const PlayerIdView playerId, const PlayerIdView friendId)
-    -> bool
+template<Users Data>
+[[nodiscard]] auto areFriends(const Data& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
 {
     return userByPlayerId(data, playerId)
         .transform([&](const User& user) { return rng::contains(user.friends(), friendId); })
@@ -176,14 +190,14 @@ struct SeasonStanding {
     return [&data, seasonId](const UserGame& game) { return seasonIdByGameId(data, game.id()) == seasonId; };
 }
 
+[[nodiscard]] inline auto seasonMmr(const GameData& data, const User& user, const std::int32_t seasonId) -> std::int32_t
+{ return rng::accumulate(user.games() | rv::filter(isSeasonGame(data, seasonId)), 0, std::plus{}, &UserGame::mmr); }
+
 [[nodiscard]] inline auto seasonMmr(const GameData& data, const PlayerIdView playerId, const std::int32_t seasonId)
     -> std::int32_t
 {
     return userByPlayerId(data, playerId)
-        .transform([&](const User& user) {
-            return rng::accumulate(
-                user.games() | rv::filter(isSeasonGame(data, seasonId)), 0, std::plus{}, &UserGame::mmr);
-        })
+        .transform([&](const User& user) { return seasonMmr(data, user, seasonId); })
         .value_or(0);
 }
 
@@ -336,15 +350,8 @@ inline auto removeLastSeason(GameData& data) -> bool
     return true;
 }
 
-inline auto addOrUpdateUserGame(GameData& gameData, const PlayerIdView playerId, const UserGame& newGame) -> void
+inline auto addOrUpdateUserGame(User& user, const UserGame& newGame) -> void
 {
-    auto& users = *gameData.mutable_users();
-    const auto userIt = rng::find(users, playerId, &User::player_id);
-    if (userIt == rng::end(users)) {
-        PREF_W("error: {} not found", PREF_V(playerId));
-        return;
-    }
-    auto& user = *userIt;
     auto& games = *user.mutable_games();
     const auto gameIt = rng::find(games, newGame.id(), &UserGame::id);
     if (gameIt != rng::end(games)) {
@@ -352,6 +359,17 @@ inline auto addOrUpdateUserGame(GameData& gameData, const PlayerIdView playerId,
     } else {
         user.add_games()->CopyFrom(newGame);
     }
+}
+
+template<Users Data>
+auto addOrUpdateUserGame(Data& data, const PlayerIdView playerId, const UserGame& newGame) -> void
+{
+    auto user = userByPlayerId(data, playerId);
+    if (not user) {
+        PREF_W("error: {} not found", PREF_V(playerId));
+        return;
+    }
+    addOrUpdateUserGame(user->get(), newGame);
 }
 
 template<typename PlayerCardsRange>
@@ -433,7 +451,8 @@ inline auto addOrUpdateGameDealResult(
 }
 
 // TODO: support token expiration
-inline auto addAuthToken(GameData& data, const PlayerIdView playerId, std::string serverAuthToken) -> void
+template<Users Data>
+auto addAuthToken(Data& data, const PlayerIdView playerId, std::string serverAuthToken) -> void
 {
     userByPlayerId(data, playerId) | OnValue([&](User& user) {
         user.add_auth_tokens(std::move(serverAuthToken));
@@ -442,7 +461,8 @@ inline auto addAuthToken(GameData& data, const PlayerIdView playerId, std::strin
     });
 }
 
-inline auto revokeAuthToken(GameData& data, const PlayerIdView playerId, const std::string_view serverAuthToken) -> void
+template<Users Data>
+auto revokeAuthToken(Data& data, const PlayerIdView playerId, const std::string_view serverAuthToken) -> void
 {
     PREF_DI(playerId);
     userByPlayerId(data, playerId) | OnValue([&](User& user) {
@@ -573,6 +593,64 @@ using SeasonsKey = std::pair<int, std::int32_t>; // how many, the first game of 
 [[nodiscard]] inline auto seasonsKey(const GameData& data) -> SeasonsKey
 { return {data.seasons_size(), std::empty(data.seasons()) ? 0 : data.seasons().rbegin()->first_game_id()}; }
 
+// For the maps keyed by a string to be looked up by a string_view
+struct StringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] auto operator()(const std::string_view value) const noexcept -> std::size_t
+    { return std::hash<std::string_view>{}(value); }
+};
+
+template<typename Value>
+using StringMap = std::unordered_map<std::string, Value, StringHash, std::equal_to<>>;
+
+// Where every user is in GameData.users, by ID and by name, so that a lookup doesn't scan all the users. The first user
+// with an ID or a name is the one found, as by a scan. Users are only appended (pref-cli adds them while the server is
+// stopped, tests in memory) and keep their ID and name: the new ones are indexed with the next lookup. When the users
+// are replaced or removed instead, the index is built anew: on fewer users, or on a user found by a stale entry.
+class UserIndex {
+public:
+    [[nodiscard]] auto byPlayerId(const GameData& data, const PlayerIdView playerId) -> std::optional<int>
+    { return find(data, &UserIndex::m_byId, playerId, &User::player_id); }
+
+    [[nodiscard]] auto byPlayerName(const GameData& data, const PlayerNameView playerName) -> std::optional<int>
+    { return find(data, &UserIndex::m_byName, playerName, &User::player_name); }
+
+private:
+    template<typename Proj>
+    [[nodiscard]] auto find(
+        const GameData& data, StringMap<int> UserIndex::* map, const std::string_view key, const Proj proj)
+        -> std::optional<int>
+    {
+        update(data);
+        auto it = (this->*map).find(key);
+        if (it != std::end(this->*map) and std::invoke(proj, data.users(it->second)) != key) {
+            m_count = 0;
+            update(data);
+            it = (this->*map).find(key);
+        }
+        return it != std::end(this->*map) ? std::optional{it->second} : std::nullopt;
+    }
+
+    auto update(const GameData& data) -> void
+    {
+        if (m_count > data.users_size()) { m_count = 0; }
+        if (m_count == 0) {
+            m_byId.clear();
+            m_byName.clear();
+        }
+        for (; m_count < data.users_size(); ++m_count) {
+            const auto& user = data.users(m_count);
+            m_byId.try_emplace(std::string{user.player_id()}, m_count);
+            m_byName.try_emplace(std::string{user.player_name()}, m_count);
+        }
+    }
+
+    int m_count{}; // the users indexed: the first ones in GameData.users
+    StringMap<int> m_byId;
+    StringMap<int> m_byName;
+};
+
 // The current season of every user, so that what the server does after every deal (records the games, sends them and
 // the ladder) costs as much as the games of one player in this season, not as much as all the users and their history.
 struct CurrentSeason {
@@ -585,7 +663,7 @@ struct CurrentSeason {
     std::int32_t id{};
     SeasonsKey seasons;
     int usersCount{}; // pref-cli adds them
-    std::map<PlayerId, Player, std::less<>> players;
+    StringMap<Player> players;
 };
 
 [[nodiscard]] inline auto makeCurrentSeason(const GameData& data) -> CurrentSeason
@@ -594,8 +672,8 @@ struct CurrentSeason {
         .id = currentSeasonId(data), .seasons = seasonsKey(data), .usersCount = data.users_size(), .players = {}};
     for (auto u = 0; u < data.users_size(); ++u) {
         const auto& user = data.users(u);
-        const auto [it, isNew]
-            = result.players.try_emplace(user.player_id(), CurrentSeason::Player{.user = u, .mmr = 0, .games = {}});
+        const auto [it, isNew] = result.players.try_emplace(
+            std::string{user.player_id()}, CurrentSeason::Player{.user = u, .mmr = 0, .games = {}});
         if (not isNew) { continue; } // the first one is the one found by userByPlayerId
         for (auto g = 0; g < user.games_size(); ++g) {
             const auto& game = user.games(g);
@@ -686,8 +764,12 @@ struct GameStore {
     auto recordUserGame(const PlayerIdView playerId, const UserGame& newGame) -> void
     {
         auto* player = currentSeasonPlayer(playerId);
-        if (not player or seasonIdByGameId(data, newGame.id()) != currentSeason().id) {
-            addOrUpdateUserGame(data, playerId, newGame); // nothing of the current season changes
+        if (not player) {
+            PREF_W("error: {} not found", PREF_V(playerId));
+            return;
+        }
+        if (seasonIdByGameId(data, newGame.id()) != currentSeason().id) {
+            addOrUpdateUserGame(*data.mutable_users(player->user), newGame); // nothing of the current season changes
             return;
         }
         auto& games = *data.mutable_users(player->user)->mutable_games();
@@ -706,6 +788,13 @@ struct GameStore {
         player->games.push_back(games.size() - 1);
     }
 
+    // The position of the user in GameData.users, see `userByPlayerId`
+    [[nodiscard]] auto findUser(const PlayerIdView playerId) const -> std::optional<int>
+    { return userIndex.byPlayerId(data, playerId); }
+
+    [[nodiscard]] auto findUserByName(const PlayerNameView playerName) const -> std::optional<int>
+    { return userIndex.byPlayerName(data, playerName); }
+
     fs::path path;
     GameData data;
     std::int32_t gameId{}; // the last one given out
@@ -714,6 +803,7 @@ struct GameStore {
     std::optional<std::map<PlayerId, SeasonAwards>> seasonAwards;
     SeasonsKey seasonAwardsKey;
     std::optional<CurrentSeason> season;
+    mutable UserIndex userIndex; // a cache: it doesn't change the data
 
 private:
     [[nodiscard]] auto currentSeason() -> CurrentSeason&
@@ -731,5 +821,24 @@ private:
         return it != std::end(current.players) ? &it->second : nullptr;
     }
 };
+
+// The lookups of the server: in constant time, by the index of the store
+[[nodiscard]] inline auto userByPlayerId(const GameStore& store, const PlayerIdView playerId)
+    -> std::optional<std::reference_wrapper<const User>>
+{
+    return store.findUser(playerId).transform([&](const int u) { return std::cref(store.data.users(u)); });
+}
+
+[[nodiscard]] inline auto userByPlayerId(GameStore& store, const PlayerIdView playerId)
+    -> std::optional<std::reference_wrapper<User>>
+{
+    return store.findUser(playerId).transform([&](const int u) { return std::ref(*store.data.mutable_users(u)); });
+}
+
+[[nodiscard]] inline auto userByPlayerName(const GameStore& store, const PlayerNameView playerName)
+    -> std::optional<std::reference_wrapper<const User>>
+{
+    return store.findUserByName(playerName).transform([&](const int u) { return std::cref(store.data.users(u)); });
+}
 
 } // namespace pref

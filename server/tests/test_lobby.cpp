@@ -415,10 +415,11 @@ TEST_CASE("lobby directory")
 
 TEST_CASE("friends-only join policy")
 {
-    auto data = GameData{};
+    auto store = GameStore{};
+    auto& data = store.data;
     for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena"}) { addUser(data, name); }
     auto lobbies = InMemoryLobbyDirectory{};
-    const auto policy = FriendsOnlyJoinPolicy{data};
+    const auto policy = FriendsOnlyJoinPolicy{store};
     const auto decide = [&](const std::string_view name) { return policy.decide(idOf(name), lobbies); };
     const auto lobbyOf = [&](const std::initializer_list<std::string_view> names) {
         const auto id = lobbies.create();

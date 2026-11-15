@@ -74,7 +74,7 @@ auto listUsers(const GameData& data) -> void
             user.player_id(),
             user.player_name(),
             nameWidth,
-            seasonMmr(data, user.player_id(), season),
+            seasonMmr(data, user, season),
             formatStars(halfStarsOf(halfStars, user.player_id())));
     });
 }
