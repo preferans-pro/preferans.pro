@@ -68,7 +68,7 @@ DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6)  # `PRAGMA user_version` read, as `Oldest
 def announce_serving(name: str, host: str, port: int, *details: str) -> None:
     """The startup line of the web tools, in the form of `python3 -m http.server`:
     `Serving <Name> on <host> port <port> (<url>) with <detail> and <detail> ...`."""
-    line = f"Serving {name:<9} on {host} port {port} (http://{host}:{port}/)"
+    line = f"Serving {name:<4} on {host} port {port} (http://{host}:{port}/)"
     if details:
         line += " with " + " and ".join(details)
     print(line + " ...", flush=True)

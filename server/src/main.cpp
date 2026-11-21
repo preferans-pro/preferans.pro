@@ -275,9 +275,9 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
         stdx::sync_wait(stdx::starts_on(sch, server->shutdown()));
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
-        PREF_DE(error);
+        PREF_DC(error);
     } catch (...) {
-        PREF_E("error: unknown");
+        PREF_C("error: unknown");
     }
     return EXIT_FAILURE;
 }

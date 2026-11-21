@@ -368,7 +368,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const int passRound,
     const CardsNamesView talon) -> std::string
 {
-    PREF_D(
+    PREF_T(
         "{}, {}, {}, {}{}{}",
         PREF_V(tableId),
         PREF_V(playerId),

@@ -575,7 +575,7 @@ def main() -> int:
     data_path = Path(args.data).resolve()
     store = DataStore(data_path=data_path)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
-    prefdata.announce_serving("Prefbuff", args.host, args.port, str(data_path))
+    prefdata.announce_serving("Buff", args.host, args.port, str(data_path))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

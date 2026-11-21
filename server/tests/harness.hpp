@@ -214,7 +214,7 @@ public:
     {
         auto logger = std::make_shared<spdlog::logger>("test", std::make_shared<spdlog::sinks::ostream_sink_mt>(m_out));
         logger->set_pattern("%s|%v");
-        logger->set_level(spdlog::level::debug);
+        logger->set_level(spdlog::level::trace);
         spdlog::set_default_logger(std::move(logger));
     }
     LogCapture(const LogCapture&) = delete;

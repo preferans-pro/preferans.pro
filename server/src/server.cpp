@@ -88,7 +88,7 @@ auto resetWhoseTurn(Table& table) -> void
 auto advanceWhoseTurn(Table& table) -> void
 {
     setWhoseTurn(table, nextPlayerInTableOrder(table, table.whoseTurnId()));
-    PREF_D("{}, playerId: {}", PREF_V(table.id), table.whoseTurnId());
+    PREF_T("{}, playerId: {}", PREF_V(table.id), table.whoseTurnId());
 }
 
 auto forehandsTurn(Table& table) -> void
@@ -100,7 +100,7 @@ auto forehandsTurn(Table& table) -> void
 auto advanceWhoseTurn(Table& table, const GameStage stage) -> void
 {
     using enum GameStage;
-    PREF_D("{}, stage: {}", PREF_V(table.id), GameStage_Name(stage));
+    PREF_T("{}, stage: {}", PREF_V(table.id), GameStage_Name(stage));
     advanceWhoseTurn(table);
     if (not rng::contains(std::array{BIDDING, TALON_PICKING, WITHOUT_TALON}, stage)) { return; }
     while (table.player(table.whoseTurnId()).bid == PREF_PASS) { advanceWhoseTurn(table); }

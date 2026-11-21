@@ -58,7 +58,7 @@ inline constexpr auto FormatString = std::invoke([] {
 template<>
 inline constexpr std::array<char, 0> FormatString<0>;
 
-// DEBUG logs are never printed in Release builds (NDEBUG).
+// Debug and trace logging are compiled out when NDEBUG is defined.
 #ifdef NDEBUG
 inline constexpr auto DebugLogs = false;
 #else
@@ -66,7 +66,7 @@ inline constexpr auto DebugLogs = true;
 #endif
 
 inline void setLogLevel() noexcept
-{ spdlog::set_level(DebugLogs ? spdlog::level::debug : spdlog::level::info); }
+{ spdlog::set_level(DebugLogs ? spdlog::level::trace : spdlog::level::info); }
 
 } // namespace pref
 
@@ -87,6 +87,13 @@ inline void setLogLevel() noexcept
 #define PREF_APPLY(...) PREF_GET_MACRO(__VA_ARGS__, PREF_APPLY_8, PREF_APPLY_7, PREF_APPLY_6, PREF_APPLY_5, PREF_APPLY_4, PREF_APPLY_3, PREF_APPLY_2, PREF_APPLY_1, PREF_APPLY_0) (__VA_ARGS__)
 // clang-format on
 
+// spdlog's default active level compiles out its trace and debug macros.
+#define PREF_T(...)                                                                                                    \
+    do {                                                                                                               \
+        if constexpr (pref::DebugLogs) {                                                                               \
+            SPDLOG_LOGGER_CALL(spdlog::default_logger_raw(), spdlog::level::trace, __VA_ARGS__ __VA_OPT__(, ) "");     \
+        }                                                                                                              \
+    } while (false) // PREF TRACE
 #define PREF_D(...)                                                                                                    \
     do {                                                                                                               \
         if constexpr (pref::DebugLogs) {                                                                               \
@@ -96,6 +103,7 @@ inline void setLogLevel() noexcept
 #define PREF_I(...) SPDLOG_INFO(__VA_ARGS__ __VA_OPT__(, ) "") // PREF INFO
 #define PREF_W(...) SPDLOG_WARN(__VA_ARGS__ __VA_OPT__(, ) "") // PREF WARNING
 #define PREF_E(...) SPDLOG_ERROR(__VA_ARGS__ __VA_OPT__(, ) "") // PREF ERROR
+#define PREF_C(...) SPDLOG_CRITICAL(__VA_ARGS__ __VA_OPT__(, ) "") // PREF CRITICAL
 
 #define PREF_DUMP(level, ...)                                                                                          \
     level(                                                                                                             \
@@ -108,3 +116,4 @@ inline void setLogLevel() noexcept
 #define PREF_DI(...) PREF_DUMP(PREF_I, __VA_ARGS__) // PREF INFO DUMP
 #define PREF_DW(...) PREF_DUMP(PREF_W, __VA_ARGS__) // PREF WARNING DUMP
 #define PREF_DE(...) PREF_DUMP(PREF_E, __VA_ARGS__) // PREF ERROR DUMP
+#define PREF_DC(...) PREF_DUMP(PREF_C, __VA_ARGS__) // PREF CRITICAL DUMP

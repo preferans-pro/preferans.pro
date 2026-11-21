@@ -73,8 +73,8 @@ Requires a Debug build.
 ### Run
 
 ```
-./run.sh [<ip-address>] [<http-port>] [<ws-port>] \
-    [--cert=<fullchain.pem> --key=<privkey.pem> --dh=<ssl-dhparams.pem>]
+./run.sh [<ip-address>] [<http-port>] [<ws-port>] [<prefbuff-port>] [<admin-api-port>] \
+    [<prefadmin-port>] [<fullchain.pem> <privkey.pem> <ssl-dhparams.pem>]
 ```
 Example:
 ```
@@ -82,8 +82,9 @@ Example:
 ```
 Equivalent to:
 ```
-./run.sh 0.0.0.0 8000 8080
+./run.sh 0.0.0.0 8000 8080 8081 9090 9091
 ```
+
 For Release:
 * Obtain and install your TLS certificates using [Certbot Instructions | Certbot](https://certbot.eff.org/instructions?ws=nginx&os=pip) and [configure](server/config/preferans.pro) Nginx accordingly.
 * Start the HTTPS server:

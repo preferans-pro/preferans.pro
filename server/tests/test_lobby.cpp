@@ -1683,7 +1683,7 @@ TEST_CASE("lobbies")
             ++linesOf[*tableId];
         }
 #ifdef NDEBUG
-        // Optimized builds omit the debug logs, but both tables still produce info logs.
+        // Optimized builds omit debug and trace logs. Both tables still produce info logs.
         REQUIRE(linesOf[first.id] > 0);
         REQUIRE(linesOf[second.id] > 0);
 #else

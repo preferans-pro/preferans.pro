@@ -1387,7 +1387,7 @@ PAGES.server = {
         <p class="muted" style="font-size:12px">${esc(db.path)}</p></div>` : "";
     const lines = log.lines.map((l) => `<div class="line"><span class="t">${new Date(l.time).toLocaleTimeString("en-GB")}</span> <span class="lv-${esc(l.level)}">${esc(l.level.padEnd(7))}</span> <span class="lv-${esc(l.level)}">${esc(l.text)}</span></div>`).join("");
     const logSection = `<div class="section"><h2>Log <span class="sub">the latest lines of the server</span>
-        <span class="right"><select class="inline" id="log-level">${["debug", "info", "warning", "error"].map((l) => `<option ${log.level === l ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <span class="right"><select class="inline" id="log-level">${["debug", "info", "warning", "error", "critical"].map((l) => `<option ${log.level === l ? "selected" : ""}>${l}</option>`).join("")}</select>
         <input class="inline" id="log-table" type="text" placeholder="table" value="${esc(log.table)}" style="width:80px">
         <input class="inline" id="log-contains" type="text" placeholder="contains" value="${esc(log.contains)}" style="width:160px">
         <label class="soft row" style="gap:4px"><input type="checkbox" id="log-follow" ${log.follow ? "checked" : ""}>follow</label></span></h2>
