@@ -768,7 +768,7 @@ struct KeyInput {
     Kind kind{};
     char32_t codepoint{};
     Span span = Span::Character;
-    const TextField* target{}; // paste belongs to the field that received it
+    const TextField* target{}; // a paste belongs to the field that had the keys when it came (`pref_on_paste`)
 };
 
 [[nodiscard]] constexpr auto isFormKey(const KeyInput::Kind kind) noexcept -> bool
@@ -811,6 +811,8 @@ struct KeyInputs {
     bool isKept{};
     const TextField* focused{}; // the field that has taken the keys in this frame
     const TextField* wasFocused{}; // in the last frame
+    bool isFocusedHidden{}; // the field that has taken the keys is a password
+    bool wasFocusedHidden{};
 };
 
 // The window of the terms of use (`drawTermsWindow`), as the player reads them: at the sign-up, and at a login of a
@@ -5604,8 +5606,9 @@ auto pushKeyInput(const KeyInput input) -> void
     if (std::size(queue) < KeyInputs::MaxSize) { queue.push_back(input); }
 }
 
-// Use the browser's paste event so a keyboard shortcut works on HTTP as well as HTTPS.
-auto listenForPlayerIdPaste() -> void
+// A paste into the text field that has the keys (`pref_on_paste`), of the browser's paste event, so that the keys of
+// the system (Ctrl+V, Cmd+V, Shift+Insert) and its menus work on HTTP as well as HTTPS
+auto listenForPaste() -> void
 {
     // clang-format off
 #pragma GCC diagnostic push
@@ -5613,14 +5616,38 @@ auto listenForPlayerIdPaste() -> void
     EM_ASM({
         const maxLength = $0;
         window.addEventListener('paste', (event) => {
-            const text = event.clipboardData?.getData('text/plain').trim().slice(0, maxLength);
-            if (text && Module.ccall('pref_on_player_id_paste', 'number', ['string'], [text])) {
-                event.preventDefault();
-            }
+            const text = event.clipboardData?.getData('text/plain')?.slice(0, maxLength);
+            if (text && Module.ccall('pref_on_paste', 'number', ['string'], [text])) { event.preventDefault(); }
         });
-    }, MaxSearchQueryLength);
+    }, KeyInputs::MaxSize);
 #pragma GCC diagnostic pop
     // clang-format on
+}
+
+// What is pasted goes to the field that had the keys in the last frame, as if typed there, in one line: the line breaks
+// and tabs are dropped and, but of a password, the spaces around it (an ID copied with them). The field takes what its
+// rules allow (`editTextField`). False when no field has the keys: the paste is the browser's.
+auto onPaste(const std::string_view pasted) -> bool
+{
+    const auto& inputs = ctx().keyInputs;
+    const auto* const field = inputs.wasFocused;
+    if (field == nullptr) { return false; }
+    auto text = std::string{};
+    for (const auto ch : pasted) {
+        if (ch != '\r' and ch != '\n' and ch != '\t') { text += ch; }
+    }
+    if (not inputs.wasFocusedHidden) {
+        const auto first = text.find_first_not_of(' ');
+        text = first == std::string::npos ? std::string{} : text.substr(first, text.find_last_not_of(' ') - first + 1);
+    }
+    for (auto at = 0uz; at < std::size(text);) {
+        auto size = 0;
+        const auto codepoint = GetCodepointNext(std::data(text) + at, &size);
+        at += static_cast<std::size_t>(std::max(size, 1));
+        pushKeyInput({.kind = KeyInput::Kind::Character, .codepoint = static_cast<char32_t>(codepoint), .target = field});
+    }
+    std::ranges::fill(text, '\0'); // a password isn't left in the memory
+    return true;
 }
 
 // The keys that the text fields take, from the browser: every keydown, the repeats of a held key included, so that the
@@ -5769,6 +5796,7 @@ struct TextEdit {
         field.typedAt = now;
     }
     inputs.focused = &field;
+    inputs.isFocusedHidden = isPassword;
     // at the start of a character (the text may have been changed by the form)
     field.cursor = std::min(field.cursor, std::size(text));
     while (field.cursor > 0 and field.cursor < std::size(text) and isUtf8Continuation(text[field.cursor])) {
@@ -5849,6 +5877,7 @@ auto endKeyInputFrame() -> void
     if (not std::exchange(inputs.isKept, false)) { inputs.queue.clear(); }
     const auto wasFocused = inputs.wasFocused != nullptr;
     inputs.wasFocused = std::exchange(inputs.focused, nullptr);
+    inputs.wasFocusedHidden = std::exchange(inputs.isFocusedHidden, false);
     if (const auto isFocused = inputs.wasFocused != nullptr; isFocused != wasFocused) {
         if (isFocused) {
             emscripten_set_main_loop_timing(EM_TIMING_RAF, 1);
@@ -11928,22 +11957,9 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_avatar_file(const unsigned char* da
     pref::onAvatarFile(std::string{reinterpret_cast<const char*>(data), bytes});
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_player_id_paste(const char* text) -> int
-{
-    auto& ctx = pref::ctx();
-    auto& window = ctx.findFriendsWindow;
-    if (not text or not ctx.isLoggedIn or ctx.isGameStarted or not window.isVisible
-        or not pref::hasKeyboard(pref::WindowId::FindFriends)) {
-        return 0;
-    }
-    for (const auto ch : std::string_view{text}) {
-        pref::pushKeyInput({
-            .kind = pref::KeyInput::Kind::Character,
-            .codepoint = static_cast<unsigned char>(ch),
-            .target = &window.query});
-    }
-    return 1;
-}
+// The text pasted (`listenForPaste`): 1 when a text field takes it
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_paste(const char* text) -> int
+{ return text != nullptr and pref::onPaste(text) ? 1 : 0; }
 
 int main(const int argc, const char* const argv[])
 {
@@ -11982,7 +11998,7 @@ int main(const int argc, const char* const argv[])
     // the keys for the text fields, in order and with every repeat (`editTextField`)
     emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyDown);
     emscripten_set_keypress_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyPress);
-    pref::listenForPlayerIdPaste();
+    pref::listenForPaste();
     if (not std::empty(ctx.myPlayerId) and not std::empty(ctx.authToken)) {
         ctx.isLoginInProgress = true;
         pref::setupWebsocket();
