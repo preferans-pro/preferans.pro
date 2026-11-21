@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2025 Oleksandr Kozlov
+
+"""pref-cli with several values per option: each of them done in one transaction, and nothing done when one of them
+isn't valid."""
+
+import re
+import sqlite3
+import subprocess
+
+import pytest
+
+from conftest import PASSWORD
+
+MISSING = '00000000-0000-0000-0000-000000000000'
+
+
+@pytest.fixture
+def cli(cli_path, tmp_path):
+    db = tmp_path / 'game.db'
+
+    def run(*args, check=True):
+        result = subprocess.run([str(cli_path), str(db), *args], capture_output=True, text=True)
+        # The log goes to the standard output, the errors with it
+        result.output = result.stdout + result.stderr
+        if check:
+            assert result.returncode == 0, result.output
+        return result
+
+    run.db = db
+    return run
+
+
+@pytest.fixture
+def users(cli):
+    ids = []
+    for name in ('Alice', 'Bob', 'Carol', 'Dave'):
+        out = cli('add', '--user', name, PASSWORD)
+        ids.append(re.search(r'profileId: (\S+)', out.stdout + out.stderr).group(1))
+    return ids
+
+
+def query(cli, sql, *params):
+    with sqlite3.connect(cli.db) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def friends_of(cli, player_id):
+    return {row[0] for row in query(cli, 'SELECT friend_id FROM friends WHERE player_id = ?', player_id)}
+
+
+def subscribed(cli):
+    return {row[0] for row in query(cli, 'SELECT player_id FROM users WHERE subscription = 1')}
+
+
+def test_friends(cli, users):
+    a, b, c, d = users
+    cli('add', '--friend', a, b, c, b)
+    assert friends_of(cli, a) == {b, c}
+    assert friends_of(cli, b) == {a}
+    out = cli('show', '--friends', a, b).stdout
+    assert f'== {a} | Alice ==' in out and f'== {b} | Bob ==' in out
+
+    failed = cli('add', '--friend', a, d, MISSING, 'nope', check=False)
+    assert failed.returncode == 1
+    assert MISSING in failed.output and 'nope' in failed.output
+    assert friends_of(cli, a) == {b, c}
+    assert cli('add', '--friend', a, b, a, check=False).returncode == 1
+
+    cli('remove', '--friend', a, b, c)
+    assert friends_of(cli, a) == set() and friends_of(cli, b) == set()
+
+
+def test_subscriptions(cli, users):
+    a, b, c, d = users
+    assert cli('add', '--subscription', a, MISSING, check=False).returncode == 1
+    assert subscribed(cli) == set()
+    cli('add', '--subscription', a, b, c)
+    assert subscribed(cli) == {a, b, c}
+    cli('remove', '--subscription', a, c)
+    assert subscribed(cli) == {b}
+
+
+def test_users(cli, users):
+    a, b, c, d = users
+    cli('add', '--friend', d, a, b, c)
+    out = cli('show', '--user', a, b).stdout
+    assert 'Name:     Alice' in out and 'Name:     Bob' in out
+    assert cli('show', '--user', a, MISSING, check=False).returncode == 1
+
+    failed = cli('remove', '--user', a, b, MISSING, check=False)
+    assert failed.returncode == 1
+    assert len(query(cli, 'SELECT * FROM users')) == 4
+    cli('remove', '--user', a, b)
+    assert {row[0] for row in query(cli, 'SELECT player_id FROM users')} == {c, d}
+    assert friends_of(cli, d) == {c}
+
+
+def test_games_and_tokens(cli, users):
+    a, b, c, d = users
+    with sqlite3.connect(cli.db) as conn:
+        for player_id in (a, b, c):
+            for game_id in (1, 2, 3):
+                conn.execute('INSERT INTO user_games VALUES (?, ?, 0, 0, 0, 0, 0, 0, 0)', (player_id, game_id))
+            for token in ('t1', 't2', 't3'):
+                conn.execute('INSERT INTO auth_tokens VALUES (?, ?)', (player_id, token))
+        conn.executemany('INSERT INTO games VALUES (?)', [(1,), (2,)])
+
+    def games_of(player_id):
+        return {row[0] for row in query(cli, 'SELECT game_id FROM user_games WHERE player_id = ?', player_id)}
+
+    def tokens_of(player_id):
+        return {row[0] for row in query(cli, 'SELECT token FROM auth_tokens WHERE player_id = ?', player_id)}
+
+    out = cli('show', '--game', '1', '2').stdout
+    assert 'Game #1' in out and 'Game #2' in out
+    failed = cli('show', '--game', '1', '9', 'x', check=False)
+    assert failed.returncode == 1 and 'game 9 not found' in failed.output and 'invalid game ID x' in failed.output
+    assert cli('show', '--games', a, b).stdout.count('| S') == 6
+
+    assert cli('remove', '--game', a, '1', '4', check=False).returncode == 1
+    assert games_of(a) == {1, 2, 3}
+    cli('remove', '--game', a, '1', '3')
+    assert games_of(a) == {2}
+    cli('remove', '--games', a, b)
+    assert games_of(a) == set() and games_of(b) == set() and games_of(c) == {1, 2, 3}
+
+    assert cli('remove', '--tokens', a, '--token=t1', '--token=t9', check=False).returncode == 1
+    assert tokens_of(a) == {'t1', 't2', 't3'}
+    cli('remove', '--tokens', a, '--token=t1', '--token=t3')
+    assert tokens_of(a) == {'t2'}
+    cli('remove', '--tokens', a, b)
+    assert tokens_of(a) == set() and tokens_of(b) == set() and tokens_of(c) == {'t1', 't2', 't3'}
+    assert cli('show', '--tokens', c).stdout.splitlines()[-3:] == ['t1', 't2', 't3']

@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -33,25 +34,30 @@ Preferans CLI
 
 Usage:
   pref-cli <path> add --user <name> <password>
-  pref-cli <path> add --friend <id> <friend>
+  pref-cli <path> add --friend <id> <friend>...
   pref-cli <path> add --season
-  pref-cli <path> add --subscription <id>
+  pref-cli <path> add --subscription <id>...
   pref-cli <path> show --users
-  pref-cli <path> show --user <id>
-  pref-cli <path> show --games <id>
-  pref-cli <path> show --game <game>
-  pref-cli <path> show --tokens <id>
-  pref-cli <path> show --friends <id>
+  pref-cli <path> show --user <id>...
+  pref-cli <path> show --games <id>...
+  pref-cli <path> show --game <game>...
+  pref-cli <path> show --tokens <id>...
+  pref-cli <path> show --friends <id>...
   pref-cli <path> show --seasons
-  pref-cli <path> remove --user <id>
-  pref-cli <path> remove --games <id>
-  pref-cli <path> remove --game <id> <game>
-  pref-cli <path> remove --tokens <id> [--token=<token>]
-  pref-cli <path> remove --friend <id> <friend>
+  pref-cli <path> remove --user <id>...
+  pref-cli <path> remove --games <id>...
+  pref-cli <path> remove --game <id> <game>...
+  pref-cli <path> remove --tokens <id>...
+  pref-cli <path> remove --tokens <id> (--token=<token>)...
+  pref-cli <path> remove --friend <id> <friend>...
   pref-cli <path> remove --season
-  pref-cli <path> remove --subscription <id>
+  pref-cli <path> remove --subscription <id>...
   pref-cli (-h | --help)
 )";
+
+// Where a command takes several values (`<id>...`), it does the same for each of them, and the changes of all go in
+// one transaction. Every value is checked first: when any of them isn't found or isn't valid, the command names all
+// such values, changes and shows nothing, and fails. A value given twice counts once.
 
 constexpr auto LogOnNone
     = [](const PlayerIdView playerId) { return OnNone([playerId] { PREF_W("{} not found", PREF_V(playerId)); }); };
@@ -309,22 +315,25 @@ auto showGame(const GameData& data, const Game& game) -> void
     }
 }
 
-auto removeTokens(GameData& data, const PlayerIdView playerId, const std::optional<std::string>& authToken) -> void
+// All the tokens of the user, or only the given ones
+auto removeTokens(GameData& data, const PlayerIdView playerId, const std::vector<std::string>& authTokens) -> void
 {
-    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&authToken, playerId](User& user) {
-        authToken | OnNone([&user, playerId] {
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&authTokens, playerId](User& user) {
+        if (std::empty(authTokens)) {
             PREF_I("Removed {} tokens for {}", user.auth_tokens_size(), PREF_V(playerId));
             user.clear_auth_tokens();
-        }) | OnValue([&user, playerId](const std::string& token) {
-            auto& tokens = *user.mutable_auth_tokens();
+            return;
+        }
+        auto& tokens = *user.mutable_auth_tokens();
+        for (const auto& token : authTokens) {
             const auto it = rng::remove(tokens, token);
             if (it == rng::end(tokens)) {
                 PREF_W("{} not found for {}", PREF_V(token), PREF_V(playerId));
-                return;
+                continue;
             }
             tokens.erase(it, rng::end(tokens));
             PREF_I("Removed {} from {}", PREF_V(token), PREF_V(playerId));
-        });
+        }
     });
 }
 
@@ -413,8 +422,8 @@ auto removeUser(GameData& data, const PlayerNameView playerId) -> void
 
 auto removeGames(GameData& data, const PlayerNameView playerId) -> void
 {
-    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([](User& user) {
-        PREF_I("Removed {} games", user.games_size());
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([playerId](User& user) {
+        PREF_I("Removed {} games for {}", user.games_size(), PREF_V(playerId));
         user.clear_games();
     });
 }
@@ -438,14 +447,211 @@ auto setSubscription(GameData& data, const PlayerIdView playerId, const bool sub
 {
     userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([playerId, subscription](User& user) {
         if (user.subscription() == subscription) {
-            PREF_W("{} {} a subscription already", PREF_V(playerId), subscription ? "has" : "has no");
+            PREF_W("{} {} already", PREF_V(playerId), subscription ? "has a subscription" : "has no subscription");
             return;
         }
         user.set_subscription(subscription);
         PREF_I("{} a subscription: {}", subscription ? "Added" : "Removed", PREF_V(playerId));
-        std::println(
-            "Note: the server must be stopped while subscriptions are changed, otherwise it doesn't see the change");
     });
+}
+
+auto printSubscriptionNote() -> void
+{
+    std::println(
+        "Note: the server must be stopped while subscriptions are changed, otherwise it doesn't see the change");
+}
+
+using Errors = std::vector<std::string>;
+
+// The one place where an argument becomes a player ID: the ID of a user, as it is written
+[[nodiscard]] auto parsePlayerId(const GameData& data, const std::string_view arg)
+    -> std::expected<PlayerId, std::string>
+{
+    if (userByPlayerId(data, arg)) { return PlayerId{arg}; }
+    return std::unexpected{fmt::format("player {} not found", arg)};
+}
+
+// A game ID is a number, all of the argument
+[[nodiscard]] auto parseGameId(const std::string_view arg) -> std::expected<std::int32_t, std::string>
+{
+    auto number = std::int32_t{};
+    const auto last = std::next(std::data(arg), std::ssize(arg));
+    const auto [end, ec] = std::from_chars(std::data(arg), last, number);
+    if (ec != std::errc{} or end != last) { return std::unexpected{fmt::format("invalid game ID {}", arg)}; }
+    return number;
+}
+
+// The values of an argument, whether docopt gives one or a list
+[[nodiscard]] auto argValues(const docopt::value& value) -> std::vector<std::string>
+{
+    if (value.isStringList()) { return value.asStringList(); }
+    if (value.isString()) { return {value.asString()}; }
+    return {};
+}
+
+// The parsed values in the order given, each once; what isn't valid goes to the errors
+template<typename Parse>
+[[nodiscard]] auto parseEach(const std::vector<std::string>& args, Parse&& parse, Errors& errors)
+{
+    using Value = std::invoke_result_t<Parse&, const std::string&>::value_type;
+    auto values = std::vector<Value>{};
+    for (const auto& arg : args) {
+        auto parsed = std::invoke(parse, arg);
+        if (not parsed) {
+            errors.push_back(std::move(parsed.error()));
+        } else if (not rng::contains(values, *parsed)) {
+            values.push_back(std::move(*parsed));
+        }
+    }
+    return values;
+}
+
+[[nodiscard]] auto failWith(const Errors& errors) -> int
+{
+    for (const auto& error : errors) { PREF_E("{}", error); }
+    PREF_E("Nothing is done: {} of the values are not valid", std::size(errors));
+    return 1;
+}
+
+// Before the output of each of several players, whose it is
+auto printHeader(const GameData& data, const PlayerIdView playerId) -> void
+{
+    const auto name = userByPlayerId(data, playerId).transform([](const User& user) { return user.player_name(); });
+    std::println("== {} | {} ==", playerId, name.value_or("<unknown>"));
+}
+
+auto run(const std::map<std::string, docopt::value>& args) -> int
+{
+    const auto path = args.at("<path>").asString();
+    // The games with their deals are most of the database: they are neither loaded nor, when the data is stored,
+    // written; the games to show are loaded on their own
+    auto data = loadGameData(path, Games::None);
+    auto errors = Errors{};
+    const auto isSet = [&](const char* const key) { return args.at(key).asBool(); };
+    const auto playerIdsOf = [&](const char* const key) {
+        return parseEach(
+            argValues(args.at(key)), [&](const std::string& arg) { return parsePlayerId(data, arg); }, errors);
+    };
+    const auto gameIds = [&] { return parseEach(argValues(args.at("<game>")), parseGameId, errors); };
+    // The same for each player, with a header before each when there are several
+    const auto forEachPlayer = [&](const std::vector<PlayerId>& playerIds, const auto& action) {
+        for (const auto& playerId : playerIds) {
+            if (std::size(playerIds) > 1) { printHeader(data, playerId); }
+            action(data, playerId);
+        }
+    };
+
+    if (isSet("show")) {
+        if (isSet("--users")) {
+            listUsers(data);
+        } else if (isSet("--seasons")) {
+            showSeasons(data);
+        } else if (isSet("--game")) {
+            auto games = std::vector<Game>{};
+            for (const auto gameId : gameIds()) {
+                if (auto game = loadGame(path, gameId)) {
+                    games.push_back(std::move(*game));
+                } else {
+                    errors.push_back(fmt::format("game {} not found", gameId));
+                }
+            }
+            if (not std::empty(errors)) { return failWith(errors); }
+            for (const auto& game : games) {
+                if (&game != &games.front()) { std::println(); }
+                showGame(data, game);
+            }
+        } else {
+            const auto playerIds = playerIdsOf("<id>");
+            if (not std::empty(errors)) { return failWith(errors); }
+            if (isSet("--user")) {
+                for (const auto& playerId : playerIds) {
+                    if (playerId != playerIds.front()) { std::println(); }
+                    showUser(data, playerId);
+                }
+            } else if (isSet("--tokens")) {
+                forEachPlayer(playerIds, showTokens);
+            } else if (isSet("--friends")) {
+                forEachPlayer(playerIds, showFriends);
+            } else if (isSet("--games")) {
+                forEachPlayer(playerIds, showGames);
+            }
+        }
+        return 0;
+    }
+
+    if (isSet("remove")) {
+        if (isSet("--season")) {
+            removeSeason(data);
+        } else if (isSet("--friend")) {
+            // A friend who is no friend changes nothing and isn't an error
+            const auto playerIds = playerIdsOf("<id>");
+            const auto friendIds = playerIdsOf("<friend>");
+            if (not std::empty(errors)) { return failWith(errors); }
+            for (const auto& friendId : friendIds) { removeFriend(data, playerIds.front(), friendId); }
+        } else if (isSet("--game")) {
+            const auto playerIds = playerIdsOf("<id>");
+            const auto games = gameIds();
+            if (std::empty(errors)) {
+                const auto& user = userByPlayerId(data, playerIds.front())->get();
+                for (const auto gameId : games) {
+                    if (not rng::contains(user.games(), gameId, &UserGame::id)) {
+                        errors.push_back(fmt::format("game {} of player {} not found", gameId, playerIds.front()));
+                    }
+                }
+            }
+            if (not std::empty(errors)) { return failWith(errors); }
+            for (const auto gameId : games) { removeGame(data, playerIds.front(), gameId); }
+        } else {
+            const auto playerIds = playerIdsOf("<id>");
+            // Given with tokens, there is one player (the usage)
+            const auto tokens = argValues(args.at("--token"));
+            if (std::empty(errors) and not std::empty(tokens)) {
+                const auto& user = userByPlayerId(data, playerIds.front())->get();
+                for (const auto& token : tokens) {
+                    if (not rng::contains(user.auth_tokens(), token)) {
+                        errors.push_back(fmt::format("token {} of player {} not found", token, playerIds.front()));
+                    }
+                }
+            }
+            if (not std::empty(errors)) { return failWith(errors); }
+            if (isSet("--tokens")) {
+                for (const auto& playerId : playerIds) { removeTokens(data, playerId, tokens); }
+            } else if (isSet("--user")) {
+                for (const auto& playerId : playerIds) { removeUser(data, playerId); }
+            } else if (isSet("--games")) {
+                for (const auto& playerId : playerIds) { removeGames(data, playerId); }
+            } else if (isSet("--subscription")) {
+                for (const auto& playerId : playerIds) { setSubscription(data, playerId, false); }
+                printSubscriptionNote();
+            }
+        }
+        storeGameData(path, data, Games::None);
+        return 0;
+    }
+
+    if (isSet("add")) {
+        if (isSet("--user")) {
+            addUser(data, args.at("<name>").asString(), args.at("<password>").asString());
+        } else if (isSet("--season")) {
+            addSeason(data);
+        } else if (isSet("--friend")) {
+            // Friends already change nothing and aren't an error
+            const auto playerIds = playerIdsOf("<id>");
+            const auto friendIds = playerIdsOf("<friend>");
+            if (not std::empty(playerIds) and rng::contains(friendIds, playerIds.front())) {
+                errors.push_back(fmt::format("player {} cannot be their own friend", playerIds.front()));
+            }
+            if (not std::empty(errors)) { return failWith(errors); }
+            for (const auto& friendId : friendIds) { addFriend(data, playerIds.front(), friendId); }
+        } else if (isSet("--subscription")) {
+            const auto playerIds = playerIdsOf("<id>");
+            if (not std::empty(errors)) { return failWith(errors); }
+            for (const auto& playerId : playerIds) { setSubscription(data, playerId, true); }
+            printSubscriptionNote();
+        }
+        storeGameData(path, data, Games::None);
+    }
+    return 0;
 }
 
 } // namespace
@@ -454,83 +660,7 @@ auto setSubscription(GameData& data, const PlayerIdView playerId, const bool sub
 auto main(int argc, char** argv) -> int
 {
     try {
-        const auto args = docopt::docopt(std::string{pref::Usage}, {std::next(argv), std::next(argv, argc)});
-        const auto path = args.at("<path>").asString();
-        // The games with their deals are most of the database: they are neither loaded nor, when the data is stored,
-        // written; the one game to show is loaded on its own
-        auto data = pref::loadGameData(path, pref::Games::None);
-        const auto parseInt32 = [](const std::string& value) -> std::optional<std::int32_t> {
-            auto number = std::int32_t{};
-            const auto first = std::data(value);
-            const auto last = std::next(first, std::ssize(value));
-            if (std::from_chars(first, last, number).ec != std::errc{}) { return std::nullopt; }
-            return number;
-        };
-        if (args.at("show").asBool()) {
-            if (args.at("--users").asBool()) {
-                pref::listUsers(data);
-            } else if (args.at("--user").asBool()) {
-                pref::showUser(data, args.at("<id>").asString());
-            } else if (args.at("--tokens").asBool()) {
-                pref::showTokens(data, args.at("<id>").asString());
-            } else if (args.at("--friends").asBool()) {
-                pref::showFriends(data, args.at("<id>").asString());
-            } else if (args.at("--seasons").asBool()) {
-                pref::showSeasons(data);
-            } else if (args.at("--games").asBool()) {
-                pref::showGames(data, args.at("<id>").asString());
-            } else if (args.at("--game").asBool()) {
-                const auto game = args.at("<game>").asString();
-                if (const auto parsed = parseInt32(game)) {
-                    const auto gameId = *parsed;
-                    if (const auto stored = pref::loadGame(path, gameId)) {
-                        pref::showGame(data, *stored);
-                    } else {
-                        PREF_W("{} not found", PREF_V(gameId));
-                    }
-                } else {
-                    PREF_W("Invalid {}", PREF_V(game));
-                    return 1;
-                }
-            }
-        } else if (args.at("remove").asBool()) {
-            if (args.at("--tokens").asBool()) {
-                const auto tokenOpt
-                    = args.at("--token").isString() ? std::optional{args.at("--token").asString()} : std::nullopt;
-                pref::removeTokens(data, args.at("<id>").asString(), tokenOpt);
-            } else if (args.at("--user").asBool()) {
-                pref::removeUser(data, args.at("<id>").asString());
-            } else if (args.at("--friend").asBool()) {
-                pref::removeFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
-            } else if (args.at("--season").asBool()) {
-                pref::removeSeason(data);
-            } else if (args.at("--subscription").asBool()) {
-                pref::setSubscription(data, args.at("<id>").asString(), false);
-            } else if (args.at("--games").asBool()) {
-                pref::removeGames(data, args.at("<id>").asString());
-            } else if (args.at("--game").asBool()) {
-                const auto game = args.at("<game>").asString();
-                if (const auto num = parseInt32(game)) {
-                    pref::removeGame(data, args.at("<id>").asString(), *num);
-                } else {
-                    PREF_W("Invalid {}", PREF_V(game));
-                    return 1;
-                }
-            }
-            pref::storeGameData(path, data, pref::Games::None);
-        } else if (args.at("add").asBool()) {
-            if (args.at("--user").asBool()) {
-                pref::addUser(data, args.at("<name>").asString(), args.at("<password>").asString());
-            } else if (args.at("--friend").asBool()) {
-                pref::addFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
-            } else if (args.at("--season").asBool()) {
-                pref::addSeason(data);
-            } else if (args.at("--subscription").asBool()) {
-                pref::setSubscription(data, args.at("<id>").asString(), true);
-            }
-            pref::storeGameData(path, data, pref::Games::None);
-        }
-        return 0;
+        return pref::run(docopt::docopt(std::string{pref::Usage}, {std::next(argv), std::next(argv, argc)}));
     } catch (const std::exception& error) {
         PREF_DE(error);
         return 1;
