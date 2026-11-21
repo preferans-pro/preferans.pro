@@ -1030,40 +1030,70 @@ struct Ping {
     double rtt = static_cast<double>(InvalidRtt);
 };
 
-[[nodiscard]] auto getCard(const CardNameView name) -> const Card&
-{
-    static auto allCards = std::invoke([&] {
-        auto result = std::map<CardNameView, Card>{};
-        const auto add = [&](const CardNameView name) { result.emplace(name, Card{name}); };
-#define PREF_X(PREF_CARD_NAME) add(PREF_CARD_NAME);
+// The textures of the cards, loaded one card a frame after the start (`loadNextCards`), not all of them before the
+// first frame: a PNG decoded and resized per texture takes seconds there, in which the browser shows nothing new, not
+// even the pointer over a link of the loading screen. A card that is needed before its turn is loaded then. The map
+// keeps a card where it is, so a reference to one stays good.
+template<typename CardType>
+struct CardTextures {
+    std::map<CardNameView, CardType> cards;
+    bool isComplete = false;
+
+    [[nodiscard]] auto get(const CardNameView name) -> const CardType&
+    {
+        if (const auto it = cards.find(name); it != std::end(cards)) { return it->second; }
+        // The key and the card keep the name of the list, which lives as long as the program: the one asked with may
+        // be a view of a message
+#define PREF_X(PREF_CARD_NAME)                                                                                         \
+    if (name == (PREF_CARD_NAME)) { return cards.emplace(PREF_CARD_NAME, CardType{PREF_CARD_NAME}).first->second; }
         PREF_CARDS
 #undef PREF_X
-        return result;
-    });
-    return allCards.at(name);
+        PREF_DE(name);
+        std::unreachable();
+    }
+
+    // Loads the next card that isn't loaded yet: false when all are
+    auto loadNext() -> bool
+    {
+        if (isComplete) { return false; }
+#define PREF_X(PREF_CARD_NAME)                                                                                         \
+    if (not cards.contains(PREF_CARD_NAME)) {                                                                          \
+        std::ignore = get(PREF_CARD_NAME);                                                                             \
+        return true;                                                                                                   \
+    }
+        PREF_CARDS
+#undef PREF_X
+        isComplete = true;
+        return false;
+    }
+};
+
+[[nodiscard]] auto cardTextures() -> CardTextures<Card>&
+{
+    static auto textures = CardTextures<Card>{};
+    return textures;
 }
 
-auto loadCards() -> void
-{ auto&& _ = getCard(PREF_SEVEN_OF_SPADES); }
+[[nodiscard]] auto smallCardTextures() -> CardTextures<SmallCard>&
+{
+    static auto textures = CardTextures<SmallCard>{};
+    return textures;
+}
+
+[[nodiscard]] auto getCard(const CardNameView name) -> const Card&
+{ return cardTextures().get(name); }
 
 auto loadCardShineShader() -> void;
 auto loadScreenShader() -> void;
 
 [[nodiscard]] auto getSmallCard(const CardNameView name) -> const SmallCard&
-{
-    static auto allCards = std::invoke([&] {
-        auto result = std::map<CardNameView, SmallCard>{};
-        const auto add = [&](const CardNameView name) { result.emplace(name, SmallCard{name}); };
-#define PREF_X(PREF_CARD_NAME) add(PREF_CARD_NAME);
-        PREF_CARDS
-#undef PREF_X
-        return result;
-    });
-    return allCards.at(name);
-}
+{ return smallCardTextures().get(name); }
 
-auto loadSmallCards() -> void
-{ auto&& _ = getSmallCard(PREF_SEVEN_OF_SPADES); }
+// One card a frame, the big ones first, until all are loaded
+auto loadNextCards() -> void
+{
+    if (not cardTextures().loadNext()) { std::ignore = smallCardTextures().loadNext(); }
+}
 
 struct PassGameTalon {
     const Card* first = nullptr;
@@ -12637,6 +12667,7 @@ auto drawWindows(const float reservedTop) -> void
 
 auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 {
+    loadNextCards();
     updateMusic(ctx().sound.soundTrack);
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
@@ -12794,8 +12825,6 @@ int main(const int argc, const char* const argv[])
     pref::loadDeck(pref::loadFromLocalStorage("deck"));
     ctx.initialFont = GuiGetFont();
     pref::loadFonts();
-    pref::loadCards();
-    pref::loadSmallCards();
     pref::loadCardShineShader();
     pref::loadScreenShader();
     const auto resize

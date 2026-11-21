@@ -1,0 +1,8 @@
+User-agent: *
+Disallow: /prefadmin/
+Disallow: /prefbuff/api/
+
+# Yandex: the language of a link and the tag of where a visitor came from don't change the page
+Clean-param: lang&ref /
+
+Sitemap: https://preferans.pro/sitemap.xml

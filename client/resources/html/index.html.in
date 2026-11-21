@@ -1,15 +1,61 @@
 <!doctype html>
-<html lang="en-us">
+<html lang="ru">
   <head>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no"/>
-    <title>Preferans</title>
+    <title>Преферанс онлайн — играть бесплатно с друзьями | Preferans Pro</title>
+    <meta name="description" content="Играйте в преферанс (сочинку) онлайн бесплатно: втроём, в браузере, без скачивания. С друзьями или с кем угодно, сезоны и лиги, подсчёт пули автоматически."/>
+    <link rel="canonical" href="https://preferans.pro/"/>
+    <link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
+    <link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
+    <link rel="alternate" hreflang="en" href="https://preferans.pro/en/"/>
+    <link rel="alternate" hreflang="x-default" href="https://preferans.pro/"/>
+    <meta property="og:type" content="website"/>
+    <meta property="og:site_name" content="Preferans Pro"/>
+    <meta property="og:locale" content="ru_RU"/>
+    <meta property="og:locale:alternate" content="uk_UA"/>
+    <meta property="og:locale:alternate" content="en_US"/>
+    <meta property="og:title" content="Преферанс онлайн — играть бесплатно с друзьями"/>
+    <meta property="og:description" content="Сочинка на троих в браузере: с друзьями или с кем угодно. Без скачивания."/>
+    <meta property="og:url" content="https://preferans.pro/"/>
+    <meta property="og:image" content="https://preferans.pro/og.png"/>
+    <meta property="og:image:width" content="2400"/>
+    <meta property="og:image:height" content="1260"/>
+    <meta name="twitter:card" content="summary_large_image"/>
+    <meta name="theme-color" content="#282a36"/>
+    <link rel="icon" href="/favicon.ico"/>
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png"/>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": ["VideoGame", "WebApplication"],
+          "name": "Преферанс Pro",
+          "alternateName": ["Preferans Pro", "Преферанс онлайн"],
+          "url": "https://preferans.pro/",
+          "image": "https://preferans.pro/og.png",
+          "description": "Преферанс (сочинка) онлайн на троих в браузере: с друзьями или с кем угодно, сезоны и лиги, подсчёт пули автоматически.",
+          "inLanguage": ["ru", "uk", "en"],
+          "genre": "Card game",
+          "gamePlatform": "Web browser",
+          "applicationCategory": "GameApplication",
+          "operatingSystem": "Any",
+          "playMode": "MultiPlayer",
+          "numberOfPlayers": { "@type": "QuantitativeValue", "value": 3 },
+          "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+        },
+        {
+          "@type": "WebSite",
+          "name": "Preferans Pro",
+          "alternateName": "Преферанс Pro",
+          "url": "https://preferans.pro/",
+          "inLanguage": "ru"
+        }
+      ]
+    }
+    </script>
     <style>
-      @font-face {
-        font-family: "PreferansClient";
-        src: url("resources/fonts/DejaVuSans.ttf") format("truetype");
-        font-display: swap;
-      }
       html, body {
         width: 100%;
         height: 100%;
@@ -34,6 +80,9 @@
         opacity: 0;
         visibility: hidden;
       }
+      body.game-ready .loading-spinner {
+        animation: none;
+      }
       .loading-panel {
         display: flex;
         flex-direction: column;
@@ -48,7 +97,7 @@
         justify-content: center;
         gap: 3px;
         max-width: 100%;
-        font-family: "PreferansClient", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+        font-family: "DejaVu Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
         font-size: 42px;
       }
       .loading-title-top {
@@ -119,6 +168,22 @@
         font: 400 14px/1.4 sans-serif;
         color: rgba(248, 248, 242, 0.74);
       }
+      .loading-about {
+        max-width: 560px;
+        margin-top: 8px;
+        text-align: center;
+        font: 400 15px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+        color: rgba(248, 248, 242, 0.62);
+      }
+      .loading-about h1 {
+        margin: 0 0 6px;
+        font-size: 18px;
+        font-weight: 400;
+        color: rgba(248, 248, 242, 0.86);
+      }
+      .loading-about p { margin: 0 0 8px; }
+      .loading-about a { color: #bd93f9; text-decoration: none; }
+      .loading-about a:hover { color: #ffb86c; }
       @keyframes loading-spin {
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
@@ -150,8 +215,8 @@
         <div class="loading-title" aria-label="Preferans Pro">
           <div class="loading-title-top">
             <span class="loading-title-main">
-              <span class="loading-title-main-shadow" aria-hidden="true" id="loading-title-main-shadow">PREFERANS</span>
-              <span class="loading-title-main-text" id="loading-title-main-text">PREFERANS</span>
+              <span class="loading-title-main-shadow" aria-hidden="true" id="loading-title-main-shadow">ПРЕФЕРАНС</span>
+              <span class="loading-title-main-text" id="loading-title-main-text">ПРЕФЕРАНС</span>
             </span>
             <span class="loading-title-pro-wrap">
               <span class="loading-title-pro">PRO</span>
@@ -160,7 +225,17 @@
           </div>
         </div>
         <div class="loading-spinner" aria-hidden="true"></div>
-        <div class="loading-status" id="loading-status">Loading game...</div>
+        <div class="loading-status" id="loading-status">Загрузка игры...</div>
+        <!-- What the page is, for whoever reads it before the game is there (search engines too); in the language of
+             the player (`loadingTexts`) -->
+        <div class="loading-about">
+          <h1 id="about-title">Преферанс онлайн</h1>
+          <p id="about-text">Классический преферанс на троих в браузере: сочинка, пуля до 10, вист и полвиста, мизер и
+            распасы. Играйте с друзьями или найдите игру с кем угодно — бесплатно и без скачивания.</p>
+          <p><a id="about-rules" href="/ru/rules/">Правила преферанса</a> ·
+            <a id="about-other-1" href="/ua/" hreflang="uk">Українською</a> ·
+            <a id="about-other-2" href="/en/" hreflang="en">In English</a></p>
+        </div>
       </div>
     </div>
     <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()"></canvas>
@@ -170,6 +245,11 @@
       var languages = ["english", "ukrainian", "russian"];
 
       function pickLanguage() {
+        // A search engine gets the page as it is written, in Russian, whatever language it says it reads
+        if (/bot|crawl|spider|slurp|yandex|google|bing|baidu|duckduck|facebookexternalhit|telegram|vkshare/i
+            .test(navigator.userAgent)) {
+          return "russian";
+        }
         var fromLink = new URLSearchParams(window.location.search).get("lang");
         if (languages.indexOf(fromLink) >= 0) {
           try { localStorage.setItem("preferans_language", fromLink); } catch (e) {}
@@ -193,20 +273,48 @@
       var language = pickLanguage();
       var loadingTexts = {
         english: { title: "PREFERANS", loading: "Loading game...", remaining: "Loading game... {n} remaining",
-                   failed: "Loading failed. Check the browser console." },
+                   failed: "Loading failed. Check the browser console.",
+                   about: "Preferans online",
+                   aboutText: "Classic three-player preferans in the browser: Sochi, a pool of 10, whist and half-whist, "
+                     + "misère and passing rounds. Play with friends or find a match with anyone, free and with nothing "
+                     + "to download.",
+                   rules: "Preferans rules", rulesUrl: "/en/rules/",
+                   others: [["/ru/", "ru", "По-русски"], ["/ua/", "uk", "Українською"]],
+                   pageTitle: "Preferans online — play free with friends | Preferans Pro" },
         ukrainian: { title: "ПРЕФЕРАНС", loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
-                     failed: "Не вдалося завантажити. Перевірте консоль браузера." },
+                     failed: "Не вдалося завантажити. Перевірте консоль браузера.",
+                     about: "Преферанс онлайн",
+                     aboutText: "Класичний преферанс на трьох у браузері: сочинка, пулька до 10, віст і піввіста, "
+                       + "мізер і розпаси. Грайте з друзями або знайдіть гру з будь-ким — безкоштовно й без завантаження.",
+                     rules: "Правила преферансу", rulesUrl: "/ua/rules/",
+                     others: [["/ru/", "ru", "По-русски"], ["/en/", "en", "In English"]],
+                     pageTitle: "Преферанс онлайн — грати безкоштовно з друзями | Preferans Pro" },
         russian: { title: "ПРЕФЕРАНС", loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
+                   pageTitle: document.title, // the page is in Russian
                    failed: "Не удалось загрузить. Проверьте консоль браузера." },
       }[language];
       document.documentElement.lang = { english: "en", ukrainian: "uk", russian: "ru" }[language];
 
       function applyLoadingTitleLanguage() {
+        document.title = loadingTexts.pageTitle;
         var shadow = document.getElementById("loading-title-main-shadow");
         var text = document.getElementById("loading-title-main-text");
         if (shadow) { shadow.textContent = loadingTexts.title; }
         if (text) { text.textContent = loadingTexts.title; }
         setLoadingStatus("");
+        if (loadingTexts.about) { // Russian is what the page has
+          document.getElementById("about-title").textContent = loadingTexts.about;
+          document.getElementById("about-text").textContent = loadingTexts.aboutText;
+          var rules = document.getElementById("about-rules");
+          rules.textContent = loadingTexts.rules;
+          rules.href = loadingTexts.rulesUrl;
+          loadingTexts.others.forEach(function (other, i) {
+            var link = document.getElementById("about-other-" + (i + 1));
+            link.href = other[0];
+            link.hreflang = other[1];
+            link.textContent = other[2];
+          });
+        }
       }
 
       function setLoadingStatus(text) {
@@ -217,11 +325,10 @@
       }
 
       function hideLoadingScreen() {
+        document.title = loadingTexts.pageTitle; // the window of the game has a title of its own
+        // Hidden, not removed: search engines read the page after its scripts have run, and the h1 and the text about
+        // the game are in the loading screen
         document.body.classList.add("game-ready");
-        window.setTimeout(function () {
-          var loadingScreen = document.getElementById("loading-screen");
-          if (loadingScreen) { loadingScreen.remove(); }
-        }, 220);
       }
 
       applyLoadingTitleLanguage();

@@ -127,11 +127,48 @@ server {
         access_log off;
     }
 
+    # The Ukrainian pages were under /uk/ (the language code) first; /ua/ is what people read as Ukrainian
+    location = /uk/pravyla/ {
+        return 301 /ua/rules/;
+    }
+
+    location ^~ /uk/ {
+        rewrite ^/uk/(.*)$ /ua/$1 permanent;
+    }
+
+    location = /og-uk.png {
+        return 301 /og-ua.png;
+    }
+
+    # The Russian rules were /pravila/ first, then /rules/, now /ru/rules/ as the other languages have them
+    location ^~ /pravila/ {
+        return 301 /ru/rules/;
+    }
+
+    location = /rules/ {
+        return 301 /ru/rules/;
+    }
+
+    # The game and the pages around it (client/web: the rules, the landing pages, robots.txt, sitemap.xml). A path that
+    # isn't there is a 404, not the game: search engines count a page that answers everything as a duplicate.
     location / {
         alias /home/olkozlo/Work/workspace/preferans/build-client/bin/;
         index index.html;
-        try_files $uri $uri/ /index.html;
+        try_files $uri $uri/ =404;
+        # The names of the files stay the same from build to build: the browser asks whether they have changed (ETag)
+        # rather than guess, so a new index.js never meets an old index.wasm
+        add_header Cache-Control "no-cache" always;
     }
+
+    error_page 404 /404.html;
+
+    # The game is big (index.wasm, index.data); compressed, it loads faster, which search engines count too
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_vary on;
+    gzip_types text/css application/javascript application/json application/xml text/xml image/svg+xml
+               application/wasm application/octet-stream;
 }
 
 server {

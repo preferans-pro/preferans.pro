@@ -140,6 +140,15 @@ if(NOT DEFINED CMAKE_WEBSOCKET_URL)
 endif()
 configure_file(${PREF_INDEX_HTML}.in ${PREF_INDEX_HTML} @ONLY)
 configure_file(resources/cards/favicon.png ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/favicon.ico COPYONLY)
+# The pages around the game (the landing pages, the rules, robots.txt, the sitemap), served next to it; not under
+# resources/, which is packed into index.data. Copied at every build, not after a link of the client: a change of the
+# pages alone links nothing
+add_custom_target(
+    web ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/web ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+    COMMENT "Copying the web pages"
+)
+add_dependencies(client web)
 
 if(CMAKE_BUILD_TYPE STREQUAL Debug)
     target_link_options(client PRIVATE -sDISABLE_EXCEPTION_CATCHING=0)
