@@ -13,6 +13,9 @@
 # sudo chmod o+x $HOME/Work/workspace/preferans
 # sudo nginx
 
+# The headers and the error pages say "nginx", not its version and the system: nothing to look known bugs up by
+server_tokens off;
+
 # The logins of Prefadmin, at most 10 a minute per address: Prefadmin limits the failed ones too
 limit_req_zone $binary_remote_addr zone=prefadmin_login:10m rate=10r/m;
 
