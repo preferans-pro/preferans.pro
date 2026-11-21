@@ -868,6 +868,22 @@ struct GameStore {
         recordChange(TermsAccepted{.playerId = PlayerId{playerId}});
     }
 
+    // The user has deleted their account: they, their tokens, both sides of their friendships and their games are gone
+    // (the deals stay, naming no user). The index of the users and the current season are made anew, of fewer users.
+    // Of the awards of the finished seasons only theirs go: the places of the others move up at the next start, when
+    // the awards are made again of the database. Returns whether there was such a user.
+    auto removeUser(const PlayerIdView playerId) -> bool
+    {
+        const auto user = findUser(playerId);
+        if (not user) { return false; }
+        auto& users = *data.mutable_users();
+        users.erase(std::next(std::begin(users), *user));
+        removeFromAllFriends(data, playerId);
+        if (seasonAwards) { seasonAwards->erase(PlayerId{playerId}); }
+        recordChange(UserRemoved{.playerId = PlayerId{playerId}});
+        return true;
+    }
+
     // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals
     auto recordDeal(const std::int32_t dealGameId, const Deal& deal) -> void
     {

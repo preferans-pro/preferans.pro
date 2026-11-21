@@ -158,6 +158,41 @@ struct SharedState {
         co_return playerId;
     }
 
+    // The hash of the password of the player, to check it again (see `removeUser`)
+    [[nodiscard]] auto passwordHash(const PlayerIdView playerId) -> task<std::optional<std::string>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return userByPlayerId(std::as_const(store), playerId).transform([](const User& user) {
+            return std::string{user.password()};
+        });
+    }
+
+    // The player has deleted their account, see `GameStore::removeUser`. They have left their table: a player who
+    // holds a seat still (they have come back on another connection meanwhile) isn't removed. Their friends who look
+    // at the list of friends get it again, without them.
+    [[nodiscard]] auto removeUser(const PlayerIdView playerId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (sessions.contains(playerId)) { co_return false; }
+        const auto friendIds = userByPlayerId(std::as_const(store), playerId)
+                                   .transform([](const User& user) {
+                                       return std::vector<PlayerId>(
+                                           std::begin(user.friends()), std::end(user.friends()));
+                                   })
+                                   .value_or(std::vector<PlayerId>{});
+        dropInvitesOf(playerId);
+        friendSubscribers.erase(playerId);
+        if (not store.removeUser(playerId)) { co_return false; }
+        store.save();
+        const auto message = makeMessage(FriendsRequest{}).SerializeAsString();
+        for (const auto& id : friendIds) {
+            const auto it = friendSubscribers.find(id);
+            if (it == std::end(friendSubscribers)) { continue; }
+            if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
+        }
+        co_return true;
+    }
+
     // The player the token belongs to
     [[nodiscard]] auto authenticate(const PlayerIdView playerId, const std::string_view serverAuthToken)
         -> task<std::optional<Authenticated>>

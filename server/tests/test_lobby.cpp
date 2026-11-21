@@ -2931,6 +2931,156 @@ TEST_CASE("sign-up")
     }
 }
 
+TEST_CASE("a player deletes their account")
+{
+    static constexpr auto password = "secretsecret"sv;
+    const auto makeDeleteAccount = [](const Client& client, const std::string_view pass) {
+        auto result = DeleteAccount{};
+        result.set_player_id(client.id);
+        result.set_password(std::string{pass});
+        return result;
+    };
+    const auto answerOf = [](const Client& client) {
+        const auto responses = received<DeleteAccountResponse>(client);
+        REQUIRE(std::size(responses) == 1);
+        return responses.front().error();
+    };
+
+    SECTION("the server")
+    {
+        auto test = TestServer{};
+        auto& server = test.server;
+        auto& store = server.shared.store;
+        auto& data = store.data;
+        for (const auto* name : {"anna", "boris", "clara"}) {
+            addUser(data, name).set_password(hashPassword(password));
+        }
+        befriend(data, {"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
+        auto& anna = *clients[0];
+        auto& boris = *clients[1];
+
+        SECTION("with a wrong password nothing changes")
+        {
+            test.send(boris, makeDeleteAccount(boris, "wrongpassword"));
+            REQUIRE(answerOf(boris) == DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD);
+            REQUIRE(store.findUser(boris.id));
+            REQUIRE(boris.session.id != 0);
+            REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "boris", "clara"}));
+        }
+
+        SECTION("not during a game")
+        {
+            test.readyCheck(clients);
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+            test.send(boris, makeDeleteAccount(boris, password));
+            REQUIRE(answerOf(boris) == DeleteAccountError::DELETE_ACCOUNT_IN_GAME);
+            REQUIRE(store.findUser(boris.id));
+            REQUIRE(test.tableOf("boris") == test.tableOf("anna"));
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+        }
+
+        SECTION("the user, their friendships and their tokens are gone")
+        {
+            test.send(boris, makeDeleteAccount(boris, password));
+            REQUIRE(answerOf(boris) == DeleteAccountError::DELETE_ACCOUNT_OK);
+            REQUIRE(boris.session.id == 0);
+            REQUIRE_FALSE(store.findUser(boris.id));
+            REQUIRE_FALSE(store.findUserByName("boris"));
+            REQUIRE_FALSE(tableByPlayer(server, boris.id));
+            REQUIRE(std::size(data.users()) == 2);
+            REQUIRE(not rng::contains(userByPlayerId(store, anna.id)->get().friends(), boris.id));
+            REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "clara"}));
+            REQUIRE(rng::any_of(received<PlayerLeft>(anna), [&](const auto& left) {
+                return left.player_id() == boris.id;
+            }));
+            // the others are found as before: the index is made again
+            REQUIRE(userByPlayerId(store, idOf("clara"))->get().player_name() == "clara");
+            REQUIRE(store.currentSeasonGames(idOf("clara")).games_size() == 0);
+            REQUIRE(store.season);
+            REQUIRE(store.season->players.size() == 2);
+            REQUIRE_FALSE(store.season->players.contains(boris.id));
+
+            // what the connection sends afterwards counts for nothing
+            test.send(boris, makeDeleteAccount(boris, password));
+            REQUIRE(std::size(received<DeleteAccountResponse>(boris)) == 1);
+
+            // the token and the password don't log in anymore, the name is free
+            auto& token = test.connect("boris");
+            token.authToken = boris.authToken;
+            test.send(token, makeAuthRequest(token));
+            REQUIRE(token.session.id == 0);
+            auto& login = test.connect("boris");
+            test.send(login, makeLoginRequest(login, password));
+            REQUIRE(login.session.id == 0);
+            auto& again = test.connect("boris");
+            test.send(again, makeSignUpRequest("boris", password));
+            REQUIRE(again.session.id != 0);
+            REQUIRE(received<LoginResponse>(again).back().player_id() != boris.id);
+        }
+
+        SECTION("the friends who look at the list get it again")
+        {
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            const auto before = std::size(received<FriendsRequest>(anna));
+            test.send(boris, makeDeleteAccount(boris, password));
+            REQUIRE(answerOf(boris) == DeleteAccountError::DELETE_ACCOUNT_OK);
+            REQUIRE(std::size(received<FriendsRequest>(anna)) > before);
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            const auto friends = received<Friends>(anna).back().friends();
+            REQUIRE(rng::none_of(friends, [&](const auto& f) { return f.player_id() == boris.id; }));
+        }
+    }
+
+    SECTION("the database")
+    {
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-delete-account-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        const auto path = dir / "game.db";
+        auto data = GameData{};
+        for (const auto* name : {"anna", "boris"}) { addUser(data, name); }
+        befriend(data, {"anna", "boris"});
+        addAuthToken(data, idOf("boris"), "token");
+        auto game = UserGame{};
+        game.set_id(1);
+        game.set_mmr(5);
+        for (const auto* name : {"anna", "boris"}) { *userByPlayerId(data, idOf(name))->get().add_games() = game; }
+        REQUIRE(storeGameData(path, data));
+
+        auto store = GameStore{path};
+        REQUIRE_FALSE(store.removeUser("id-nobody"));
+        REQUIRE_FALSE(store.isDirty);
+        REQUIRE(store.removeUser(idOf("boris")));
+        // written twice, as a write that is retried
+        const auto write = store.takeChanges();
+        REQUIRE(std::holds_alternative<UserRemoved>(write->changes.front()));
+        REQUIRE(writeStoreChanges(path, *store.db, *write));
+        REQUIRE(writeStoreChanges(path, *store.db, *write));
+        store.onWritten();
+
+        const auto stored = loadGameData(path);
+        REQUIRE(std::size(stored.users()) == 1);
+        const auto& anna = stored.users(0);
+        REQUIRE(anna.player_name() == "anna");
+        REQUIRE(std::empty(anna.friends()));
+        REQUIRE(std::size(anna.games()) == 1);
+        REQUIRE_FALSE(verifyPlayerIdAndAuthToken(stored, idOf("boris"), "token"));
+        auto db = SQLite::Database{path.string()};
+        for (const auto* table : {"users", "auth_tokens", "friends", "user_games"}) {
+            INFO(table);
+            const auto count = db.execAndGet(
+                fmt::format("SELECT COUNT(*) FROM {} WHERE player_id = '{}'", table, idOf("boris")));
+            REQUIRE(count.getInt() == 0);
+        }
+        REQUIRE(db.execAndGet(fmt::format("SELECT COUNT(*) FROM friends WHERE friend_id = '{}'", idOf("boris"))).getInt()
+                == 0);
+    }
+}
+
 TEST_CASE("the password is checked off the thread of the tables")
 {
     auto passwordChecker = net::io_context{}; // runs only when the test runs it

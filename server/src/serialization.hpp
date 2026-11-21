@@ -79,6 +79,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+[[nodiscard]] inline auto makeDeleteAccountResponse(const TableId tableId, const DeleteAccountError error) -> std::string
+{
+    PREF_I("{}, error: {}", PREF_V(tableId), DeleteAccountError_Name(error));
+    auto result = DeleteAccountResponse{};
+    result.set_error(error);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeSignUpResponse(const SignUpError error) -> std::string
 {
     PREF_I("error: {}", SignUpError_Name(error));

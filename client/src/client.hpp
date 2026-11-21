@@ -279,6 +279,22 @@ enum class GameLang : std::size_t {
     PREF_X(Lavanda, "Lavanda", "Лаванда", "Лаванда")                                                                   \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
     PREF_X(LogOutOfTheAccount, "Leave the game and log out?","Покинути гру та вийти?", "Покинуть игру и выйти?")       \
+    PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
+    PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛЕННЯ АКАУНТА", "УДАЛЕНИЕ АККАУНТА")                             \
+    PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \
+                                 "Ваш акаунт з усіма даними буде видалено.",                                           \
+                                 "Ваш аккаунт со всеми данными будет удалён.")                                         \
+    PREF_X(DeleteAccountConfirm, "Type your password to confirm.",                                                     \
+                                 "Введіть пароль для підтвердження.",                                                  \
+                                 "Введите пароль для подтверждения.")                                                  \
+    PREF_X(DeleteButton, "DELETE", "ВИДАЛИТИ", "УДАЛИТЬ")                                                              \
+    PREF_X(CancelButton, "CANCEL", "СКАСУВАТИ", "ОТМЕНА")                                                              \
+    PREF_X(WrongPassword, "Wrong password.", "Невірний пароль.", "Неверный пароль.")                                   \
+    PREF_X(FinishTheGameFirst, "Finish the game first.", "Спершу завершіть гру.", "Сначала завершите игру.")           \
+    PREF_X(AccountNotDeleted, "The account couldn't be deleted.",                                                      \
+                              "Не вдалося видалити акаунт.",                                                           \
+                              "Не удалось удалить аккаунт.")                                                           \
+    PREF_X(AccountDeleted, "Your account has been deleted.", "Ваш акаунт видалено.", "Ваш аккаунт удалён.")            \
     PREF_X(Login, "LOG IN", "ЛОГІН", "ЛОГИН")                                                                          \
     PREF_X(LoginButton, "Log In", "Логін", "Логин")                                                                    \
     PREF_X(WrongNameOrPassword, "Wrong name or password.", "Невірне ім'я або пароль.",                               \

@@ -148,8 +148,13 @@ struct TermsAccepted {
     PlayerId playerId;
 };
 
-using StoreChange
-    = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded, TermsAccepted>;
+// A user has deleted their account: the user, their tokens, both sides of their friendships and their games go
+struct UserRemoved {
+    PlayerId playerId;
+};
+
+using StoreChange = std::
+    variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded, TermsAccepted, UserRemoved>;
 
 namespace detail {
 
@@ -593,6 +598,15 @@ private:
         auto apply(const TermsAccepted& change) -> void
         { detail::run(acceptTerms, std::string_view{change.playerId}); }
 
+        auto apply(const UserRemoved& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            detail::run(removeUser, playerId);
+            detail::run(removeUserTokens, playerId);
+            detail::run(removeUserFriends, playerId, playerId);
+            detail::run(removeUserGames, playerId);
+        }
+
         SQLite::Database db;
         SQLite::Statement upsertUserGame{
             db,
@@ -613,6 +627,10 @@ private:
             "INSERT INTO users (player_id, player_name, password, version, terms_accepted) VALUES (?, ?, ?, 0, 1) "
             "ON CONFLICT (player_id) DO NOTHING"};
         SQLite::Statement acceptTerms{db, "UPDATE users SET terms_accepted = 1 WHERE player_id = ?"};
+        SQLite::Statement removeUser{db, "DELETE FROM users WHERE player_id = ?"};
+        SQLite::Statement removeUserTokens{db, "DELETE FROM auth_tokens WHERE player_id = ?"};
+        SQLite::Statement removeUserFriends{db, "DELETE FROM friends WHERE player_id = ? OR friend_id = ?"};
+        SQLite::Statement removeUserGames{db, "DELETE FROM user_games WHERE player_id = ?"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

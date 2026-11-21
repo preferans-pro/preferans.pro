@@ -597,7 +597,9 @@ struct SpeechBubbleMenu {
     std::map<PlayerId, std::string> text;
     r::Vector2 grabOffset{};
     bool moving{};
-    r::Vector2 windowBoxPos{MenuX - windowBoxW, SettingsMenu::ButtomY + Margin};
+    static constexpr auto VisiblePhrases = 8.f; // the rest scroll: the window fits under the settings
+    // under the settings, which end lower since they have DELETE ACCOUNT
+    r::Vector2 windowBoxPos{MenuX - windowBoxW, SettingsMenu::ButtomY + Margin * 3.f};
     r::Rectangle windowBox{};
 };
 
@@ -776,6 +778,29 @@ struct LogoutMessage {
     r::Vector2 grabOffset{};
     bool moving{};
     r::Vector2 windowBoxPos{VirtualW - CardBorderMargin - CardWidth - windowBoxW - 20, BorderMargin + 170};
+};
+
+// The player deletes their account: they type their password again, the server answers with DeleteAccountResponse
+struct DeleteAccountWindow {
+    bool isVisible{};
+    bool isPending{}; // sent, not answered yet
+    std::string password;
+    GameText error = GameText::None; // what the server didn't accept
+
+    auto show() -> void
+    {
+        isVisible = true;
+        isPending = false;
+        password.clear();
+        error = GameText::None;
+    }
+
+    auto hide() -> void
+    {
+        isVisible = false;
+        isPending = false;
+        password.clear();
+    }
 };
 
 struct PlayerLeftPopUp {
@@ -1094,6 +1119,7 @@ struct Context {
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
     double pendingSince{}; // when the login or the sign-up was asked for
     GameText loginError = GameText::None; // why the login didn't work out, shown in its window
+    GameText loginNotice = GameText::None; // what the login window tells when it is shown again (an account deleted)
     mutable std::map<PlayerId, Player> players;
     std::vector<PlayerId> tableOrder;
     std::unordered_map<PlayerId, int> ladderMmr;
@@ -1132,6 +1158,7 @@ struct Context {
     LadderMenu ladderMenu;
     MiserCardsPanel miserCardsPanel;
     LogoutMessage logoutMessage;
+    DeleteAccountWindow deleteAccountWindow;
     SignUp signUp;
     LoginTerms loginTerms;
     // the player has just accepted the terms of use at a login: the login is asked for again, saying so
@@ -1144,6 +1171,7 @@ struct Context {
     PartyInvitePopUp partyInvitePopUp;
     PartyNotice partyNotice;
     float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
+    float lobbyButtonsTop{}; // where the buttons under the players of the lobby start (FIND MATCH, PLAY), 0 before
     TalonDiscardPopUp talonDiscardPopUp;
     OfferButton offerButton;
     OfferPopUp offerPopUp;
@@ -3080,11 +3108,28 @@ auto sendAuthRequest(const bool acceptTerms = false) -> void
     if (not sendMessage(ctx().ws, makeMessage(request))) { ctx().isLoginInProgress = false; }
 }
 
+// Sent from the window of the deletion, answered with DeleteAccountResponse (`handleDeleteAccountResponse`)
+auto sendDeleteAccount(const std::string& password) -> void
+{
+    auto request = DeleteAccount{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_password(password);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
 auto sendLogout() -> void
 { sendMessage(ctx().ws, makeMessage(makeLogout(ctx().myPlayerId, ctx().authToken))); }
 
+// What is done in the lobby (PLAY, ACCEPT, DECLINE, FIND MATCH, CANCEL, LEAVE PARTY) closes the window of the
+// deletion of the account: the player has chosen to play
+auto closeDeleteAccountWindow() -> void
+{ ctx().deleteAccountWindow.hide(); }
+
 auto sendReadyCheck(const ReadyCheckState state) -> void
-{ sendMessage(ctx().ws, makeMessage(makeReadyCheck(ctx().myPlayerId, state))); }
+{
+    closeDeleteAccountWindow();
+    sendMessage(ctx().ws, makeMessage(makeReadyCheck(ctx().myPlayerId, state)));
+}
 
 auto sendFriendsRequest() -> void
 {
@@ -3118,11 +3163,13 @@ auto sendFindMatch(const bool isRetry = false) -> void
     auto request = FindMatch{};
     request.set_player_id(ctx().myPlayerId);
     request.set_retry(isRetry);
+    if (not isRetry) { closeDeleteAccountWindow(); } // a retry is sent by the client itself
     sendMessage(ctx().ws, makeMessage(request));
 }
 
 auto sendLeaveParty() -> void
 {
+    closeDeleteAccountWindow();
     auto request = LeaveParty{};
     request.set_player_id(ctx().myPlayerId);
     sendMessage(ctx().ws, makeMessage(request));
@@ -3285,6 +3332,7 @@ auto handleLoginResponse(const Message& msg) -> void
     ctx().signUp = {}; // a player who has signed up is logged in
     ctx().isLoginPending = false;
     ctx().loginError = GameText::None;
+    ctx().loginNotice = GameText::None;
     ctx().stage = loginResponse->stage();
     if (ctx().stage != GameStage::UNKNOWN) { ctx().isGameStarted = true; }
     PREF_D("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(ctx().stage));
@@ -3297,6 +3345,36 @@ auto handleLoginResponse(const Message& msg) -> void
         storePasswordCredential(credential->first, credential->second);
     }
     finishLogin(*loginResponse);
+}
+
+auto forgetSession(const char* reason) -> void;
+
+// The account is deleted: the player is logged out and the login window tells so. Otherwise the window of the
+// deletion tells why it isn't.
+auto handleDeleteAccountResponse(const Message& msg) -> void
+{
+    const auto response = makeMethod<DeleteAccountResponse>(msg);
+    if (not response) { return; }
+    const auto error = response->error();
+    PREF_I("error: {}", DeleteAccountError_Name(error));
+    auto& window = ctx().deleteAccountWindow;
+    window.isPending = false;
+    if (error == DeleteAccountError::DELETE_ACCOUNT_OK) {
+        forgetSession("Account deleted");
+        ctx().loginNotice = GameText::AccountDeleted;
+        return;
+    }
+    if (error == DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD) {
+        window.error = GameText::WrongPassword;
+        return;
+    }
+    if (error == DeleteAccountError::DELETE_ACCOUNT_IN_GAME) {
+        window.error = GameText::FinishTheGameFirst;
+        return;
+    }
+    // the server has let the connection go: the player has left the table, the account may be there still
+    forgetSession("Account not deleted");
+    ctx().loginError = GameText::AccountNotDeleted;
 }
 
 // The server didn't make the user
@@ -3428,6 +3506,7 @@ auto handleAuthResponse(const Message& msg) -> void
     saveSessionCookies();
     ctx().isLoginPending = false;
     ctx().loginError = GameText::None;
+    ctx().loginNotice = GameText::None;
     finishLogin(*authResponse);
 }
 
@@ -4274,6 +4353,7 @@ auto updateWindowSize() -> void
     PREF_X(Bidding) \
     PREF_X(DealCards) \
     PREF_X(DealFinished) \
+    PREF_X(DeleteAccountResponse) \
     PREF_X(FindMatch) \
     PREF_X(Forehand) \
     PREF_X(Friends) \
@@ -5096,7 +5176,10 @@ auto drawLoginScreen() -> void
 
     // what the server didn't accept is told until the player changes what they have typed
     if (auto nowTyped = typedNow(); nowTyped != typed) {
-        if (typed and not ctx().isLoginPending) { ctx().loginError = GameText::None; }
+        if (typed and not ctx().isLoginPending) {
+            ctx().loginError = GameText::None;
+            ctx().loginNotice = GameText::None;
+        }
         typed = std::move(nowTyped);
     }
     drawLoginHint(
@@ -5104,6 +5187,7 @@ auto drawLoginScreen() -> void
         std::invoke([&] {
             if (isWaitShown(ctx().isLoginPending)) { return LoginHint{GameText::LoggingIn}; }
             if (ctx().loginError != GameText::None) { return LoginHint{ctx().loginError, true}; }
+            if (ctx().loginNotice != GameText::None) { return LoginHint{ctx().loginNotice}; }
             // what is still missing
             const auto hasName = std::strlen(loginBuffer.c_str()) != 0;
             const auto hasPassword = std::strlen(passwordBuffer.c_str()) != 0;
@@ -5129,6 +5213,7 @@ auto drawLoginScreen() -> void
             return GuiButton(switchButton, signUpText.c_str());
         })) {
         ctx().loginError = GameText::None;
+        ctx().loginNotice = GameText::None;
         ctx().signUp.show();
         return;
     }
@@ -5842,6 +5927,26 @@ auto drawLoginTerms(const float reservedTop) -> void
 [[maybe_unused]] auto drawMessageBox(
     const r::Vector2& pos, const std::string& title, const std::string& message, const std::string& buttons) -> int;
 
+// The player is logged out here (a logout, an account deleted): what the client knows of the session is forgotten and
+// the connection is closed, the login window is shown
+auto forgetSession(const char* const reason) -> void
+{
+    ctx().authToken.clear();
+    removeFromLocalStoragePlayerId();
+    removeFromLocalStorageAuthToken();
+    removeSessionCookies();
+    preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
+    ctx().isLoggedIn = false;
+    ctx().sound.stopAllMusic();
+    ctx().clear();
+    ctx().scoreSheet.clear();
+    ctx().isGameStarted = false;
+    teardownAudioEngine();
+    ctx().hasSubscription = false;
+    ctx().deleteAccountWindow.hide();
+    emscripten_websocket_close(ctx().ws, 1000, reason);
+}
+
 auto drawLogoutMessage() -> void
 {
     if (not isVisible(ctx().logoutMessage)) { return; }
@@ -5859,21 +5964,102 @@ auto drawLogoutMessage() -> void
     if (clicked == PREF_NO_CLICK) { return; }
     if (clicked == PREF_OK_CLICK) {
         sendLogout();
-        ctx().authToken.clear();
-        removeFromLocalStoragePlayerId();
-        removeFromLocalStorageAuthToken();
-        removeSessionCookies();
-        preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
-        ctx().isLoggedIn = false;
-        ctx().sound.stopAllMusic();
-        ctx().clear();
-        ctx().scoreSheet.clear();
-        ctx().isGameStarted = false;
-        teardownAudioEngine();
-        ctx().hasSubscription = false;
-        emscripten_websocket_close(ctx().ws, 1000, "Logout");
+        forgetSession("Logout");
     }
     ctx().logoutMessage.isVisible = false;
+}
+
+// The player deletes their account (from the settings): what goes is told, the password is typed again, and DELETE
+// sends it. The server answers (`handleDeleteAccountResponse`): the player is logged out, or the window tells why not.
+auto drawDeleteAccountWindow() -> void
+{
+    auto& window = ctx().deleteAccountWindow;
+    if (not window.isVisible) { return; }
+    if (not ctx().isLoggedIn) {
+        window.hide();
+        return;
+    }
+    if (r::Keyboard::IsKeyPressed(KEY_ESCAPE) and not window.isPending) {
+        window.hide();
+        return;
+    }
+    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto lines = std::array{GameText::DeleteAccountWarning, GameText::DeleteAccountConfirm};
+    auto textW = 0.f;
+    for (const auto line : lines) {
+        textW = std::max(textW, ctx().fontS.MeasureText(ctx().localizeText(line), fontSize, FontSpacing).x);
+    }
+    const auto width = std::max(LoginWindowWidth, textW + pad * 4.f);
+    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 6.f + lineH * 3.f + rowH * 2.f;
+    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
+    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
+                                                 : VirtualH * 0.42f - height * 0.5f;
+    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
+    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
+    const auto isClosed = withGuiFont(ctx().fontS, [&] {
+        const auto title = ctx().localizeText(GameText::DeleteAccountTitle);
+        return GuiWindowBox(box, title.c_str()) != 0;
+    });
+    if (isClosed and not window.isPending) {
+        window.hide();
+        return;
+    }
+    for (const auto line : lines) {
+        const auto text = ctx().localizeText(line);
+        const auto w = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
+        ctx().fontS.DrawText(
+            text, {inner.x + (inner.width - w) * 0.5f, y}, fontSize, FontSpacing, getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+        y += lineH;
+    }
+    y += pad;
+    const auto passwordBox = r::Rectangle{inner.x, y, inner.width, rowH};
+    if (not window.isPending) {
+        auto isTyped = false;
+        for (auto ch = GetCharPressed(); ch != 0; ch = GetCharPressed()) {
+            // users made with pref-cli aren't held to the rules of the passwords: only a bound
+            if (ch >= 32 and ch < 127 and std::size(window.password) < 256uz) {
+                window.password.push_back(static_cast<char>(ch));
+                isTyped = true;
+            }
+        }
+        if ((r::Keyboard::IsKeyPressed(KEY_BACKSPACE) or IsKeyPressedRepeat(KEY_BACKSPACE))
+            and not std::empty(window.password)) {
+            window.password.pop_back();
+            isTyped = true;
+        }
+        if (isTyped) { window.error = GameText::None; }
+    }
+    drawInputField(passwordBox, window.password, true, not window.isPending, GameText::Password);
+    y += rowH + pad;
+    // only what the server didn't accept: an answer comes at once, a wait shown for it would flicker
+    if (not window.isPending) { drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{window.error, true}); }
+    y += lineH + pad;
+    const auto buttonW = (inner.width - pad) * 0.5f;
+    const auto deleteButton = r::Rectangle{inner.x, y, buttonW, rowH};
+    const auto cancelButton = r::Rectangle{inner.x + buttonW + pad, y, buttonW, rowH};
+    const auto canDelete = not window.isPending and not std::empty(window.password) and not ctx().isGameStarted;
+    const auto [isDeleteClicked, isCancelClicked] = withGuiFont(ctx().fontS, [&] {
+        const auto deleteText = ctx().localizeText(GameText::DeleteButton);
+        const auto cancelText = ctx().localizeText(GameText::CancelButton);
+        const auto isDelete = withGuiState(
+            STATE_DISABLED, not canDelete, [&] { return GuiButton(deleteButton, deleteText.c_str()) != 0; });
+        const auto isCancel = withGuiState(
+            STATE_DISABLED, window.isPending, [&] { return GuiButton(cancelButton, cancelText.c_str()) != 0; });
+        return std::pair{isDelete, isCancel};
+    });
+    if (isCancelClicked and not window.isPending) {
+        window.hide();
+        return;
+    }
+    if (canDelete and (isDeleteClicked or r::Keyboard::IsKeyPressed(KEY_ENTER))) {
+        window.isPending = true;
+        window.error = GameText::None;
+        sendDeleteAccount(window.password);
+    }
 }
 
 auto drawPlayerLeftPopUp() -> void
@@ -6042,6 +6228,11 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
     ctx().tooltip = formatAwards(awards);
 }
 
+// A key of the lobby (Enter: PLAY, ACCEPT; Escape: CANCEL, DECLINE), unless the window of the deletion of the account
+// is open: the keys are of that window then
+[[nodiscard]] auto isLobbyKeyPressed(const int key) -> bool
+{ return not ctx().deleteAccountWindow.isVisible and r::Keyboard::IsKeyPressed(key); }
+
 auto drawConnectedPlayers() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -6149,6 +6340,7 @@ auto drawConnectedPlayers() -> void
     const auto buttonH = maxSide * 0.5f;
     const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
     const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
+    ctx().lobbyButtonsTop = buttonY;
 
     const auto mainButton = r::Rectangle{(VirtualW * 0.5f) - (buttonW * 0.5f), buttonY, buttonW, buttonH};
     const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + fontSpacingX, buttonW, buttonH * 0.6f};
@@ -6175,7 +6367,7 @@ auto drawConnectedPlayers() -> void
     // FIXME: After reconnection, startGameButton is incorectly always visible
     if (not isMatch
         and ctx().startGameButton.isVisible
-        and (r::Keyboard::IsKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
+        and (isLobbyKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         startReadyCheck(ctx().myPlayerId);
         return;
@@ -6185,7 +6377,7 @@ auto drawConnectedPlayers() -> void
         and not ctx().startGameButton.isVisible
         and isReadyCheckAccepted(ctx().myPlayerId)
         and not isReadyCheckSucceeded()) {
-        if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)
+        if (isLobbyKeyPressed(KEY_ESCAPE)
             or GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) {
             ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
             sendReadyCheck(ReadyCheckState::DECLINED);
@@ -6194,10 +6386,10 @@ auto drawConnectedPlayers() -> void
         return;
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
-    const auto isAccepted = r::Keyboard::IsKeyPressed(KEY_ENTER)
+    const auto isAccepted = isLobbyKeyPressed(KEY_ENTER)
         or GuiButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
                      ctx().localizeText(GameText::ACCEPT).c_str());
-    const auto isDeclined = r::Keyboard::IsKeyPressed(KEY_ESCAPE)
+    const auto isDeclined = isLobbyKeyPressed(KEY_ESCAPE)
         or GuiButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
                      ctx().localizeText(GameText::DECLINE).c_str());
     if (not isAccepted and not isDeclined) { return; }
@@ -7996,7 +8188,7 @@ auto drawSpeechBubbleMenu() -> void
     static auto scrollIndex = -1;
     static auto activeIndex = -1;
     static const auto listViewEntryH = (getStyle(LISTVIEW, LIST_ITEMS_HEIGHT) + getStyle(LISTVIEW, LIST_ITEMS_SPACING));
-    const auto phrasesToShow = std::min(10.f, static_cast<float>(std::size(phrases)));
+    const auto phrasesToShow = std::min(SpeechBubbleMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
     const auto phrasesListViewH = phrasesToShow * listViewEntryH + getStyle(DEFAULT, BORDER_WIDTH) * 4.f;
     const auto sendButton
         = r::Vector2{phrasesListView.x, phrasesListView.y + phrasesListViewH + SpeechBubbleMenu::Margin};
@@ -8095,10 +8287,12 @@ auto drawSettingsMenu() -> void
     const auto deckGroupBox
         = r::Vector2{colorSchemeListView.x - margin, colorSchemeListView.y + colorSchemeListViewH + margin * 2.5f};
     const auto deckListView = r::Vector2{deckGroupBox.x + margin, deckGroupBox.y + margin};
-    static constexpr auto otherGroupBoxH = margin * 4.f;
+    static constexpr auto otherGroupBoxH = margin * 6.5f;
     const auto otherGroupBox = r::Vector2{deckListView.x - margin, deckListView.y + deckListViewH + margin * 2.5f};
     const auto fpsCheckbox = r::Vector2{otherGroupBox.x + margin, otherGroupBox.y + margin};
     const auto soundEffectsCheckbox = r::Vector2{otherGroupBox.x + margin, fpsCheckbox.y + margin * 1.5f};
+    const auto deleteAccountButton
+        = r::Rectangle{otherGroupBox.x + margin, soundEffectsCheckbox.y + margin * 1.75f, listViewW, margin * 1.75f};
     static const auto windowBoxH = (fpsCheckbox.y + otherGroupBoxH) - ctx().settingsMenu.windowBoxPos.y;
     ctx().settingsMenu.windowBox = r::Rectangle{
         ctx().settingsMenu.windowBoxPos.x, ctx().settingsMenu.windowBoxPos.y, SettingsMenu::windowBoxW, windowBoxH};
@@ -8180,6 +8374,17 @@ auto drawSettingsMenu() -> void
                 saveToLocalStorage("sound_effects", "false");
                 ctx().sound.withoutSoundEffects();
             }
+        }
+        // not during a game: the server wouldn't delete the account then
+        const auto deleteAccountText = ctx().localizeText(GameText::DeleteAccountButton);
+        const auto canDeleteAccount = ctx().isLoggedIn and not ctx().isGameStarted;
+        if (withGuiState(STATE_DISABLED, not canDeleteAccount, [&] {
+                return GuiButton(deleteAccountButton, deleteAccountText.c_str()) != 0;
+            })
+            and canDeleteAccount) {
+            ctx().settingsMenu.isVisible = false;
+            ctx().logoutMessage.isVisible = false;
+            ctx().deleteAccountWindow.show();
         }
     });
 }
@@ -9544,6 +9749,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     if (ctx().isGameStarted and ctx().isLoggedIn and ctx().areAllPlayersJoined()) { drawSpeechBubbleMenu(); }
     drawSettingsMenu();
     drawLogoutMessage();
+    drawDeleteAccountWindow();
     drawPlayerLeftPopUp();
     drawPartyInvitePopUp();
     drawPartyNotice();

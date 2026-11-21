@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 1 of 18 November 2026
+> Version 2 of 19 November 2026
 
 Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
 
@@ -39,7 +39,7 @@ To run the game, we store:
 - your list of friends, and whether you have a subscription.
 Other players see your name, rating and stars in the lobby and on the ladder. Your phrases and messages are seen only by the other players at your table; the server passes them on and does not keep them.
 Your browser keeps your player ID, your login token and your settings (in its local storage and in cookies), so that you stay logged in. Logging out removes the token from the browser.
-We use your data to run the game, and we do not sell it. You can ask the administrators privately (see section 9) to delete your account together with your games.
+We use your data to run the game, and we do not sell it. You can delete your account yourself at any time: DELETE ACCOUNT in SETTINGS, with your password. Your account, your login tokens, your friends list and your results are removed for good; games you played with others stay in their history, without your account.
 
 ## 6. Subscriptions
 Some features are available only to players with a subscription; a subscription comes with terms of its own.
@@ -60,7 +60,7 @@ Bug reports and suggestions are public. Send security problems, complaints about
 - Private reports: https://github.com/preferans-pro/preferans.pro/security
 
 ## 10. Changes to these terms
-We may change these terms from time to time. The current version is always the one shown at sign-up, and we will try to let players know about important changes. If you keep playing after a change, you accept the new version; if you do not accept it, stop playing and ask us to delete your account.
+We may change these terms from time to time. The current version is always the one shown at sign-up, and we will try to let players know about important changes. If you keep playing after a change, you accept the new version; if you do not accept it, stop playing and delete your account.
 
 ## 11. Agreement
 By pressing ACCEPT, you confirm that you have read and understood these terms, that you meet the age requirement, and that you agree to follow the code of conduct and the rules of fair play. If you do not agree, press DECLINE: the sign-up stops, and no account is created.

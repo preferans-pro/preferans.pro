@@ -1712,6 +1712,58 @@ auto handleLeaveParty(Server& server, const ChannelPtr& ch, PlayerSession& sessi
     co_await changeTable(server, ch, session, ToSolo{});
 }
 
+// The player of the session leaves the table to delete their account, as with a logout, but never during a game
+auto leaveToDeleteAccount(const TablePtr tablePtr, const PlayerSession session) -> task<DeleteAccountError>
+{
+    auto& table = *tablePtr;
+    PREF_DD(table.id, session.playerId, session.id);
+    if (not table.isSeated(session)) { co_return DeleteAccountError::DELETE_ACCOUNT_FAILED; }
+    if (table.stage != GameStage::UNKNOWN or table.isGameStarting) { co_return DeleteAccountError::DELETE_ACCOUNT_IN_GAME; }
+    co_await removePlayer(table, session.playerId, session.id);
+    co_return DeleteAccountError::DELETE_ACCOUNT_OK;
+}
+
+// The player deletes their account (`GameStore::removeUser`), with the password typed again, and not during a game. They
+// leave the table first, and the user is removed only when they hold no seat anymore: not when they have come back on
+// another connection meanwhile. The connection is left without a session then: nothing it sends counts.
+auto handleDeleteAccount(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<DeleteAccount>(session, msg, &DeleteAccount::player_id);
+    if (not request) { co_return; }
+    auto& shared = server.shared;
+    const auto reply = [&](const DeleteAccountError error) {
+        return sendToOne(ch, makeDeleteAccountResponse(session.tableId, error));
+    };
+    const auto hash = co_await shared.passwordHash(session.playerId);
+    // Argon2, as at a login: the tables don't wait for it
+    const auto isValid = hash
+        and co_await runOn(server.passwordCheckerEx, server.ex, [password = request->password(), hash = *hash] {
+                return verifyPassword(password, hash);
+            });
+    if (not isValid) {
+        co_await reply(DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD);
+        co_return;
+    }
+    auto table = co_await shared.findTable(session.tableId);
+    if (not table) {
+        co_await reply(DeleteAccountError::DELETE_ACCOUNT_FAILED);
+        co_return;
+    }
+    const auto sch = table->sch;
+    auto error = co_await stdx::starts_on(sch, leaveToDeleteAccount(std::move(table), session));
+    if (error == DeleteAccountError::DELETE_ACCOUNT_OK and not co_await shared.removeUser(session.playerId)) {
+        error = DeleteAccountError::DELETE_ACCOUNT_FAILED;
+    }
+    if (error == DeleteAccountError::DELETE_ACCOUNT_OK) {
+        PREF_I("{}, account deleted: {}, {}", PREF_V(session.tableId), PREF_V(session.playerName), PREF_V(session.playerId));
+    }
+    co_await reply(error);
+    // the player has left the table, whether or not the user is gone: the connection is logged out
+    if (error != DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD and error != DeleteAccountError::DELETE_ACCOUNT_IN_GAME) {
+        session = PlayerSession{};
+    }
+}
+
 // The connection of the session is over: its player gets the time to come back
 auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
 {
@@ -2068,6 +2120,7 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     if (method == "PartyInviteReply") { co_await handlePartyInviteReply(server, ch, session, *msg); co_return; }
     if (method == "FindMatch") { co_await handleFindMatch(server, ch, session, *msg); co_return; }
     if (method == "LeaveParty") { co_await handleLeaveParty(server, ch, session, *msg); co_return; }
+    if (method == "DeleteAccount") { co_await handleDeleteAccount(server, ch, session, *msg); co_return; }
     // The message goes to the table of the connection and to no other one, on the strand of that table.
     // The table is held until the message is handled: it may be closed in the meantime.
     auto table = co_await server.shared.findTable(session.tableId);

@@ -73,6 +73,25 @@ message Logout {
   string auth_token = 2;
 }
 
+// The player deletes their account: the user, their auth tokens, friendships and games. The password is asked for
+// again; not during a game. Answered with DeleteAccountResponse; with DELETE_ACCOUNT_OK the player has left the table
+// and is logged out.
+message DeleteAccount {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  string password = 2;
+}
+
+enum DeleteAccountError {
+  DELETE_ACCOUNT_OK = 0;
+  DELETE_ACCOUNT_WRONG_PASSWORD = 1;
+  DELETE_ACCOUNT_IN_GAME = 2;
+  DELETE_ACCOUNT_FAILED = 3;
+}
+
+message DeleteAccountResponse {
+  DeleteAccountError error = 1;
+}
+
 message PlayerJoined {
   string player_id = 1;
   string player_name = 2;
