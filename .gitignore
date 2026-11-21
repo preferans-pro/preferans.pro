@@ -21,8 +21,10 @@ server/data/
 tests/.pytest_cache/
 tests/__pycache__/
 tests/pref_pb2.py
+tests/admin_pb2.py
 tools/prefbuff/__pycache__/
 tools/prefbuff/_generated/
+tools/prefadmin/_generated/
 game_viewer.log
 benchmark-results/
 merge-perf.py

@@ -1273,6 +1273,7 @@ enum class WindowId : std::uint8_t {
     TalonDiscard, // the confirmation of the discard, or of going down three tricks
     PlayerLeft,
     PartyPopUp, // an invitation to a party, or a notice about the party
+    Announcement, // of the administrators: to everyone, or a message or a warning to the player
     Count,
 };
 
@@ -1371,6 +1372,21 @@ struct Sound {
     { stopMusic(soundTrack, isSoundTrackPaused); }
 };
 
+// An announcement of the administrators to everyone, or their message or warning to the player
+struct AnnouncementWindow {
+    std::int64_t id{};
+    std::string text; // empty: none is shown
+    AnnouncementKind kind = AnnouncementKind::ANNOUNCEMENT_ALL;
+    double visibleUntil{}; // of the clock of the window; 0: until the player closes it
+    r::Rectangle rect; // where it is, see `drawAnnouncementWindow`
+
+    [[nodiscard]] auto isVisible() const -> bool
+    { return not std::empty(text); }
+
+    auto clear() -> void
+    { text.clear(); }
+};
+
 struct Context {
     r::Font fontS;
     r::Font fontM;
@@ -1414,7 +1430,9 @@ struct Context {
     bool isLoginInProgress{};
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
     double pendingSince{}; // when the login or the sign-up was asked for
+    AnnouncementWindow announcementWindow;
     GameText loginError = GameText::None; // why the login didn't work out, shown in its window
+    std::string loginErrorDetail; // with it, what the server told: until when a ban lasts and why, say
     GameText loginNotice = GameText::None; // what the login window tells when it is shown again (an account deleted)
     mutable std::map<PlayerId, Player> players;
     std::vector<PlayerId> tableOrder;
@@ -3565,11 +3583,25 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 }
 
 // The login didn't work out: the player stays at its window and is told why
-auto failLogin(const GameText error) -> void
+auto failLogin(const GameText error, std::string detail = {}) -> void
 {
     ctx().credentialToRemember.reset();
     ctx().isLoginPending = false;
     ctx().loginError = error;
+    ctx().loginErrorDetail = std::move(detail);
+}
+
+// Until when a ban lasts (or that it is for good), and why: a line under the error of the login
+[[nodiscard]] auto banDetail(const BanNotice& ban) -> std::string
+{
+    auto result = ban.until() == 0
+        ? ctx().localizeText(GameText::SuspendedForGood)
+        : fmt::format(
+              "{} {} {}.", ctx().localizeText(GameText::SuspendedUntil), formatDate(ban.until()), formatTime(ban.until()));
+    if (not std::empty(ban.reason())) {
+        result += fmt::format(" {} {}", ctx().localizeText(GameText::BanReason), ban.reason());
+    }
+    return result;
 }
 
 // The password is kept until the answer: a user who hasn't accepted the terms of use yet is asked to, and the login is
@@ -3951,6 +3983,10 @@ auto handleLoginResponse(const Message& msg) -> void
         // the user is made, there is no table for them: they log in later
         if (ctx().signUp.isPending) {
             failSignUp(error == "server is full" ? GameText::ServerIsFull : GameText::SignUpFailed);
+        } else if (error == "banned") {
+            failLogin(GameText::AccountSuspended, loginResponse->has_ban() ? banDetail(loginResponse->ban()) : "");
+        } else if (error == "maintenance") {
+            failLogin(GameText::ServerMaintenance, std::string{loginResponse->maintenance()});
         } else if (error == "server is full") {
             failLogin(GameText::ServerIsFull);
         } else if (error.ends_with("wrong password")) {
@@ -3978,7 +4014,66 @@ auto handleLoginResponse(const Message& msg) -> void
     finishLogin(*loginResponse);
 }
 
-auto forgetSession(const char* reason) -> void;
+auto forgetSession(const char* reason, bool keepsToken = false) -> void;
+
+// An announcement of the administrators, or a message of theirs to the player: shown until it is closed, or its time
+// is over. The client is told an announcement at every login while it lasts: one that the player has closed isn't
+// shown again (its ID is kept in the local storage).
+inline constexpr auto DismissedAnnouncementKey = std::string_view{"dismissed_announcement"};
+
+auto handleAnnouncement(const Message& msg) -> void
+{
+    const auto announcement = makeMethod<Announcement>(msg);
+    if (not announcement) { return; }
+    auto& window = ctx().announcementWindow;
+    PREF_D("id: {}, kind: {}", announcement->id(), AnnouncementKind_Name(announcement->kind()));
+    // taken away by the administrators
+    if (std::empty(announcement->text())) {
+        if (window.id == announcement->id()) { window.clear(); }
+        return;
+    }
+    const auto isForEveryone = announcement->kind() == AnnouncementKind::ANNOUNCEMENT_ALL;
+    if (isForEveryone and loadFromLocalStorage(DismissedAnnouncementKey) == std::to_string(announcement->id())) {
+        return;
+    }
+    window.id = announcement->id();
+    window.text = std::string{announcement->text()};
+    window.kind = announcement->kind();
+    window.visibleUntil
+        = announcement->seconds_left() > 0 ? ctx().window.GetTime() + announcement->seconds_left() : 0.0;
+}
+
+// The player has read it: an announcement isn't shown again
+auto dismissAnnouncement() -> void
+{
+    auto& window = ctx().announcementWindow;
+    if (window.kind == AnnouncementKind::ANNOUNCEMENT_ALL) {
+        saveToLocalStorage(DismissedAnnouncementKey, std::to_string(window.id));
+    }
+    window.clear();
+}
+
+// An administrator has ended the session: the player is logged out, and the login window tells why. A player who is
+// kicked or suspended keeps the token, which the server hasn't revoked; one who is logged out everywhere or whose
+// account is deleted has none. The server closes the connection right after this: the client doesn't come back.
+auto handleSessionEnded(const Message& msg) -> void
+{
+    const auto notice = makeMethod<SessionEnded>(msg);
+    if (not notice) { return; }
+    PREF_I("reason: {}", SessionEndReason_Name(notice->reason()));
+    const auto reason = notice->reason();
+    const auto keepsToken = reason == SessionEndReason::SESSION_KICKED or reason == SessionEndReason::SESSION_BANNED;
+    forgetSession("Session ended", keepsToken);
+    if (reason == SessionEndReason::SESSION_BANNED) {
+        failLogin(GameText::AccountSuspended, banDetail(notice->ban()));
+    } else if (reason == SessionEndReason::SESSION_LOGGED_OUT) {
+        failLogin(GameText::LoggedOutByAdmin);
+    } else if (reason == SessionEndReason::SESSION_ACCOUNT_DELETED) {
+        failLogin(GameText::AccountDeletedByAdmin);
+    } else {
+        failLogin(GameText::KickedByAdmin, std::string{notice->text()});
+    }
+}
 
 // The account is deleted: the player is logged out and the login window tells so. Otherwise the window of the
 // deletion tells why it isn't.
@@ -4091,6 +4186,11 @@ auto handlePlayerUpdated(const Message& msg) -> void
         it->second.name = PlayerName{updated->player_name()};
         it->second.avatarVersion = updated->avatar_version();
     }
+    // an administrator may have renamed the player: the new name is the one they log in with
+    if (playerId == ctx().myPlayerId and updated->player_name() != ctx().myPlayerName) {
+        ctx().myPlayerName = PlayerName{updated->player_name()};
+        saveToLocalStoragePlayerName();
+    }
     for (auto& f : ctx().friendsPanel.friends | rv::filter([&](const FriendEntry& f) { return f.id == playerId; })) {
         f.name = PlayerName{updated->player_name()};
         f.avatarVersion = updated->avatar_version();
@@ -4188,6 +4288,7 @@ auto handleSignUpResponse(const Message& msg) -> void
     if (error == SignUpError::SIGN_UP_INVALID_NAME) { return failSignUp(GameText::NameRules); }
     if (error == SignUpError::SIGN_UP_INVALID_PASSWORD) { return failSignUp(GameText::PasswordRules); }
     if (error == SignUpError::SIGN_UP_PASSWORD_IS_NAME) { return failSignUp(GameText::PasswordIsName); }
+    if (error == SignUpError::SIGN_UP_MAINTENANCE) { return failSignUp(GameText::ServerMaintenance); }
     failSignUp(GameText::SignUpFailed);
 }
 
@@ -4289,6 +4390,16 @@ auto handleAuthResponse(const Message& msg) -> void
     if (const auto& error = authResponse->error(); not std::empty(error)) {
         PREF_DW(error);
         ctx().isLoginInProgress = false;
+        // a suspended player keeps the token: it works again when the ban ends
+        if (error == "banned") {
+            failLogin(GameText::AccountSuspended, authResponse->has_ban() ? banDetail(authResponse->ban()) : "");
+            return;
+        }
+        // nor is it of the player that the server lets nobody in for a while
+        if (error == "maintenance") {
+            failLogin(GameText::ServerMaintenance, std::string{authResponse->maintenance()});
+            return;
+        }
         // a token that is no longer valid is not the player's mistake: they log in with the password
         failLogin(error == "server is full" ? GameText::ServerIsFull : GameText::None);
         ctx().myPlayerId.clear();
@@ -4376,6 +4487,7 @@ auto showFriendsNotice(std::string text) -> void
     if (error == "player is busy") { return ctx().localizeText(GameText::PlayerIsBusy); }
     if (error == "invitation expired") { return ctx().localizeText(GameText::InvitationExpired); }
     if (error == "server is full") { return ctx().localizeText(GameText::ServerIsFull); }
+    if (error == "server is under maintenance") { return ctx().localizeText(GameText::NoGamesDuringMaintenance); }
     return std::string{error};
 }
 
@@ -5263,6 +5375,7 @@ auto updateWindowSize() -> void
 
 // clang-format off
 #define PREF_METHODS \
+    PREF_X(Announcement) \
     PREF_X(AudioSignal) \
     PREF_X(AuthResponse) \
     PREF_X(Avatars) \
@@ -5296,6 +5409,7 @@ auto updateWindowSize() -> void
     PREF_X(PlayerUpdated) \
     PREF_X(ReadyCheck) \
     PREF_X(SearchUsersResult) \
+    PREF_X(SessionEnded) \
     PREF_X(SetAvatarResponse) \
     PREF_X(SignUpResponse) \
     PREF_X(SpeechBubble) \
@@ -5374,9 +5488,11 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         ctx().isLoginInProgress = false; // the login window is shown again
         failLogin(GameText::ServerIsUnavailable);
     }
+    // the session is somebody else's now, or an administrator has ended it (told by `SessionEnded` before): the
+    // client doesn't come back by itself
     if (e->wasClean
         and getCloseReason(e->code) == "Policy violation"
-        and std::strcmp(e->reason, "Another tab connected") == 0) {
+        and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
         return EM_TRUE;
     }
@@ -6190,8 +6306,11 @@ struct LoginHint {
     bool isError{};
 };
 
-// Under it, dimmer, the way to the other window (`other`), unless it is `None`
-auto drawLoginHint(const r::Rectangle& area, const LoginHint hint, const GameText other = GameText::None) -> void
+// Under it, dimmer, the way to the other window (`other`), unless it is `None`. A line of what the server told
+// (`detail`) goes under the text, shortened to the width.
+auto drawLoginHint(
+    const r::Rectangle& area, const LoginHint hint, const GameText other = GameText::None, const std::string& detail = {})
+    -> void
 {
     static constexpr auto lineGap = 8.f;
     const auto fontSize = ctx().fontSizeS();
@@ -6200,12 +6319,30 @@ auto drawLoginHint(const r::Rectangle& area, const LoginHint hint, const GameTex
         const auto width = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
         ctx().fontS.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, color);
     };
-    const auto lines = (hint.text != GameText::None ? 1.f : 0.f) + (other != GameText::None ? 1.f : 0.f);
+    const auto hasDetail = hint.text != GameText::None and not std::empty(detail);
+    const auto lines = (hint.text != GameText::None ? 1.f : 0.f) + (other != GameText::None ? 1.f : 0.f)
+        + (hasDetail ? 1.f : 0.f);
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     auto y = area.y + (area.height - lineH * lines - lineGap * std::max(lines - 1.f, 0.f)) * 0.5f;
     if (hint.text != GameText::None) {
-        drawLine(hint.text, y, hint.isError ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+        const auto color = hint.isError ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        drawLine(hint.text, y, color);
         y += lineH + lineGap;
+        if (hasDetail) {
+            // as much of it as fits, by whole characters
+            auto text = detail;
+            static constexpr auto ellipsis = std::string_view{"…"};
+            while (std::size(text) > 1 and ctx().fontS.MeasureText(text, fontSize, FontSpacing).x > area.width) {
+                if (text.ends_with(ellipsis)) { text.resize(std::size(text) - std::size(ellipsis)); }
+                auto end = std::size(text) - 1;
+                while (end > 0 and (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) { --end; }
+                text.resize(end);
+                text += ellipsis;
+            }
+            const auto width = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
+            ctx().fontS.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, color);
+            y += lineH + lineGap;
+        }
     }
     if (other != GameText::None) { drawLine(other, y, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED)); }
 }
@@ -6457,7 +6594,8 @@ auto drawLoginScreen() -> void
             if (not hasPassword) { return LoginHint{GameText::EnterPassword}; }
             return LoginHint{GameText::PressEnterToLogIn};
         }),
-        isWaitShown(ctx().isLoginPending) ? GameText::None : GameText::NoAccountSignUp);
+        isWaitShown(ctx().isLoginPending) ? GameText::None : GameText::NoAccountSignUp,
+        isWaitShown(ctx().isLoginPending) or ctx().loginError == GameText::None ? std::string{} : ctx().loginErrorDetail);
 
     const auto canLogIn = not ctx().isLoginPending and hasName and hasPassword;
     const auto isEnterClicked = withGuiFont(ctx().fontS, [&] {
@@ -7141,13 +7279,16 @@ auto drawLoginTerms(const float reservedTop) -> void
     const r::Vector2& pos, const std::string& title, const std::string& message, const std::string& buttons) -> int;
 
 // The player is logged out here (a logout, an account deleted): what the client knows of the session is forgotten and
-// the connection is closed, the login window is shown
-auto forgetSession(const char* const reason) -> void
+// the connection is closed, the login window is shown. The token stays when it is still good (`keepsToken`): the server
+// has ended the session, and the player may log in with it again later.
+auto forgetSession(const char* const reason, const bool keepsToken) -> void
 {
-    ctx().authToken.clear();
-    removeFromLocalStoragePlayerId();
-    removeFromLocalStorageAuthToken();
-    removeSessionCookies();
+    if (not keepsToken) {
+        ctx().authToken.clear();
+        removeFromLocalStoragePlayerId();
+        removeFromLocalStorageAuthToken();
+        removeSessionCookies();
+    }
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
     ctx().sound.stopAllMusic();
@@ -7672,6 +7813,54 @@ auto drawPlayerLeftPopUp() -> void
         return;
     }
     ctx().playerLeftPopUp.clear();
+}
+
+// The announcement, or the message, of the administrators: its text in lines, OK under it. It is shown during a game
+// too, over the table.
+auto drawAnnouncementWindow() -> void
+{
+    auto& window = ctx().announcementWindow;
+    if (not window.isVisible()) { return; }
+    if (not ctx().isLoggedIn or (window.visibleUntil > 0.0 and ctx().window.GetTime() >= window.visibleUntil)) {
+        window.clear();
+        return;
+    }
+    // Enter is OK, Escape closes it as well (see `windowTable`)
+    if (hasKeyboard(WindowId::Announcement) and r::Keyboard::IsKeyPressed(KEY_ENTER)) {
+        dismissAnnouncement();
+        return;
+    }
+    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
+    static constexpr auto width = VirtualW * 0.34f;
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto textW = width - pad * 4.f;
+    const auto lines = wrapText(ctx().fontS, fontSize, window.text, textW);
+    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f
+        + lineH * static_cast<float>(std::size(lines)) + rowH;
+    window.rect = r::Rectangle{(VirtualW - width) * 0.5f, VirtualH * 0.18f, width, height};
+    const auto title = ctx().localizeText(std::invoke([&] {
+        if (window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING) { return GameText::AdminWarningTitle; }
+        if (window.kind == AnnouncementKind::ANNOUNCEMENT_MESSAGE) { return GameText::AdminMessageTitle; }
+        return GameText::AnnouncementTitle;
+    }));
+    const auto isClosed = withGuiFont(ctx().fontS, [&] { return GuiWindowBox(window.rect, title.c_str()) != 0; });
+    auto y = window.rect.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
+    const auto color
+        = window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    for (const auto& line : lines) {
+        ctx().fontS.DrawText(line, {window.rect.x + pad * 2.f, y}, fontSize, FontSpacing, color);
+        y += lineH;
+    }
+    y += pad;
+    static constexpr auto buttonW = VirtualW * 0.08f;
+    const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
+    const auto isOk = withGuiFont(ctx().fontS, [&] {
+        const auto okText = ctx().localizeText(GameText::Ok);
+        return GuiButton(okButton, okText.c_str()) != 0;
+    });
+    if (isClosed or isOk) { dismissAnnouncement(); }
 }
 
 auto drawTalonDiscardPopUp() -> void
@@ -11850,6 +12039,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              drawPartyNotice(); // when there is no invitation
          },
      .rect = [] { return lobbyPopUpRect(); }},
+    {.id = WindowId::Announcement,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().announcementWindow.isVisible(); },
+     .draw = [](float) { drawAnnouncementWindow(); },
+     .rect = [] { return ctx().announcementWindow.rect; },
+     .close =
+         [] {
+             dismissAnnouncement();
+             return true;
+         },
+     .takesKeys = true}, // Enter is OK
 }};
 
 // Where the entry of each window is in the table

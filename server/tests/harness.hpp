@@ -99,6 +99,10 @@ struct Client {
 template<typename Method>
 [[nodiscard]] inline auto received(const Client& client) -> std::vector<Method>
 {
+    // the name of the message is the name of its type, the one the client looks for: not only the one the server and
+    // the tests agree on
+    const auto typeName = std::string{Method{}.GetTypeName()};
+    REQUIRE(methodName<Method>() == std::string_view{typeName}.substr(typeName.rfind('.') + 1));
     auto result = std::vector<Method>{};
     for (const auto& msg : client.inbox) {
         if (msg.method() != methodName<Method>()) { continue; }

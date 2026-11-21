@@ -284,6 +284,7 @@ auto prepareNewSession(
     session.playerId = playerId;
     session.playerName = player.name; // keep the first connected player's name
     session.tableId = table.id;
+    player.conn.disconnectedAt = 0;
     if (player.conn.reconnectTimer) { player.conn.cancelReconnectTimer(table.id); }
     // the channel might be already close
     if (player.conn.ch->is_open()) { co_await player.conn.closeStream(table.id); }
@@ -553,6 +554,15 @@ auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id ses
     co_await seatOpened(table);
 }
 
+// What the table is from now on: a match since now, say, which is how long its players have looked for one
+auto setKind(Table& table, const PartyKind kind) -> void
+{
+    if (table.kind == kind) { return; }
+    table.kind = kind;
+    table.kindSince = localTimeSinceEpochInSec();
+}
+
+
 // The player of the session goes to another table: into a party, to a match, or out of either. The seat
 // changes in the shared state; here the player leaves this table, with the connection as it is, and the caller brings
 // them to the table they got. Only a player who leaves for nowhere else does it during a game, which is over then,
@@ -572,7 +582,7 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
         if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
             co_return moved;
         }
-        table.kind = moved->kind;
+        setKind(table, moved->kind);
         co_await sendPartyState(table);
         co_return moved;
     }
@@ -594,6 +604,7 @@ auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<
     if (not table.isSeated(session)) { co_return; }
     auto& player = table.player(playerId);
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(table.ex); }
+    player.conn.disconnectedAt = localTimeSinceEpochInSec();
     player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
     if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
         if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
@@ -846,6 +857,21 @@ auto updateStageGame(Table& table) -> void
     table.stage = GameStage::BIDDING;
 }
 
+// No game starts during the maintenance: the ready check of the players (of all, or of `only`) is over, and they are
+// told why
+auto refuseGame(Table& table, const std::optional<Player::Id> only) -> task<>
+{
+    PREF_DI(table.id, UnderMaintenance);
+    for (auto& [playerId, player] : table.players) {
+        if (only and playerId != *only) { continue; }
+        player.readyCheckState = ReadyCheckState::NOT_REQUESTED;
+        // as if they had declined: the client shows the button to ask again
+        std::ignore = trySendToOne(player.conn.ch, makeReadyCheck(table.id, playerId, ReadyCheckState::DECLINED));
+        std::ignore = trySendToOne(player.conn.ch, makePartyError(table.id, std::string{UnderMaintenance}));
+    }
+    co_return;
+}
+
 auto startGame(Table& table) -> task<>
 {
     assert(std::size(table.players) == NumberOfPlayers);
@@ -857,6 +883,10 @@ auto startGame(Table& table) -> task<>
     // TODO: use UTC on the server and local time zone on the client
     const auto gameStarted = localTimeSinceEpochInSec();
     const auto gameId = co_await table.shared.startGame(playerIds, gameStarted);
+    if (gameId == 0) {
+        co_await refuseGame(table, std::nullopt);
+        co_return;
+    }
     // a player may have left meanwhile: nobody plays that game
     if (not rng::equal(table.players | rv::keys, playerIds)) { co_return; }
     table.gameStarted = gameStarted;
@@ -901,10 +931,12 @@ auto takeSeat(
     session.playerId = playerId;
     session.tableId = table.id;
     PREF_DD(session.tableId, session.playerId, session.playerName, session.id, session.subscription);
-    table.players.emplace(
+    const auto [it, _] = table.players.emplace(
         session.playerId,
         Player{session.playerId, session.playerName, session.subscription, session.avatarVersion, session.id, ch});
+    it->second.seatedSince = localTimeSinceEpochInSec();
 }
+
 
 // What a player who gets to a table is answered with
 struct LoggedIn {
@@ -958,7 +990,7 @@ auto joinTable(
     if (isNew) { takeSeat(table, ch, playerId, session, sessionId); }
     PREF_DD(table.id, session.playerName, playerId);
     // the one who made the table what it is may be still on the way here
-    if (changedTable != nullptr) { table.kind = changedTable->kind; }
+    if (changedTable != nullptr) { setKind(table, changedTable->kind); }
     // Told now, before anything is waited for: the players get here one at a time, and it is the last of them who
     // makes the server ask
     const auto isLastOfMatch = changedTable != nullptr and isMatchReady(table);
@@ -994,6 +1026,12 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
         co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error())));
         co_return;
     }
+    // the player as the store has them: an administrator may have renamed them since the connection logged in
+    if (not std::empty(moved->playerName)) {
+        session.playerName = moved->playerName;
+        session.subscription = moved->subscription;
+        session.avatarVersion = moved->avatarVersion;
+    }
     if (not moved->table) { co_return; }
     sch = moved->table->sch;
     session = co_await stdx::starts_on(
@@ -1018,7 +1056,13 @@ auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, Player
     auto seat = co_await shared.seat(playerId);
     if (not seat) {
         PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
-        co_await sendLoginError(ch, std::move(seat.error()));
+        // the token of a login that hasn't happened is nobody's
+        co_await shared.revokeAuthToken(playerId, toServerAuthToken(authToken));
+        if (seat.error() == Maintenance) {
+            co_await sendToOne(ch, makeLoginMaintenance((co_await shared.maintenanceState()).message));
+        } else {
+            co_await sendLoginError(ch, std::move(seat.error()));
+        }
         co_return PlayerSession{};
     }
     const auto sch = seat->table->sch;
@@ -1060,6 +1104,12 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
     }
     assert(login);
     // NOLINTBEGIN(bugprone-unchecked-optional-access)
+    // a suspended user is told so, and until when: the password is right
+    if (login->banned) {
+        PREF_I("banned: {}, {}", PREF_V(playerName), PREF_V(login->playerId));
+        co_await sendToOne(ch, makeLoginBanned(login->bannedUntil, login->banReason));
+        co_return PlayerSession{};
+    }
     // a user who hasn't accepted the terms of use isn't logged in until they do: the client shows them and asks again
     if (not login->termsAccepted) {
         if (not loginRequest->accept_terms()) {
@@ -1091,7 +1141,10 @@ auto handleSignUpRequest(Server& server, const Message& msg, const ChannelPtr& c
     } else if (isPasswordTheName(playerName, signUpRequest->password())) {
         error = SignUpError::SIGN_UP_PASSWORD_IS_NAME;
     }
-    // no password is hashed for a name that is taken
+    // nobody signs up during the maintenance, and no password is hashed for a name that is taken
+    if (error == SignUpError::SIGN_UP_OK and (co_await shared.maintenanceState()).on) {
+        error = SignUpError::SIGN_UP_MAINTENANCE;
+    }
     if (error == SignUpError::SIGN_UP_OK and co_await shared.isNameTaken(playerName)) {
         error = SignUpError::SIGN_UP_NAME_TAKEN;
     }
@@ -1127,7 +1180,12 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
         co_await sendAuthError(ch, std::move(error));
         co_return PlayerSession{};
     }
-    // as with the password (see `handleLoginRequest`)
+    // as with the password (see `handleLoginRequest`); the token stays, for when the ban ends
+    if (user->banned) {
+        PREF_I("banned: {}", PREF_V(playerId));
+        co_await sendToOne(ch, makeAuthBanned(user->bannedUntil, user->banReason));
+        co_return PlayerSession{};
+    }
     if (not user->termsAccepted) {
         if (not authRequest->accept_terms()) {
             PREF_DI(playerId, TermsNotAccepted);
@@ -1140,7 +1198,11 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
     auto seat = co_await shared.seat(playerId);
     if (not seat) {
         PREF_W("error: {}, {}", seat.error(), PREF_V(playerId));
-        co_await sendAuthError(ch, std::move(seat.error()));
+        if (seat.error() == Maintenance) {
+            co_await sendToOne(ch, makeAuthMaintenance((co_await shared.maintenanceState()).message));
+        } else {
+            co_await sendAuthError(ch, std::move(seat.error()));
+        }
         co_return PlayerSession{};
     }
     const auto sch = seat->table->sch;
@@ -2077,12 +2139,8 @@ auto closeTable(const TablePtr table) -> task<>
     co_return;
 }
 
-// The stop of the server ends the connection (the read), but not what ends it properly: the player gets the time to
-// come back, and the writer of the connection is waited for. A task that gets a stop it didn't ask for unwinds without
-// either.
-template<stdx::sender Sender>
-[[nodiscard]] auto unstoppable(Sender&& sender)
-{ return stdx::write_env(std::forward<Sender>(sender), stdx::prop{stdx::get_stop_token, stdx::never_stop_token{}}); }
+// The stop of the server ends the connection (the read), but not what ends it properly (`unstoppable`): the player
+// gets the time to come back, and the writer of the connection is waited for.
 
 auto launchSession(Server& server, Stream ws) -> task<>
 {
@@ -2454,6 +2512,7 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     const auto before = session;
     co_await routeMessage(server, ch, session, *msg);
     const auto isLogin = isLoginMethod(msg->method()) and session.id != 0;
+    if (isLoginMethod(msg->method()) and session.id == 0) { ++server.shared.counters.refusedLogins; }
     const auto isOver = session.id != before.id or isOwnLogout(*msg, before);
     if (not isLogin and not isOver) {
         session.login = before.login;
@@ -2463,15 +2522,138 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     session.login = {};
     if (not isLogin) { co_return; }
     auto [kind, client, clientVersion] = loginKindOf(*msg);
+    auto& counters = server.shared.counters;
+    ++(kind == "password" ? counters.loginsPassword : kind == "token" ? counters.loginsToken : counters.signUps);
     const auto id
         = co_await server.shared.startLogin(session.playerId, std::move(kind), std::move(client), std::move(clientVersion));
     session.login = {.id = id, .started = std::chrono::steady_clock::now()};
+    // what the administrators announce now, a player who comes is told too
+    if (const auto announcement = co_await server.shared.activeAnnouncement()) {
+        co_await sendToOne(ch, makeMessage(*announcement).SerializeAsString());
+    }
 }
 
 auto connectionClosed(Server& server, PlayerSession session) -> task<>
 {
     if (session.login.id != 0) { co_await endLogin(server, session); }
     co_await waitForReconnect(server, session);
+}
+
+auto kickAtTable(const TablePtr tablePtr, const Player::Id playerId, const SessionEnded notice) -> task<bool>
+{
+    auto& table = *tablePtr;
+    const auto it = table.players.find(playerId);
+    if (it == std::end(table.players)) { co_return false; }
+    // the channel and the session of the seat now: the player goes, the channel stays to be closed
+    const auto ch = it->second.conn.ch;
+    const auto sessionId = it->second.sessionId;
+    PREF_I("{}, kicked: {}, reason: {}", PREF_V(table.id), PREF_V(playerId), SessionEndReason_Name(notice.reason()));
+    // without waiting: the channel of a player whose connection is gone may be full
+    std::ignore = trySendToOne(ch, makeMessage(notice).SerializeAsString());
+    co_await removePlayer(table, playerId, sessionId);
+    std::ignore = trySendClose(ch, SessionEndedReason);
+    co_return true;
+}
+
+auto updateAtTable(
+    const TablePtr tablePtr,
+    const Player::Id playerId,
+    const std::optional<PlayerName> playerName,
+    const std::optional<AvatarVersion> avatarVersion) -> task<>
+{
+    auto& table = *tablePtr;
+    const auto it = table.players.find(playerId);
+    if (it == std::end(table.players)) { co_return; }
+    if (playerName) { it->second.name = *playerName; }
+    if (avatarVersion) { it->second.avatarVersion = *avatarVersion; }
+    co_await sendPlayerUpdated(table, it->second);
+}
+
+auto renameAtTableAsAdmin(
+    const TablePtr tablePtr, const Player::Id playerId, const PlayerName newName, const PlayerId actorId)
+    -> task<ChangeNameError>
+{
+    auto& table = *tablePtr;
+    PREF_DD(table.id, playerId, newName);
+    if (not table.players.contains(playerId)) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
+    if (table.stage != GameStage::UNKNOWN or table.isGameStarting) { co_return ChangeNameError::CHANGE_NAME_IN_GAME; }
+    const auto error = co_await table.shared.renameUser(playerId, newName, actorId);
+    // the player may have left meanwhile: the user has the new name all the same
+    if (error != ChangeNameError::CHANGE_NAME_OK) { co_return error; }
+    if (const auto it = table.players.find(playerId); it != std::end(table.players)) {
+        it->second.name = newName;
+        co_await sendPlayerUpdated(table, it->second);
+    }
+    co_return error;
+}
+
+auto announceAtTable(const TablePtr tablePtr, const Announcement announcement, const std::optional<Player::Id> to)
+    -> task<std::int32_t>
+{
+    const auto& table = *tablePtr;
+    const auto payload = makeMessage(announcement).SerializeAsString();
+    auto delivered = std::int32_t{};
+    for (const auto& [playerId, player] : table.players) {
+        if (to and playerId != *to) { continue; }
+        if (trySendToOne(player.conn.ch, payload)) { ++delivered; }
+    }
+    co_return delivered;
+}
+
+auto refreshStandingsAtTable(const TablePtr tablePtr) -> task<>
+{
+    const auto& table = *tablePtr;
+    if (table.isClosed) { co_return; }
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
+}
+
+auto describeTable(const TablePtr tablePtr) -> task<TableInfo>
+{
+    const auto& table = *tablePtr;
+    const auto now = localTimeSinceEpochInSec();
+    auto result = TableInfo{};
+    result.set_table_id(table.id);
+    result.set_kind(table.kind);
+    switch (table.phase()) {
+    case TablePhase::Lobby: result.set_phase(TablePhaseInfo::PHASE_LOBBY); break;
+    case TablePhase::Seated: result.set_phase(TablePhaseInfo::PHASE_SEATED); break;
+    case TablePhase::Game: result.set_phase(TablePhaseInfo::PHASE_GAME); break;
+    case TablePhase::Closed: result.set_phase(TablePhaseInfo::PHASE_CLOSED); break;
+    }
+    result.set_stage(table.stage);
+    result.set_is_game_starting(table.isGameStarting);
+    result.set_game_id(table.gameId);
+    result.set_deal_id(table.dealId);
+    result.set_game_started(table.gameStarted);
+    result.set_game_duration(table.gameDuration);
+    result.set_created(table.created);
+    result.set_kind_since(table.kindSince);
+    const auto sum = [](const std::vector<std::int32_t>& values) { return rng::accumulate(values, std::int32_t{}); };
+    for (const auto& [playerId, player] : table.players) {
+        auto& seat = *result.add_seats();
+        seat.set_player_id(playerId);
+        seat.set_player_name(player.name);
+        seat.set_avatar_version(player.avatarVersion);
+        seat.set_subscription(player.subscription);
+        seat.set_connected(player.conn.disconnectedAt == 0);
+        seat.set_seated_since(player.seatedSince);
+        seat.set_disconnected_at(player.conn.disconnectedAt);
+        if (player.conn.disconnectedAt != 0) {
+            const auto left = table.reconnectTimeout.count() - (now - player.conn.disconnectedAt);
+            seat.set_reconnect_left_sec(static_cast<std::int32_t>(std::max<std::int64_t>(0, left)));
+        }
+        seat.set_ready_check(player.readyCheckState);
+        seat.set_is_turn(table.stage != GameStage::UNKNOWN and table.whoseTurnPlayerId == playerId);
+        if (const auto score = table.scoreSheet.find(playerId); score != std::end(table.scoreSheet)) {
+            seat.set_pool(sum(score->second.pool));
+            seat.set_dump(sum(score->second.dump));
+            auto whists = std::int32_t{};
+            for (const auto& [_, values] : score->second.whists) { whists += sum(values); }
+            seat.set_whists(whists);
+        }
+    }
+    co_return result;
 }
 
 namespace {

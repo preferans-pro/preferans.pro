@@ -70,6 +70,47 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// The user is suspended: not logged in, the password is right
+[[nodiscard]] inline auto makeLoginBanned(const std::int64_t until, std::string reason) -> std::string
+{
+    auto result = LoginResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{Banned});
+    result.mutable_ban()->set_until(until);
+    result.mutable_ban()->set_reason(std::move(reason));
+    return makeMessage(result).SerializeAsString();
+}
+
+// As `makeLoginBanned`, for a login with a token, which stays
+[[nodiscard]] inline auto makeAuthBanned(const std::int64_t until, std::string reason) -> std::string
+{
+    auto result = AuthResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{Banned});
+    result.mutable_ban()->set_until(until);
+    result.mutable_ban()->set_reason(std::move(reason));
+    return makeMessage(result).SerializeAsString();
+}
+
+// The maintenance is on: a player who isn't seated isn't let in, told the message of the administrators
+[[nodiscard]] inline auto makeLoginMaintenance(std::string message) -> std::string
+{
+    auto result = LoginResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{Maintenance});
+    result.set_maintenance(std::move(message));
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makeAuthMaintenance(std::string message) -> std::string
+{
+    auto result = AuthResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{Maintenance});
+    result.set_maintenance(std::move(message));
+    return makeMessage(result).SerializeAsString();
+}
+
 // The user hasn't accepted the terms of use: not logged in, until they accept them (`LoginRequest.accept_terms`)
 [[nodiscard]] inline auto makeLoginTermsRequired() -> std::string
 {

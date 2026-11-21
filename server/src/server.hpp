@@ -7,6 +7,7 @@
 #include "common/logger.hpp"
 #include "game_data.hpp"
 #include "lobby.hpp"
+#include "proto/admin.pb.h"
 #include "proto/pref.pb.h"
 #include "shared_state.hpp"
 #include "transport.hpp"
@@ -17,6 +18,7 @@
 #include <range/v3/all.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +77,7 @@ struct Player {
     AvatarVersion avatarVersion{}; // of the picture of the player
     PlayerSession::Id sessionId{};
     Connection conn;
+    std::int64_t seatedSince{}; // the clock of the data: since when the player sits at the table
     Hand hand;
     std::vector<CardName> playedCards;
     std::string bid;
@@ -286,6 +289,8 @@ struct Table {
     std::int32_t dealId{};
     std::int64_t gameStarted{};
     std::int32_t gameDuration{};
+    std::int64_t created = localTimeSinceEpochInSec(); // the clock of the data
+    std::int64_t kindSince = created; // since when the table is of its kind: a match, since it looks for players
 };
 
 // What runs the tables: the executors, the settings and the state the tables share. It makes the tables, each with
@@ -307,6 +312,11 @@ struct Server {
     // Closes the tables and writes what is left of the data
     auto shutdown() -> task<>;
 
+    // the clock of the data, and the steady one for how long it has run
+    std::int64_t started = localTimeSinceEpochInSec();
+    std::chrono::steady_clock::time_point startedSteady = std::chrono::steady_clock::now();
+    std::atomic<std::int32_t> openConnections{}; // of the game, logged in or not
+    std::atomic<std::int32_t> adminConnections{}; // of the admin API
     net::any_io_executor ex;
     net::any_io_executor passwordCheckerEx;
     std::chrono::milliseconds dealPause = 3s;
@@ -359,6 +369,34 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
 
 // The connection of the session is over: its session in the data ends, and its player gets the time to come back
 auto connectionClosed(Server& server, PlayerSession session) -> task<>;
+
+// What the table is now, for the administrators: on the strand of the table, the table is held
+auto describeTable(TablePtr tablePtr) -> task<TableInfo>;
+
+// An administrator takes the player from the table, as a logout does (the game ends for the others), and closes their
+// connection, which is told why first (`SessionEnded`) and doesn't come back by itself: on the strand of the table.
+// Returns whether the player was at it.
+auto kickAtTable(TablePtr tablePtr, Player::Id playerId, SessionEnded notice) -> task<bool>;
+
+// The player at the table has a new name or a new picture: everyone at the table is told, the player too
+auto updateAtTable(
+    TablePtr tablePtr,
+    Player::Id playerId,
+    std::optional<PlayerName> playerName,
+    std::optional<AvatarVersion> avatarVersion) -> task<>;
+
+// An administrator renames the player at their table, as `ChangeName` does (not during a game): the store records the
+// administrator as the actor
+auto renameAtTableAsAdmin(TablePtr tablePtr, Player::Id playerId, PlayerName newName, PlayerId actorId)
+    -> task<ChangeNameError>;
+
+// An announcement (to everyone at the table) or a message (to the player `to`), sent without waiting: returns to how
+// many it went
+auto announceAtTable(TablePtr tablePtr, Announcement announcement, std::optional<Player::Id> to) -> task<std::int32_t>;
+
+// The players of the table get their games of the season and the ladder again: they have changed (a game voided, a
+// season started)
+auto refreshStandingsAtTable(TablePtr tablePtr) -> task<>;
 
 // The longest version of a client kept with a session; a longer one, or one that isn't printable ASCII, is "unknown"
 inline constexpr auto MaxClientVersionLength = 64uz;

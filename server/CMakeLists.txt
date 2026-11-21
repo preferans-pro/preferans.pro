@@ -45,7 +45,7 @@ if(PREF_SSL)
     message(STATUS "PREF_SSL: ${PREF_SSL}")
 endif()
 
-add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto)
+add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto ${PROJECT_SOURCE_DIR}/../proto/admin.proto)
 if(ENABLE_SANITIZERS)
     # The generated code is built without ASan: with it, the has-bit check of the protobuf headers, which they turn on
     # under ASan, crashes in the system libprotobuf-lite on every message (`TcParser::VerifyHasBitConsistency`).
@@ -74,6 +74,7 @@ protobuf_generate(
 
 add_library(
     serverlib STATIC
+    src/admin.cpp
     src/main.cpp
     src/pref_cli.cpp
     src/server.cpp

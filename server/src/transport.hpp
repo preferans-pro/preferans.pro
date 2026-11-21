@@ -27,6 +27,7 @@
 #include <cassert>
 #include <chrono>
 #include <coroutine>
+#include <cstdint>
 #include <exception>
 #include <iterator>
 #include <memory>
@@ -145,12 +146,20 @@ private:
     Executor m_executor;
 };
 
-// The completion token of the operations of a WebSocket stream.
-// Beast keeps the executor of a completion handler for the idle timer and the keep-alive pings of the stream, so
-// longer than the operation runs, while the executor of a `use_sender` handler refers to the state of its operation.
-// The handlers are bound to the executor of the stream instead, which lives as long as the stream does.
-[[nodiscard]] inline auto useSender(Stream& ws)
-{ return net::bind_executor(ws.get_executor(), netx::use_sender); }
+// The completion token of the operations of a stream of Beast: a WebSocket stream, or the TCP stream of the admin API.
+// Beast keeps the executor of a completion handler for the idle timer and the keep-alive pings of the stream (and for
+// the timeout of a TCP stream), so longer than the operation runs, while the executor of a `use_sender` handler refers
+// to the state of its operation. The handlers are bound to the executor of the stream instead, which lives as long as
+// the stream does.
+template<typename BeastStream>
+[[nodiscard]] auto useSender(BeastStream& stream)
+{ return net::bind_executor(stream.get_executor(), netx::use_sender); }
+
+// The stop of the server ends a connection (the read), but not what ends it properly: a task that gets a stop it didn't
+// ask for unwinds without it. What runs in `unstoppable` runs to its end.
+template<stdx::sender Sender>
+[[nodiscard]] auto unstoppable(Sender&& sender)
+{ return stdx::write_env(std::forward<Sender>(sender), stdx::prop{stdx::get_stop_token, stdx::never_stop_token{}}); }
 
 inline constexpr auto PrintError = [](const std::string_view func, const std::exception_ptr& eptr) {
     const auto shouldSuppress = [](const std::string_view message) {
@@ -243,10 +252,20 @@ inline auto sendToMany(const std::span<const ChannelPtr> channels, std::string p
 }
 
 inline constexpr auto AnotherTabConnected = std::string_view{"Another tab connected"};
+// The close of a connection whose session an administrator has ended: told why with `SessionEnded` before it
+inline constexpr auto SessionEndedReason = std::string_view{"Session ended"};
 
 // Tells the connection to close its stream, with the reason
 inline auto sendClose(const ChannelPtr& ch, const std::string_view reason) -> task<>
 { co_await sendToOne(ch, std::string{"\0", 1}.append(reason)); }
+
+// As `sendToOne` and `sendClose`, without waiting: nothing when the channel is full, as the one of a player whose
+// connection is gone may be, or closed. Returns whether it is sent.
+inline auto trySendToOne(const ChannelPtr& ch, std::string payload) -> bool
+{ return ch and ch->try_send(sys::error_code{}, std::move(payload)); }
+
+inline auto trySendClose(const ChannelPtr& ch, const std::string_view reason) -> bool
+{ return trySendToOne(ch, std::string{"\0", 1}.append(reason)); }
 
 struct Connection {
     Connection() = default;
@@ -278,6 +297,7 @@ struct Connection {
 
     ChannelPtr ch;
     std::optional<SteadyTimer> reconnectTimer;
+    std::int64_t disconnectedAt{}; // the clock of the data: since when the seat waits for the player, 0 while connected
 };
 
 inline auto sendOrClose(Stream& ws, std::string payload) -> task<bool>

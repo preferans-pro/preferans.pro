@@ -4,6 +4,7 @@
 // What the administrators see and do: the activity of the players in the data (their sessions and the events of their
 // accounts) and the admin API of the server
 
+#include "admin.hpp"
 #include "auth.hpp"
 #include "common/common.hpp"
 #include "game_data.hpp"
@@ -13,15 +14,18 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <catch2/catch_all.hpp>
+#include <spdlog/spdlog.h>
 #include <exec/scope.hpp>
 #include <stdexec/execution.hpp>
 #include <unistd.h>
 
+#include <atomic>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace pref {
@@ -58,6 +62,8 @@ struct DatabaseTest {
     auto operator=(DatabaseTest&&) -> DatabaseTest& = delete;
     ~DatabaseTest()
     {
+        // a write may be on its way: the store goes after it
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
         auto error = std::error_code{};
         fs::remove_all(dir, error);
     }
@@ -86,6 +92,56 @@ struct DatabaseTest {
     Server& server = test.server;
     GameData& data = server.shared.store.data;
 };
+
+// What the admin API answers a request, run on the server of the test: on its thread, as the connections run
+[[nodiscard]] auto ask(TestServer& test, AdminContext& admin, AdminRequest request) -> AdminResponse
+{
+    auto result = AdminResponse{};
+    test.run([&](AdminRequest r) -> task<> {
+        result = co_await handleAdminRequest(test.server, admin, std::move(r));
+    }(std::move(request)));
+    return result;
+}
+
+[[nodiscard]] auto adminLogin(const std::string_view name, const std::string_view password) -> AdminRequest
+{
+    auto result = AdminRequest{};
+    result.mutable_login()->set_player_name(std::string{name});
+    result.mutable_login()->set_password(std::string{password});
+    return result;
+}
+
+// A request of the administrator of the session
+[[nodiscard]] auto asAdmin(const AdminSession& session) -> AdminRequest
+{
+    auto result = AdminRequest{};
+    result.set_player_id(session.player_id());
+    result.set_auth_token(session.auth_token());
+    return result;
+}
+
+// Collects what the server has sent to the client, off the thread of the test: Catch2 checks nothing there
+auto drainQuietly(Client& client) -> void
+{
+    const auto onPayload = [&](const sys::error_code&, std::string payload) {
+        if (payload.starts_with('\0')) {
+            client.closeReason = payload.substr(1);
+            return;
+        }
+        if (auto msg = Message{}; msg.ParseFromString(payload)) { client.inbox.push_back(std::move(msg)); }
+    };
+    while (client.ch->try_receive(onPayload)) { }
+}
+
+// A new connection of the user with a token of its own, not sent to the server yet: the token goes through the shared
+// state, a write of the store may be on its way
+auto connectWithToken(TestServer& test, const std::string_view name) -> Client&
+{
+    auto& client = test.connect(name);
+    client.authToken = bytes2hex(generateToken());
+    test.run(test.server.shared.addAuthToken(client.id, hashToken(hex2bytes(client.authToken))));
+    return client;
+}
 
 } // namespace
 
@@ -250,6 +306,851 @@ TEST_CASE("the activity of the players")
         test.run(server.shutdown());
         REQUIRE(db.rows("SELECT kind, player_id, actor_id FROM events") == std::vector<Row>{{"server-stop", "", ""}});
     }
+}
+
+TEST_CASE("the admin API")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    const auto names = {"anna", "boris", "clara", "dmitri", "elena", "fedor", "greta", "hanna"};
+    for (const auto* name : names) { addUser(data, name); }
+    for (const auto* name : names) {
+        for (const auto* other : names) {
+            if (std::string_view{name} < std::string_view{other}) { REQUIRE(addFriends(data, idOf(name), idOf(other))); }
+        }
+    }
+    for (const auto* name : {"anna", "boris"}) {
+        userByPlayerId(data, idOf(name))->get().set_password(hashPassword("secret"));
+    }
+    userByPlayerId(data, idOf("anna"))->get().set_admin(true);
+    auto admin = AdminContext{server.ex};
+
+    SECTION("only an administrator with the token of their login")
+    {
+        REQUIRE(ask(test, admin, adminLogin("anna", "wrong")).error() == AdminError::ADMIN_UNAUTHORIZED);
+        REQUIRE(ask(test, admin, adminLogin("nobody", "secret")).error() == AdminError::ADMIN_UNAUTHORIZED);
+        // a player who isn't one is told the same, with the right password
+        REQUIRE(ask(test, admin, adminLogin("boris", "secret")).error() == AdminError::ADMIN_UNAUTHORIZED);
+        const auto login = ask(test, admin, adminLogin("anna", "secret"));
+        REQUIRE(login.error() == AdminError::ADMIN_OK);
+        const auto session = login.session();
+        REQUIRE(session.player_id() == idOf("anna"));
+        REQUIRE(session.player_name() == "anna");
+        REQUIRE(std::size(session.auth_token()) == 64);
+        REQUIRE(std::size(userByPlayerId(data, idOf("anna"))->get().auth_tokens()) == 1);
+        REQUIRE(server.shared.counters.refusedLogins == 3);
+
+        auto whoAmI = asAdmin(session);
+        whoAmI.mutable_who_am_i();
+        REQUIRE(ask(test, admin, whoAmI).session().player_name() == "anna");
+        // a request without the token, with another one or with what isn't one
+        for (const auto* token : {"", "00", "not hex", "0000000000000000000000000000000000000000000000000000000000000000"}) {
+            auto request = whoAmI;
+            request.set_auth_token(token);
+            REQUIRE(ask(test, admin, request).error() == AdminError::ADMIN_UNAUTHORIZED);
+        }
+        // the token of a player who isn't an administrator, of the game
+        auto& boris = test.auth("boris");
+        auto request = whoAmI;
+        request.set_player_id(boris.id);
+        request.set_auth_token(boris.authToken);
+        REQUIRE(ask(test, admin, request).error() == AdminError::ADMIN_UNAUTHORIZED);
+        // an administrator who is banned, or isn't one anymore
+        userByPlayerId(data, idOf("anna"))->get().set_banned(true);
+        REQUIRE(ask(test, admin, whoAmI).error() == AdminError::ADMIN_UNAUTHORIZED);
+        userByPlayerId(data, idOf("anna"))->get().set_banned(false);
+        REQUIRE(ask(test, admin, whoAmI).error() == AdminError::ADMIN_OK);
+        // logged out: the token is gone
+        auto logout = asAdmin(session);
+        logout.mutable_logout();
+        REQUIRE(ask(test, admin, logout).error() == AdminError::ADMIN_OK);
+        REQUIRE(ask(test, admin, whoAmI).error() == AdminError::ADMIN_UNAUTHORIZED);
+        REQUIRE(std::empty(userByPlayerId(data, idOf("anna"))->get().auth_tokens()));
+    }
+
+    SECTION("what the server is: the players, the tables, the store, the process")
+    {
+        const auto session = ask(test, admin, adminLogin("anna", "secret")).session();
+        auto request = asAdmin(session);
+        request.mutable_stats()->set_tables(true);
+        // a solo player, a party of two, two who look for a match, a game of three, one of whom has lost the connection
+        auto& anna = test.auth("anna");
+        std::ignore = test.party({"boris", "clara"});
+        std::ignore = test.match({"dmitri", "elena"});
+        const auto players = test.party({"fedor", "greta", "hanna"});
+        test.readyCheck(players);
+        REQUIRE(test.tableOf("fedor")->phase() == TablePhase::Game);
+        test.run(connectionClosed(server, players[2]->session));
+        const auto stats = ask(test, admin, request).stats();
+        REQUIRE(stats.users() == 8);
+        REQUIRE(stats.seated() == 8);
+        REQUIRE(stats.connected() == 7);
+        REQUIRE(stats.reconnecting() == 1);
+        REQUIRE(stats.in_lobby() == 3);
+        REQUIRE(stats.searching() == 2);
+        REQUIRE(stats.ready_check() == 0);
+        REQUIRE(stats.in_game() == 3);
+        REQUIRE(stats.tables() == 4);
+        REQUIRE(stats.tables_lobby() == 3);
+        REQUIRE(stats.tables_game() == 1);
+        REQUIRE(stats.parties() == 2);
+        REQUIRE(stats.matches() == 1);
+        REQUIRE(stats.open_match_seats() == 1);
+        REQUIRE(stats.counters().logins_token() == 8);
+        REQUIRE(stats.counters().games_started() == 1);
+        REQUIRE(stats.last_game_id() == 1);
+        REQUIRE(stats.max_tables() == static_cast<std::int32_t>(DefaultMaxTables));
+        REQUIRE_FALSE(stats.store().has_database());
+        REQUIRE(stats.process().rss_bytes() > 0);
+        REQUIRE(stats.process().open_files() > 0);
+        REQUIRE(stats.uptime_sec() >= 0);
+        REQUIRE(stats.tables_info_size() == 4);
+        const auto& game = *rng::find(stats.tables_info(), TablePhaseInfo::PHASE_GAME, &TableInfo::phase);
+        REQUIRE(game.game_id() == 1);
+        REQUIRE(game.deal_id() == 1);
+        REQUIRE(game.stage() == GameStage::BIDDING);
+        REQUIRE(game.seats_size() == 3);
+        REQUIRE(rng::count_if(game.seats(), &SeatInfo::is_turn) == 1);
+        const auto& gone = *rng::find(game.seats(), players[2]->id, &SeatInfo::player_id);
+        REQUIRE_FALSE(gone.connected());
+        REQUIRE(gone.disconnected_at() > 0);
+        REQUIRE(gone.reconnect_left_sec() > 0);
+        const auto& match = *rng::find(stats.tables_info(), PartyKind::MATCH, &TableInfo::kind);
+        REQUIRE(match.seats_size() == 2);
+        REQUIRE(match.kind_since() > 0);
+        REQUIRE(match.seats(0).seated_since() > 0);
+        // without the tables: the numbers only
+        request.mutable_stats()->set_tables(false);
+        REQUIRE(ask(test, admin, request).stats().tables_info_size() == 0);
+        REQUIRE(ask(test, admin, request).stats().in_game() == 3);
+        std::ignore = anna;
+    }
+
+    SECTION("the server stops when it is asked to")
+    {
+        const auto session = ask(test, admin, adminLogin("anna", "secret")).session();
+        auto request = asAdmin(session);
+        request.mutable_stop();
+        auto response = AdminResponse{};
+        // the admin API runs, samples what the server is, and completes once it is asked to stop
+        test.run(runAdmin(server, admin, std::nullopt), [&] -> task<> {
+            response = co_await handleAdminRequest(server, admin, request);
+        }());
+        REQUIRE(response.error() == AdminError::ADMIN_OK);
+        REQUIRE(admin.isStopRequested);
+        REQUIRE(std::size(admin.samples) == 1);
+    }
+}
+
+TEST_CASE("the moderation of the admin API")
+{
+    auto db = DatabaseTest{"moderation"};
+    auto& test = db.test;
+    auto& server = db.server;
+    auto& data = db.data;
+    const auto names = {"anna", "boris", "clara", "dmitri", "elena"};
+    for (const auto* name : names) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara", "dmitri", "elena"});
+    for (const auto* name : {"anna", "boris"}) {
+        userByPlayerId(data, idOf(name))->get().set_password(hashPassword("secret password"));
+    }
+    userByPlayerId(data, idOf("anna"))->get().set_admin(true);
+    db.useDatabase();
+    auto admin = AdminContext{server.ex};
+    const auto session = ask(test, admin, adminLogin("anna", "secret password")).session();
+    const auto act = [&](const auto& fill) {
+        auto request = asAdmin(session);
+        fill(request);
+        return ask(test, admin, std::move(request));
+    };
+    const auto errorOf = [&](const auto& fill) { return act(fill).error(); };
+    const auto events = [&](const std::string_view kind) {
+        db.written();
+        return db.rows(fmt::format("SELECT player_id, actor_id, new_value, number FROM events WHERE kind = '{}'", kind));
+    };
+    const auto sessionEndedOf = [](const Client& client) {
+        const auto ended = received<SessionEnded>(client);
+        REQUIRE(std::size(ended) == 1);
+        REQUIRE(client.closeReason == SessionEndedReason);
+        return ended.front();
+    };
+
+    SECTION("a kick: the player leaves the table and the game, told why")
+    {
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Game);
+        const auto kick = [&](const std::string_view name, const std::string_view reason) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_kick()->set_player_id(idOf(name));
+                r.mutable_kick()->set_reason(std::string{reason});
+            });
+        };
+        REQUIRE(kick("clara", "be nice") == AdminError::ADMIN_OK);
+        const auto notice = sessionEndedOf(*players[1]);
+        REQUIRE(notice.reason() == SessionEndReason::SESSION_KICKED);
+        REQUIRE(notice.text() == "be nice");
+        REQUIRE(seatedIds(*table) == idsOf({"boris", "dmitri"}));
+        REQUIRE(table->phase() == TablePhase::Lobby); // the game is over for the others
+        REQUIRE(not std::empty(received<PlayerLeft>(*players[0])));
+        REQUIRE(kick("clara", "") == AdminError::ADMIN_NOT_ONLINE);
+        REQUIRE(kick("nobody", "") == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(events("kick") == std::vector<Row>{{idOf("clara"), idOf("anna"), "be nice", "0"}});
+        // the player may come back: a kick isn't a ban
+        auto& clara = test.auth("clara");
+        REQUIRE(clara.session.id != 0);
+    }
+
+    SECTION("a ban: no login until it ends, with the reason; the player online is kicked")
+    {
+        auto& boris = test.connect("boris");
+        test.send(boris, makeLoginRequest(boris, "secret password"));
+        REQUIRE(boris.session.id != 0);
+        const auto until = localTimeSinceEpochInSec() + 3600;
+        const auto ban = [&](const std::string_view name, const std::int64_t time) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_ban()->set_player_id(idOf(name));
+                r.mutable_ban()->set_until(time);
+                r.mutable_ban()->set_reason("cheating");
+            });
+        };
+        REQUIRE(ban("anna", until) == AdminError::ADMIN_SELF);
+        REQUIRE(ban("boris", localTimeSinceEpochInSec() - 1) == AdminError::ADMIN_BAD_REQUEST);
+        REQUIRE(ban("nobody", until) == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(ban("boris", until) == AdminError::ADMIN_OK);
+        const auto notice = sessionEndedOf(boris);
+        REQUIRE(notice.reason() == SessionEndReason::SESSION_BANNED);
+        REQUIRE(notice.ban().until() == until);
+        REQUIRE(notice.ban().reason() == "cheating");
+        REQUIRE_FALSE(test.tableOf("boris"));
+        // with the password: told so, with the right password only
+        auto& again = test.connect("boris");
+        test.send(again, makeLoginRequest(again, "secret password"));
+        REQUIRE(again.session.id == 0);
+        const auto refused = received<LoginResponse>(again);
+        REQUIRE(std::size(refused) == 1);
+        REQUIRE(refused.front().error() == Banned);
+        REQUIRE(refused.front().ban().until() == until);
+        REQUIRE(refused.front().ban().reason() == "cheating");
+        auto& wrong = test.connect("boris");
+        test.send(wrong, makeLoginRequest(wrong, "wrong password"));
+        REQUIRE_FALSE(received<LoginResponse>(wrong).front().has_ban());
+        // with a token, which stays
+        auto& withToken = test.auth("boris");
+        REQUIRE(withToken.session.id == 0);
+        REQUIRE(received<AuthResponse>(withToken).front().ban().reason() == "cheating");
+        REQUIRE(verifyPlayerIdAndAuthToken(data, idOf("boris"), hashToken(hex2bytes(withToken.authToken))));
+        REQUIRE(events("ban") == std::vector<Row>{{idOf("boris"), idOf("anna"), "cheating", std::to_string(until)}});
+        // lifted: the token works again
+        REQUIRE(errorOf([&](AdminRequest& r) { r.mutable_unban()->set_player_id(idOf("boris")); }) == AdminError::ADMIN_OK);
+        auto request = makeAuthRequest(withToken);
+        test.send(withToken, request);
+        REQUIRE(withToken.session.id != 0);
+        REQUIRE(std::size(events("unban")) == 1);
+        // a ban that has ended is none
+        userByPlayerId(data, idOf("clara"))->get().set_banned(true);
+        userByPlayerId(data, idOf("clara"))->get().set_banned_until(1000);
+        REQUIRE(test.auth("clara").session.id != 0);
+    }
+
+    SECTION("the tokens revoked, a new password: logged out everywhere")
+    {
+        auto& boris = test.auth("boris");
+        REQUIRE(errorOf([&](AdminRequest& r) { r.mutable_revoke_tokens()->set_player_id(idOf("boris")); })
+                == AdminError::ADMIN_OK);
+        REQUIRE(sessionEndedOf(boris).reason() == SessionEndReason::SESSION_LOGGED_OUT);
+        REQUIRE(std::empty(userByPlayerId(data, idOf("boris"))->get().auth_tokens()));
+        auto request = makeAuthRequest(boris);
+        test.send(boris, request);
+        REQUIRE(boris.session.id == 0);
+
+        const auto reset = [&](const std::string_view password) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_reset_password()->set_player_id(idOf("boris"));
+                r.mutable_reset_password()->set_password(std::string{password});
+            });
+        };
+        REQUIRE(reset("short") == AdminError::ADMIN_INVALID_PASSWORD);
+        REQUIRE(reset("boris") == AdminError::ADMIN_INVALID_PASSWORD);
+        auto& online = test.auth("boris");
+        REQUIRE(reset("a new password") == AdminError::ADMIN_OK);
+        REQUIRE(sessionEndedOf(online).reason() == SessionEndReason::SESSION_LOGGED_OUT);
+        auto& withOld = test.connect("boris");
+        test.send(withOld, makeLoginRequest(withOld, "secret password"));
+        REQUIRE(withOld.session.id == 0);
+        auto& withNew = test.connect("boris");
+        test.send(withNew, makeLoginRequest(withNew, "a new password"));
+        REQUIRE(withNew.session.id != 0);
+        REQUIRE(std::size(events("password-reset")) == 1);
+        REQUIRE(std::size(events("tokens-revoked")) == 1);
+    }
+
+    SECTION("a new name: told to the table, the one to log in with, carried to another table")
+    {
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        const auto rename = [&](const std::string_view name, const std::string_view newName) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_rename()->set_player_id(idOf(name));
+                r.mutable_rename()->set_name(std::string{newName});
+            });
+        };
+        REQUIRE(rename("boris", "x") == AdminError::ADMIN_INVALID_NAME);
+        REQUIRE(rename("boris", "Secret password") == AdminError::ADMIN_INVALID_NAME); // the rules of the name
+        REQUIRE(rename("boris", "Clara") == AdminError::ADMIN_NAME_TAKEN);
+        REQUIRE(rename("boris", "Bob") == AdminError::ADMIN_OK);
+        REQUIRE(received<PlayerUpdated>(boris).back().player_name() == "Bob");
+        REQUIRE(userByPlayerId(data, idOf("boris"))->get().player_name() == "Bob");
+        // to another table with the new name, though the connection logged in with the old one
+        test.join(clara, boris);
+        REQUIRE(test.tableOf("boris")->player(idOf("boris")).name == "Bob");
+        REQUIRE(received<PlayerJoined>(clara).back().player_name() == "Bob");
+        // not during a game
+        auto& dmitri = test.auth("dmitri");
+        test.join(clara, dmitri);
+        test.readyCheck({&clara, &boris, &dmitri});
+        REQUIRE(test.tableOf("boris")->phase() == TablePhase::Game);
+        REQUIRE(rename("boris", "Boreas") == AdminError::ADMIN_IN_GAME);
+        // offline: the user only
+        REQUIRE(rename("elena", "Helen") == AdminError::ADMIN_OK);
+        REQUIRE(
+            events("rename")
+            == std::vector<Row>{{idOf("boris"), idOf("anna"), "Bob", "0"}, {idOf("elena"), idOf("anna"), "Helen", "0"}});
+        auto& bob = test.connect("Bob");
+        test.send(bob, makeLoginRequest(bob, "secret password"));
+        REQUIRE(bob.session.id != 0);
+    }
+
+    SECTION("the flags: an administrator, a subscription, the terms to accept again")
+    {
+        const auto flag = [&](const std::string_view name, const UserFlag userFlag, const bool value) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_set_flag()->set_player_id(idOf(name));
+                r.mutable_set_flag()->set_flag(userFlag);
+                r.mutable_set_flag()->set_value(value);
+            });
+        };
+        REQUIRE(flag("anna", UserFlag::FLAG_ADMIN, false) == AdminError::ADMIN_LAST_ADMIN);
+        REQUIRE(flag("boris", UserFlag::FLAG_ADMIN, true) == AdminError::ADMIN_OK);
+        REQUIRE(userByPlayerId(data, idOf("boris"))->get().admin());
+        REQUIRE(flag("anna", UserFlag::FLAG_ADMIN, false) == AdminError::ADMIN_OK);
+        REQUIRE_FALSE(userByPlayerId(data, idOf("anna"))->get().admin());
+        // the administrator isn't one anymore: their token doesn't work for the admin API
+        REQUIRE(flag("boris", UserFlag::FLAG_SUBSCRIPTION, true) == AdminError::ADMIN_UNAUTHORIZED);
+        userByPlayerId(data, idOf("anna"))->get().set_admin(true);
+        REQUIRE(flag("boris", UserFlag::FLAG_SUBSCRIPTION, true) == AdminError::ADMIN_OK);
+        REQUIRE(userByPlayerId(data, idOf("boris"))->get().subscription());
+        REQUIRE(flag("clara", UserFlag::FLAG_TERMS_ACCEPTED, false) == AdminError::ADMIN_OK);
+        auto& clara = test.auth("clara");
+        REQUIRE(clara.session.id == 0);
+        REQUIRE(received<AuthResponse>(clara).front().terms_required());
+        REQUIRE(flag("nobody", UserFlag::FLAG_SUBSCRIPTION, true) == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(std::size(events("admin")) == 2);
+        REQUIRE(events("terms-reset") == std::vector<Row>{{idOf("clara"), idOf("anna"), "", "0"}});
+    }
+
+    SECTION("the picture removed, told to the table")
+    {
+        auto& boris = test.auth("boris");
+        userByPlayerId(data, idOf("boris"))->get().set_avatar_version(7);
+        test.tableOf("boris")->player(idOf("boris")).avatarVersion = 7;
+        REQUIRE(errorOf([&](AdminRequest& r) { r.mutable_remove_avatar()->set_player_id(idOf("boris")); })
+                == AdminError::ADMIN_OK);
+        REQUIRE(userByPlayerId(data, idOf("boris"))->get().avatar_version() == 0);
+        REQUIRE(received<PlayerUpdated>(boris).back().avatar_version() == 0);
+        REQUIRE(std::size(events("avatar-removed")) == 1);
+    }
+
+    SECTION("an account deleted: not of oneself, not during a game unless by force")
+    {
+        const auto remove = [&](const std::string_view name, const bool force) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_delete_user()->set_player_id(idOf(name));
+                r.mutable_delete_user()->set_force(force);
+            });
+        };
+        REQUIRE(remove("anna", false) == AdminError::ADMIN_SELF);
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        REQUIRE(remove("boris", false) == AdminError::ADMIN_IN_GAME);
+        REQUIRE(userByPlayerId(data, idOf("boris")));
+        REQUIRE(remove("boris", true) == AdminError::ADMIN_OK);
+        REQUIRE(sessionEndedOf(*players[0]).reason() == SessionEndReason::SESSION_ACCOUNT_DELETED);
+        REQUIRE_FALSE(userByPlayerId(data, idOf("boris")));
+        REQUIRE(remove("elena", false) == AdminError::ADMIN_OK);
+        REQUIRE(remove("elena", false) == AdminError::ADMIN_NOT_FOUND);
+        // what the administrator did stays, as the moderation record
+        REQUIRE(events("account-deleted") == std::vector<Row>{{idOf("boris"), idOf("anna"), "", "0"}, {idOf("elena"), idOf("anna"), "", "0"}});
+    }
+
+    SECTION("a user made by an administrator accepts the terms at the first login")
+    {
+        const auto create = [&](const std::string_view name, const std::string_view password) {
+            return act([&](AdminRequest& r) {
+                r.mutable_create_user()->set_player_name(std::string{name});
+                r.mutable_create_user()->set_password(std::string{password});
+            });
+        };
+        REQUIRE(create("x", "a good password").error() == AdminError::ADMIN_INVALID_NAME);
+        REQUIRE(create("Fedor", "short").error() == AdminError::ADMIN_INVALID_PASSWORD);
+        REQUIRE(create("Clara", "a good password").error() == AdminError::ADMIN_NAME_TAKEN);
+        const auto created = create("Fedor", "a good password");
+        REQUIRE(created.error() == AdminError::ADMIN_OK);
+        const auto id = std::string{created.created_user().player_id()};
+        REQUIRE_FALSE(userByPlayerId(data, id)->get().terms_accepted());
+        auto& fedor = test.connect("Fedor");
+        test.send(fedor, makeLoginRequest(fedor, "a good password"));
+        REQUIRE(received<LoginResponse>(fedor).front().terms_required());
+        REQUIRE(events("user-created") == std::vector<Row>{{id, idOf("anna"), "Fedor", "0"}});
+    }
+
+    SECTION("a message, a warning: to the player who is online")
+    {
+        auto& boris = test.auth("boris");
+        const auto notify = [&](const std::string_view name, const std::string_view text, const bool isWarning) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_notify()->set_player_id(idOf(name));
+                r.mutable_notify()->set_text(std::string{text});
+                r.mutable_notify()->set_is_warning(isWarning);
+            });
+        };
+        REQUIRE(notify("boris", "", false) == AdminError::ADMIN_BAD_REQUEST);
+        REQUIRE(notify("clara", "hi", false) == AdminError::ADMIN_NOT_ONLINE);
+        REQUIRE(notify("boris", "mind the language", true) == AdminError::ADMIN_OK);
+        const auto got = received<Announcement>(boris);
+        REQUIRE(std::size(got) == 1);
+        REQUIRE(got.front().kind() == AnnouncementKind::ANNOUNCEMENT_WARNING);
+        REQUIRE(got.front().text() == "mind the language");
+        REQUIRE(got.front().id() > 0);
+        REQUIRE(events("message") == std::vector<Row>{{idOf("boris"), idOf("anna"), "mind the language", "1"}});
+    }
+
+    SECTION("friends made and parted, a request dropped; a table closed")
+    {
+        const auto friendship = [&](const std::string_view a, const std::string_view b, const bool on) {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_set_friendship()->set_player_id(idOf(a));
+                r.mutable_set_friendship()->set_friend_id(idOf(b));
+                r.mutable_set_friendship()->set_on(on);
+            });
+        };
+        REQUIRE(friendship("boris", "clara", false) == AdminError::ADMIN_OK);
+        REQUIRE_FALSE(areFriends(data, idOf("boris"), idOf("clara")));
+        REQUIRE(friendship("boris", "clara", false) == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(friendship("boris", "clara", true) == AdminError::ADMIN_OK);
+        REQUIRE(areFriends(data, idOf("clara"), idOf("boris")));
+        REQUIRE(friendship("boris", "boris", true) == AdminError::ADMIN_NOT_FOUND);
+        std::ignore = friendship("boris", "clara", false);
+        test.run([&] -> task<> { std::ignore = co_await server.shared.requestFriend(idOf("boris"), idOf("clara")); }());
+        const auto drop = [&] {
+            return errorOf([&](AdminRequest& r) {
+                r.mutable_drop_friend_request()->set_from_id(idOf("boris"));
+                r.mutable_drop_friend_request()->set_to_id(idOf("clara"));
+            });
+        };
+        REQUIRE(drop() == AdminError::ADMIN_OK);
+        REQUIRE(drop() == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(std::size(events("friendship")) == 3);
+
+        // boris and clara aren't friends anymore: boris makes a party with the others
+        const auto players = test.party({"boris", "dmitri", "elena"});
+        REQUIRE(std::size(test.tableOf("boris")->players) == 3);
+        const auto tableId = test.tableOf("boris")->id;
+        REQUIRE(errorOf([&](AdminRequest& r) {
+                    r.mutable_close_table()->set_table_id(tableId);
+                    r.mutable_close_table()->set_reason("closed");
+                })
+                == AdminError::ADMIN_OK);
+        for (const auto* client : players) { REQUIRE(sessionEndedOf(*client).text() == "closed"); }
+        REQUIRE_FALSE(tableById(server, tableId));
+        REQUIRE(errorOf([&](AdminRequest& r) { r.mutable_close_table()->set_table_id(tableId); })
+                == AdminError::ADMIN_NOT_FOUND);
+    }
+
+    SECTION("a game voided: not while it is played, then gone from the results of its players")
+    {
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        const auto gameId = table->gameId;
+        const auto voidGame = [&](const std::int32_t id) {
+            return errorOf([&](AdminRequest& r) { r.mutable_void_game()->set_game_id(id); });
+        };
+        REQUIRE(voidGame(gameId) == AdminError::ADMIN_IN_GAME);
+        test.leaveParty(*players[2]); // the game is over
+        REQUIRE(table->phase() != TablePhase::Game);
+        const auto gamesBefore = std::size(received<UserGames>(*players[0]));
+        REQUIRE(voidGame(gameId) == AdminError::ADMIN_OK);
+        REQUIRE(voidGame(gameId) == AdminError::ADMIN_NOT_FOUND);
+        REQUIRE(std::empty(userByPlayerId(data, idOf("boris"))->get().games()));
+        REQUIRE(std::size(received<UserGames>(*players[0])) == gamesBefore + 1);
+        REQUIRE(events("game-voided") == std::vector<Row>{{"", idOf("anna"), "", std::to_string(gameId)}});
+        REQUIRE(db.rows(fmt::format("SELECT count(*) FROM user_games WHERE game_id = {}", gameId)) == std::vector<Row>{{"0"}});
+    }
+}
+
+// The admin API on many game threads, while the players come and go at once
+TEST_CASE("the admin API on the strands")
+{
+    static constexpr auto Players = 48uz;
+    const auto threads = std::max(2U, std::thread::hardware_concurrency());
+    // more threads than one: what shares a strand takes turns, the rest runs at once
+    auto threaded = TestServer{{}, {}, threads};
+    auto& server = threaded.server;
+    auto& data = server.shared.store.data;
+    const auto nameOf = [](const std::size_t i) { return fmt::format("p{}", i); };
+    addUser(data, "admin").set_admin(true);
+    for (auto i = 0uz; i < Players; ++i) { addUser(data, nameOf(i)); }
+    auto admin = AdminContext{server.ex};
+    // a token of the administrator, of the game
+    const auto token = bytes2hex(generateToken());
+    addAuthToken(server.shared.store, idOf("admin"), hashToken(hex2bytes(token)));
+    const auto asTheAdmin = [&] {
+        auto request = AdminRequest{};
+        request.set_player_id(idOf("admin"));
+        request.set_auth_token(token);
+        return request;
+    };
+    // a new connection of a player, with a token of its own, not sent yet
+    const auto newConnection = [&](const std::string_view name) -> Client& {
+        auto& client = threaded.connect(name);
+        client.authToken = bytes2hex(generateToken());
+        addAuthToken(server.shared.store, client.id, hashToken(hex2bytes(client.authToken)));
+        return client;
+    };
+    auto failures = std::atomic_size_t{}; // of the pieces that run off the thread of the test
+    auto stop = ex::scope_guard{[&] noexcept {
+        if (not server.shared.isStopping) {
+            stdx::sync_wait(stdx::starts_on(threaded.pool.get_scheduler(), server.shutdown()));
+        }
+    }};
+    // the directory, the tables and the sessions say the same, read while the server idles
+    const auto requireConsistent = [&] {
+        const auto& shared = server.shared;
+        REQUIRE(shared.lobbies->size() == std::size(shared.tables));
+        auto seated = 0uz;
+        for (const auto& [tableId, table] : shared.tables) {
+            for (const auto& [playerId, player] : table->players) {
+                REQUIRE(shared.sessions.contains(playerId));
+                REQUIRE(shared.sessions.at(playerId) == player.sessionId);
+            }
+            seated += std::size(table->players);
+        }
+        REQUIRE(std::size(shared.sessions) == seated);
+    };
+
+    SECTION("a ban races a login: the banned player isn't seated")
+    {
+        auto work = std::vector<task<>>{};
+        for (auto i = 0uz; i < Players; ++i) {
+            auto& client = newConnection(nameOf(i));
+            work.push_back(threaded.dispatch(client, makeAuthRequest(client)));
+            auto request = asTheAdmin();
+            request.mutable_ban()->set_player_id(idOf(nameOf(i)));
+            request.mutable_ban()->set_reason("race");
+            work.push_back([](Server& s, AdminContext& a, AdminRequest r, std::atomic_size_t& f) -> task<> {
+                if ((co_await handleAdminRequest(s, a, std::move(r))).error() != AdminError::ADMIN_OK) { ++f; }
+            }(server, admin, std::move(request), failures));
+        }
+        threaded.runAll(std::move(work));
+        REQUIRE(failures == 0);
+        requireConsistent();
+        REQUIRE(std::empty(server.shared.sessions));
+        REQUIRE(std::empty(server.shared.tables));
+        // a token added for a login that didn't happen is revoked: only the ones of the connections are left
+        for (auto i = 0uz; i < Players; ++i) {
+            REQUIRE(std::size(userByPlayerId(data, idOf(nameOf(i)))->get().auth_tokens()) == 1);
+        }
+    }
+
+    SECTION("a kick races a comeback: the seat is of one session, or of none")
+    {
+        auto first = std::vector<Client*>{};
+        for (auto i = 0uz; i < Players; ++i) {
+            auto& client = newConnection(nameOf(i));
+            threaded.send(client, makeAuthRequest(client));
+            first.push_back(&client);
+        }
+        REQUIRE(std::size(server.shared.sessions) == Players);
+        auto work = std::vector<task<>>{};
+        for (auto i = 0uz; i < Players; ++i) {
+            auto& again = newConnection(nameOf(i));
+            work.push_back(threaded.dispatch(again, makeAuthRequest(again)));
+            auto request = asTheAdmin();
+            request.mutable_kick()->set_player_id(idOf(nameOf(i)));
+            work.push_back([](Server& s, AdminContext& a, AdminRequest r) -> task<> {
+                std::ignore = co_await handleAdminRequest(s, a, std::move(r));
+            }(server, admin, std::move(request)));
+        }
+        threaded.runAll(std::move(work));
+        requireConsistent();
+        for (auto* client : first) { drainQuietly(*client); }
+        // the first connection of everyone is gone: taken over, or kicked
+        for (const auto* client : first) { REQUIRE_FALSE(std::empty(client->closeReason)); }
+        REQUIRE(std::size(server.shared.sessions) <= Players);
+    }
+
+    SECTION("the stats are taken while the players look for a match and leave it")
+    {
+        auto clients = std::vector<Client*>{};
+        for (auto i = 0uz; i < Players; ++i) {
+            auto& client = newConnection(nameOf(i));
+            threaded.send(client, makeAuthRequest(client));
+            clients.push_back(&client);
+        }
+        auto work = std::vector<task<>>{};
+        for (auto* client : clients) {
+            work.push_back(threaded.dispatch(*client, makeFrom<FindMatch>(client->id)));
+            work.push_back(threaded.dispatch(*client, makeFrom<LeaveParty>(client->id)));
+        }
+        for (auto i = 0; i < 16; ++i) {
+            auto request = asTheAdmin();
+            request.mutable_stats()->set_tables(true);
+            work.push_back([](Server& s, AdminContext& a, AdminRequest r, std::atomic_size_t& f) -> task<> {
+                const auto stats = (co_await handleAdminRequest(s, a, std::move(r))).stats();
+                // whatever moves meanwhile, nobody is counted twice
+                if (stats.connected() + stats.reconnecting() > static_cast<std::int32_t>(Players)) { ++f; }
+            }(server, admin, std::move(request), failures));
+        }
+        threaded.runAll(std::move(work));
+        REQUIRE(failures == 0);
+        requireConsistent();
+        auto request = asTheAdmin();
+        request.mutable_stats();
+        auto stats = ServerStats{};
+        threaded.run([&] -> task<> { stats = (co_await handleAdminRequest(server, admin, request)).stats(); }());
+        REQUIRE(stats.seated() == static_cast<std::int32_t>(Players));
+        REQUIRE(stats.in_lobby() + stats.searching() + stats.ready_check() + stats.in_game() == stats.seated());
+    }
+}
+
+TEST_CASE("the announcements and the maintenance of the admin API")
+{
+    auto db = DatabaseTest{"maintenance"};
+    auto& test = db.test;
+    auto& server = db.server;
+    auto& data = db.data;
+    for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena", "fedor"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara", "dmitri", "elena", "fedor"});
+    for (const auto* name : {"anna", "fedor"}) { userByPlayerId(data, idOf(name))->get().set_password(hashPassword("secret password")); }
+    userByPlayerId(data, idOf("anna"))->get().set_admin(true);
+    db.useDatabase();
+    auto admin = AdminContext{server.ex};
+    admin.idleCheckPeriod = 10ms;
+    const auto session = ask(test, admin, adminLogin("anna", "secret password")).session();
+    const auto act = [&](const auto& fill) {
+        auto request = asAdmin(session);
+        fill(request);
+        return ask(test, admin, std::move(request));
+    };
+    const auto maintenance = [&](const bool on, const std::string_view message) {
+        return act([&](AdminRequest& r) {
+                   r.mutable_set_maintenance()->set_on(on);
+                   r.mutable_set_maintenance()->set_message(std::string{message});
+               })
+            .error();
+    };
+
+    SECTION("an announcement to everyone online and to whoever comes while it lasts")
+    {
+        auto& boris = test.auth("boris");
+        const auto players = test.party({"clara", "dmitri"});
+        const auto announce = [&](const std::string_view text, const std::int32_t minutes) {
+            return act([&](AdminRequest& r) {
+                r.mutable_announce()->set_text(std::string{text});
+                r.mutable_announce()->set_minutes(minutes);
+            });
+        };
+        REQUIRE(announce(std::string(MaxAnnouncementLength + 1, 'x'), 0).error() == AdminError::ADMIN_BAD_REQUEST);
+        REQUIRE(announce("a restart at noon", 30).error() == AdminError::ADMIN_OK);
+        for (const auto* client : {&boris, players[0], players[1]}) {
+            const auto got = received<Announcement>(*client);
+            REQUIRE(std::size(got) == 1);
+            REQUIRE(got.front().text() == "a restart at noon");
+            REQUIRE(got.front().kind() == AnnouncementKind::ANNOUNCEMENT_ALL);
+            REQUIRE(got.front().seconds_left() > 29 * 60);
+        }
+        const auto id = received<Announcement>(boris).front().id();
+        auto& elena = test.auth("elena");
+        REQUIRE(received<Announcement>(elena).front().id() == id);
+        auto stats = asAdmin(session);
+        stats.mutable_stats();
+        REQUIRE(ask(test, admin, stats).stats().announcement().text() == "a restart at noon");
+        // taken away: whoever has it is told, whoever comes isn't
+        REQUIRE(announce("", 0).error() == AdminError::ADMIN_OK);
+        REQUIRE(received<Announcement>(boris).back().id() == id);
+        REQUIRE(std::empty(received<Announcement>(boris).back().text()));
+        REQUIRE(std::empty(received<Announcement>(test.auth("fedor"))));
+        REQUIRE_FALSE(ask(test, admin, stats).stats().has_announcement());
+        db.written();
+        REQUIRE(
+            db.rows("SELECT new_value, number > 0 FROM events WHERE kind = 'announcement' ORDER BY id")
+            == std::vector<Row>{{"a restart at noon", "1"}, {"", "0"}});
+    }
+
+    SECTION("the maintenance: nobody new comes in, no game starts, the games on go on")
+    {
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Game);
+        auto& elena = test.auth("elena");
+        REQUIRE(maintenance(true, "back at noon") == AdminError::ADMIN_OK);
+        // a new login, with the password or a token, and a sign-up
+        auto& fedor = test.connect("fedor");
+        test.send(fedor, makeLoginRequest(fedor, "secret password"));
+        REQUIRE(fedor.session.id == 0);
+        REQUIRE(received<LoginResponse>(fedor).front().error() == Maintenance);
+        REQUIRE(received<LoginResponse>(fedor).front().maintenance() == "back at noon");
+        REQUIRE(std::empty(userByPlayerId(data, idOf("fedor"))->get().auth_tokens())); // the token of the login goes
+        auto& withToken = connectWithToken(test, "fedor");
+        test.send(withToken, makeAuthRequest(withToken));
+        REQUIRE(withToken.session.id == 0);
+        REQUIRE(received<AuthResponse>(withToken).front().maintenance() == "back at noon");
+        auto& newcomer = test.connect("greta");
+        test.send(newcomer, makeSignUpRequest("greta", "a password"));
+        REQUIRE(received<SignUpResponse>(newcomer).front().error() == SignUpError::SIGN_UP_MAINTENANCE);
+        // a player who sits at a table comes back, an administrator comes in
+        auto& again = connectWithToken(test, "boris");
+        test.send(again, makeAuthRequest(again));
+        REQUIRE(again.session.id != 0);
+        auto& anna = connectWithToken(test, "anna");
+        test.send(anna, makeAuthRequest(anna));
+        REQUIRE(anna.session.id != 0);
+        // nobody looks for a match, nobody asks whether the others are ready
+        test.findMatch(elena);
+        REQUIRE(received<PartyState>(elena).back().error() == UnderMaintenance);
+        REQUIRE(test.tableOf("elena")->kind == PartyKind::PARTY);
+        // the game on goes on
+        REQUIRE(table->phase() == TablePhase::Game);
+        // a player who leaves it ends it for the others, and gets a table of their own: they are seated already
+        test.leaveParty(*players[2]);
+        REQUIRE(table->phase() != TablePhase::Game);
+        REQUIRE(test.tableOf("dmitri"));
+        // off: everyone comes in again
+        REQUIRE(maintenance(false, "") == AdminError::ADMIN_OK);
+        auto& later = connectWithToken(test, "fedor");
+        test.send(later, makeAuthRequest(later));
+        REQUIRE(later.session.id != 0);
+        db.written();
+        REQUIRE(
+            db.rows("SELECT new_value, number FROM events WHERE kind = 'maintenance' ORDER BY id")
+            == std::vector<Row>{{"back at noon", "1"}, {"", "0"}});
+    }
+
+    SECTION("a ready check during the maintenance is told that no game starts")
+    {
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        REQUIRE(maintenance(true, "") == AdminError::ADMIN_OK);
+        // the shared state refuses the game once everyone is ready: a check of its own would be a step the answers of
+        // the others could get between
+        test.readyCheck(players);
+        for (const auto* client : players) {
+            REQUIRE(received<PartyState>(*client).back().error() == UnderMaintenance);
+            const auto checks = received<ReadyCheck>(*client);
+            REQUIRE(checks.back().state() == ReadyCheckState::DECLINED);
+            REQUIRE(checks.back().player_id() == client->id);
+        }
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Seated);
+        REQUIRE(rng::all_of(table->players | rv::values, equalTo(ReadyCheckState::NOT_REQUESTED), &Player::readyCheckState));
+        REQUIRE(server.shared.store.gameId == 0);
+        // off: the next ready check starts the game
+        REQUIRE(maintenance(false, "") == AdminError::ADMIN_OK);
+        test.readyCheck(players);
+        REQUIRE(table->phase() == TablePhase::Game);
+    }
+
+    SECTION("a stop when no game is on: with the maintenance, after the last game")
+    {
+        auto stop = asAdmin(session);
+        stop.mutable_stop()->set_when_idle(true);
+        REQUIRE(ask(test, admin, stop).error() == AdminError::ADMIN_NEEDS_MAINTENANCE);
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        REQUIRE(maintenance(true, "") == AdminError::ADMIN_OK);
+        auto gameOver = std::chrono::steady_clock::time_point{};
+        auto stopped = std::chrono::steady_clock::time_point{};
+        auto response = AdminResponse{};
+        // the admin API runs, and completes once the server is to stop: not before the game is over
+        test.run(
+            [&] -> task<> {
+                co_await runAdmin(server, admin, std::nullopt);
+                stopped = std::chrono::steady_clock::now();
+            }(),
+            [&] -> task<> {
+                response = co_await handleAdminRequest(server, admin, stop);
+                co_await sleepFor(100ms, server.ex);
+                gameOver = std::chrono::steady_clock::now();
+                co_await test.dispatch(*players[2], makeFrom<LeaveParty>(players[2]->id));
+            }());
+        REQUIRE(response.error() == AdminError::ADMIN_OK);
+        REQUIRE(admin.isStopRequested);
+        REQUIRE(stopped > gameOver);
+    }
+
+    SECTION("a new season: with the maintenance and no game on")
+    {
+        auto start = asAdmin(session);
+        start.mutable_start_season();
+        REQUIRE(ask(test, admin, start).error() == AdminError::ADMIN_NEEDS_MAINTENANCE);
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        REQUIRE(maintenance(true, "") == AdminError::ADMIN_OK);
+        REQUIRE(ask(test, admin, start).error() == AdminError::ADMIN_NOT_IDLE);
+        test.leaveParty(*players[2]);
+        const auto ladders = std::size(received<Ladder>(*players[0]));
+        REQUIRE(ask(test, admin, start).error() == AdminError::ADMIN_OK);
+        REQUIRE(currentSeasonId(data) == 2);
+        REQUIRE(std::size(received<Ladder>(*players[0])) == ladders + 1);
+        REQUIRE(received<Ladder>(*players[0]).back().season() == 2);
+        REQUIRE(std::empty(received<UserGames>(*players[0]).back().games()));
+        REQUIRE(ask(test, admin, start).error() == AdminError::ADMIN_NO_GAMES);
+        db.written();
+        REQUIRE(db.rows("SELECT id FROM seasons ORDER BY id") == std::vector<Row>{{"1"}, {"2"}});
+        REQUIRE(db.rows("SELECT number FROM events WHERE kind = 'season-started'") == std::vector<Row>{{"2"}});
+    }
+}
+
+TEST_CASE("the log of the admin API")
+{
+    auto ring = std::make_shared<LogRing>(5);
+    auto logger = spdlog::logger{"ring", ring};
+    logger.set_level(spdlog::level::debug);
+    logger.info("table.id: 3, one");
+    logger.debug("table.id: 31, two");
+    logger.warn("tableId: 3, three");
+    logger.error("session.tableId: 33, four");
+    logger.info("five");
+    logger.info("six");
+    const auto textsOf = [&](LogRequest request) {
+        auto result = std::vector<std::string>{};
+        for (const auto& line : ring->lines(request).lines()) { result.emplace_back(line.text()); }
+        return result;
+    };
+    // the latest five, the oldest one is gone
+    REQUIRE(textsOf({}) == std::vector<std::string>{"table.id: 31, two", "tableId: 3, three", "session.tableId: 33, four", "five", "six"});
+    REQUIRE(ring->lines({}).last() == 6);
+    auto request = LogRequest{};
+    request.set_min_level("warning");
+    REQUIRE(textsOf(request) == std::vector<std::string>{"tableId: 3, three", "session.tableId: 33, four"});
+    request = LogRequest{};
+    request.set_table_id(3);
+    REQUIRE(textsOf(request) == std::vector<std::string>{"tableId: 3, three"});
+    request.set_table_id(33);
+    REQUIRE(textsOf(request) == std::vector<std::string>{"session.tableId: 33, four"});
+    request = LogRequest{};
+    request.set_after(4);
+    REQUIRE(textsOf(request) == std::vector<std::string>{"five", "six"});
+    request.set_max_lines(1);
+    REQUIRE(textsOf(request) == std::vector<std::string>{"six"});
+    request = LogRequest{};
+    request.set_contains("ive");
+    REQUIRE(textsOf(request) == std::vector<std::string>{"five"});
+    REQUIRE(ring->lines({}).lines(0).level() == "debug");
+    REQUIRE(ring->lines({}).lines(0).time() > 0);
 }
 
 } // namespace pref

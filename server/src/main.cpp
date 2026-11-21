@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2025 Oleksandr Kozlov
 
+#include "admin.hpp"
 #include "common/logger.hpp"
 #include "game_data.hpp"
 #include "proto/pref.pb.h"
@@ -57,12 +58,13 @@ auto handleSignals(net::any_io_executor ex) -> task<>
 
 constexpr auto Usage = R"(
 Usage:
-    server <address> <port> [<data>] [--max-tables=<n>] [--threads=<n>])" PREF_SSL_OPTS R"(
+    server <address> <port> [<data>] [--max-tables=<n>] [--threads=<n>] [--admin-port=<n>])" PREF_SSL_OPTS R"(
 
 Options:
     -h --help           Show this screen.
     --max-tables=<n>    The most tables that play at once [default: 1024].
     --threads=<n>       The game threads, which the tables run on (default: as many as the machine has, 4 at most).
+    --admin-port=<n>    The port of the admin API (Prefadmin), on the loopback only (default: none, no admin API).
 )";
 
 // More game threads than this make the server no faster, as measured (the benchmark, `test_server "[.benchmark]"`,
@@ -93,20 +95,27 @@ constexpr auto WriterThreads = 1U;
 constexpr auto LogThreads = 1UZ;
 
 // The log is written on a thread of its own: the tables don't wait for the terminal.
-// When the queue is full, the oldest lines go.
-auto startLogging() -> void
+// When the queue is full, the oldest lines go. The latest lines, of the level info and above, are kept for the admin
+// API as well (the ring that is returned).
+auto startLogging() -> std::shared_ptr<LogRing>
 {
     static constexpr auto QueueSize = std::size_t{8192};
     spdlog::init_thread_pool(QueueSize, LogThreads);
+    auto ring = std::make_shared<LogRing>();
+    ring->set_level(spdlog::level::info);
+    const auto sinks
+        = std::vector<spdlog::sink_ptr>{std::make_shared<spdlog::sinks::stdout_color_sink_mt>(), ring};
     auto logger = std::make_shared<spdlog::async_logger>(
         "server",
-        std::make_shared<spdlog::sinks::stdout_color_sink_mt>(),
+        std::begin(sinks),
+        std::end(sinks),
         spdlog::thread_pool(),
         spdlog::async_overflow_policy::overrun_oldest);
     spdlog::set_default_logger(std::move(logger));
     spdlog::set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v");
     spdlog::flush_on(spdlog::level::err);
     pref::setLogLevel();
+    return ring;
 }
 
 auto stopLogging() -> void
@@ -157,7 +166,7 @@ auto stopLogging() -> void
     return fmt::format("{}ms", time.count());
 }
 
-auto runServer(const int argc, const char* const argv[]) -> int
+auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing> logRing) -> int
 {
     try {
         const auto args = docopt::docopt(Usage, {std::next(argv), std::next(argv, argc)});
@@ -191,43 +200,56 @@ auto runServer(const int argc, const char* const argv[]) -> int
         }};
         server.emplace(ex, std::move(store), passwordCheckers.get_executor(), writer.get_executor());
         server->shared.maxTables = maxTables;
+        auto admin = AdminContext{ex};
+        admin.log = std::move(logRing);
+        admin.gameThreads = threads;
+        // logged, and kept for the admin API
+        const auto configure = [&admin](std::string line) {
+            PREF_I("configuration: {}", line);
+            admin.configuration.push_back(std::move(line));
+        };
         // the start of every run is in the data: a session still open from the run before ended by it at the latest
         server->shared.store.recordEvent(makeEvent(event_kind::ServerStart, {}, {}, {}, std::string{BuildType}));
         // What this run of the server works with: decided here, at startup, on the machine it runs on, not where it
         // was built
-        PREF_I(
-            "configuration: listens on {}:{}, SSL: {}, build: {}",
-            address.to_string(),
-            port,
 #ifdef PREF_SSL
-            "on",
+        constexpr auto Ssl = "on";
 #else // PREF_SSL
-            "off",
+        constexpr auto Ssl = "off";
 #endif // PREF_SSL
-            BuildType);
-        PREF_I(
-            "configuration: data: {}",
-            std::empty(server->shared.store.path) ? "none, nothing is stored" : server->shared.store.path.string());
-        PREF_I(
-            "configuration: game threads: {} ({}), the machine runs {} at once",
+        configure(fmt::format("listens on {}:{}, SSL: {}, build: {}", address.to_string(), port, Ssl, BuildType));
+        configure(fmt::format(
+            "data: {}",
+            std::empty(server->shared.store.path) ? "none, nothing is stored" : server->shared.store.path.string()));
+        configure(fmt::format(
+            "game threads: {} ({}), the machine runs {} at once",
             threads,
             isThreadsSet ? "--threads" : fmt::format("by default, {} at most", MaxDefaultThreads),
-            std::thread::hardware_concurrency());
-        PREF_I(
-            "configuration: password checker threads: {}, writer threads: {}, log threads: {}",
+            std::thread::hardware_concurrency()));
+        configure(fmt::format(
+            "password checker threads: {}, writer threads: {}, log threads: {}",
             PasswordCheckerThreads,
             WriterThreads,
-            LogThreads);
-        PREF_I(
-            "configuration: max tables: {} (--max-tables: {}), players at most: {}",
+            LogThreads));
+        configure(fmt::format(
+            "max tables: {} (--max-tables: {}), players at most: {}",
             maxTables,
             requestedMaxTables,
-            maxTables * NumberOfPlayers);
-        PREF_I(
-            "configuration: pause between the deals: {}, time to reconnect: {}, the data is written {} after a change",
+            maxTables * NumberOfPlayers));
+        configure(fmt::format(
+            "pause between the deals: {}, time to reconnect: {}, the data is written {} after a change",
             formatTime(server->dealPause),
             formatTime(server->reconnectTimeout),
-            formatTime(server->shared.saveDelay));
+            formatTime(server->shared.saveDelay)));
+        // on the loopback only: the administrators log in with their password, which goes in the clear
+        auto adminAcceptor = std::optional<Acceptor>{};
+        if (args.at("--admin-port").isString()) {
+            const auto adminPort = gsl::narrow<std::uint16_t>(args.at("--admin-port").asLong());
+            adminAcceptor.emplace(server->ex, tcp::endpoint{net::ip::address_v4::loopback(), adminPort});
+            configure(fmt::format("admin API: on 127.0.0.1:{}", adminPort));
+        } else {
+            configure("admin API: none (--admin-port)");
+        }
 #ifdef PREF_SSL
         auto accept = createAcceptor(
             *server,
@@ -237,10 +259,12 @@ auto runServer(const int argc, const char* const argv[]) -> int
         auto accept = createAcceptor(*server, {address, port});
 #endif // PREF_SSL
         auto sch = pool.get_scheduler();
+        // a signal, or the admin API that is asked to stop the server, stops the acceptors
         stdx::sync_wait(
             ex::when_any(
-                stdx::starts_on(sch, std::move(accept)), //
-                stdx::starts_on(sch, handleSignals(std::move(ex)))));
+                stdx::starts_on(sch, std::move(accept)),
+                stdx::starts_on(sch, handleSignals(ex)),
+                stdx::starts_on(sch, runAdmin(*server, admin, std::move(adminAcceptor)))));
         PREF_I("shutdown");
         // on the pool, as everything else that touches the tables
         stdx::sync_wait(stdx::starts_on(sch, server->shutdown()));
@@ -258,8 +282,8 @@ auto runServer(const int argc, const char* const argv[]) -> int
 
 auto main(const int argc, const char* const argv[]) -> int
 {
-    pref::startLogging();
-    const auto result = pref::runServer(argc, argv);
+    auto logRing = pref::startLogging();
+    const auto result = pref::runServer(argc, argv, std::move(logRing));
     pref::stopLogging();
     return result;
 }

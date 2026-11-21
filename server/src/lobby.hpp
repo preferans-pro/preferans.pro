@@ -35,6 +35,10 @@ inline constexpr auto NotSolo = std::string_view{"only a solo player looks for a
 inline constexpr auto NotSeated = std::string_view{"not at the table"};
 // The server has as many tables as it may run: nobody opens a new one until another closes
 inline constexpr auto ServerIsFull = std::string_view{"server is full"};
+inline constexpr auto Banned = std::string_view{"banned"}; // suspended by an administrator
+// nobody gets a seat now, but the players who have one, and no game starts (see `SharedState::maintenance`)
+inline constexpr auto Maintenance = std::string_view{"maintenance"};
+inline constexpr auto UnderMaintenance = std::string_view{"server is under maintenance"};
 inline constexpr auto DefaultMaxTables = std::size_t{1024};
 
 // What the lobby lookup knows about a lobby: who sits in it and what they are, nothing about its game.

@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2025 Oleksandr Kozlov
+
+// The admin API of the game server: what Prefadmin (tools/prefadmin) asks the running server for. A request is an
+// `AdminRequest` in the body of an HTTP POST to /admin on the admin port (`--admin-port`, on the loopback only), the
+// answer an `AdminResponse`. Built for the server and the tests, not for the client of the game.
+
+edition = "2024";
+
+import "google/protobuf/cpp_features.proto";
+import "pref.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+package pref;
+
+enum AdminError {
+  ADMIN_OK = 0;
+  ADMIN_UNAUTHORIZED = 1; // not an administrator, a wrong password or token, banned: told the same
+  ADMIN_BAD_REQUEST = 2;
+  ADMIN_NOT_FOUND = 3; // no such player, table or game
+  ADMIN_IN_GAME = 4; // not while the player plays, or while the game is on
+  ADMIN_NAME_TAKEN = 5;
+  ADMIN_INVALID_NAME = 6; // not of the rules of a sign-up
+  ADMIN_INVALID_PASSWORD = 7; // not of the rules of a sign-up, or the name
+  ADMIN_NOT_IDLE = 8; // a game is on
+  ADMIN_NEEDS_MAINTENANCE = 9; // only with the maintenance on
+  ADMIN_LAST_ADMIN = 10; // the last administrator stays one
+  ADMIN_NO_GAMES = 11; // the season has no games
+  ADMIN_SELF = 12; // not to the administrator themselves
+  ADMIN_NOT_ONLINE = 13; // the player isn't seated anywhere
+  ADMIN_FAILED = 14;
+}
+
+// The administrator logs in with the name and the password of their user: they get a token, as at a login of the game
+message AdminLogin {
+  string player_name = 1;
+  string password = 2;
+}
+
+message AdminLogout {} // the token of the request is revoked
+message AdminWhoAmI {} // whether the token of the request is of an administrator still
+
+message AdminSession {
+  string player_id = 1;
+  string player_name = 2;
+  string auth_token = 3; // the token, as the client of the game keeps it (only with AdminLogin)
+}
+
+// What the server runs with and what it does now
+message StatsRequest {
+  bool tables = 1; // with every table (`ServerStats.tables`)
+  bool samples = 2; // with what it was since its start (`ServerStats.samples`)
+}
+
+// The latest lines of the log of the server, the ones after `after` (a sequence number): at most `max_lines`, of the
+// level `min_level` and above (trace, debug, info, warning, error, critical), of the table `table_id` (0: of any), with
+// `contains` in them
+message LogRequest {
+  int64 after = 1;
+  int32 max_lines = 2;
+  string min_level = 3;
+  uint64 table_id = 4;
+  string contains = 5;
+}
+
+message LogLine {
+  int64 sequence = 1;
+  int64 time = 2; // milliseconds since the epoch, UTC
+  string level = 3;
+  string text = 4;
+}
+
+message LogLines {
+  repeated LogLine lines = 1;
+  int64 last = 2; // the sequence number of the latest line the server has, for the next request
+  int64 dropped = 3; // lines the log has dropped since the start (its queue was full)
+}
+
+// The player is taken from their table and their connection is closed: the game ends for the others, as with a logout
+message Kick {
+  string player_id = 1;
+  string reason = 2;
+}
+
+// The player isn't logged in until `until` (the clock of the data), or ever when it is 0, and is kicked
+message Ban {
+  string player_id = 1;
+  int64 until = 2;
+  string reason = 3;
+}
+
+message Unban { string player_id = 1; }
+message RevokeTokens { string player_id = 1; } // logged out everywhere, and kicked
+
+// A new password (of the rules of a sign-up): every token of the player goes, and they are kicked
+message ResetPassword {
+  string player_id = 1;
+  string password = 2;
+}
+
+message Rename {
+  string player_id = 1;
+  string name = 2;
+}
+
+message RemoveAvatar { string player_id = 1; }
+
+enum UserFlag {
+  FLAG_ADMIN = 0;
+  FLAG_SUBSCRIPTION = 1;
+  FLAG_TERMS_ACCEPTED = 2; // false: the player is asked to accept the terms at the next login
+}
+
+message SetUserFlag {
+  string player_id = 1;
+  UserFlag flag = 2;
+  bool value = 3;
+}
+
+// Kicked first; a player who plays isn't removed unless `force`
+message DeleteUser {
+  string player_id = 1;
+  bool force = 2;
+}
+
+// A user as `pref-cli add --user` makes one, of the rules of a sign-up, who accepts the terms at the first login
+message CreateUser {
+  string player_name = 1;
+  string password = 2;
+}
+
+message CreatedUser { string player_id = 1; }
+
+// A message to the player, at their table: a warning is kept in the history of the account
+message Notify {
+  string player_id = 1;
+  string text = 2;
+  bool is_warning = 3;
+}
+
+message SetFriendship {
+  string player_id = 1;
+  string friend_id = 2;
+  bool on = 3;
+}
+
+message DropFriendRequest {
+  string from_id = 1;
+  string to_id = 2;
+}
+
+// Every player of the table is kicked
+message CloseTable {
+  uint64 table_id = 1;
+  string reason = 2;
+}
+
+// The game doesn't count for whoever played it: a game of the current season that isn't being played
+message VoidGame { int32 game_id = 1; }
+
+// The current season is finished and the next one starts: with the maintenance on and no game on
+message StartSeason {}
+
+// Shown to everyone online and to whoever logs in for `minutes`; an empty text takes the one there is away
+message Announce {
+  string text = 1;
+  int32 minutes = 2;
+}
+
+// While it is on, a player who isn't seated (an administrator but) isn't logged in, and no game starts
+message SetMaintenance {
+  bool on = 1;
+  string message = 2;
+}
+
+// The server stops: now, or once no game is on (`when_idle`, with the maintenance on)
+message Stop { bool when_idle = 1; }
+
+message AdminRequest {
+  // the administrator: the token they got with AdminLogin (none for AdminLogin)
+  string player_id = 1;
+  string auth_token = 2;
+  oneof action {
+    AdminLogin login = 10;
+    AdminLogout logout = 11;
+    AdminWhoAmI who_am_i = 12;
+    StatsRequest stats = 13;
+    LogRequest log = 14;
+    Kick kick = 20;
+    Ban ban = 21;
+    Unban unban = 22;
+    RevokeTokens revoke_tokens = 23;
+    ResetPassword reset_password = 24;
+    Rename rename = 25;
+    RemoveAvatar remove_avatar = 26;
+    SetUserFlag set_flag = 27;
+    DeleteUser delete_user = 28;
+    CreateUser create_user = 29;
+    Notify notify = 30;
+    SetFriendship set_friendship = 40;
+    DropFriendRequest drop_friend_request = 41;
+    CloseTable close_table = 50;
+    VoidGame void_game = 51;
+    StartSeason start_season = 52;
+    Announce announce = 60;
+    SetMaintenance set_maintenance = 61;
+    Stop stop = 62;
+  }
+}
+
+// How the server is now: what it was started with, its players and tables, its store and its process
+message ServerStats {
+  int64 now = 1; // the clock of the data
+  int64 started = 2; // the same clock
+  int64 uptime_sec = 3;
+  repeated string configuration = 4; // as the `configuration:` lines of its log
+  int32 users = 5;
+  int32 connections = 6; // open connections of the game, logged in or not
+  int32 seated = 7; // players with a seat: connected, and reconnecting
+  int32 connected = 8;
+  int32 reconnecting = 9; // their connection is gone, the seat waits for them
+  int32 in_lobby = 10; // at a table of fewer than three, not looking for a match
+  int32 searching = 11; // looking for a match: at a match with a free seat
+  int32 ready_check = 12; // at a full table without a game
+  int32 in_game = 13;
+  int32 tables = 14;
+  int32 max_tables = 15;
+  int32 tables_lobby = 16;
+  int32 tables_seated = 17;
+  int32 tables_game = 18;
+  int32 parties = 19; // tables of more than one player that aren't matches
+  int32 matches = 20;
+  int32 open_match_seats = 21;
+  int32 invites = 22; // invitations to the parties that wait for an answer
+  int32 friend_subscribers = 23; // players who look at their list of friends
+  int32 season = 24;
+  int32 last_game_id = 25;
+  ServerCounters counters = 26;
+  StoreState store = 27;
+  ProcessStats process = 28;
+  MaintenanceState maintenance = 29;
+  Announcement announcement = 30; // the one shown now, none when the text is empty
+  repeated TableInfo tables_info = 31; // with StatsRequest.tables
+  repeated StatsSample samples = 32; // with StatsRequest.samples, the oldest first
+}
+
+// Since the start of the server
+message ServerCounters {
+  int64 logins_password = 1;
+  int64 logins_token = 2;
+  int64 sign_ups = 3;
+  int64 refused_logins = 4;
+  int64 games_started = 5;
+  int64 deals = 6;
+  int64 kicks = 7;
+  int64 admin_actions = 8;
+}
+
+message StoreState {
+  bool has_database = 1;
+  bool is_saving = 2;
+  bool is_dirty = 3;
+  int32 pending_changes = 4;
+  int32 writing_changes = 5;
+  int64 writes = 6;
+  int64 failed_writes = 7;
+  int64 last_write = 8; // the clock of the data, 0 for none yet
+  bool is_last_write_ok = 9;
+}
+
+message ProcessStats {
+  int64 rss_bytes = 1;
+  int64 cpu_user_ms = 2;
+  int64 cpu_system_ms = 3;
+  int32 threads = 4;
+  int32 open_files = 5;
+  int64 files_limit = 6;
+  int32 game_threads = 7;
+  int64 log_dropped = 8;
+}
+
+message MaintenanceState {
+  bool on = 1;
+  int64 since = 2;
+  string message = 3;
+  bool stop_when_idle = 4;
+}
+
+enum TablePhaseInfo {
+  PHASE_LOBBY = 0;
+  PHASE_SEATED = 1;
+  PHASE_GAME = 2;
+  PHASE_CLOSED = 3;
+}
+
+message TableInfo {
+  uint64 table_id = 1;
+  PartyKind kind = 2;
+  TablePhaseInfo phase = 3;
+  GameStage stage = 4;
+  bool is_game_starting = 5;
+  int32 game_id = 6;
+  int32 deal_id = 7;
+  int64 game_started = 8;
+  int32 game_duration = 9;
+  int64 created = 10;
+  int64 kind_since = 11; // since when the table is of its kind (a match: since the search)
+  repeated SeatInfo seats = 12;
+}
+
+message SeatInfo {
+  string player_id = 1;
+  string player_name = 2;
+  int32 avatar_version = 3;
+  bool subscription = 4;
+  bool connected = 5;
+  int64 seated_since = 6;
+  int64 disconnected_at = 7; // 0 while connected
+  int32 reconnect_left_sec = 8;
+  ReadyCheckState ready_check = 9;
+  bool is_turn = 10;
+  int32 pool = 11;
+  int32 dump = 12;
+  int32 whists = 13;
+}
+
+// What the server was at a time: one every `StatsSamplePeriod`, for a day
+message StatsSample {
+  int64 time = 1;
+  int32 connections = 2;
+  int32 seated = 3;
+  int32 connected = 4;
+  int32 searching = 5;
+  int32 in_game = 6;
+  int32 tables = 7;
+  int64 rss_bytes = 8;
+}
+
+message AdminResponse {
+  AdminError error = 1;
+  string detail = 2; // what is wrong, for the administrator
+  oneof result {
+    AdminSession session = 10;
+    ServerStats stats = 11;
+    LogLines log = 12;
+    CreatedUser created_user = 13;
+  }
+}

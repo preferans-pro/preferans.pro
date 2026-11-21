@@ -37,6 +37,12 @@ message LoginRequest {
   ClientInfo client = 4;
 }
 
+// The user is suspended by an administrator: not logged in until `until` (the clock of the data), or ever when it is 0
+message BanNotice {
+  int64 until = 1;
+  string reason = 2;
+}
+
 message LoginResponse {
    string error = 1;
    string player_id = 2;
@@ -47,6 +53,10 @@ message LoginResponse {
    // The password is right, but the user hasn't accepted the terms of use: the client shows them and, when the player
    // accepts them, asks again with `accept_terms` (the error is set then too, nobody is logged in)
    bool terms_required = 7;
+   BanNotice ban = 8; // with the error `banned`: the user is suspended, the password is right
+   // with the error `maintenance`: the server lets nobody in now but the players who are seated, with the message of
+   // the administrators, if any
+   string maintenance = 9;
 }
 
 message AuthRequest {
@@ -63,6 +73,8 @@ message AuthResponse {
   GameStage stage = 4;
   PartyKind kind = 5;
   bool terms_required = 6; // as in LoginResponse
+  BanNotice ban = 7; // as in LoginResponse: the token stays, for when the ban ends
+  string maintenance = 8; // as in LoginResponse
 }
 
 // A new user: the name is 3 to 10 letters and single spaces between them, the password 10 to 26 letters. Answered
@@ -79,10 +91,26 @@ enum SignUpError {
   SIGN_UP_INVALID_NAME = 2;
   SIGN_UP_INVALID_PASSWORD = 3;
   SIGN_UP_PASSWORD_IS_NAME = 4; // the password is the name, as it is written (see `isPasswordTheName`)
+  SIGN_UP_MAINTENANCE = 5; // the server lets nobody in now (`LoginResponse.maintenance`)
 }
 
 message SignUpResponse {
   SignUpError error = 1;
+}
+
+enum SessionEndReason {
+  SESSION_KICKED = 0; // an administrator has taken the player from the game
+  SESSION_BANNED = 1; // suspended, see `ban`
+  SESSION_LOGGED_OUT = 2; // logged out everywhere: the tokens are revoked, or the password is new
+  SESSION_ACCOUNT_DELETED = 3; // by an administrator
+}
+
+// The server ends the session of the player, an administrator has: told right before the connection is closed (with
+// the reason "Session ended"), after which the client doesn't come back by itself
+message SessionEnded {
+  SessionEndReason reason = 1;
+  string text = 2; // what the administrator has said, if anything
+  BanNotice ban = 3;
 }
 
 message Logout {
@@ -637,6 +665,22 @@ message GameData {
 
 message UserGames {
   repeated UserGame games = 1;
+}
+
+enum AnnouncementKind {
+  ANNOUNCEMENT_ALL = 0; // to everyone online: an announcement of the administrators
+  ANNOUNCEMENT_MESSAGE = 1; // to the player: a message of an administrator
+  ANNOUNCEMENT_WARNING = 2; // to the player: a warning of an administrator, kept in the history of their account
+}
+
+// A notice of the administrators: shown until `until` (the clock of the data), for `seconds_left` from when it comes,
+// or until the player closes it, once per `id`. An empty text takes the announcement of the ID away.
+message Announcement {
+  int64 id = 1;
+  string text = 2;
+  int64 until = 3;
+  AnnouncementKind kind = 4;
+  int32 seconds_left = 5; // 0: until the player closes it
 }
 
 // A finished season awards its winner (place 1) with a star and its runner-up (place 2) with half a star.

@@ -7,6 +7,7 @@
 #include "common/logger.hpp"
 #include "game_data.hpp"
 #include "lobby.hpp"
+#include "proto/admin.pb.h"
 #include "proto/pref.pb.h"
 #include "table_id.hpp"
 #include "transport.hpp"
@@ -15,6 +16,7 @@
 #include <exec/async_scope.hpp>
 #include <stdexec/execution.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -73,6 +75,10 @@ struct Moved {
     TablePtr table; // the table they go to; none when they stay where they are, and only its kind has changed
     PartyKind kind = PartyKind::PARTY; // what the table they are at from now on is
     bool isClosed{}; // the table they left is closed: they were the last one there
+    // the player as the store has them now: an administrator may have changed them since the connection logged in
+    PlayerName playerName;
+    bool subscription{};
+    AvatarVersion avatarVersion{};
 };
 
 struct FriendData {
@@ -105,12 +111,19 @@ struct Login {
     PlayerId playerId;
     std::string passwordHash;
     bool termsAccepted{};
+    bool admin{};
+    bool banned{}; // now: a ban that has ended is none
+    std::int64_t bannedUntil{}; // 0: for good
+    std::string banReason;
 };
 
 // The user a token belongs to
 struct Authenticated {
     PlayerName playerName;
     bool termsAccepted{};
+    bool banned{}; // as in `Login`
+    std::int64_t bannedUntil{};
+    std::string banReason;
 };
 
 // The MMR of the current season and the awards of the finished ones
@@ -118,6 +131,32 @@ struct LadderData {
     std::map<PlayerId, std::int32_t> mmr;
     std::map<PlayerId, SeasonAwards> awards;
     std::int32_t season{};
+};
+
+// What the server has done since its start, for the administrators: counted wherever it happens, on any thread
+struct ServerCountersData {
+    std::atomic<std::int64_t> loginsPassword;
+    std::atomic<std::int64_t> loginsToken;
+    std::atomic<std::int64_t> signUps;
+    std::atomic<std::int64_t> refusedLogins;
+    std::atomic<std::int64_t> gamesStarted;
+    std::atomic<std::int64_t> deals;
+    std::atomic<std::int64_t> kicks;
+    std::atomic<std::int64_t> adminActions;
+};
+
+// The maintenance of the server, which an administrator turns on and off: while it is on, a player who has no seat (an
+// administrator but) isn't let in, nobody looks for a match, and no game starts; the games that are on go on
+struct MaintenanceData {
+    bool on{};
+    std::int64_t since{}; // the clock of the data
+    std::string message; // of the administrator, for the players who aren't let in
+};
+
+// What the shared state is, for the administrators, with the tables to ask what they are
+struct SharedSnapshot {
+    ServerStats stats; // what the shared state knows of it
+    std::vector<TablePtr> tables;
 };
 
 // Everything the tables share: the persisted data, the lobby lookup, the invitations to the parties, the live tables
@@ -156,7 +195,11 @@ struct SharedState {
             return Login{
                 .playerId = PlayerId{user.player_id()},
                 .passwordHash = std::string{user.password()},
-                .termsAccepted = user.terms_accepted()};
+                .termsAccepted = user.terms_accepted(),
+                .admin = user.admin(),
+                .banned = isBanned(user, localTimeSinceEpochInSec()),
+                .bannedUntil = user.banned_until(),
+                .banReason = std::string{user.ban_reason()}};
         });
     }
 
@@ -219,7 +262,7 @@ struct SharedState {
     // The player has deleted their account, see `GameStore::removeUser`. They have left their table: a player who
     // holds a seat still (they have come back on another connection meanwhile) isn't removed. Their friends, and the
     // players with a friend request from them or to them, who look at the list of friends get it again, without them.
-    [[nodiscard]] auto removeUser(const PlayerIdView playerId) -> task<bool>
+    [[nodiscard]] auto removeUser(const PlayerIdView playerId, const PlayerIdView actorId = {}) -> task<bool>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (sessions.contains(playerId)) { co_return false; }
@@ -233,8 +276,9 @@ struct SharedState {
         dropInvitesOf(playerId);
         friendSubscribers.erase(playerId);
         if (not store.removeUser(playerId)) { co_return false; }
-        // of nobody: what the player did to their account went with it, this stays (without the name)
-        store.recordEvent(makeEvent(event_kind::AccountDeleted, playerId));
+        // of nobody, or of the administrator: what the player did to their account went with it, this stays (without
+        // the name)
+        store.recordEvent(makeEvent(event_kind::AccountDeleted, playerId, actorId));
         store.save();
         notifyPlayers(related);
         co_return true;
@@ -243,14 +287,23 @@ struct SharedState {
     // The player has a new name, see `GameStore::renameUser`: nothing changes when another user has it, in any case
     // (it may have been taken since the client was told otherwise). The friends who look at the list of friends get it
     // again, with the name.
-    [[nodiscard]] auto renameUser(const PlayerIdView playerId, const PlayerNameView playerName) -> task<ChangeNameError>
+    [[nodiscard]] auto renameUser(
+        const PlayerIdView playerId, const PlayerNameView playerName, const PlayerIdView actorId = {})
+        -> task<ChangeNameError>
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto user = store.findUser(playerId);
         if (not user) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
         auto oldName = PlayerName{store.data.users(*user).player_name()};
         if (not store.renameUser(playerId, playerName)) { co_return ChangeNameError::CHANGE_NAME_NAME_TAKEN; }
-        if (oldName != playerName) { recordOwnEvent(event_kind::Rename, playerId, std::move(oldName), PlayerName{playerName}); }
+        if (oldName != playerName) {
+            store.recordEvent(makeEvent(
+                event_kind::Rename,
+                playerId,
+                std::empty(actorId) ? playerId : actorId,
+                std::move(oldName),
+                PlayerName{playerName}));
+        }
         store.save();
         notifyFriendsOf(playerId);
         co_return ChangeNameError::CHANGE_NAME_OK;
@@ -331,8 +384,298 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         if (not verifyPlayerIdAndAuthToken(store, playerId, serverAuthToken)) { co_return std::nullopt; }
         co_return userByPlayerId(std::as_const(store), playerId).transform([](const User& user) {
-            return Authenticated{.playerName = PlayerName{user.player_name()}, .termsAccepted = user.terms_accepted()};
+            return Authenticated{
+                .playerName = PlayerName{user.player_name()},
+                .termsAccepted = user.terms_accepted(),
+                .banned = isBanned(user, localTimeSinceEpochInSec()),
+                .bannedUntil = user.banned_until(),
+                .banReason = std::string{user.ban_reason()}};
         });
+    }
+
+    // The administrator the token belongs to, with their name: a user who is one and isn't banned
+    [[nodiscard]] auto authenticateAdmin(const PlayerIdView playerId, const std::string_view serverAuthToken)
+        -> task<std::optional<PlayerName>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not verifyPlayerIdAndAuthToken(store, playerId, serverAuthToken)) { co_return std::nullopt; }
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user or not user->get().admin() or isBanned(user->get(), localTimeSinceEpochInSec())) {
+            co_return std::nullopt;
+        }
+        co_return PlayerName{user->get().player_name()};
+    }
+
+    // What the maintenance is now
+    [[nodiscard]] auto maintenanceState() -> task<MaintenanceData>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return maintenance;
+    }
+
+    // An administrator turns the maintenance on (with a message for the players who aren't let in) or off
+    auto setMaintenance(const bool on, std::string message, const PlayerIdView actorId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (on != maintenance.on) { maintenance.since = localTimeSinceEpochInSec(); }
+        maintenance.on = on;
+        maintenance.message = on ? std::move(message) : std::string{};
+        store.recordEvent(makeEvent(event_kind::Maintenance, {}, actorId, {}, maintenance.message, on ? 1 : 0));
+        store.save();
+    }
+
+    // An administrator announces the text to everyone, until a time (the clock of the data): the announcement, given
+    // the ID of its event, which the caller sends to the tables. An empty text takes the one there is away: then the
+    // one that was, with an empty text, nothing when there was none.
+    [[nodiscard]] auto announce(std::string text, const std::int64_t until, const PlayerIdView actorId)
+        -> task<std::optional<Announcement>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (std::empty(text)) {
+            auto result = std::exchange(announcement, std::nullopt);
+            if (result) {
+                result->clear_text();
+                result->set_seconds_left(0);
+                store.recordEvent(makeEvent(event_kind::Announcement, {}, actorId, {}, {}, 0));
+                store.save();
+            }
+            co_return result;
+        }
+        auto& result = announcement.emplace();
+        result.set_id(store.recordEvent(makeEvent(event_kind::Announcement, {}, actorId, {}, text, until)));
+        result.set_text(std::move(text));
+        result.set_until(until);
+        result.set_kind(AnnouncementKind::ANNOUNCEMENT_ALL);
+        result.set_seconds_left(static_cast<std::int32_t>(std::max<std::int64_t>(0, until - localTimeSinceEpochInSec())));
+        store.save();
+        co_return result;
+    }
+
+    // The announcement of the administrators that is shown now, for a player who logs in: none when it has ended
+    [[nodiscard]] auto activeAnnouncement() -> task<std::optional<Announcement>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto now = localTimeSinceEpochInSec();
+        if (announcement and announcement->until() <= now) { announcement.reset(); }
+        if (announcement) { announcement->set_seconds_left(static_cast<std::int32_t>(announcement->until() - now)); }
+        co_return announcement;
+    }
+
+    // An administrator finishes the season and starts the next one, see `GameStore::startSeason`: no game may be on,
+    // which the maintenance keeps so (the caller checks the tables). Nothing when the season has no games.
+    [[nodiscard]] auto startSeason(const PlayerIdView actorId) -> task<std::optional<Season>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not maintenance.on) { co_return std::nullopt; }
+        auto season = store.startSeason(localTimeSinceEpochInSec());
+        if (season) {
+            store.recordEvent(makeEvent(event_kind::SeasonStarted, {}, actorId, {}, {}, season->id()));
+            store.save();
+        }
+        co_return season;
+    }
+
+    // The table of the player, none when they hold no seat
+    [[nodiscard]] auto tableOfPlayer(const PlayerIdView playerId) -> task<TablePtr>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return sessions.contains(playerId) ? tableByPlayer(playerId) : nullptr;
+    }
+
+    // The name of the user, nothing when there is no such user
+    [[nodiscard]] auto userName(const PlayerIdView playerId) -> task<std::optional<PlayerName>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return userByPlayerId(std::as_const(store), playerId).transform([](const User& user) {
+            return PlayerName{user.player_name()};
+        });
+    }
+
+    // An administrator sets a flag of the user: an administrator, a subscription, the terms accepted (or to accept
+    // again). The last administrator who isn't banned stays one.
+    [[nodiscard]] auto setUserFlag(
+        const PlayerIdView playerId, const UserFlag flag, const bool value, const PlayerIdView actorId)
+        -> task<AdminError>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user) { co_return AdminError::ADMIN_NOT_FOUND; }
+        const auto now = localTimeSinceEpochInSec();
+        if (flag == UserFlag::FLAG_ADMIN and not value and user->get().admin()) {
+            const auto others = rng::count_if(store.data.users(), [&](const User& other) {
+                return other.admin() and not isBanned(other, now) and other.player_id() != playerId;
+            });
+            if (others == 0) { co_return AdminError::ADMIN_LAST_ADMIN; }
+        }
+        const auto [before, kind] = [&] {
+            if (flag == UserFlag::FLAG_ADMIN) { return std::pair{user->get().admin(), event_kind::Admin}; }
+            if (flag == UserFlag::FLAG_SUBSCRIPTION) {
+                return std::pair{user->get().subscription(), event_kind::Subscription};
+            }
+            return std::pair{user->get().terms_accepted(), event_kind::TermsReset};
+        }();
+        if (before == value) { co_return AdminError::ADMIN_OK; }
+        if (flag == UserFlag::FLAG_ADMIN) {
+            std::ignore = store.setAdmin(playerId, value);
+        } else if (flag == UserFlag::FLAG_SUBSCRIPTION) {
+            std::ignore = store.setSubscription(playerId, value);
+        } else {
+            std::ignore = store.setTermsAccepted(playerId, value);
+        }
+        store.recordEvent(makeEvent(kind, playerId, actorId, {}, {}, value ? 1 : 0));
+        store.save();
+        co_return AdminError::ADMIN_OK;
+    }
+
+    // An administrator bans the user until a time (0: for good), with the reason, or lifts the ban: nobody is told
+    // here, the caller kicks the player. Returns whether there is such a user.
+    [[nodiscard]] auto setBan(
+        const PlayerIdView playerId,
+        const bool banned,
+        const std::int64_t until,
+        std::string reason,
+        const PlayerIdView actorId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.findUser(playerId)) { co_return false; }
+        if (banned) {
+            store.recordEvent(makeEvent(event_kind::Ban, playerId, actorId, {}, reason, until));
+        } else {
+            store.recordEvent(makeEvent(event_kind::Unban, playerId, actorId));
+        }
+        std::ignore = store.setBan(playerId, banned, until, std::move(reason));
+        store.save();
+        co_return true;
+    }
+
+    // Every token of the user is revoked: they log in with the password everywhere. Returns whether there is such a
+    // user.
+    [[nodiscard]] auto revokeAuthTokens(const PlayerIdView playerId, const PlayerIdView actorId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.revokeAuthTokens(playerId)) { co_return false; }
+        store.recordEvent(makeEvent(event_kind::TokensRevoked, playerId, actorId));
+        store.save();
+        co_return true;
+    }
+
+    // An administrator gives the user a new password (its hash, checked by the caller): every token of theirs goes
+    [[nodiscard]] auto setPassword(const PlayerIdView playerId, std::string passwordHash, const PlayerIdView actorId)
+        -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.setPassword(playerId, std::move(passwordHash))) { co_return false; }
+        store.recordEvent(makeEvent(event_kind::PasswordReset, playerId, actorId));
+        store.save();
+        co_return true;
+    }
+
+    // An administrator removes the picture of the user: the friends who look at their list get it again, without it.
+    // Returns whether there is such a user.
+    [[nodiscard]] auto removeAvatar(const PlayerIdView playerId, const PlayerIdView actorId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user) { co_return false; }
+        if (user->get().avatar_version() == 0) { co_return true; }
+        std::ignore = store.setAvatar(playerId, {});
+        store.recordEvent(makeEvent(event_kind::AvatarRemoved, playerId, actorId));
+        store.save();
+        notifyFriendsOf(playerId);
+        co_return true;
+    }
+
+    // An administrator makes a user, who accepts the terms of use at the first login: nothing when the name is taken
+    [[nodiscard]] auto createUser(const PlayerNameView playerName, std::string passwordHash, const PlayerIdView actorId)
+        -> task<std::optional<PlayerId>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto playerId = store.addUser(playerName, std::move(passwordHash), false);
+        if (playerId) {
+            store.recordEvent(makeEvent(event_kind::UserCreated, *playerId, actorId, {}, PlayerName{playerName}));
+            store.save();
+        }
+        co_return playerId;
+    }
+
+    // An administrator makes the two friends at once, as pref-cli does: the requests between them are answered, and
+    // both who look at their list get it again. Returns whether both are there and aren't the same one.
+    [[nodiscard]] auto makeFriends(const PlayerIdView playerId, const PlayerIdView friendId, const PlayerIdView actorId)
+        -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.makeFriends(playerId, friendId)) { co_return false; }
+        store.recordEvent(makeEvent(event_kind::Friendship, playerId, actorId, {}, PlayerId{friendId}, 1));
+        store.save();
+        notifyPlayers({playerId, friendId});
+        co_return true;
+    }
+
+    // An administrator voids the game, see `GameStore::voidGame`: returns the players who had it
+    [[nodiscard]] auto voidGame(const std::int32_t gameId, const PlayerIdView actorId) -> task<std::vector<PlayerId>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto players = store.voidGame(gameId);
+        if (not std::empty(players)) {
+            store.recordEvent(makeEvent(event_kind::GameVoided, {}, actorId, {}, {}, gameId));
+            store.save();
+        }
+        co_return players;
+    }
+
+    // What the shared state is now, for the administrators: the numbers it has, and the tables, which the caller asks
+    // on their strands
+    [[nodiscard]] auto adminSnapshot() -> task<SharedSnapshot>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto result = SharedSnapshot{};
+        auto& stats = result.stats;
+        stats.set_users(store.data.users_size());
+        stats.set_seated(static_cast<std::int32_t>(std::size(sessions)));
+        stats.set_tables(static_cast<std::int32_t>(std::size(tables)));
+        stats.set_max_tables(static_cast<std::int32_t>(maxTables));
+        auto parties = 0;
+        auto matches = 0;
+        for (const auto& [tableId, table] : tables) {
+            result.tables.push_back(table);
+            const auto lobby = lobbies->find(tableId);
+            if (not lobby) { continue; }
+            if (lobby->kind == PartyKind::MATCH) {
+                ++matches;
+            } else if (std::size(lobby->players) > 1) {
+                ++parties;
+            }
+        }
+        stats.set_parties(parties);
+        stats.set_matches(matches);
+        auto openSeats = 0uz;
+        for (const auto tableId : lobbies->openMatches()) {
+            if (const auto lobby = lobbies->find(tableId)) { openSeats += NumberOfPlayers - std::size(lobby->players); }
+        }
+        stats.set_open_match_seats(static_cast<std::int32_t>(openSeats));
+        auto invited = 0uz;
+        for (const auto& [_, toTables] : invites) { invited += std::size(toTables); }
+        stats.set_invites(static_cast<std::int32_t>(invited));
+        stats.set_friend_subscribers(static_cast<std::int32_t>(std::size(friendSubscribers)));
+        stats.set_season(currentSeasonId(store.data));
+        stats.set_last_game_id(store.gameId);
+        auto& state = *stats.mutable_store();
+        state.set_has_database(not std::empty(store.path));
+        state.set_is_saving(isSaving);
+        state.set_is_dirty(store.isDirty);
+        state.set_pending_changes(static_cast<std::int32_t>(std::size(store.pendingChanges)));
+        state.set_writing_changes(store.writing ? static_cast<std::int32_t>(std::size(store.writing->changes)) : 0);
+        state.set_writes(writes);
+        state.set_failed_writes(failedWrites);
+        state.set_last_write(lastWrite);
+        state.set_is_last_write_ok(isLastWriteOk);
+        stats.mutable_maintenance()->set_on(maintenance.on);
+        stats.mutable_maintenance()->set_since(maintenance.since);
+        stats.mutable_maintenance()->set_message(maintenance.message);
+        if (announcement and announcement->until() > localTimeSinceEpochInSec()) {
+            *stats.mutable_announcement() = *announcement;
+        }
+        co_return result;
     }
 
     // The player has accepted the terms of use at a login, see `GameStore::acceptTerms`
@@ -369,6 +712,12 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto user = userByPlayerId(std::as_const(store), playerId);
+        // a ban may have come since the password or the token was checked
+        if (user and isBanned(user->get(), localTimeSinceEpochInSec())) { co_return std::unexpected{std::string{Banned}}; }
+        // during the maintenance a player who sits at a table comes back, and an administrator is let in
+        if (maintenance.on and not tableByPlayer(playerId) and not (user and user->get().admin())) {
+            co_return std::unexpected{std::string{Maintenance}};
+        }
         const auto subscription = user and user->get().subscription();
         const auto avatarVersion = user ? user->get().avatar_version() : AvatarVersion{};
         auto table = tableByPlayer(playerId);
@@ -409,62 +758,15 @@ struct SharedState {
         -> task<std::expected<Moved, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
-        const auto lobby = lobbies->find(tableId);
-        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return error(NotSeated); }
-        const auto isAlone = std::size(lobby->players) == 1;
-        if (const auto* toParty = std::get_if<ToParty>(&target)) {
-            const auto partyId = lobbies->findByPlayer(toParty->inviterId);
-            // an invitation is answered once
-            if (not partyId or not takeInvite(playerId, *partyId) or *partyId == tableId) {
-                co_return error(InvitationExpired);
-            }
-            const auto party = lobbies->find(*partyId);
-            if (not party or party->kind != PartyKind::PARTY) { co_return error(InvitationExpired); }
-            if (party->isFull()) { co_return error(PartyIsFull); }
-            auto moved = changeLobby(tableId, playerId, *partyId);
-            notifyFriends(*lobby);
-            notifyFriends(*lobbies->find(*partyId));
-            co_return moved;
+        auto moved = moveSeat(tableId, playerId, sessionId, target);
+        if (moved) {
+            userByPlayerId(std::as_const(store), playerId) | OnValue([&](const User& user) {
+                moved->playerName = PlayerName{user.player_name()};
+                moved->subscription = user.subscription();
+                moved->avatarVersion = user.avatar_version();
+            });
         }
-        if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
-            const auto stays = Moved{.table = nullptr, .kind = lobby->kind, .isClosed = false};
-            // the player doesn't look for a match anymore: what the server told them is out of date
-            if (lobby->kind != PartyKind::MATCH) { co_return stays; }
-            // the match with the most players: the one of the player, or one that is at least as full
-            const auto matchId = lobbies->findOpenMatch();
-            if (not matchId or *matchId == tableId) { co_return stays; }
-            auto moved = changeLobby(tableId, playerId, *matchId);
-            notifyFriends(*lobby);
-            notifyFriends(*lobbies->find(*matchId));
-            co_return moved;
-        }
-        if (std::holds_alternative<ToMatch>(target)) {
-            if (lobby->kind != PartyKind::PARTY or not isAlone) { co_return error(NotSolo); }
-            if (const auto matchId = lobbies->findOpenMatch()) {
-                auto moved = changeLobby(tableId, playerId, *matchId);
-                notifyFriends(*lobby);
-                notifyFriends(*lobbies->find(*matchId));
-                co_return moved;
-            }
-            // nobody waits for a match: the others come to this table. Nobody is invited to it anymore.
-            lobbies->setKind(tableId, PartyKind::MATCH);
-            dropInvitesTo(tableId);
-            notifyFriends(*lobby);
-            co_return Moved{.table = nullptr, .kind = PartyKind::MATCH, .isClosed = false};
-        }
-        if (isAlone) {
-            lobbies->setKind(tableId, PartyKind::PARTY);
-            notifyFriends(*lobby);
-            co_return Moved{.table = nullptr, .kind = PartyKind::PARTY, .isClosed = false};
-        }
-        // the others stay, so one more table is needed
-        if (std::size(tables) >= maxTables) { co_return error(ServerIsFull); }
-        lobbies->unseat(playerId);
-        auto table = openTableFor(playerId);
-        assert(table);
-        notifyFriends(*lobby);
-        co_return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false};
+        co_return moved;
     }
 
     // The matches whose players would better be in another one: when several have a free seat, all of them but the
@@ -674,10 +976,12 @@ struct SharedState {
         -> task<std::int32_t>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (maintenance.on) { co_return 0; } // no game starts during the maintenance
         const auto gameId = store.nextGameId();
         for (const auto& playerId : playerIds) {
             store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED, started));
         }
+        ++counters.gamesStarted;
         store.save();
         co_return gameId;
     }
@@ -701,6 +1005,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         for (const auto& [playerId, game] : games) { store.recordUserGame(playerId, game); }
         store.recordDeal(gameId, deal);
+        ++counters.deals;
         store.save();
     }
 
@@ -774,9 +1079,83 @@ struct SharedState {
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
     bool isSaving{};
     bool isStopping{};
+    // the writes since the start: how many, how many failed, when the latest one was (the clock of the data) and
+    // whether it went well
+    std::int64_t writes{};
+    std::int64_t failedWrites{};
+    std::int64_t lastWrite{};
+    bool isLastWriteOk = true;
+    ServerCountersData counters;
+    MaintenanceData maintenance;
+    std::optional<Announcement> announcement; // of the administrators, shown to everyone until its `until`
     exec::async_scope saves;
 
 private:
+    // See `move`: the seat changes, the player is filled in by the caller
+    [[nodiscard]] auto moveSeat(
+        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const MoveTarget& target)
+        -> std::expected<Moved, std::string>
+    {
+        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { return error(NotSeated); }
+        const auto isAlone = std::size(lobby->players) == 1;
+        if (const auto* toParty = std::get_if<ToParty>(&target)) {
+            const auto partyId = lobbies->findByPlayer(toParty->inviterId);
+            // an invitation is answered once
+            if (not partyId or not takeInvite(playerId, *partyId) or *partyId == tableId) {
+                return error(InvitationExpired);
+            }
+            const auto party = lobbies->find(*partyId);
+            if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
+            if (party->isFull()) { return error(PartyIsFull); }
+            auto moved = changeLobby(tableId, playerId, *partyId);
+            notifyFriends(*lobby);
+            notifyFriends(*lobbies->find(*partyId));
+            return moved;
+        }
+        // nobody looks for a match during the maintenance: no game would start
+        if (std::holds_alternative<ToMatch>(target) and maintenance.on) { return error(UnderMaintenance); }
+        if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
+            const auto stays = Moved{.table = nullptr, .kind = lobby->kind, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+            // the player doesn't look for a match anymore: what the server told them is out of date
+            if (lobby->kind != PartyKind::MATCH) { return stays; }
+            // the match with the most players: the one of the player, or one that is at least as full
+            const auto matchId = lobbies->findOpenMatch();
+            if (not matchId or *matchId == tableId) { return stays; }
+            auto moved = changeLobby(tableId, playerId, *matchId);
+            notifyFriends(*lobby);
+            notifyFriends(*lobbies->find(*matchId));
+            return moved;
+        }
+        if (std::holds_alternative<ToMatch>(target)) {
+            if (lobby->kind != PartyKind::PARTY or not isAlone) { return error(NotSolo); }
+            if (const auto matchId = lobbies->findOpenMatch()) {
+                auto moved = changeLobby(tableId, playerId, *matchId);
+                notifyFriends(*lobby);
+                notifyFriends(*lobbies->find(*matchId));
+                return moved;
+            }
+            // nobody waits for a match: the others come to this table. Nobody is invited to it anymore.
+            lobbies->setKind(tableId, PartyKind::MATCH);
+            dropInvitesTo(tableId);
+            notifyFriends(*lobby);
+            return Moved{.table = nullptr, .kind = PartyKind::MATCH, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+        }
+        if (isAlone) {
+            lobbies->setKind(tableId, PartyKind::PARTY);
+            notifyFriends(*lobby);
+            return Moved{.table = nullptr, .kind = PartyKind::PARTY, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+        }
+        // the others stay, so one more table is needed
+        if (std::size(tables) >= maxTables) { return error(ServerIsFull); }
+        lobbies->unseat(playerId);
+        auto table = openTableFor(playerId);
+        assert(table);
+        notifyFriends(*lobby);
+        return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+    }
+
     // What a player did to their own account: they are its actor
     auto recordOwnEvent(
         const std::string_view kind,
@@ -893,7 +1272,13 @@ private:
         const auto lobby = lobbies->find(toId);
         assert(lobby);
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        return Moved{.table = tableById(toId), .kind = lobby->kind, .isClosed = isClosed};
+        return Moved{
+            .table = tableById(toId),
+            .kind = lobby->kind,
+            .isClosed = isClosed,
+            .playerName = {},
+            .subscription = {},
+            .avatarVersion = {}};
     }
 
     // Whether the player was invited to the party: the invitation is gone then
@@ -942,10 +1327,15 @@ private:
             if (isStopping) { break; } // the final write is the one of the shutdown
             // The changes are taken here, the writer gets only them: the ones made since the last write, which go to
             // the database in one transaction. The whole data is never written.
-            co_await runOn(writerEx, ex, [path = store.path, db = store.db, write = store.takeChanges()] {
-                return writeStoreChanges(path, *db, *write);
-            });
+            const auto isWritten
+                = co_await runOn(writerEx, ex, [path = store.path, db = store.db, write = store.takeChanges()] {
+                      return writeStoreChanges(path, *db, *write);
+                  });
             store.onWritten();
+            ++writes;
+            if (not isWritten) { ++failedWrites; }
+            lastWrite = localTimeSinceEpochInSec();
+            isLastWriteOk = isWritten;
         }
         isSaving = false;
     }

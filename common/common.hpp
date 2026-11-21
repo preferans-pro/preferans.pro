@@ -437,9 +437,14 @@ template<typename Range, typename Pred, typename ProjIn = rng::identity, typenam
     })) | rng::to<FinalScore>; // clang-format on
 }
 
+// The name of a message is its type's: every type that is sent or received has one below (a type without one doesn't
+// compile, so a message never goes out with a name the other side doesn't know)
 template<typename T>
 [[nodiscard]] constexpr auto methodName() noexcept -> std::string_view
-{ return "Unknown"; }
+{
+    static_assert(false, "a message without a name: add PREF_DEFINE_METHOD_NAME of its type");
+    return {};
+}
 
 #define PREF_DEFINE_METHOD_NAME(Type)                                                                                  \
     template<>                                                                                                         \
@@ -504,6 +509,8 @@ PREF_DEFINE_METHOD_NAME(LeaveParty)
 PREF_DEFINE_METHOD_NAME(PartyInvite)
 PREF_DEFINE_METHOD_NAME(PartyInviteReply)
 PREF_DEFINE_METHOD_NAME(PartyState)
+PREF_DEFINE_METHOD_NAME(Announcement)
+PREF_DEFINE_METHOD_NAME(SessionEnded)
 
 template<typename Method>
 [[nodiscard]] auto makeMessage(const Method& method) -> Message

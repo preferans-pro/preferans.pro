@@ -299,6 +299,28 @@ enum class GameLang : std::size_t {
                               "Не вдалося видалити акаунт.",                                                           \
                               "Не удалось удалить аккаунт.")                                                           \
     PREF_X(AccountDeleted, "Your account has been deleted.", "Ваш акаунт видалено.", "Ваш аккаунт удалён.")            \
+    PREF_X(AccountSuspended, "Your account is suspended.", "Ваш акаунт призупинено.", "Ваш аккаунт приостановлен.")     \
+    PREF_X(ServerMaintenance, "The server is under maintenance. Try again later.",                                     \
+                              "На сервері тривають технічні роботи. Спробуйте пізніше.",                               \
+                              "На сервере идут технические работы. Попробуйте позже.")                                 \
+    PREF_X(NoGamesDuringMaintenance, "No new games now: the server is under maintenance.",                             \
+                                     "Нових ігор зараз немає: на сервері тривають технічні роботи.",                   \
+                                     "Новых игр сейчас нет: на сервере идут технические работы.")                      \
+    PREF_X(AnnouncementTitle, "ANNOUNCEMENT", "ОГОЛОШЕННЯ", "ОБЪЯВЛЕНИЕ")                                               \
+    PREF_X(AdminMessageTitle, "FROM THE ADMINISTRATORS", "ВІД АДМІНІСТРАТОРІВ", "ОТ АДМИНИСТРАТОРОВ")                   \
+    PREF_X(AdminWarningTitle, "WARNING", "ПОПЕРЕДЖЕННЯ", "ПРЕДУПРЕЖДЕНИЕ")                                             \
+    PREF_X(SuspendedUntil, "Until", "До", "До")                                                                          \
+    PREF_X(SuspendedForGood, "For good.", "Назавжди.", "Навсегда.")                                                     \
+    PREF_X(BanReason, "Reason:", "Причина:", "Причина:")                                                                \
+    PREF_X(KickedByAdmin, "An administrator has disconnected you.",                                                     \
+                          "Адміністратор від’єднав вас від гри.",                                                       \
+                          "Администратор отключил вас от игры.")                                                       \
+    PREF_X(LoggedOutByAdmin, "Your session has ended. Log in again.",                                                   \
+                             "Ваш сеанс завершено. Увійдіть знову.",                                                    \
+                             "Ваш сеанс завершён. Войдите снова.")                                                      \
+    PREF_X(AccountDeletedByAdmin, "An administrator has deleted your account.",                                        \
+                                  "Адміністратор видалив ваш акаунт.",                                                  \
+                                  "Администратор удалил ваш аккаунт.")                                                  \
     PREF_X(ProfileButton, "PROFILE", "ПРОФІЛЬ", "ПРОФИЛЬ")                                                             \
     PREF_X(ProfileTitle, "PROFILE", "ПРОФІЛЬ", "ПРОФИЛЬ")                                                              \
     PREF_X(AvatarSection, "Avatar", "Аватар", "Аватар")                                                                \
