@@ -7,7 +7,6 @@
 
 edition = "2024";
 
-import "google/protobuf/cpp_features.proto";
 import "pref.proto";
 
 option optimize_for = LITE_RUNTIME;

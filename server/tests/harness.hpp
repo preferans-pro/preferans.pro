@@ -8,9 +8,9 @@
 
 #include "auth.hpp"
 #include "common/common.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
 #include "lobby.hpp"
-#include "proto/pref.pb.h"
 #include "server.hpp"
 #include "table_id.hpp"
 #include "transport.hpp"
@@ -137,7 +137,8 @@ template<typename Method>
     return result;
 }
 
-[[nodiscard]] inline auto makeSignUpRequest(const std::string_view name, const std::string_view password) -> SignUpRequest
+[[nodiscard]] inline auto makeSignUpRequest(const std::string_view name, const std::string_view password)
+    -> SignUpRequest
 {
     auto result = SignUpRequest{};
     result.set_player_name(std::string{name});
@@ -196,7 +197,8 @@ template<typename Method>
     return result;
 }
 
-[[nodiscard]] inline auto makeAudioSignal(const Player::IdView fromPlayerId, const Player::IdView toPlayerId) -> AudioSignal
+[[nodiscard]] inline auto makeAudioSignal(const Player::IdView fromPlayerId, const Player::IdView toPlayerId)
+    -> AudioSignal
 {
     auto result = AudioSignal{};
     result.set_from_player_id(std::string{fromPlayerId});
@@ -204,7 +206,6 @@ template<typename Method>
     result.set_kind("offer");
     return result;
 }
-
 
 // Collects the log while it is alive: the file and the message of every line
 class LogCapture {

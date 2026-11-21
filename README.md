@@ -44,7 +44,7 @@ docker run --privileged -ti -e DISPLAY=host.docker.internal:0 \
 ### Build
 
 ```
-./build.sh [(Release | Debug | Bench | ASan | TSan)] [<host>] [(ws | wss)] [<ws-port>]
+./build.sh [(Release | Debug | Bench | ASan | TSan | Dev)] [<host>] [(ws | wss)] [<ws-port>]
 ```
 Example:
 ```
@@ -54,6 +54,9 @@ Equivalent to:
 ```
 ./build.sh Debug 0.0.0.0 ws 8080
 ```
+
+Use `./build.sh Dev` to build `Debug`, `Bench`, `ASan` and `TSan` in sequence.
+
 For Release:
 ```
 ./build.sh Release preferans.pro wss 8080

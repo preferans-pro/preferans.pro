@@ -4,8 +4,8 @@
 #pragma once
 
 #include "common/common.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
-#include "proto/pref.pb.h"
 #include "serialization.hpp"
 #include "server.hpp"
 #include "transport.hpp"

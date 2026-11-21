@@ -4,8 +4,8 @@
 #pragma once
 
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "common/time.hpp"
-#include "proto/pref.pb.h"
 
 #include <fmt/core.h>
 #include <fmt/format.h>
@@ -117,14 +117,16 @@ inline constexpr auto TermsNotAccepted = std::string_view{"terms of use not acce
 [[nodiscard]] constexpr auto isAsciiLetter(const char c) noexcept -> bool
 { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'); }
 
-[[nodiscard]] constexpr auto isAsciiDigit(const char c) noexcept -> bool { return c >= '0' and c <= '9'; }
+[[nodiscard]] constexpr auto isAsciiDigit(const char c) noexcept -> bool
+{ return c >= '0' and c <= '9'; }
 
 // What separates the parts of a name: `Max K`, `Max_K`, `Max-K`, `Max.K`
 [[nodiscard]] constexpr auto isNameSeparator(const char c) noexcept -> bool
 { return c == ' ' or c == '_' or c == '-' or c == '.'; }
 
 // From the space to the tilde: what the keyboards of the game type
-[[nodiscard]] constexpr auto isPrintableAscii(const char c) noexcept -> bool { return c >= ' ' and c <= '~'; }
+[[nodiscard]] constexpr auto isPrintableAscii(const char c) noexcept -> bool
+{ return c >= ' ' and c <= '~'; }
 
 // Latin letters and digits, starting with a letter, with single separators between them (see `isNameSeparator`):
 // names don't differ by the spaces one can't see, nor look like one another by a run of dots or dashes
@@ -355,8 +357,8 @@ inline constexpr auto LeagueBands = std::array{
 }
 
 // By the value of the league: NONE, BRONZE, ..., CHAMPION (a switch would have to name the sentinels of protobuf)
-inline constexpr auto LeagueNames = std::array<std::string_view, 7>{
-    "", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Champion"};
+inline constexpr auto LeagueNames
+    = std::array<std::string_view, 7>{"", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Champion"};
 
 [[nodiscard]] constexpr auto leagueName(const League league) noexcept -> std::string_view
 {

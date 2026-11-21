@@ -4,9 +4,9 @@
 #include "auth.hpp"
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "common/time.hpp"
 #include "game_data.hpp"
-#include "proto/pref.pb.h"
 
 #include <docopt/docopt.h>
 #include <range/v3/all.hpp>
@@ -543,7 +543,8 @@ auto setAdmin(GameData& data, const PlayerIdView playerId, const bool admin) -> 
 }
 
 // A banned user isn't logged in until the time (0: ever); unbanned, the time and the reason go
-auto setBan(GameData& data, const PlayerIdView playerId, const bool banned, const std::int64_t until, std::string reason)
+auto setBan(
+    GameData& data, const PlayerIdView playerId, const bool banned, const std::int64_t until, std::string reason)
     -> void
 {
     userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&](User& user) {
@@ -555,7 +556,10 @@ auto setBan(GameData& data, const PlayerIdView playerId, const bool banned, cons
         user.set_banned_until(banned ? until : 0);
         user.set_ban_reason(banned ? reason : std::string{});
         if (banned) {
-            PREF_I("Banned {}: {}", PREF_V(playerId), until != 0 ? fmt::format("until {}", formatDate(until)) : "for good");
+            PREF_I(
+                "Banned {}: {}",
+                PREF_V(playerId),
+                until != 0 ? fmt::format("until {}", formatDate(until)) : "for good");
         } else {
             PREF_I("Unbanned {}", PREF_V(playerId));
         }
@@ -581,12 +585,12 @@ using Errors = std::vector<std::string>;
     const auto day = number(8, 2);
     if (not year or not month or not day) { return invalid; }
     const auto date = std::chrono::year_month_day{
-        std::chrono::year{*year}, std::chrono::month{static_cast<unsigned>(*month)},
+        std::chrono::year{*year},
+        std::chrono::month{static_cast<unsigned>(*month)},
         std::chrono::day{static_cast<unsigned>(*day)}};
     if (not date.ok()) { return invalid; }
-    const auto time = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::sys_days{date}.time_since_epoch())
-                          .count();
+    const auto time
+        = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::sys_days{date}.time_since_epoch()).count();
     if (time <= localTimeSinceEpochInSec()) { return std::unexpected{fmt::format("date {} is not to come", arg)}; }
     return time;
 }
@@ -594,9 +598,7 @@ using Errors = std::vector<std::string>;
 // The one place where an argument becomes a player ID: the full ID of a user or a unique prefix of it
 [[nodiscard]] auto parsePlayerId(const GameData& data, const std::string_view arg)
     -> std::expected<PlayerId, std::string>
-{
-    return resolvePlayerId(data, arg);
-}
+{ return resolvePlayerId(data, arg); }
 
 // A game ID is a number, all of the argument
 [[nodiscard]] auto parseGameId(const std::string_view arg) -> std::expected<std::int32_t, std::string>

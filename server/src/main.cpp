@@ -3,8 +3,8 @@
 
 #include "admin.hpp"
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
-#include "proto/pref.pb.h"
 #include "server.hpp"
 #include "transport.hpp"
 
@@ -103,8 +103,7 @@ auto startLogging() -> std::shared_ptr<LogRing>
     spdlog::init_thread_pool(QueueSize, LogThreads);
     auto ring = std::make_shared<LogRing>();
     ring->set_level(spdlog::level::info);
-    const auto sinks
-        = std::vector<spdlog::sink_ptr>{std::make_shared<spdlog::sinks::stdout_color_sink_mt>(), ring};
+    const auto sinks = std::vector<spdlog::sink_ptr>{std::make_shared<spdlog::sinks::stdout_color_sink_mt>(), ring};
     auto logger = std::make_shared<spdlog::async_logger>(
         "server",
         std::begin(sinks),
@@ -218,29 +217,35 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
         constexpr auto Ssl = "off";
 #endif // PREF_SSL
         configure(fmt::format("listens on {}:{}, SSL: {}, build: {}", address.to_string(), port, Ssl, BuildType));
-        configure(fmt::format(
-            "data: {}",
-            std::empty(server->shared.store.path) ? "none, nothing is stored" : server->shared.store.path.string()));
-        configure(fmt::format(
-            "game threads: {} ({}), the machine runs {} at once",
-            threads,
-            isThreadsSet ? "--threads" : fmt::format("by default, {} at most", MaxDefaultThreads),
-            std::thread::hardware_concurrency()));
-        configure(fmt::format(
-            "password checker threads: {}, writer threads: {}, log threads: {}",
-            PasswordCheckerThreads,
-            WriterThreads,
-            LogThreads));
-        configure(fmt::format(
-            "max tables: {} (--max-tables: {}), players at most: {}",
-            maxTables,
-            requestedMaxTables,
-            maxTables * NumberOfPlayers));
-        configure(fmt::format(
-            "pause between the deals: {}, time to reconnect: {}, the data is written {} after a change",
-            formatTime(server->dealPause),
-            formatTime(server->reconnectTimeout),
-            formatTime(server->shared.saveDelay)));
+        configure(
+            fmt::format(
+                "data: {}",
+                std::empty(server->shared.store.path) ? "none, nothing is stored"
+                                                      : server->shared.store.path.string()));
+        configure(
+            fmt::format(
+                "game threads: {} ({}), the machine runs {} at once",
+                threads,
+                isThreadsSet ? "--threads" : fmt::format("by default, {} at most", MaxDefaultThreads),
+                std::thread::hardware_concurrency()));
+        configure(
+            fmt::format(
+                "password checker threads: {}, writer threads: {}, log threads: {}",
+                PasswordCheckerThreads,
+                WriterThreads,
+                LogThreads));
+        configure(
+            fmt::format(
+                "max tables: {} (--max-tables: {}), players at most: {}",
+                maxTables,
+                requestedMaxTables,
+                maxTables * NumberOfPlayers));
+        configure(
+            fmt::format(
+                "pause between the deals: {}, time to reconnect: {}, the data is written {} after a change",
+                formatTime(server->dealPause),
+                formatTime(server->reconnectTimeout),
+                formatTime(server->shared.saveDelay)));
         // on the loopback only: the administrators log in with their password, which goes in the clear
         auto adminAcceptor = std::optional<Acceptor>{};
         if (args.at("--admin-port").isString()) {

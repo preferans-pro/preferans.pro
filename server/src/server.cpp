@@ -5,9 +5,9 @@
 
 #include "auth.hpp"
 #include "common/common.hpp"
+#include "common/proto.hpp"
 #include "common/time.hpp"
 #include "game_data.hpp"
-#include "proto/pref.pb.h"
 #include "send_msg.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
@@ -551,7 +551,7 @@ auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id ses
         co_return;
     }
     const auto unseated = co_await table.shared.unseat(table.id, playerId, sessionId);
-    if (unseated == Unseated::NotSeated) { co_return; }
+    if (unseated == Unseated::SeatNotHeld) { co_return; }
     co_await vacateSeat(table, std::move(playerId), unseated == Unseated::Closed);
     co_await seatOpened(table);
 }
@@ -563,7 +563,6 @@ auto setKind(Table& table, const PartyKind kind) -> void
     table.kind = kind;
     table.kindSince = localTimeSinceEpochInSec();
 }
-
 
 // The player of the session goes to another table: into a party, to a match, or out of either. The seat
 // changes in the shared state; here the player leaves this table, with the connection as it is, and the caller brings
@@ -938,7 +937,6 @@ auto takeSeat(
         Player{session.playerId, session.playerName, session.subscription, session.avatarVersion, session.id, ch});
     it->second.seatedSince = localTimeSinceEpochInSec();
 }
-
 
 // What a player who gets to a table is answered with
 struct LoggedIn {
@@ -1885,14 +1883,16 @@ auto leaveToDeleteAccount(const TablePtr tablePtr, const PlayerSession session) 
     auto& table = *tablePtr;
     PREF_DD(table.id, session.playerId, session.id);
     if (not table.isSeated(session)) { co_return DeleteAccountError::DELETE_ACCOUNT_FAILED; }
-    if (table.stage != GameStage::UNKNOWN or table.isGameStarting) { co_return DeleteAccountError::DELETE_ACCOUNT_IN_GAME; }
+    if (table.stage != GameStage::UNKNOWN or table.isGameStarting) {
+        co_return DeleteAccountError::DELETE_ACCOUNT_IN_GAME;
+    }
     co_await removePlayer(table, session.playerId, session.id);
     co_return DeleteAccountError::DELETE_ACCOUNT_OK;
 }
 
-// The player deletes their account (`GameStore::removeUser`), with the password typed again, and not during a game. They
-// leave the table first, and the user is removed only when they hold no seat anymore: not when they have come back on
-// another connection meanwhile. The connection is left without a session then: nothing it sends counts.
+// The player deletes their account (`GameStore::removeUser`), with the password typed again, and not during a game.
+// They leave the table first, and the user is removed only when they hold no seat anymore: not when they have come back
+// on another connection meanwhile. The connection is left without a session then: nothing it sends counts.
 auto handleDeleteAccount(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
 {
     const auto request = makeSessionMethod<DeleteAccount>(session, msg, &DeleteAccount::player_id);
@@ -1903,10 +1903,10 @@ auto handleDeleteAccount(Server& server, const ChannelPtr& ch, PlayerSession& se
     };
     const auto hash = co_await shared.passwordHash(session.playerId);
     // Argon2, as at a login: the tables don't wait for it
-    const auto isValid = hash
-        and co_await runOn(server.passwordCheckerEx, server.ex, [password = request->password(), hash = *hash] {
-                return verifyPassword(password, hash);
-            });
+    const auto isValid
+        = hash and co_await runOn(server.passwordCheckerEx, server.ex, [password = request->password(), hash = *hash] {
+              return verifyPassword(password, hash);
+          });
     if (not isValid) {
         co_await reply(DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD);
         co_return;
@@ -1922,11 +1922,16 @@ auto handleDeleteAccount(Server& server, const ChannelPtr& ch, PlayerSession& se
         error = DeleteAccountError::DELETE_ACCOUNT_FAILED;
     }
     if (error == DeleteAccountError::DELETE_ACCOUNT_OK) {
-        PREF_I("{}, account deleted: {}, {}", PREF_V(session.tableId), PREF_V(session.playerName), PREF_V(session.playerId));
+        PREF_I(
+            "{}, account deleted: {}, {}",
+            PREF_V(session.tableId),
+            PREF_V(session.playerName),
+            PREF_V(session.playerId));
     }
     co_await reply(error);
     // the player has left the table, whether or not the user is gone: the connection is logged out
-    if (error != DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD and error != DeleteAccountError::DELETE_ACCOUNT_IN_GAME) {
+    if (error != DeleteAccountError::DELETE_ACCOUNT_WRONG_PASSWORD
+        and error != DeleteAccountError::DELETE_ACCOUNT_IN_GAME) {
         session = PlayerSession{};
     }
 }
@@ -2113,7 +2118,7 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
     auto table = co_await server.shared.findTable(session.tableId);
     if (not table) { co_return; }
     const auto sch = table->sch;
-    stdx::start_detached(
+    server.reconnects.spawn(
         stdx::starts_on(sch, disconnected(std::move(table), session) | stdx::upon_error(Detached("disconnected"))));
 }
 
@@ -2184,7 +2189,7 @@ auto launchSession(Server& server, Stream ws) -> task<>
         | stdx::let_value([&] {
               return ex::repeat_effect_until(
                   ws.async_read(buf, useSender(ws))
-                  | stdx::let_value([&](const std::uint64_t bytes) {
+                  | stdx::let_value([&]([[maybe_unused]] const std::uint64_t bytes) {
                         assert(bytes == buf.size());
                         auto _ = ex::scope_guard{[&] noexcept { buf.consume(buf.size()); }};
                         return dispatchMessage(server, chn, ssn, makeMessage(buf.data().data(), buf.size()));
@@ -2310,6 +2315,9 @@ auto Server::shutdown() -> task<>
     // The connections go first: they work with the tables and the shared state, and the server is gone after this
     sessions.request_stop();
     co_await sessions.on_empty();
+    // A connection can start a reconnect wait as it ends. Cancel these before closing the tables.
+    reconnects.request_stop();
+    co_await reconnects.on_empty();
     const auto closing = co_await shared.stop();
     for (const auto& [_, table] : closing) { co_await stdx::starts_on(table->sch, closeTable(table)); }
     std::ignore = co_await shared.recordEvent(makeEvent(event_kind::ServerStop));
@@ -2480,7 +2488,8 @@ struct LoginKind {
 [[nodiscard]] auto loginKindOf(const Message& msg) -> LoginKind
 {
     const auto make = [](std::string kind, const ClientInfo& client) {
-        return LoginKind{.kind = std::move(kind), .client = clientKindName(client.kind()), .clientVersion = clientVersionOf(client)};
+        return LoginKind{
+            .kind = std::move(kind), .client = clientKindName(client.kind()), .clientVersion = clientVersionOf(client)};
     };
     const auto& method = msg.method();
     if (method == "LoginRequest") {
@@ -2539,8 +2548,8 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     auto [kind, client, clientVersion] = loginKindOf(*msg);
     auto& counters = server.shared.counters;
     ++(kind == "password" ? counters.loginsPassword : kind == "token" ? counters.loginsToken : counters.signUps);
-    const auto id
-        = co_await server.shared.startLogin(session.playerId, std::move(kind), std::move(client), std::move(clientVersion));
+    const auto id = co_await server.shared.startLogin(
+        session.playerId, std::move(kind), std::move(client), std::move(clientVersion));
     session.login = {.id = id, .started = std::chrono::steady_clock::now()};
     // what the administrators announce now, a player who comes is told too
     if (const auto announcement = co_await server.shared.activeAnnouncement()) {
@@ -2644,7 +2653,6 @@ auto describeTable(const TablePtr tablePtr) -> task<TableInfo>
     result.set_game_duration(table.gameDuration);
     result.set_created(table.created);
     result.set_kind_since(table.kindSince);
-    const auto sum = [](const std::vector<std::int32_t>& values) { return rng::accumulate(values, std::int32_t{}); };
     for (const auto& [playerId, player] : table.players) {
         auto& seat = *result.add_seats();
         seat.set_player_id(playerId);

@@ -5,7 +5,7 @@
 
 #include "common/common.hpp"
 #include "common/logger.hpp"
-#include "proto/pref.pb.h"
+#include "common/proto.hpp"
 #include "table_id.hpp"
 
 #include <concepts>
@@ -121,7 +121,8 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeDeleteAccountResponse(const TableId tableId, const DeleteAccountError error) -> std::string
+[[nodiscard]] inline auto makeDeleteAccountResponse(const TableId tableId, const DeleteAccountError error)
+    -> std::string
 {
     PREF_I("{}, error: {}", PREF_V(tableId), DeleteAccountError_Name(error));
     auto result = DeleteAccountResponse{};

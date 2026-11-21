@@ -3,10 +3,10 @@
 
 #include "auth.hpp"
 #include "common/common.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
 #include "harness.hpp"
 #include "lobby.hpp"
-#include "proto/pref.pb.h"
 #include "server.hpp"
 #include "table_id.hpp"
 #include "transport.hpp"
@@ -2072,11 +2072,12 @@ TEST_CASE("the database")
             addOrUpdateUserGame(data, idOf(name), game);
         };
         // games at zero, as many as a season needs for the players to be ranked
-        const auto fill = [&](const std::vector<const char*>& names, const std::int32_t firstId, const std::int32_t already) {
-            for (auto gameId = firstId; gameId < firstId + SeasonGames - already; ++gameId) {
-                for (const auto* name : names) { played(name, gameId, 0); }
-            }
-        };
+        const auto fillSeason
+            = [&](const std::vector<const char*>& names, const std::int32_t firstId, const std::int32_t already) {
+                  for (auto gameId = firstId; gameId < firstId + SeasonGames - already; ++gameId) {
+                      for (const auto* name : names) { played(name, gameId, 0); }
+                  }
+              };
         // season #1 (games 1-10): anna wins, boris and clara share the second place
         played("anna", 1, 10);
         played("boris", 1, -5);
@@ -2084,16 +2085,16 @@ TEST_CASE("the database")
         played("anna", 2, 4);
         played("boris", 2, 1);
         played("clara", 2, 1);
-        fill({"anna", "boris", "clara"}, 3, 2);
+        fillSeason({"anna", "boris", "clara"}, 3, 2);
         startNewSeason(data, 5000);
         // season #2 (games 11-20): everyone is level, all are in Bronze
-        fill({"anna", "boris"}, 11, 0);
+        fillSeason({"anna", "boris"}, 11, 0);
         startNewSeason(data, 6000);
         // season #3 (games 21-30): clara wins, anna is second
         played("clara", 21, 7);
         played("anna", 21, 2);
         played("boris", 21, -9);
-        fill({"anna", "boris", "clara"}, 22, 1);
+        fillSeason({"anna", "boris", "clara"}, 22, 1);
         startNewSeason(data, 7000);
         // season #4, the current one, with the games out of the order of their IDs
         played("boris", 32, 3);
@@ -2133,7 +2134,9 @@ TEST_CASE("the database")
         REQUIRE(
             whole.at(idOf("anna"))
             == std::vector{Award{1, 1, LEAGUE_CHAMPION}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 2, LEAGUE_SILVER}});
-        REQUIRE(whole.at(idOf("boris")) == std::vector{Award{1, 2, LEAGUE_SILVER}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 3, LEAGUE_BRONZE}});
+        REQUIRE(
+            whole.at(idOf("boris"))
+            == std::vector{Award{1, 2, LEAGUE_SILVER}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 3, LEAGUE_BRONZE}});
         REQUIRE(whole.at(idOf("clara")) == std::vector{Award{1, 2, LEAGUE_SILVER}, Award{3, 1, LEAGUE_CHAMPION}});
         REQUIRE(awardsOf(store.finishedSeasonAwards()) == whole);
         for (const auto* name : {"anna", "boris", "clara", "dmitri"}) {
@@ -2534,7 +2537,8 @@ TEST_CASE("the administrators and the activity in the database")
         REQUIRE(store.flush());
         REQUIRE(query(fmt::format("SELECT duration FROM logins WHERE id = {}", first)) == 42);
         REQUIRE(query(fmt::format("SELECT duration FROM logins WHERE id = {}", second)) == -1);
-        REQUIRE(query("SELECT client = 'native' AND client_version = '1.1' AND kind = 'token' FROM logins WHERE id = 2"));
+        REQUIRE(
+            query("SELECT client = 'native' AND client_version = '1.1' AND kind = 'token' FROM logins WHERE id = 2"));
         REQUIRE(query("SELECT last_seen FROM users WHERE player_id = 'id-anna'") > 0);
         REQUIRE(query("SELECT count(*) FROM events") == 3);
         REQUIRE(query("SELECT time FROM events WHERE id = 3") > 0);
@@ -2546,7 +2550,12 @@ TEST_CASE("the administrators and the activity in the database")
             event.time = 1;
             const auto again = std::vector<StoreChange>{
                 LoginStarted{
-                    .id = first, .playerId = idOf("anna"), .started = 1, .kind = "x", .client = "x", .clientVersion = "x"},
+                    .id = first,
+                    .playerId = idOf("anna"),
+                    .started = 1,
+                    .kind = "x",
+                    .client = "x",
+                    .clientVersion = "x"},
                 LoginEnded{.id = first, .duration = 42},
                 std::move(event)};
             REQUIRE(db.write(path, again));
@@ -2681,18 +2690,48 @@ TEST_CASE("sign-up")
             INFO(name);
             REQUIRE(isValidPlayerName(name));
         }
-        for (const auto name : {"", "ab", "abcdefghijk", "1max", "_max", ".max", " max", "max ", "max_", "max.",
-                                "ma  x", "ma_-x", "ma..x", "a\tb", "max!", "max@k", "Макс"}) {
+        for (const auto name :
+             {"",
+              "ab",
+              "abcdefghijk",
+              "1max",
+              "_max",
+              ".max",
+              " max",
+              "max ",
+              "max_",
+              "max.",
+              "ma  x",
+              "ma_-x",
+              "ma..x",
+              "a\tb",
+              "max!",
+              "max@k",
+              "Макс"}) {
             INFO(name);
             REQUIRE_FALSE(isValidPlayerName(name));
         }
-        for (const auto valid : {"abcdefgh", "ABCDEFGHIJKLMnopqrstuvwxyz", "abcdefghi1", "abcde fghij", "abcdefghi!",
-                                 "12345678", "        ", "~!@#$%^&*()_+`-=[]{}|;':\",./<>?", "abcdefghijklmnopqrstuvwxyz012345"}) {
+        for (const auto valid :
+             {"abcdefgh",
+              "ABCDEFGHIJKLMnopqrstuvwxyz",
+              "abcdefghi1",
+              "abcde fghij",
+              "abcdefghi!",
+              "12345678",
+              "        ",
+              "~!@#$%^&*()_+`-=[]{}|;':\",./<>?",
+              "abcdefghijklmnopqrstuvwxyz012345"}) {
             INFO(valid);
             REQUIRE(isValidPassword(valid));
         }
         for (const auto invalid :
-             {"", "abcdefg", "abcdefghijklmnopqrstuvwxyz0123456", "abcdefg\t", "abcdefg\n", "пароль12", "abcdefg\x7f"}) {
+             {"",
+              "abcdefg",
+              "abcdefghijklmnopqrstuvwxyz0123456",
+              "abcdefg\t",
+              "abcdefg\n",
+              "пароль12",
+              "abcdefg\x7f"}) {
             INFO(invalid);
             REQUIRE_FALSE(isValidPassword(invalid));
         }
@@ -2807,7 +2846,8 @@ TEST_CASE("sign-up")
         SECTION("a name or a password that isn't allowed makes no user")
         {
             using enum SignUpError;
-            for (const auto name : {"", "ab", "abcdefghijk", "1max", " max", "max ", "max.", "ma  x", "ma-_x", "max!"}) {
+            for (const auto name :
+                 {"", "ab", "abcdefghijk", "1max", " max", "max ", "max.", "ma  x", "ma-_x", "max!"}) {
                 INFO(name);
                 REQUIRE(errorOf(signUp(name)) == SIGN_UP_INVALID_NAME);
             }
@@ -3039,12 +3079,13 @@ TEST_CASE("a player deletes their account")
         auto db = SQLite::Database{path.string()};
         for (const auto* table : {"users", "auth_tokens", "friends", "user_games"}) {
             INFO(table);
-            const auto count = db.execAndGet(
-                fmt::format("SELECT COUNT(*) FROM {} WHERE player_id = '{}'", table, idOf("boris")));
+            const auto count
+                = db.execAndGet(fmt::format("SELECT COUNT(*) FROM {} WHERE player_id = '{}'", table, idOf("boris")));
             REQUIRE(count.getInt() == 0);
         }
-        REQUIRE(db.execAndGet(fmt::format("SELECT COUNT(*) FROM friends WHERE friend_id = '{}'", idOf("boris"))).getInt()
-                == 0);
+        REQUIRE(
+            db.execAndGet(fmt::format("SELECT COUNT(*) FROM friends WHERE friend_id = '{}'", idOf("boris"))).getInt()
+            == 0);
     }
 }
 
@@ -3525,8 +3566,7 @@ namespace {
     return result;
 }
 
-[[nodiscard]] auto makeChangeName(const Client& client, const std::string_view name)
-    -> ChangeName
+[[nodiscard]] auto makeChangeName(const Client& client, const std::string_view name) -> ChangeName
 {
     auto result = ChangeName{};
     result.set_player_id(client.id);
@@ -4112,7 +4152,7 @@ TEST_CASE("the leaderboard")
     auto& store = server.shared.store;
     auto& data = store.data;
     // season 1, games 1-10, is finished: p00 won it, p01 was second; season 2, the current one, starts with game 100
-    for (const auto [id, firstGameId] : {std::pair{1, 1}, std::pair{2, 100}}) {
+    for (const auto& [id, firstGameId] : {std::pair{1, 1}, std::pair{2, 100}}) {
         auto* season = data.add_seasons();
         season->set_id(id);
         season->set_first_game_id(firstGameId);
@@ -5318,7 +5358,7 @@ TEST_CASE("many full games", "[.benchmark]")
         REQUIRE(db.execAndGet("SELECT count(*) FROM deals").getInt64() == history + dealsPlayed);
         REQUIRE(
             db.execAndGet(fmt::format("SELECT count(*) FROM user_games WHERE game_id > {}", history)).getInt64()
-            == played * NumberOfPlayers);
+            == played * static_cast<std::int64_t>(NumberOfPlayers));
         // the MMR of the last game of every player is the one they have in memory
         auto stored = SQLite::Statement{db, "SELECT mmr FROM user_games WHERE player_id = ? AND game_id = ?"};
         for (auto t = 0uz; t < tablesCount; ++t) {

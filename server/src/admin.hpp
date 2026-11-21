@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "proto/admin.pb.h"
 #include "server.hpp"
 #include "transport.hpp"
 
@@ -50,7 +49,9 @@ public:
 
 protected:
     auto sink_it_(const spdlog::details::log_msg& msg) -> void override;
-    auto flush_() -> void override { }
+    auto flush_() -> void override
+    {
+    }
 
 private:
     std::size_t m_capacity;

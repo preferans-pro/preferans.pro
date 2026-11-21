@@ -3,12 +3,12 @@
 
 #pragma once
 
+#include "common/admin_proto.hpp"
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
 #include "lobby.hpp"
-#include "proto/admin.pb.h"
-#include "proto/pref.pb.h"
 #include "table_id.hpp"
 #include "transport.hpp"
 
@@ -52,7 +52,7 @@ struct Seat {
 };
 
 enum class Unseated {
-    NotSeated, // the seat isn't of that session: the player has left already or has come back since
+    SeatNotHeld, // the seat isn't of that session: the player has left already or has come back since
     Left,
     Closed, // the last player left: the table is closed
 };
@@ -446,7 +446,8 @@ struct SharedState {
         result.set_text(std::move(text));
         result.set_until(until);
         result.set_kind(AnnouncementKind::ANNOUNCEMENT_ALL);
-        result.set_seconds_left(static_cast<std::int32_t>(std::max<std::int64_t>(0, until - localTimeSinceEpochInSec())));
+        result.set_seconds_left(
+            static_cast<std::int32_t>(std::max<std::int64_t>(0, until - localTimeSinceEpochInSec())));
         store.save();
         co_return result;
     }
@@ -713,9 +714,11 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         const auto user = userByPlayerId(std::as_const(store), playerId);
         // a ban may have come since the password or the token was checked
-        if (user and isBanned(user->get(), localTimeSinceEpochInSec())) { co_return std::unexpected{std::string{Banned}}; }
+        if (user and isBanned(user->get(), localTimeSinceEpochInSec())) {
+            co_return std::unexpected{std::string{Banned}};
+        }
         // during the maintenance a player who sits at a table comes back, and an administrator is let in
-        if (maintenance.on and not tableByPlayer(playerId) and not (user and user->get().admin())) {
+        if (maintenance.on and not tableByPlayer(playerId) and not(user and user->get().admin())) {
             co_return std::unexpected{std::string{Maintenance}};
         }
         const auto subscription = user and user->get().subscription();
@@ -738,7 +741,7 @@ struct SharedState {
         -> task<Unseated>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (not holdsSeat(tableId, playerId, sessionId)) { co_return Unseated::NotSeated; }
+        if (not holdsSeat(tableId, playerId, sessionId)) { co_return Unseated::SeatNotHeld; }
         const auto oldLobby = lobbies->find(tableId);
         sessions.erase(sessions.find(playerId));
         friendSubscribers.erase(playerId);
@@ -889,7 +892,7 @@ struct SharedState {
         store.save();
         // what the other one sent, wherever they are now, and the invitations to their party
         for (const auto& [invitedId, inviterId] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
-            while (takeInvite(invitedId, inviterId)) {}
+            while (takeInvite(invitedId, inviterId)) { }
             if (const auto partyId = lobbies->findByPlayer(inviterId)) { eraseInvite(invitedId, *partyId); }
         }
         notifyPlayers({playerId, friendId});
@@ -1058,7 +1061,9 @@ struct SharedState {
             }
         };
         const auto topCount = std::min(std::size(standings.ranked), static_cast<std::size_t>(MaxLeaderboardTop));
-        for (const auto& standing : standings.ranked | rv::take(topCount)) { fill(*result.add_top(), standing.playerId); }
+        for (const auto& standing : standings.ranked | rv::take(topCount)) {
+            fill(*result.add_top(), standing.playerId);
+        }
         fill(*result.add_players(), playerId);
         for (const auto& other : others | rv::take(NumberOfPlayers - 1)) {
             if (other == playerId or not userByPlayerId(store, other)) { continue; }
@@ -1160,7 +1165,13 @@ private:
         // nobody looks for a match during the maintenance: no game would start
         if (std::holds_alternative<ToMatch>(target) and maintenance.on) { return error(UnderMaintenance); }
         if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
-            const auto stays = Moved{.table = nullptr, .kind = lobby->kind, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+            const auto stays = Moved{
+                .table = nullptr,
+                .kind = lobby->kind,
+                .isClosed = false,
+                .playerName = {},
+                .subscription = {},
+                .avatarVersion = {}};
             // the player doesn't look for a match anymore: what the server told them is out of date
             if (lobby->kind != PartyKind::MATCH) { return stays; }
             // the match with the most players: the one of the player, or one that is at least as full
@@ -1183,12 +1194,24 @@ private:
             lobbies->setKind(tableId, PartyKind::MATCH);
             dropInvitesTo(tableId);
             notifyFriends(*lobby);
-            return Moved{.table = nullptr, .kind = PartyKind::MATCH, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+            return Moved{
+                .table = nullptr,
+                .kind = PartyKind::MATCH,
+                .isClosed = false,
+                .playerName = {},
+                .subscription = {},
+                .avatarVersion = {}};
         }
         if (isAlone) {
             lobbies->setKind(tableId, PartyKind::PARTY);
             notifyFriends(*lobby);
-            return Moved{.table = nullptr, .kind = PartyKind::PARTY, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+            return Moved{
+                .table = nullptr,
+                .kind = PartyKind::PARTY,
+                .isClosed = false,
+                .playerName = {},
+                .subscription = {},
+                .avatarVersion = {}};
         }
         // the others stay, so one more table is needed
         if (std::size(tables) >= maxTables) { return error(ServerIsFull); }
@@ -1196,7 +1219,13 @@ private:
         auto table = openTableFor(playerId);
         assert(table);
         notifyFriends(*lobby);
-        return Moved{.table = std::move(table), .kind = PartyKind::PARTY, .isClosed = false, .playerName = {}, .subscription = {}, .avatarVersion = {}};
+        return Moved{
+            .table = std::move(table),
+            .kind = PartyKind::PARTY,
+            .isClosed = false,
+            .playerName = {},
+            .subscription = {},
+            .avatarVersion = {}};
     }
 
     // What a player did to their own account: they are its actor
@@ -1206,9 +1235,7 @@ private:
         std::string oldValue = {},
         std::string newValue = {},
         const std::int64_t number = 0) -> void
-    {
-        store.recordEvent(makeEvent(kind, playerId, playerId, std::move(oldValue), std::move(newValue), number));
-    }
+    { store.recordEvent(makeEvent(kind, playerId, playerId, std::move(oldValue), std::move(newValue), number)); }
 
     // Ask observers to fetch a fresh snapshot. The channel is bounded; polling remains a fallback if it is full.
     auto notifyFriends(const LobbyInfo& lobby) -> void

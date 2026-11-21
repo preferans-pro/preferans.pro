@@ -5,8 +5,8 @@
 
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "common/time.hpp"
-#include "proto/pref.pb.h"
 #include "smooth_shapes.hpp"
 #include "version.hpp"
 
@@ -1680,7 +1680,8 @@ auto raiseWindow(const WindowId id) -> void
 [[nodiscard]] auto mouseTargets(const std::optional<WindowId> id) -> bool
 {
     const auto& windows = ctx().windows;
-    return not windows.isDragging and windows.hovered == id
+    return not windows.isDragging
+        and windows.hovered == id
         and (not windows.isLeftGestureActive or windows.leftPressOwner == id);
 }
 
@@ -2095,7 +2096,7 @@ auto requestPasswordCredential() -> void
 auto preventSilentPasswordAccess() -> void
 {
     if (not canRememberPassword()) { return; }
-    EM_ASM({ navigator.credentials.preventSilentAccess().catch(() => {}); });
+    EM_ASM({ navigator.credentials.preventSilentAccess().catch(function(){}); });
 }
 
 [[nodiscard]] auto isPlayerTurn(const PlayerId& playerId) -> bool
@@ -3651,10 +3652,12 @@ auto failLogin(const GameText error, std::string detail = {}) -> void
 // Until when a ban lasts (or that it is for good), and why: a line under the error of the login
 [[nodiscard]] auto banDetail(const BanNotice& ban) -> std::string
 {
-    auto result = ban.until() == 0
-        ? ctx().localizeText(GameText::SuspendedForGood)
-        : fmt::format(
-              "{} {} {}.", ctx().localizeText(GameText::SuspendedUntil), formatDate(ban.until()), formatTime(ban.until()));
+    auto result = ban.until() == 0 ? ctx().localizeText(GameText::SuspendedForGood)
+                                   : fmt::format(
+                                         "{} {} {}.",
+                                         ctx().localizeText(GameText::SuspendedUntil),
+                                         formatDate(ban.until()),
+                                         formatTime(ban.until()));
     if (not std::empty(ban.reason())) {
         result += fmt::format(" {} {}", ctx().localizeText(GameText::BanReason), ban.reason());
     }
@@ -5655,9 +5658,7 @@ auto withGuiFont(const r::Font& font, std::invocable auto draw) -> auto
 
 auto drawSmoothAngledLine(const r::Vector2 start, const r::Vector2 end, const float thickness, const Color color)
     -> void
-{
-    smooth::line(start, end, thickness, color);
-}
+{ smooth::line(start, end, thickness, color); }
 
 auto drawGuiLabelCentered(const std::string& text, const r::Vector2& anchor) -> void
 {
@@ -6011,7 +6012,8 @@ auto onPaste(const std::string_view pasted) -> bool
         auto size = 0;
         const auto codepoint = GetCodepointNext(std::data(text) + at, &size);
         at += static_cast<std::size_t>(std::max(size, 1));
-        pushKeyInput({.kind = KeyInput::Kind::Character, .codepoint = static_cast<char32_t>(codepoint), .target = field});
+        pushKeyInput(
+            {.kind = KeyInput::Kind::Character, .codepoint = static_cast<char32_t>(codepoint), .target = field});
     }
     std::ranges::fill(text, '\0'); // a password isn't left in the memory
     return true;
@@ -6388,8 +6390,10 @@ struct LoginHint {
 // Under it, dimmer, the way to the other window (`other`), unless it is `None`. A line of what the server told
 // (`detail`) goes under the text, shortened to the width.
 auto drawLoginHint(
-    const r::Rectangle& area, const LoginHint hint, const GameText other = GameText::None, const std::string& detail = {})
-    -> void
+    const r::Rectangle& area,
+    const LoginHint hint,
+    const GameText other = GameText::None,
+    const std::string& detail = {}) -> void
 {
     static constexpr auto lineGap = 8.f;
     const auto fontSize = ctx().fontSizeS();
@@ -6647,9 +6651,7 @@ auto drawLoginScreen() -> void
         not passwordViewActive,
         isActive(LoginInputField::password),
         GameText::Password);
-    if (isPressed and mousePos.CheckCollision(eye)) {
-        passwordViewActive = not passwordViewActive;
-    }
+    if (isPressed and mousePos.CheckCollision(eye)) { passwordViewActive = not passwordViewActive; }
     drawEyeIcon(eye, passwordViewActive);
 
     // what the server didn't accept is told until the player changes what they have typed
@@ -6675,14 +6677,14 @@ auto drawLoginScreen() -> void
             return LoginHint{GameText::PressEnterToLogIn};
         }),
         isWaitShown(ctx().isLoginPending) ? GameText::None : GameText::NoAccountSignUp,
-        isWaitShown(ctx().isLoginPending) or ctx().loginError == GameText::None ? std::string{} : ctx().loginErrorDetail);
+        isWaitShown(ctx().isLoginPending) or ctx().loginError == GameText::None ? std::string{}
+                                                                                : ctx().loginErrorDetail);
 
     const auto canLogIn = not ctx().isLoginPending and hasName and hasPassword;
     const auto isEnterClicked = withGuiFont(ctx().fontS, [&] {
         const auto enterText = ctx().localizeText(GameText::Enter);
         const auto isDisabled = not canLogIn and (not ctx().isLoginPending or isWaitShown(true));
-        return withGuiState(
-            STATE_DISABLED, isDisabled, [&] { return GuiButton(enterButton, enterText.c_str()) != 0; });
+        return withGuiState(STATE_DISABLED, isDisabled, [&] { return GuiButton(enterButton, enterText.c_str()) != 0; });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto signUpText = ctx().localizeText(GameText::SignUpButton);
@@ -6696,9 +6698,7 @@ auto drawLoginScreen() -> void
     if (canLogIn and (isEnterClicked or formKey == KeyInput::Kind::Enter)) {
         ctx().myPlayerName = loginField.text;
         ctx().password = passwordField.text;
-        if (canRememberPassword()) {
-            ctx().credentialToRemember.emplace(ctx().myPlayerName, ctx().password);
-        }
+        if (canRememberPassword()) { ctx().credentialToRemember.emplace(ctx().myPlayerName, ctx().password); }
         ctx().isLoginPending = true;
         ctx().pendingSince = ctx().window.GetTime();
         wasLoginPending = true; // the answer may come before the next frame
@@ -7457,7 +7457,11 @@ auto drawDeleteAccountWindow() -> void
         const auto text = ctx().localizeText(line);
         const auto w = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
         ctx().fontS.DrawText(
-            text, {inner.x + (inner.width - w) * 0.5f, y}, fontSize, FontSpacing, getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+            text,
+            {inner.x + (inner.width - w) * 0.5f, y},
+            fontSize,
+            FontSpacing,
+            getGuiColor(LABEL, TEXT_COLOR_NORMAL));
         y += lineH;
     }
     y += pad;
@@ -7473,9 +7477,9 @@ auto drawDeleteAccountWindow() -> void
         if (edit.isChanged) { window.error = GameText::None; }
         isEnterPressed = edit.formKey == KeyInput::Kind::Enter;
     }
-    drawInputField(
-        passwordBox, window.password, not window.isPasswordShown, not window.isPending, GameText::Password);
-    if (ownsMouse(WindowId::DeleteAccount) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)
+    drawInputField(passwordBox, window.password, not window.isPasswordShown, not window.isPending, GameText::Password);
+    if (ownsMouse(WindowId::DeleteAccount)
+        and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)
         and r::Mouse::GetPosition().CheckCollision(eye)) {
         window.isPasswordShown = not window.isPasswordShown;
     }
@@ -7650,10 +7654,8 @@ auto drawProfileWindow() -> void
     const auto isSeparatorLast = not std::empty(typedName) and isNameSeparator(typedName.back());
     const auto newName = PlayerNameView{typedName}.substr(0, std::size(typedName) - (isSeparatorLast ? 1 : 0));
     const auto& newPassword = window.newPassword.text;
-    const auto canChangeName = not isGameOn
-        and not window.isNamePending
-        and isValidPlayerName(newName)
-        and newName != me;
+    const auto canChangeName
+        = not isGameOn and not window.isNamePending and isValidPlayerName(newName) and newName != me;
     const auto canChangePassword = not window.isPasswordPending
         and not std::empty(window.currentPassword.text)
         and isValidPassword(newPassword)
@@ -7672,7 +7674,9 @@ auto drawProfileWindow() -> void
     const auto passwordHint = std::invoke([&] -> LoginHint {
         const auto& notice = window.passwordNotice;
         if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
-        if (not std::empty(newPassword) and not isValidPassword(newPassword)) { return {GameText::PasswordRules, true}; }
+        if (not std::empty(newPassword) and not isValidPassword(newPassword)) {
+            return {GameText::PasswordRules, true};
+        }
         if (isPasswordTheName(me, newPassword)) { return {GameText::PasswordIsName, true}; }
         if (not std::empty(window.confirmation.text) and window.confirmation.text != newPassword) {
             return {GameText::PasswordsDiffer, true};
@@ -7685,8 +7689,15 @@ auto drawProfileWindow() -> void
         return lineH + pad + (rowH + pad) * fields + hintH(hint) + rowH + pad;
     };
     const auto avatarH = lineH + pad + avatarS + pad + hintH(avatarHint); // the title, the picture, the hint if any
-    const auto height = statusBarH + pad + avatarButtonH + pad + avatarH + sectionH(1.f, nameHint)
-        + sectionH(3.f, passwordHint) + rowH + pad;
+    const auto height = statusBarH
+        + pad
+        + avatarButtonH
+        + pad
+        + avatarH
+        + sectionH(1.f, nameHint)
+        + sectionH(3.f, passwordHint)
+        + rowH
+        + pad;
     if (not std::exchange(window.isPlaced, true)) {
         static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
         // under the first button of the toolbar on the left (the voice, or the ladder), in line with it
@@ -7717,15 +7728,16 @@ auto drawProfileWindow() -> void
         if (not isKeyboard) { return {}; }
         const auto field = window.activeField;
         if (not isEditable(field)) { return {.formKey = takeFormKey()}; }
-        // the name as at the sign-up; a current password as it may be (users made with pref-cli), a new one by the rules
+        // the name as at the sign-up; a current password as it may be (users made with pref-cli), a new one by the
+        // rules
         if (field == Field::NewName) { return editTextField(window.newName, false, isSignUpNameCharacter); }
         const auto isCurrent = field == Field::CurrentPassword;
         return editTextField(
             bufferOf(field), true, passwordCharacters(isCurrent ? maxCurrentPassword : MaxPasswordLength));
     });
     if (edit.isChanged) { typed(window.activeField); }
-    static constexpr auto fields = std::array{
-        Field::NewName, Field::CurrentPassword, Field::NewPassword, Field::Confirmation};
+    static constexpr auto fields
+        = std::array{Field::NewName, Field::CurrentPassword, Field::NewPassword, Field::Confirmation};
     const auto step = [&](const std::size_t by) {
         const auto next = (static_cast<std::size_t>(std::to_underlying(window.activeField)) + by) % std::size(fields);
         window.activeField = fields[next];
@@ -7919,8 +7931,8 @@ auto drawAnnouncementWindow() -> void
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = width - pad * 4.f;
     const auto lines = wrapText(ctx().fontS, fontSize, window.text, textW);
-    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f
-        + lineH * static_cast<float>(std::size(lines)) + rowH;
+    const auto height
+        = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f + lineH * static_cast<float>(std::size(lines)) + rowH;
     // a notice of the login stays above the login window, over the title if it has to
     static constexpr auto loginTop = (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY;
     const auto top = window.isLoginNotice ? std::max(pad, loginTop - height - pad * 2.f) : VirtualH * 0.18f;
@@ -8066,16 +8078,15 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     result.fontSize = nameFontSize * 0.8f;
     const auto iconSize = static_cast<float>(iconFont.baseSize);
     const auto measureIcon = [&](const std::string_view icon) {
-        return std::empty(icon) ? 0.f
-                                : MeasureTextEx(iconFont, std::string{icon}.c_str(), iconSize, FontSpacing).x;
+        return std::empty(icon) ? 0.f : MeasureTextEx(iconFont, std::string{icon}.c_str(), iconSize, FontSpacing).x;
     };
     result.iconW = measureIcon(result.icon);
     result.crownW = measureIcon(result.crown);
-    result.countW = std::empty(result.count)
-        ? 0.f
-        : MeasureTextEx(font, result.count.c_str(), result.fontSize, FontSpacing).x;
+    result.countW
+        = std::empty(result.count) ? 0.f : MeasureTextEx(font, result.count.c_str(), result.fontSize, FontSpacing).x;
     result.gap = result.fontSize * 0.2f;
-    const auto contentW = result.iconW + (std::empty(result.crown) ? 0.f : result.gap + result.crownW)
+    const auto contentW = result.iconW
+        + (std::empty(result.crown) ? 0.f : result.gap + result.crownW)
         + (std::empty(result.count) ? 0.f : result.gap * 0.5f + result.countW);
     const auto height = std::round(result.fontSize * 1.3f);
     result.size = r::Vector2{std::max(height, std::round(contentW + result.fontSize * 0.8f)), height};
@@ -8136,7 +8147,8 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
     const auto pos = r::Vector2{std::round(left), std::round(centerY - badge.size.y * 0.5f)};
     leagueBadgeTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
         .Draw(pos - static_cast<float>(LeagueBadgeMargin));
-    const auto contentW = badge.iconW + (std::empty(badge.crown) ? 0.f : badge.gap + badge.crownW)
+    const auto contentW = badge.iconW
+        + (std::empty(badge.crown) ? 0.f : badge.gap + badge.crownW)
         + (std::empty(badge.count) ? 0.f : badge.gap * 0.5f + badge.countW);
     auto x = std::round(pos.x + (badge.size.x - contentW) * 0.5f);
     const auto iconSize = static_cast<float>(badge.iconFont->baseSize);
@@ -8153,8 +8165,7 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
     if (not std::empty(badge.count)) {
         x += badge.gap * 0.5f;
         const auto textH = MeasureTextEx(font, badge.count.c_str(), badge.fontSize, FontSpacing).y;
-        ::DrawTextEx(
-            font, badge.count.c_str(), {x, centerY - textH * 0.5f}, badge.fontSize, FontSpacing, titleColor);
+        ::DrawTextEx(font, badge.count.c_str(), {x, centerY - textH * 0.5f}, badge.fontSize, FontSpacing, titleColor);
     }
     return {pos, badge.size};
 }
@@ -8604,14 +8615,14 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         };
         const auto hasAvatars = hasAvatar(panel.friends) or hasAvatar(panel.incoming) or hasAvatar(panel.outgoing);
         // the picture at `x`, if any; where the name starts
-        const auto drawRowAvatar
-            = [&](const PlayerId& id, const AvatarVersion version, const float x, const float centerY, const bool isDim) {
-                  if (const auto* picture = avatarOf(id, version)) {
-                      drawAvatar(
-                          *picture, {x, centerY - avatarS * 0.5f, avatarS, avatarS}, isDim ? Fade(WHITE, 0.5f) : WHITE);
-                  }
-                  return x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
-              };
+        const auto drawRowAvatar =
+            [&](const PlayerId& id, const AvatarVersion version, const float x, const float centerY, const bool isDim) {
+                if (const auto* picture = avatarOf(id, version)) {
+                    drawAvatar(
+                        *picture, {x, centerY - avatarS * 0.5f, avatarS, avatarS}, isDim ? Fade(WHITE, 0.5f) : WHITE);
+                }
+                return x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
+            };
         const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
             withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
         };
@@ -8779,7 +8790,9 @@ auto drawFindFriendsWindow() -> void
     const auto edit = std::invoke([&] {
         if (not hasKeys) { return TextEdit{}; }
         return editTextField(
-            window.query, false, [](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
+            window.query,
+            false,
+            [](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
                 return ch >= U' ' and ch < 0x7F and std::size(text) < MaxSearchQueryLength;
             });
     });
@@ -8844,8 +8857,12 @@ auto drawFindFriendsWindow() -> void
         const auto path = fmt::format(
             "{} → {}", ctx().localizeText(GameText::Settings), ctx().localizeText(GameText::ProfileButton));
         const auto pathW = ctx().fontS.MeasureText(path, fontSize, FontSpacing).x;
-        ctx().fontS.DrawText(path, {inner.x + (inner.width - pathW) * 0.5f, y + (lineH + hintGap) * 2.f}, fontSize,
-            FontSpacing, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED));
+        ctx().fontS.DrawText(
+            path,
+            {inner.x + (inner.width - pathW) * 0.5f, y + (lineH + hintGap) * 2.f},
+            fontSize,
+            FontSpacing,
+            getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED));
     }
     if (hint != GameText::None) {
         if (hint != GameText::SearchRules) { drawLoginHint({inner.x, y, inner.width, contentH}, LoginHint{hint}); }
@@ -9541,9 +9558,7 @@ auto drawBid(const r::Vector2& pos, const Player& player, const Shift shift) -> 
 using PhraseSet = std::array<std::vector<std::string>, std::to_underlying(GameLang::Count)>;
 
 [[nodiscard]] auto isPhraseLine(const std::string_view line) noexcept -> bool
-{
-    return not std::empty(line) and not line.starts_with('#');
-}
+{ return not std::empty(line) and not line.starts_with('#'); }
 
 [[nodiscard]] auto phraseSets() -> const std::array<PhraseSet, 2>&
 {
@@ -10242,10 +10257,11 @@ auto handleCardClick(
                 pixel[1] = coverage[gy * glyph.image.width + gx];
             }
         }
-        font.recs[i++] = {static_cast<float>(x),
-                          static_cast<float>(Padding),
-                          static_cast<float>(glyph.image.width),
-                          static_cast<float>(glyph.image.height)};
+        font.recs[i++]
+            = {static_cast<float>(x),
+               static_cast<float>(Padding),
+               static_cast<float>(glyph.image.width),
+               static_cast<float>(glyph.image.height)};
         x += glyph.image.width + 2 * Padding;
     }
     font.texture = LoadTextureFromImage(atlas);
@@ -10278,8 +10294,8 @@ auto loadFonts() -> void
     SetTextureFilter(ctx().fontM.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontL.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontAwesome.texture, TEXTURE_FILTER_BILINEAR);
-    ctx().fontEye = LoadFontEx(
-        fontAwesomePath.c_str(), FontSizeEye, std::data(eyeCodepoints), std::ssize(eyeCodepoints));
+    ctx().fontEye
+        = LoadFontEx(fontAwesomePath.c_str(), FontSizeEye, std::data(eyeCodepoints), std::ssize(eyeCodepoints));
     SetTextureFilter(ctx().fontAwesomeXL.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontEye.texture, TEXTURE_FILTER_BILINEAR);
     // the badges are 0.8 of the names they follow
@@ -10763,7 +10779,8 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.langIdSelect);
         if (ctx().settingsMenu.langIdSelect >= 0
             and ctx().settingsMenu.langIdSelect < std::ssize(lang)
-            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings)
+            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto langToLoad = textToEnglish(lang[static_cast<std::size_t>(ctx().settingsMenu.langIdSelect)]);
                 ctx().settingsMenu.loadedLang != langToLoad) {
                 loadLang(langToLoad);
@@ -10779,7 +10796,8 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.colorSchemeIdSelect);
         if (ctx().settingsMenu.colorSchemeIdSelect >= 0
             and ctx().settingsMenu.colorSchemeIdSelect < std::ssize(colorScheme)
-            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings)
+            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto colorSchemeToLoad
                 = textToEnglish(colorScheme[static_cast<std::size_t>(ctx().settingsMenu.colorSchemeIdSelect)]);
                 ctx().settingsMenu.loadedColorScheme != colorSchemeToLoad) {
@@ -10794,7 +10812,8 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.deckIdSelect);
         if (ctx().settingsMenu.deckIdSelect >= 0
             and ctx().settingsMenu.deckIdSelect < std::ssize(deck)
-            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings)
+            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto deckToLoad = textToEnglish(deck[static_cast<std::size_t>(ctx().settingsMenu.deckIdSelect)]);
                 ctx().settingsMenu.loadedDeck != (deckToLoad | ToLower | ToString)) {
                 loadDeck(deckToLoad);
@@ -11601,9 +11620,7 @@ auto drawOverallScoreboard() -> void
 // game in it yet
 [[nodiscard]] auto leaderboardFooter(const Leaderboard& board, const LeaderboardEntry& own) -> std::string
 {
-    if (own.league() == LEAGUE_NONE) {
-        return ctx().localizeText(GameText::Unranked);
-    }
+    if (own.league() == LEAGUE_NONE) { return ctx().localizeText(GameText::Unranked); }
     const auto next = rng::find_if(board.cutoffs(), [&](const LeagueCutoff& c) { return c.league() > own.league(); });
     if (next == rng::end(board.cutoffs())) {
         const auto text = own.league() == LEAGUE_CHAMPION ? GameText::LeagueLead : GameText::LeagueNow;
@@ -11670,15 +11687,25 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         auto mmrW = 0.f;
         for (const auto& row : rv::concat(top, table)) {
             textW = std::max(
-                textW, barRoom + measureGuiText(row.place).x + measureGuiText(row.name).x + leagueBadgeRoom(row.badge, badgeGap));
+                textW,
+                barRoom
+                    + measureGuiText(row.place).x
+                    + measureGuiText(row.name).x
+                    + leagueBadgeRoom(row.badge, badgeGap));
             mmrW = std::max(mmrW, measureGuiText(row.mmr).x);
         }
         const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
         const auto contentW = textW + gap + mmrW;
         const auto windowW = std::max(measureGuiText(title).x + rowH * 2.f, contentW + pad * 2.f + rowH);
         const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
-        const auto windowH = rowH + pad * 2.f + captionH + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
-            + captionH + rowH * static_cast<float>(std::ssize(table)) + footerH;
+        const auto windowH = rowH
+            + pad * 2.f
+            + captionH
+            + rowH * static_cast<float>(visibleTop)
+            + rowH * 0.5f
+            + captionH
+            + rowH * static_cast<float>(std::ssize(table))
+            + footerH;
         menu.windowBoxW = windowW;
         const auto windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, windowW, windowH};
         menu.windowBox = windowBox;
@@ -11706,8 +11733,7 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             // a bar at the left edge of the row and the place, in the color of that league
             const auto barX = left;
             if (row.live != LEAGUE_NONE) {
-                smooth::fillRoundedRectangle(
-                    {barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, leagueColor(row.live));
+                smooth::fillRoundedRectangle({barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, leagueColor(row.live));
             }
             const auto placeSize = measureGuiText(row.place);
             const auto placeColor = row.live != LEAGUE_NONE ? leagueColor(row.live) : textColor;
@@ -11728,17 +11754,18 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 }
             }
             const auto mmrSize = measureGuiText(row.mmr);
-            const auto mmrColor
-                = row.mmrValue > 0 ? greenColor() : (row.mmrValue < 0 ? redColor() : textColor);
+            const auto mmrColor = row.mmrValue > 0 ? greenColor() : (row.mmrValue < 0 ? redColor() : textColor);
             ctx().fontS.DrawText(
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
         // the best of the season, scrolled
         drawCaption(topCaption, windowBox.y + rowH + pad);
         const auto topY = windowBox.y + rowH + pad + captionH;
-        const auto panel = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
+        const auto panel
+            = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
         if (std::ssize(top) > maxVisibleRows) {
-            const auto content = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
+            const auto content
+                = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
             GuiScrollPanel(panel, nullptr, content, &menu.scroll, &menu.scrollView);
         } else {
             menu.scroll = r::Vector2{};
@@ -11746,14 +11773,22 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         }
         const auto clip = menu.scrollView;
         BeginScissorMode(
-            static_cast<int>(clip.x), static_cast<int>(clip.y), static_cast<int>(clip.width), static_cast<int>(clip.height));
+            static_cast<int>(clip.x),
+            static_cast<int>(clip.y),
+            static_cast<int>(clip.width),
+            static_cast<int>(clip.height));
         for (auto&& [i, row] : top | rv::enumerate) {
             const auto y = topY + menu.scroll.y + rowH * static_cast<float>(i);
             if (y + rowH < clip.y or y > clip.y + clip.height) { continue; }
             drawRow(row, y, clip, clip.x + clip.width - pad * 0.5f);
         }
         if (std::empty(top)) {
-            ctx().fontS.DrawText(empty, {left, topY + (rowH - measureGuiText(empty).y) * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
+            ctx().fontS.DrawText(
+                empty,
+                {left, topY + (rowH - measureGuiText(empty).y) * 0.5f},
+                ctx().fontSizeS(),
+                FontSpacing,
+                textColor);
         }
         EndScissorMode();
         // the footer under a line: where the player stands in the season
@@ -12294,7 +12329,8 @@ struct WindowDrag {
 {
     const auto closeAreaW = getStyle(STATUSBAR, BORDER_WIDTH)
         + (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f;
-    return {drag.windowBoxPos->x, drag.windowBoxPos->y, drag.windowBoxW - closeAreaW, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
+    return {
+        drag.windowBoxPos->x, drag.windowBoxPos->y, drag.windowBoxW - closeAreaW, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
 }
 
 // A window of the client, as the window stack sees it (see `windowTable`)
@@ -12433,7 +12469,8 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().logoutMessage); }},
     {.id = WindowId::RemoveFriend,
-     .isOpen = [] { return ctx().isLoggedIn and not ctx().isGameStarted and ctx().friendsPanel.friendToRemove.has_value(); },
+     .isOpen
+     = [] { return ctx().isLoggedIn and not ctx().isGameStarted and ctx().friendsPanel.friendToRemove.has_value(); },
      .draw = [](float) { drawRemoveFriendConfirmation(); },
      .rect = [] { return lobbyPopUpRect(); },
      .close =

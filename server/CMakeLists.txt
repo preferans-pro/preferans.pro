@@ -15,6 +15,7 @@ if(CMAKE_BUILD_TYPE STREQUAL Debug)
     option(ENABLE_THREAD_SANITIZER "Enable the thread sanitizer" OFF)
 endif()
 
+include(build)
 include(flags)
 
 if(CMAKE_BUILD_TYPE STREQUAL Debug)
@@ -47,6 +48,9 @@ endif()
 
 add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto ${PROJECT_SOURCE_DIR}/../proto/admin.proto)
 if(ENABLE_SANITIZERS)
+    # Protobuf 36 uses a different default-message layout under ASan. Match the generated code and system library
+    # in every translation unit that includes protobuf headers.
+    add_compile_definitions(PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT)
     # The generated code is built without ASan: with it, the has-bit check of the protobuf headers, which they turn on
     # under ASan, crashes in the system libprotobuf-lite on every message (`TcParser::VerifyHasBitConsistency`).
     target_compile_options(proto-objects PRIVATE -fno-sanitize=address)
@@ -60,6 +64,10 @@ protobuf_generate(
     ${PROJECT_SOURCE_DIR}/../proto
     LANGUAGE
     cpp
+)
+# The generated code isn't ours to fix: build it without warnings.
+set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/../proto/pref.pb.cc ${PROJECT_SOURCE_DIR}/../proto/admin.pb.cc PROPERTIES COMPILE_OPTIONS -w
 )
 protobuf_generate(
     TARGET

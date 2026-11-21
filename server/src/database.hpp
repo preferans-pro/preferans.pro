@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "proto/pref.pb.h"
+#include "common/proto.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <common/common.hpp>
@@ -60,7 +60,8 @@ inline constexpr auto DatabaseVersion = 6; // `PRAGMA user_version`
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
 // `friend_requests`: no friend request waits for an answer there.
 // Versions 1 to 4 have no `avatars`: nobody has a picture there. Versions 1 to 5 have no administrators, bans, dates of
-// the users (`users.admin`, `banned`, `created`, ...), `logins` and `events`: nobody is an administrator or banned there.
+// the users (`users.admin`, `banned`, `created`, ...), `logins` and `events`: nobody is an administrator or banned
+// there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -936,10 +937,7 @@ private:
         { detail::run(setAdmin, std::int32_t{change.admin ? 1 : 0}, std::string_view{change.playerId}); }
 
         auto apply(const SubscriptionChanged& change) -> void
-        {
-            detail::run(
-                setSubscription, std::int32_t{change.subscription ? 1 : 0}, std::string_view{change.playerId});
-        }
+        { detail::run(setSubscription, std::int32_t{change.subscription ? 1 : 0}, std::string_view{change.playerId}); }
 
         auto apply(const BanChanged& change) -> void
         {

@@ -13,7 +13,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 unset(CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
 include_directories(SYSTEM ${CMAKE_INSTALL_PREFIX}/include/c++/v1)
 
-include(flags)
+include(build)
 
 set(CMAKE_CXX_STANDARD 20)
 add_subdirectory(deps/docopt.cpp)
@@ -24,14 +24,38 @@ foreach(docopt_target docopt_o docopt docopt_s)
 endforeach()
 set(CMAKE_CXX_STANDARD 26)
 
+# range-v3 is header-only; its include directory is added below. Its CMake
+# configuration warns about Emscripten and provides no targets used here.
 add_subdirectory(deps/fmt)
-add_subdirectory(deps/range-v3)
 add_subdirectory(deps/raylib)
 add_subdirectory(deps/raylib-cpp)
 add_subdirectory(deps/protobuf)
 add_subdirectory(deps/spdlog)
 add_subdirectory(deps/gsl)
 add_subdirectory(deps/date)
+
+target_compile_options(fmt PRIVATE -Wno-unused-result)
+target_compile_options(raylib PRIVATE -Wno-deprecated-pragma -Wno-tautological-compare)
+
+# Suppress warnings from Abseil's use of deprecated Emscripten version macros
+# and Clang attributes, as well as its C++98 warnings about extra semicolons.
+# Append these flags after the protobuf subtree sets its target compile options.
+function(suppress_protobuf_deprecated_pragma directory)
+    get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS targets)
+        get_target_property(type ${target} TYPE)
+        if(type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
+            target_compile_options(${target} PRIVATE -Wno-deprecated-pragma -Wno-deprecated-attributes -Wno-c++98-compat-extra-semi)
+        endif()
+    endforeach()
+    get_property(subdirectories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+    foreach(subdirectory IN LISTS subdirectories)
+        suppress_protobuf_deprecated_pragma("${subdirectory}")
+    endforeach()
+endfunction()
+suppress_protobuf_deprecated_pragma(deps/protobuf)
+
+include(flags)
 
 find_package(Git QUIET)
 set(PREF_CLIENT_GIT_HASH "unknown")
@@ -52,6 +76,8 @@ set(PREF_CLIENT_VERSION "${PROJECT_VERSION}+${PREF_CLIENT_GIT_HASH}")
 configure_file(src/version.hpp.in generated/version.hpp @ONLY)
 
 add_executable(client src/client.cpp ../proto/pref.pb.cc)
+# The generated code isn't ours to fix: build it without warnings.
+set_source_files_properties(../proto/pref.pb.cc PROPERTIES COMPILE_OPTIONS -w)
 
 set_property(TARGET client PROPERTY VS_DEBUGGER_WORKING_DIRECTORY $<TARGET_FILE_DIR:client>)
 

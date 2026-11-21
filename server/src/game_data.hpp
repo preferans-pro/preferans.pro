@@ -4,9 +4,9 @@
 #pragma once
 
 #include "auth.hpp"
+#include "common/proto.hpp"
 #include "common/time.hpp"
 #include "database.hpp"
-#include "proto/pref.pb.h"
 
 #include <common/common.hpp>
 #include <common/logger.hpp>
@@ -115,15 +115,20 @@ constexpr auto MinPlayerIdPrefix = std::size_t{4};
     const auto startsWith = [&](const User& user) {
         const auto& id = user.player_id();
         return std::size(id) >= std::size(idOrPrefix)
-            and rng::equal(id | rv::take(std::size(idOrPrefix)) | rv::transform(lower), idOrPrefix | rv::transform(lower));
+            and rng::equal(
+                   id | rv::take(std::size(idOrPrefix)) | rv::transform(lower), idOrPrefix | rv::transform(lower));
     };
-    const auto matches = data.users() | rv::filter(startsWith) | rv::transform([](const User& user) { return &user; })
+    const auto matches = data.users()
+        | rv::filter(startsWith)
+        | rv::transform([](const User& user) { return &user; })
         | rng::to_vector;
     if (matches.empty()) { return std::unexpected{fmt::format("player ID '{}' not found", idOrPrefix)}; }
     if (std::size(matches) > 1) {
-        const auto candidates = matches | rv::transform([](const User* user) {
-            return fmt::format("  {} {}", user->player_id(), user->player_name());
-        }) | rng::to_vector;
+        const auto candidates = matches
+            | rv::transform([](const User* user) {
+                                    return fmt::format("  {} {}", user->player_id(), user->player_name());
+                                })
+            | rng::to_vector;
         return std::unexpected{
             fmt::format("player ID '{}' is ambiguous, candidates:\n{}", idOrPrefix, fmt::join(candidates, "\n"))};
     }
@@ -922,18 +927,18 @@ struct GameStore {
         // the finished seasons are not in the data either: their awards are made of what the players made in them
         auto awards = std::map<PlayerId, SeasonAwards>{};
         for (const auto& [seasonId, totals] : stored.finishedSeasons) {
-            auto standings = std::vector<SeasonStanding>{};
+            auto finishedStandings = std::vector<SeasonStanding>{};
             for (const auto& total : totals) {
                 const auto user = findUser(total.playerId);
                 if (not user) { continue; }
-                standings.push_back(
+                finishedStandings.push_back(
                     {.playerId = total.playerId,
                      .playerName = std::string{data.users(*user).player_name()},
                      .mmr = total.mmr,
                      .games = total.games,
                      .place = 0});
             }
-            addSeasonAwards(awards, seasonId, std::move(standings));
+            addSeasonAwards(awards, seasonId, std::move(finishedStandings));
         }
         seasonAwards = std::move(awards);
         seasonAwardsKey = seasonsKey(data);
@@ -1007,7 +1012,8 @@ struct GameStore {
     // A player has signed up: a new user, as `pref-cli add --user` makes one, with a name nobody has in any case, and
     // with the terms of use accepted (the sign-up shows them first); or an administrator has made one, who is asked to
     // accept them at the first login. Returns the ID of the user, nothing when the name is taken (`isNameTaken`).
-    [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash, const bool termsAccepted = true)
+    [[nodiscard]] auto addUser(
+        const PlayerNameView playerName, std::string passwordHash, const bool termsAccepted = true)
         -> std::optional<PlayerId>
     {
         if (isNameTaken(playerName)) { return std::nullopt; }
@@ -1163,17 +1169,17 @@ struct GameStore {
     {
         std::ignore = finishedSeasonAwards(); // the awards as they are, before the season is added
         const auto finishedId = currentSeason().id;
-        auto standings = std::vector<SeasonStanding>{};
+        auto finishedStandings = std::vector<SeasonStanding>{};
         for (const auto& [playerId, player] : currentSeason().players) {
             if (std::empty(player.games)) { continue; }
-            standings.push_back(
+            finishedStandings.push_back(
                 {.playerId = playerId,
                  .playerName = PlayerName{data.users(player.user).player_name()},
                  .mmr = player.mmr,
                  .games = static_cast<std::int32_t>(std::size(player.games)),
                  .place = 0});
         }
-        if (std::empty(standings)) { return std::nullopt; }
+        if (std::empty(finishedStandings)) { return std::nullopt; }
         if (std::empty(data.seasons())) {
             // everything played so far is the season #1, as with `startNewSeason`
             auto& first = *data.add_seasons();
@@ -1189,7 +1195,7 @@ struct GameStore {
         added.set_first_game_id(gameId + 1);
         recordChange(SeasonAdded{.id = added.id(), .started = added.started(), .firstGameId = added.first_game_id()});
         auto result = added;
-        addSeasonAwards(*seasonAwards, finishedId, std::move(standings));
+        addSeasonAwards(*seasonAwards, finishedId, std::move(finishedStandings));
         seasonAwardsKey = seasonsKey(data);
         for (auto& user : *data.mutable_users()) {
             auto& games = *user.mutable_games();
@@ -1479,14 +1485,21 @@ struct GameStore {
         all.reserve(std::size(current.players));
         for (const auto& [playerId, player] : current.players) {
             if (std::empty(player.games)) { continue; }
-            all.push_back(SeasonStanding{
-                 .playerId = playerId,
-                 .playerName = PlayerName{data.users(player.user).player_name()},
-                 .mmr = player.mmr,
-                 .games = static_cast<std::int32_t>(std::ssize(player.games)),
-                 .place = 0});
+            all.push_back(
+                SeasonStanding{
+                    .playerId = playerId,
+                    .playerName = PlayerName{data.users(player.user).player_name()},
+                    .mmr = player.mmr,
+                    .games = static_cast<std::int32_t>(std::ssize(player.games)),
+                    .place = 0});
         }
-        auto result = CurrentStandings{.seasonId = current.id, .ranked = rankedStandings(std::move(all)), .madeAt = now};
+        auto result = CurrentStandings{
+            .seasonId = current.id,
+            .ranked = rankedStandings(std::move(all)),
+            .leagues = {},
+            .indexByPlayer = {},
+            .cutoffs = {},
+            .madeAt = now};
         const auto count = static_cast<std::int32_t>(std::ssize(result.ranked));
         const auto isLevel = count > 0 and result.ranked.front().mmr == result.ranked.back().mmr;
         auto lastPlaces = std::map<League, std::size_t>{}; // the last index of each league

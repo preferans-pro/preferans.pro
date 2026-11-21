@@ -4,11 +4,11 @@
 #include "admin.hpp"
 
 #include "auth.hpp"
+#include "common/admin_proto.hpp"
 #include "common/common.hpp"
 #include "common/logger.hpp"
 #include "common/time.hpp"
 #include "game_data.hpp"
-#include "proto/admin.pb.h"
 #include "server.hpp"
 #include "shared_state.hpp"
 #include "transport.hpp"
@@ -84,7 +84,9 @@ auto LogRing::lines(const LogRequest& request) -> LogLines
     }
     const auto skip = std::size(picked) > maxLines ? std::size(picked) - maxLines : 0;
     for (const auto* line : picked | rv::drop(skip)) { *result.add_lines() = *line; }
-    if (const auto& pool = spdlog::thread_pool()) { result.set_dropped(static_cast<std::int64_t>(pool->overrun_counter())); }
+    if (const auto& pool = spdlog::thread_pool()) {
+        result.set_dropped(static_cast<std::int64_t>(pool->overrun_counter()));
+    }
     return result;
 }
 
@@ -106,9 +108,7 @@ AdminContext::AdminContext(const net::any_io_executor& executor)
     : ex{makeStrand(executor)}
     , sch{ex}
     , stopTimer{ex}
-{
-    stopTimer.expires_at(std::chrono::steady_clock::time_point::max());
-}
+{ stopTimer.expires_at(std::chrono::steady_clock::time_point::max()); }
 
 auto requestStop(AdminContext& admin) -> void
 {
@@ -293,7 +293,6 @@ auto stopServer(Server& server, AdminContext& admin, const Actor& actor, const S
     co_return AdminResponse{};
 }
 
-
 // What a session that an administrator ends is told
 [[nodiscard]] auto sessionEnded(const SessionEndReason reason, std::string text = {}) -> SessionEnded
 {
@@ -365,7 +364,8 @@ auto recordAdminEvent(
     const std::string_view newValue = {},
     const std::int64_t number = 0) -> task<std::int64_t>
 {
-    co_return co_await server.shared.recordEvent(makeEvent(kind, playerId, actor.id, {}, std::string{newValue}, number));
+    co_return co_await server.shared.recordEvent(
+        makeEvent(kind, playerId, actor.id, {}, std::string{newValue}, number));
 }
 
 [[nodiscard]] auto isTooLong(const std::string_view text, const std::size_t maxLength) -> bool
@@ -420,8 +420,7 @@ auto revokeTokens(Server& server, const Actor& actor, const RevokeTokens request
     if (not co_await server.shared.revokeAuthTokens(request.player_id(), actor.id)) {
         co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player");
     }
-    std::ignore
-        = co_await kickPlayer(server, request.player_id(), sessionEnded(SessionEndReason::SESSION_LOGGED_OUT));
+    std::ignore = co_await kickPlayer(server, request.player_id(), sessionEnded(SessionEndReason::SESSION_LOGGED_OUT));
     PREF_I("admin {}: tokens revoked of {}", PREF_V(actor.name), PREF_V(request.player_id()));
     co_return AdminResponse{};
 }
@@ -437,8 +436,7 @@ auto resetPassword(Server& server, const Actor& actor, const ResetPassword reque
     if (not co_await server.shared.setPassword(request.player_id(), std::move(hash), actor.id)) {
         co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player");
     }
-    std::ignore
-        = co_await kickPlayer(server, request.player_id(), sessionEnded(SessionEndReason::SESSION_LOGGED_OUT));
+    std::ignore = co_await kickPlayer(server, request.player_id(), sessionEnded(SessionEndReason::SESSION_LOGGED_OUT));
     PREF_I("admin {}: password reset of {}", PREF_V(actor.name), PREF_V(request.player_id()));
     co_return AdminResponse{};
 }
@@ -447,7 +445,9 @@ auto rename(Server& server, const Actor& actor, const Rename request) -> task<Ad
 {
     const auto& playerId = request.player_id();
     const auto newName = PlayerName{request.name()};
-    if (not co_await server.shared.userName(playerId)) { co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player"); }
+    if (not co_await server.shared.userName(playerId)) {
+        co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player");
+    }
     if (not isValidPlayerName(newName)) {
         co_return failure(AdminError::ADMIN_INVALID_NAME, "not a name of the rules of a sign-up");
     }
@@ -461,7 +461,9 @@ auto rename(Server& server, const Actor& actor, const Rename request) -> task<Ad
             sch, renameAtTableAsAdmin(std::move(table), PlayerId{playerId}, newName, actor.id));
     }
     // not seated, or gone from the table meanwhile: the user only
-    if (error == ChangeNameError::CHANGE_NAME_FAILED) { error = co_await server.shared.renameUser(playerId, newName, actor.id); }
+    if (error == ChangeNameError::CHANGE_NAME_FAILED) {
+        error = co_await server.shared.renameUser(playerId, newName, actor.id);
+    }
     if (error == ChangeNameError::CHANGE_NAME_IN_GAME) {
         co_return failure(AdminError::ADMIN_IN_GAME, "the player plays: after the game");
     }
@@ -481,7 +483,8 @@ auto removeAvatar(Server& server, const Actor& actor, const RemoveAvatar request
     }
     if (auto table = co_await server.shared.tableOfPlayer(playerId)) {
         const auto sch = table->sch;
-        co_await stdx::starts_on(sch, updateAtTable(std::move(table), PlayerId{playerId}, std::nullopt, AvatarVersion{}));
+        co_await stdx::starts_on(
+            sch, updateAtTable(std::move(table), PlayerId{playerId}, std::nullopt, AvatarVersion{}));
     }
     PREF_I("admin {}: avatar removed of {}", PREF_V(actor.name), PREF_V(playerId));
     co_return AdminResponse{};
@@ -489,7 +492,8 @@ auto removeAvatar(Server& server, const Actor& actor, const RemoveAvatar request
 
 auto setFlag(Server& server, const Actor& actor, const SetUserFlag request) -> task<AdminResponse>
 {
-    const auto error = co_await server.shared.setUserFlag(request.player_id(), request.flag(), request.value(), actor.id);
+    const auto error
+        = co_await server.shared.setUserFlag(request.player_id(), request.flag(), request.value(), actor.id);
     if (error == AdminError::ADMIN_NOT_FOUND) { co_return failure(error, "no such player"); }
     if (error == AdminError::ADMIN_LAST_ADMIN) { co_return failure(error, "the last administrator stays one"); }
     PREF_I(
@@ -505,7 +509,9 @@ auto deleteUser(Server& server, const Actor& actor, const DeleteUser request) ->
 {
     const auto& playerId = request.player_id();
     if (playerId == actor.id) { co_return failure(AdminError::ADMIN_SELF, "not oneself"); }
-    if (not co_await server.shared.userName(playerId)) { co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player"); }
+    if (not co_await server.shared.userName(playerId)) {
+        co_return failure(AdminError::ADMIN_NOT_FOUND, "no such player");
+    }
     if (const auto table = co_await server.shared.tableOfPlayer(playerId);
         table and not request.force() and co_await isGameOn(table)) {
         co_return failure(AdminError::ADMIN_IN_GAME, "the player plays: after the game, or by force");
@@ -528,7 +534,9 @@ auto createUser(Server& server, const Actor& actor, const CreateUser request) ->
         co_return failure(AdminError::ADMIN_INVALID_PASSWORD, "not a password of the rules of a sign-up");
     }
     // no password is hashed for a name that is taken
-    if (co_await server.shared.isNameTaken(name)) { co_return failure(AdminError::ADMIN_NAME_TAKEN, "the name is taken"); }
+    if (co_await server.shared.isNameTaken(name)) {
+        co_return failure(AdminError::ADMIN_NAME_TAKEN, "the name is taken");
+    }
     auto hash = co_await hashOnCheckers(server, std::string{request.password()});
     const auto playerId = co_await server.shared.createUser(name, std::move(hash), actor.id);
     if (not playerId) { co_return failure(AdminError::ADMIN_NAME_TAKEN, "the name is taken"); }
@@ -552,7 +560,8 @@ auto notify(Server& server, const Actor& actor, const Notify request) -> task<Ad
     auto announcement = Announcement{};
     announcement.set_id(id);
     announcement.set_text(std::string{request.text()});
-    announcement.set_kind(request.is_warning() ? AnnouncementKind::ANNOUNCEMENT_WARNING : AnnouncementKind::ANNOUNCEMENT_MESSAGE);
+    announcement.set_kind(
+        request.is_warning() ? AnnouncementKind::ANNOUNCEMENT_WARNING : AnnouncementKind::ANNOUNCEMENT_MESSAGE);
     const auto sch = table->sch;
     const auto delivered
         = co_await stdx::starts_on(sch, announceAtTable(std::move(table), std::move(announcement), PlayerId{playerId}));
@@ -572,7 +581,8 @@ auto setFriendship(Server& server, const Actor& actor, const SetFriendship reque
         if (not co_await shared.removeFriend(request.player_id(), request.friend_id())) {
             co_return failure(AdminError::ADMIN_NOT_FOUND, "they aren't friends");
         }
-        std::ignore = co_await recordAdminEvent(server, event_kind::Friendship, request.player_id(), actor, request.friend_id(), 0);
+        std::ignore = co_await recordAdminEvent(
+            server, event_kind::Friendship, request.player_id(), actor, request.friend_id(), 0);
     }
     PREF_I(
         "admin {}: friendship of {} and {}: {}",
@@ -588,8 +598,13 @@ auto dropFriendRequest(Server& server, const Actor& actor, const DropFriendReque
     if (not co_await server.shared.cancelFriendRequest(request.from_id(), request.to_id())) {
         co_return failure(AdminError::ADMIN_NOT_FOUND, "no such request");
     }
-    std::ignore = co_await recordAdminEvent(server, event_kind::FriendRequestDropped, request.from_id(), actor, request.to_id());
-    PREF_I("admin {}: friend request of {} to {} dropped", PREF_V(actor.name), PREF_V(request.from_id()), PREF_V(request.to_id()));
+    std::ignore = co_await recordAdminEvent(
+        server, event_kind::FriendRequestDropped, request.from_id(), actor, request.to_id());
+    PREF_I(
+        "admin {}: friend request of {} to {} dropped",
+        PREF_V(actor.name),
+        PREF_V(request.from_id()),
+        PREF_V(request.to_id()));
     co_return AdminResponse{};
 }
 
@@ -619,9 +634,7 @@ auto voidGame(Server& server, const Actor& actor, const VoidGame request) -> tas
         }
     }
     const auto players = co_await server.shared.voidGame(gameId, actor.id);
-    if (std::empty(players)) {
-        co_return failure(AdminError::ADMIN_NOT_FOUND, "no such game in the current season");
-    }
+    if (std::empty(players)) { co_return failure(AdminError::ADMIN_NOT_FOUND, "no such game in the current season"); }
     // the players who are online see their games and the ladder without it
     auto refreshed = std::vector<TablePtr>{};
     for (const auto& playerId : players) {
@@ -649,7 +662,9 @@ auto announceToAll(Server& server, const Announcement& announcement) -> task<std
 
 auto announce(Server& server, const Actor& actor, const Announce request) -> task<AdminResponse>
 {
-    if (isTooLong(request.text(), MaxAnnouncementLength)) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long"); }
+    if (isTooLong(request.text(), MaxAnnouncementLength)) {
+        co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long");
+    }
     const auto minutes = request.minutes() > 0 ? request.minutes() : DefaultAnnouncementMinutes;
     if (minutes > MaxAnnouncementMinutes) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long a time"); }
     const auto until = localTimeSinceEpochInSec() + std::int64_t{minutes} * 60;
@@ -770,7 +785,9 @@ auto acceptAdmin(Server& server, AdminContext& admin, Acceptor acceptor) -> task
                 stdx::starts_on(sch, serveAdmin(server, admin, std::move(stream)))
                 | stdx::upon_error([](const std::exception_ptr& e) { PrintError("serveAdmin", e); }));
             continue;
-        } catch (const sys::system_error& systemError) { error = systemError.code(); }
+        } catch (const sys::system_error& systemError) {
+            error = systemError.code();
+        }
         PREF_W("admin API, error: {}", error.message());
         co_await sleepFor(std::chrono::milliseconds{100}, server.ex);
     }
@@ -901,7 +918,9 @@ auto handleAdminRequest(Server& server, AdminContext& admin, AdminRequest reques
         co_return result;
     }
     if (request.has_stop()) { co_return co_await stopServer(server, admin, actor, request.stop()); }
-    if (request.has_set_maintenance()) { co_return co_await setMaintenance(server, admin, actor, request.set_maintenance()); }
+    if (request.has_set_maintenance()) {
+        co_return co_await setMaintenance(server, admin, actor, request.set_maintenance());
+    }
     co_return co_await handleAction(server, actor, request);
 }
 

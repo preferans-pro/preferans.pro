@@ -3,12 +3,12 @@
 
 #pragma once
 
+#include "common/admin_proto.hpp"
 #include "common/common.hpp"
 #include "common/logger.hpp"
+#include "common/proto.hpp"
 #include "game_data.hpp"
 #include "lobby.hpp"
-#include "proto/admin.pb.h"
-#include "proto/pref.pb.h"
 #include "shared_state.hpp"
 #include "transport.hpp"
 
@@ -325,8 +325,9 @@ struct Server {
     // the network). The others can leave the table sooner.
     std::chrono::seconds reconnectTimeout = 5min;
     SharedState shared;
-    // The connections the acceptor accepted: `shutdown` stops them and waits for them to end, so none outlives the
-    // server. Declared last, so it goes first.
+    // Reconnect waits belong to the server after their connections end.
+    ex::async_scope reconnects;
+    // The connections the acceptor accepted: `shutdown` waits for them before closing the tables.
     ex::async_scope sessions;
 };
 

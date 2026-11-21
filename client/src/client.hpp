@@ -4,7 +4,7 @@
 #pragma once
 
 #include "common/common.hpp"
-#include "proto/pref.pb.h"
+#include "common/proto.hpp"
 
 #include <emscripten/em_types.h>
 #include <emscripten/html5.h>
@@ -774,7 +774,7 @@ struct Localication {
 };
 
 inline constexpr auto localization = std::array{
-#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU)                                                \
+#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU)                                                 \
     Localication{GameText::PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU},
     PREF_GAME_TEXT
 #undef PREF_X
@@ -811,8 +811,9 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
 }
 
 #if defined(__has_embed)
-#if __has_embed("../client/resources/text/phrases-en.txt") && __has_embed("../client/resources/text/phrases-ua.txt") && \
-    __has_embed("../client/resources/text/phrases-ru.txt")
+#if __has_embed("../client/resources/text/phrases-en.txt")                                                             \
+    && __has_embed("../client/resources/text/phrases-ua.txt")                                                          \
+    && __has_embed("../client/resources/text/phrases-ru.txt")
 #define PREF_HAS_PRIVATE_PHRASES 1
 #endif
 #endif
@@ -841,8 +842,8 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
 }
 
 // The terms of use, which a new player reads to the end and accepts before signing up: one file per language, as the
-// phrases (`terms-en.txt`, `terms-ua.txt`, `terms-ru.txt`). Every line is a block of its own, which the game wraps: `# `
-// the title, `> ` a note (centered and dimmer), `## ` a heading, `- ` an item of a list, anything else a paragraph.
+// phrases (`terms-en.txt`, `terms-ua.txt`, `terms-ru.txt`). Every line is a block of its own, which the game wraps: `#
+// ` the title, `> ` a note (centered and dimmer), `## ` a heading, `- ` an item of a list, anything else a paragraph.
 // A word that starts with `https://` is a link, which a click opens in a new tab. Empty lines are only for reading the
 // file.
 [[nodiscard]] constexpr auto termsOfUse(const GameLang lang) noexcept -> std::string_view

@@ -7,10 +7,19 @@
 #include "common/logger.hpp"
 #include "table_id.hpp"
 
+#if defined(__GNUC__) && !defined(__clang__)
+// Optimized GCC builds report false null dereferences in Boost.Asio, Boost.Beast and stdexec.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnull-dereference"
+#endif
 #include <asioexec/use_sender.hpp>
 #include <boost/asio.hpp>
-#include <boost/asio/experimental/concurrent_channel.hpp> // IWYU pragma: keep
 #include <boost/beast.hpp>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <boost/asio/experimental/concurrent_channel.hpp> // IWYU pragma: keep
 #include <boost/system.hpp>
 #include <exec/repeat_effect_until.hpp>
 #include <exec/task.hpp>

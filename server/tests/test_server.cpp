@@ -734,9 +734,12 @@ TEST_CASE("seasons")
         REQUIRE(
             awardsOf("alice")
             == Awards{{1, 1, LEAGUE_CHAMPION, 3}, {2, 2, LEAGUE_SILVER, 3}, {3, 1, LEAGUE_CHAMPION, 3}});
-        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}, {2, 1, LEAGUE_CHAMPION, 3}, {3, 2, LEAGUE_SILVER, 3}});
-        REQUIRE(awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}, {2, 3, LEAGUE_BRONZE, 3}, {3, 3, LEAGUE_BRONZE, 3}});
-        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_BRONZE}});
+        REQUIRE(
+            awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}, {2, 1, LEAGUE_CHAMPION, 3}, {3, 2, LEAGUE_SILVER, 3}});
+        REQUIRE(
+            awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}, {2, 3, LEAGUE_BRONZE, 3}, {3, 3, LEAGUE_BRONZE, 3}});
+        REQUIRE(
+            latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_BRONZE}});
         REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("alice")) == 2);
         REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("carol")) == 0);
     }
@@ -760,7 +763,8 @@ TEST_CASE("seasons")
         playRanked({-100, -30, 130});
         REQUIRE(rng::none_of(seasonStandings(data, 1), equalTo(std::string{"dave"}), &SeasonStanding::playerId));
         startNewSeason(data, 5000);
-        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_CHAMPION}});
+        REQUIRE(
+            latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_CHAMPION}});
     }
 
     SECTION("players with equal MMR share a place and a league")
@@ -991,9 +995,8 @@ TEST_CASE("leagues by the place")
 {
     // the leagues of the places 1..n of n ranked players
     const auto leagues = [](const std::int32_t ranked) {
-        return rv::iota(1, ranked + 1) | rv::transform([&](const std::int32_t place) {
-                   return leagueForPlace(place, ranked);
-               })
+        return rv::iota(1, ranked + 1)
+            | rv::transform([&](const std::int32_t place) { return leagueForPlace(place, ranked); })
             | rng::to_vector;
     };
     using Leagues = std::vector<League>;
@@ -1013,7 +1016,8 @@ TEST_CASE("leagues by the place")
             LEAGUE_BRONZE,
             LEAGUE_BRONZE,
             LEAGUE_BRONZE});
-    const auto count = [&](const std::int32_t ranked, const League league) { return rng::count(leagues(ranked), league); };
+    const auto count
+        = [&](const std::int32_t ranked, const League league) { return rng::count(leagues(ranked), league); };
     // of 50: 1 champion, 1 in Diamond (2%), 5 to the 10%, 15 to the 30%, 30 to the 60%
     REQUIRE(count(50, LEAGUE_CHAMPION) == 1);
     REQUIRE(count(50, LEAGUE_DIAMOND) == 0);
