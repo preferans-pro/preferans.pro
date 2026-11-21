@@ -296,7 +296,7 @@ enum class GameLang : std::size_t {
     PREF_X(NoMoreForMe, "No more for me", "Більше не беру", "Моих больше нет")                                         \
     PREF_X(NoSeasonAwards, "No season wins or runner-up finishes", "Немає перемог чи других місць у сезоні", "Нет побед и вторых мест в сезоне") \
     PREF_X(NameIsTaken, "This name is taken.", "Це ім'я вже зайняте.", "Это имя уже занято.")                          \
-    PREF_X(NameRules, "Name: 3-10 of a-z, 0-9, _-.", "Ім'я: 3-10 з a-z, 0-9, _-.", "Имя: 3-10 из a-z, 0-9, _-.")       \
+    PREF_X(NameRules, "Name: 3-10 of a-z, A-Z, 0-9, _-.", "Ім'я: 3-10 з a-z, A-Z, 0-9, _-.", "Имя: 3-10 из a-z, A-Z, 0-9, _-.") \
     PREF_X(None, "", "", "")                                                                                           \
     PREF_X(Normal, "Normal", "Звичайна", "Обычная")                                                                    \
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \

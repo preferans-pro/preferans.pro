@@ -1053,9 +1053,14 @@ struct Context {
     PlayerName myPlayerName;
     std::string password;
     std::string authToken;
+    // the name and the password sent, handed to the browser's password manager once the server accepts them
+    std::optional<std::pair<PlayerName, std::string>> credentialToRemember;
+    // filled in by the browser's password manager, put into the fields of the login window
+    std::optional<std::pair<PlayerName, std::string>> rememberedCredential;
     bool isLoggedIn{};
     bool isLoginInProgress{};
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
+    double pendingSince{}; // when the login or the sign-up was asked for
     GameText loginError = GameText::None; // why the login didn't work out, shown in its window
     mutable std::map<PlayerId, Player> players;
     std::vector<PlayerId> tableOrder;
@@ -1510,6 +1515,69 @@ auto removeSessionCookies() -> void
 {
     saveToCookie(PlayerIdStorageKey, "", 0);
     saveToCookie(AuthTokenStorageKey, "", 0);
+}
+
+// The browser's password manager, through the Credential Management API. The login window is drawn on the canvas,
+// so the browser sees no password field to offer to save: it is handed the name and the password instead, and keeps
+// them as it keeps those of the web pages (asking the player first). Chromium only, and only in a secure context
+// (https or localhost); elsewhere the player isn't offered to remember the password.
+[[nodiscard]] auto canRememberPassword() -> bool
+{
+    // clang-format off
+    static const auto result = EM_ASM_INT({
+        return (window.isSecureContext && 'PasswordCredential' in window && !!navigator.credentials) ? 1 : 0;
+    }) != 0;
+    // clang-format on
+    return result;
+}
+
+// Offered to the browser to remember: it asks the player whether to save it (or update the one it has)
+auto storePasswordCredential(const PlayerNameView name, const std::string_view password) -> void
+{
+    if (not canRememberPassword()) { return; }
+    const auto nameStr = std::string{name};
+    const auto passwordStr = std::string{password};
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM(
+        {
+            try {
+                const name = UTF8ToString($0);
+                const credential = new PasswordCredential({ id: name, name: name, password: UTF8ToString($1) });
+                navigator.credentials.store(credential).catch(() => {});
+            } catch (_) {}
+        },
+        nameStr.c_str(),
+        passwordStr.c_str());
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+// What the browser has remembered, if anything: comes later, to `pref_on_password_credential`. After a logout the
+// browser asks the player which one (or shows nothing) rather than giving it by itself.
+auto requestPasswordCredential() -> void
+{
+    if (not canRememberPassword()) { return; }
+    // clang-format off
+    EM_ASM({
+        navigator.credentials.get({ password: true, mediation: 'optional' })
+            .then(credential => {
+                if (credential && credential.type === 'password' && credential.password) {
+                    Module.ccall('pref_on_password_credential', null, ['string', 'string'],
+                                 [credential.id, credential.password]);
+                }
+            })
+            .catch(() => {});
+    });
+    // clang-format on
+}
+
+// After a logout the password isn't given to the game without the player choosing it
+auto preventSilentPasswordAccess() -> void
+{
+    if (not canRememberPassword()) { return; }
+    EM_ASM({ navigator.credentials.preventSilentAccess().catch(() => {}); });
 }
 
 [[nodiscard]] auto isPlayerTurn(const PlayerId& playerId) -> bool
@@ -2934,6 +3002,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 // The login didn't work out: the player stays at its window and is told why
 auto failLogin(const GameText error) -> void
 {
+    ctx().credentialToRemember.reset();
     ctx().isLoginPending = false;
     ctx().loginError = error;
 }
@@ -2951,6 +3020,7 @@ auto sendLoginRequest() -> void
 // The sign-up didn't work out: the player stays at its window and is told why
 auto failSignUp(const GameText error) -> void
 {
+    ctx().credentialToRemember.reset();
     ctx().signUp.isPending = false;
     ctx().signUp.error = error;
 }
@@ -3173,6 +3243,9 @@ auto handleLoginResponse(const Message& msg) -> void
     saveToLocalStoragePlayerId();
     saveToLocalStorageAuthToken();
     saveSessionCookies();
+    if (const auto credential = std::exchange(ctx().credentialToRemember, std::nullopt)) {
+        storePasswordCredential(credential->first, credential->second);
+    }
     finishLogin(*loginResponse);
 }
 
@@ -4780,14 +4853,29 @@ auto drawInputField(
     }
 }
 
+// The server usually answers a login or a sign-up at once: only a longer wait is shown (the hint, the button disabled,
+// the way to the other window gone), so that a quick answer, a wrong password included, doesn't flicker
+[[nodiscard]] auto isWaitShown(const bool isPending) -> bool
+{
+    static constexpr auto showAfterSec = 0.5;
+    return isPending and ctx().window.GetTime() - ctx().pendingSince >= showAfterSec;
+}
+
 auto drawLoginScreen() -> void
 {
     static auto isBackFromSignUp = false;
     if (ctx().signUp.isVisible) { isBackFromSignUp = true; }
     static auto passwordBuffer = std::string{};
+    // the browser is asked for a remembered password once every time the window is shown after a login
+    static auto isCredentialRequested = false;
     // the password is kept after a failed login (typed again only after a logout)
-    if (ctx().isLoggedIn) { std::ranges::fill(passwordBuffer, '\0'); }
+    if (ctx().isLoggedIn) {
+        std::ranges::fill(passwordBuffer, '\0');
+        isCredentialRequested = false;
+        ctx().rememberedCredential.reset();
+    }
     if (ctx().isLoggedIn or ctx().isLoginInProgress or ctx().signUp.isVisible) { return; }
+    if (not std::exchange(isCredentialRequested, true)) { requestPasswordCredential(); }
 
     enum class LoginInputField {
         login,
@@ -4799,7 +4887,8 @@ auto drawLoginScreen() -> void
     static constexpr auto buttonH = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
     static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
     static constexpr auto eyeGap = 4.f;
-    static constexpr auto maxLengthPassword = 27;
+    // with the terminating zero: as long as the sign-up lets a password be
+    static constexpr auto maxLengthPassword = static_cast<int>(MaxPasswordLength) + 1;
     static constexpr auto maxLengthName = 11;
     static const auto textInputBox = r::Rectangle{
         (VirtualW - LoginWindowWidth) * 0.5f,
@@ -4847,6 +4936,21 @@ auto drawLoginScreen() -> void
     }
     static auto loginBuffer = ctx().myPlayerName;
     loginBuffer.resize(maxLengthName);
+    // what the browser has remembered goes into the fields, unless the player has begun to type the password
+    if (auto credential = std::exchange(ctx().rememberedCredential, std::nullopt);
+        credential and not ctx().isLoginPending and std::strlen(passwordBuffer.c_str()) == 0) {
+        const auto fill = [](std::string& buffer, const std::string_view value) {
+            std::ranges::fill(buffer, '\0');
+            std::ranges::copy(value.substr(0, std::size(buffer) - 1), std::begin(buffer));
+        };
+        fill(loginBuffer, credential->first);
+        fill(passwordBuffer, credential->second);
+        std::ranges::fill(credential->second, '\0');
+        // what is left is to press Enter
+        loginEditMode = false;
+        passwordEditMode = false;
+        activeField = LoginInputField::password;
+    }
     static auto typed = std::optional<std::string>{};
     const auto typedNow = [&] { return fmt::format("{}\n{}", loginBuffer.c_str(), passwordBuffer.c_str()); };
     // the password stays in its field after the server answers (an error, a wrong name or password): it isn't typed
@@ -4939,8 +5043,8 @@ auto drawLoginScreen() -> void
     drawLoginHint(
         hintArea,
         std::invoke([&] {
+            if (isWaitShown(ctx().isLoginPending)) { return LoginHint{GameText::LoggingIn}; }
             if (ctx().loginError != GameText::None) { return LoginHint{ctx().loginError, true}; }
-            if (ctx().isLoginPending) { return LoginHint{GameText::LoggingIn}; }
             // what is still missing
             const auto hasName = std::strlen(loginBuffer.c_str()) != 0;
             const auto hasPassword = std::strlen(passwordBuffer.c_str()) != 0;
@@ -4949,15 +5053,16 @@ auto drawLoginScreen() -> void
             if (not hasPassword) { return LoginHint{GameText::EnterPassword}; }
             return LoginHint{GameText::PressEnterToLogIn};
         }),
-        ctx().isLoginPending ? GameText::None : GameText::NoAccountSignUp);
+        isWaitShown(ctx().isLoginPending) ? GameText::None : GameText::NoAccountSignUp);
 
     const auto canLogIn = not ctx().isLoginPending
         and std::strlen(loginBuffer.c_str()) != 0
         and std::strlen(passwordBuffer.c_str()) != 0;
     const auto isEnterClicked = withGuiFont(ctx().fontS, [&] {
         const auto enterText = ctx().localizeText(GameText::Enter);
+        const auto isDisabled = not canLogIn and (not ctx().isLoginPending or isWaitShown(true));
         return withGuiState(
-            STATE_DISABLED, not canLogIn, [&] { return GuiButton(enterButton, enterText.c_str()) != 0; });
+            STATE_DISABLED, isDisabled, [&] { return GuiButton(enterButton, enterText.c_str()) != 0; });
     });
     if (isEnterClicked) { passwordEditMode = false; }
     if (withGuiFont(ctx().fontS, [&] {
@@ -4972,9 +5077,13 @@ auto drawLoginScreen() -> void
         loginEditMode = false;
         ctx().myPlayerName = loginBuffer.c_str();
         ctx().password = passwordBuffer.c_str();
+        if (canRememberPassword()) {
+            ctx().credentialToRemember.emplace(ctx().myPlayerName, ctx().password);
+        }
         ctx().isLoginPending = true;
+        ctx().pendingSince = ctx().window.GetTime();
         wasLoginPending = true; // the answer may come before the next frame
-        ctx().loginError = GameText::None;
+        // what was told stays until the answer, which tells what is next: nothing is told in between for a moment
         saveToLocalStoragePlayerName();
         setupWebsocket();
     }
@@ -4986,8 +5095,8 @@ auto drawLoginScreen() -> void
 // password, the password again, or the account can be made
 [[nodiscard]] auto signUpHint(const SignUp& signUp, const PlayerNameView name) -> LoginHint
 {
+    if (isWaitShown(signUp.isPending)) { return {GameText::SigningUp}; }
     if (signUp.error != GameText::None) { return {signUp.error, true}; }
-    if (signUp.isPending) { return {GameText::SigningUp}; }
     const auto isNameValid = isValidPlayerName(name);
     const auto isPasswordValid = isValidPassword(signUp.password);
     if (not std::empty(name) and not isNameValid) { return {GameText::NameRules, true}; }
@@ -5126,13 +5235,14 @@ auto drawSignUpScreen() -> void
     drawLoginHint(
         {window.x, confirmationRect.y + confirmationRect.height, window.width, hintH + pad},
         signUpHint(signUp, name),
-        signUp.isPending ? GameText::None : GameText::HaveAccountLogIn);
+        isWaitShown(signUp.isPending) ? GameText::None : GameText::HaveAccountLogIn);
 
     const auto button
         = r::Rectangle{window.x + pad, window.y + window.height - buttonH - pad, window.width - pad * 2.f, buttonH};
     const auto isSubmitted = withGuiFont(ctx().fontS, [&] {
         const auto createText = ctx().localizeText(GameText::CreateAccount);
-        return withGuiState(STATE_DISABLED, not canSignUp, [&] { return GuiButton(button, createText.c_str()) != 0; });
+        const auto isDisabled = not canSignUp and (not signUp.isPending or isWaitShown(true));
+        return withGuiState(STATE_DISABLED, isDisabled, [&] { return GuiButton(button, createText.c_str()) != 0; });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto loginText = ctx().localizeText(GameText::LoginButton);
@@ -5143,9 +5253,11 @@ auto drawSignUpScreen() -> void
     }
     if (canSignUp and (isSubmitted or virtualKey == VirtualKey::Enter or r::Keyboard::IsKeyPressed(KEY_ENTER))) {
         signUp.isPending = true;
-        signUp.error = GameText::None;
+        ctx().pendingSince = ctx().window.GetTime();
+        // what was told stays until the answer, as in the login
         ctx().myPlayerName = PlayerName{name};
         ctx().password = signUp.password;
+        if (canRememberPassword()) { ctx().credentialToRemember.emplace(ctx().myPlayerName, ctx().password); }
         saveToLocalStoragePlayerName();
         setupWebsocket();
     }
@@ -5268,6 +5380,7 @@ auto drawLogoutMessage() -> void
         removeFromLocalStoragePlayerId();
         removeFromLocalStorageAuthToken();
         removeSessionCookies();
+        preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
         ctx().isLoggedIn = false;
         ctx().sound.stopAllMusic();
         ctx().clear();
@@ -8932,6 +9045,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_audio_signal(const char* toPlayerId
     PREF_DD(toPlayerId, kind, data);
     if (not toPlayerId or not kind or not data) { return; }
     pref::sendAudioSignal(toPlayerId, kind, data);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_password_credential(const char* name, const char* password) -> void
+{
+    if (not name or not password) { return; }
+    pref::ctx().rememberedCredential.emplace(name, password);
 }
 
 int main(const int argc, const char* const argv[])
