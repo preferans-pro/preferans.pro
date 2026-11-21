@@ -123,7 +123,6 @@ def _load_pref_pb2() -> Any:
 
 
 FIRST_SEASON_ID = prefdata.FIRST_SEASON_ID
-MIN_RANKED_GAMES = prefdata.MIN_RANKED_GAMES
 ALL_SEASONS = prefdata.ALL_SEASONS
 ANY_GAME = prefdata.ANY_GAME
 _season_id_by_game_id = prefdata.season_id_by_game_id

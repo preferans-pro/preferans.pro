@@ -8155,6 +8155,42 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
 // The friends panel, at the right of the lobby (drawFriendsPanel)
 inline constexpr auto FriendsPanelW = VirtualW / 5.5f;
 
+// The answer of a player to the ready check: a round mark on the edge of their circle at the lower right, or at the
+// lower left when the stars are there, with ✓ for accepted, ✗ for declined, in the colors of the answer (the ones the
+// circle of an animal takes). A picture can't take the color, so it gets a ring of it over its edge too
+// (`hasRing`). The strokes are shapes, sharp at any size.
+auto drawReadyCheckAnswer(
+    const r::Vector2 center,
+    const float radius,
+    const bool isAccepted,
+    const bool isOnLeft,
+    const bool hasRing,
+    const r::Color fill,
+    const r::Color mark) -> void
+{
+    const auto thick = std::max(radius * 0.09f, 3.f);
+    if (hasRing) { smooth::ring(center, radius - thick * 0.6f, radius + thick * 0.4f, fill); }
+    const auto offset = radius * std::numbers::sqrt2_v<float> * 0.5f;
+    const auto at = r::Vector2{center.x + (isOnLeft ? -offset : offset), center.y + offset};
+    const auto markRadius = radius * 0.3f;
+    // a rim of the background parts the mark from the circle under it
+    smooth::fillCircle(at, markRadius + thick * 0.5f, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillCircle(at, markRadius, fill);
+    const auto stroke = markRadius * 0.24f;
+    const auto s = markRadius * 0.45f;
+    const auto point = [&](const float dx, const float dy) { return r::Vector2{at.x + dx * s, at.y + dy * s}; };
+    if (isAccepted) {
+        // a dot at the corner joins the two strokes without a notch
+        const auto corner = point(-0.25f, 0.6f);
+        smooth::line(point(-0.9f, -0.05f), corner, stroke, mark);
+        smooth::line(corner, point(0.95f, -0.65f), stroke, mark);
+        smooth::fillCircle(corner, stroke * 0.5f, mark);
+    } else {
+        smooth::line(point(-0.75f, -0.75f), point(0.75f, 0.75f), stroke, mark);
+        smooth::line(point(-0.75f, 0.75f), point(0.75f, -0.75f), stroke, mark);
+    }
+}
+
 auto drawConnectedPlayers() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -8262,7 +8298,8 @@ auto drawConnectedPlayers() -> void
         const auto avatarSide = std::max(0.f, namePos.y - pad * 0.5f - avatarTop);
         const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
         const auto radius = avatarSide * 0.5f;
-        if (const auto* picture = avatarOf(id, ctx().player(id).avatarVersion)) {
+        const auto* picture = avatarOf(id, ctx().player(id).avatarVersion);
+        if (picture) {
             // on the background itself: a circle under it would show through its smooth edge as a rim
             drawAvatar(*picture, {center.x - radius, center.y - radius, avatarSide, avatarSide});
         } else {
@@ -8274,6 +8311,17 @@ auto drawConnectedPlayers() -> void
             const auto avatarSize = fontAvatar.MeasureText(avatar, size, FontSpacing);
             const auto avatarPos = r::Vector2{center.x - avatarSize.x * 0.5f, center.y - avatarSize.y * 0.5f};
             fontAvatar.DrawText(avatar, avatarPos, size, FontSpacing, textColor);
+        }
+        if (const auto state = ctx().player(id).readyCheckState;
+            state == ReadyCheckState::ACCEPTED or state == ReadyCheckState::DECLINED) {
+            drawReadyCheckAnswer(
+                center,
+                radius,
+                state == ReadyCheckState::ACCEPTED,
+                not areStarsBeside,
+                picture != nullptr,
+                rectColor,
+                textColor);
         }
         // the stars beside the name, or on the circle at its lower right
         const auto badgeRect = areStarsBeside
@@ -11518,16 +11566,19 @@ auto drawOverallScoreboard() -> void
     });
 }
 
-// The line under the standings: the league of the player now and what the next one takes, "Gold — +130 MMR to
-// Platinum", or how many games they have to play to be ranked
+// The line under the standings, about the player: their league now and what the next one takes ("You're Gold — +130
+// MMR to Platinum"), that they lead the season ("You lead the season: Champion"), or that they have no
+// game in it yet
 [[nodiscard]] auto leaderboardFooter(const Leaderboard& board, const LeaderboardEntry& own) -> std::string
 {
     if (own.league() == LEAGUE_NONE) {
-        return fmt::format(
-            fmt::runtime(ctx().localizeText(GameText::Unranked)), own.games(), board.min_games());
+        return ctx().localizeText(GameText::Unranked);
     }
     const auto next = rng::find_if(board.cutoffs(), [&](const LeagueCutoff& c) { return c.league() > own.league(); });
-    if (next == rng::end(board.cutoffs())) { return leagueText(own.league()); }
+    if (next == rng::end(board.cutoffs())) {
+        const auto text = own.league() == LEAGUE_CHAMPION ? GameText::LeagueLead : GameText::LeagueNow;
+        return fmt::format(fmt::runtime(ctx().localizeText(text)), leagueText(own.league()));
+    }
     return fmt::format(
         fmt::runtime(ctx().localizeText(GameText::LeagueNext)),
         leagueText(own.league()),
@@ -11535,23 +11586,26 @@ auto drawOverallScoreboard() -> void
         leagueText(next->league()));
 }
 
-// The standings of everyone: the best of the season (scrolled), then the player and the others at the table, then
-// the footer. Each row: the emblem of the league the player would get if the season ended now, the place and the
-// name, the badge of the finished seasons, the MMR.
+// The standings of everyone: the best of the season (scrolled) with the footer under it, then the player and the
+// others at the table, each group under a caption. Each row: a bar at its left edge and the place, in the color of
+// the league the player would get if the season ended now (hovered, they say which), the name, the badge of the
+// finished seasons, the MMR.
 auto drawLeaderboard(const Leaderboard& board) -> void
 {
     static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
     static constexpr auto pad = rowH * 0.6f;
     static constexpr auto gap = rowH * 0.8f;
     static constexpr auto maxVisibleRows = 10;
+    static constexpr auto captionH = rowH * 0.8f;
     auto& menu = ctx().ladderMenu;
     withGuiFont(ctx().fontS, [&] {
         const auto badgeGap = getGuiTextSize() * 0.35f;
-        const auto& emblemFont = ctx().fontLeagueS;
-        const auto emblemSize = static_cast<float>(emblemFont.baseSize);
-        const auto emblemW = emblemSize * 1.3f;
+        // the bar of the league at the left edge of a row, and its room before the place
+        const auto barW = pad * 0.25f;
+        const auto barRoom = barW + pad * 0.5f;
         struct Row {
-            std::string text;
+            std::string place;
+            std::string name;
             std::string mmr;
             std::int32_t mmrValue{};
             League live{};
@@ -11560,9 +11614,9 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             bool isOwn{};
         };
         const auto makeRow = [&](const LeaderboardEntry& entry) {
-            const auto place = entry.place() > 0 ? fmt::format("{}.", entry.place()) : std::string{"—"};
             return Row{
-                .text = fmt::format("{} {}", place, entry.player_name()),
+                .place = entry.place() > 0 ? fmt::format("{}.", entry.place()) : std::string{"—"},
+                .name = fmt::format(" {}", entry.player_name()),
                 .mmr = fmt::format("{}{}", entry.mmr() > 0 ? "+" : "", entry.mmr()),
                 .mmrValue = entry.mmr(),
                 .live = entry.league(),
@@ -11576,17 +11630,25 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             "{} — {} {}", ctx().localizeText(GameText::Ladder), ctx().localizeText(GameText::Season), board.season());
         const auto footer = std::empty(board.players()) ? std::string{} : leaderboardFooter(board, board.players(0));
         const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
-        auto textW = std::max(measureGuiText(footer).x, measureGuiText(empty).x);
+        const auto topCaption = ctx().localizeText(GameText::TopOfSeason);
+        const auto tableCaption = ctx().localizeText(GameText::YourTable);
+        auto textW = std::max(
+            {measureGuiText(footer).x,
+             measureGuiText(empty).x,
+             measureGuiText(topCaption).x,
+             measureGuiText(tableCaption).x});
         auto mmrW = 0.f;
         for (const auto& row : rv::concat(top, table)) {
-            textW = std::max(textW, emblemW + measureGuiText(row.text).x + leagueBadgeRoom(row.badge, badgeGap));
+            textW = std::max(
+                textW, barRoom + measureGuiText(row.place).x + measureGuiText(row.name).x + leagueBadgeRoom(row.badge, badgeGap));
             mmrW = std::max(mmrW, measureGuiText(row.mmr).x);
         }
         const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
         const auto contentW = textW + gap + mmrW;
         const auto windowW = std::max(measureGuiText(title).x + rowH * 2.f, contentW + pad * 2.f + rowH);
-        const auto windowH = rowH + pad * 2.f + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
-            + rowH * static_cast<float>(std::ssize(table)) + rowH;
+        const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
+        const auto windowH = rowH + pad * 2.f + captionH + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
+            + captionH + rowH * static_cast<float>(std::ssize(table)) + footerH;
         menu.windowBoxW = windowW;
         const auto windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, windowW, windowH};
         menu.windowBox = windowBox;
@@ -11594,28 +11656,46 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         const auto left = windowBox.x + pad;
         const auto right = windowBox.x + windowBox.width - pad;
         const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        // a caption over a group of rows
+        const auto drawCaption = [&](const std::string& caption, const float y) {
+            ctx().fontS.DrawText(
+                caption,
+                {left, y + (captionH - measureGuiText(caption).y) * 0.5f},
+                ctx().fontSizeS(),
+                FontSpacing,
+                Fade(textColor, 0.6f));
+        };
         // the rows end at `rowRight`: the view of the scroll panel is narrower than the window by its scroll bar
         const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
             if (row.isOwn) {
                 DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, Fade(textColor, 0.1f));
             }
             const auto centerY = y + rowH * 0.5f;
+            // the place in the color of the league it would get if the season ended now (the badge after the name is
+            // of the finished seasons)
+            // a bar at the left edge of the row and the place, in the color of that league
+            const auto barX = left;
             if (row.live != LEAGUE_NONE) {
-                ::DrawTextEx(
-                    emblemFont,
-                    std::string{leagueIcon(row.live)}.c_str(),
-                    {std::round(left), std::round(centerY - emblemSize * 0.5f)},
-                    emblemSize,
-                    FontSpacing,
-                    leagueColor(row.live));
+                smooth::fillRoundedRectangle(
+                    {barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, leagueColor(row.live));
             }
-            const auto textSize = measureGuiText(row.text);
-            const auto textX = left + emblemW;
+            const auto placeSize = measureGuiText(row.place);
+            const auto placeColor = row.live != LEAGUE_NONE ? leagueColor(row.live) : textColor;
+            const auto placeX = left + barRoom;
             ctx().fontS.DrawText(
-                row.text, {textX, centerY - textSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
-            const auto badgeRect = drawLeagueBadge(ctx().fontS, row.badge, textX + textSize.x + badgeGap, centerY);
+                row.place, {placeX, centerY - placeSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, placeColor);
+            const auto nameSize = measureGuiText(row.name);
+            const auto nameX = placeX + placeSize.x;
+            ctx().fontS.DrawText(
+                row.name, {nameX, centerY - nameSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
+            const auto badgeRect = drawLeagueBadge(ctx().fontS, row.badge, nameX + nameSize.x + badgeGap, centerY);
             if (ownsMouse(WindowId::Ladder) and r::Mouse::GetPosition().CheckCollision(clip)) {
                 showAwardsTooltip(badgeRect, row.awards);
+                const auto placeRect = r::Rectangle{barX, y, placeX - barX + placeSize.x, rowH};
+                if (row.live != LEAGUE_NONE and r::Mouse::GetPosition().CheckCollision(placeRect)) {
+                    ctx().tooltip = fmt::format(
+                        fmt::runtime(ctx().localizeText(GameText::IfSeasonEndedNow)), leagueText(row.live));
+                }
             }
             const auto mmrSize = measureGuiText(row.mmr);
             const auto mmrColor
@@ -11624,7 +11704,8 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
         // the best of the season, scrolled
-        const auto topY = windowBox.y + rowH + pad;
+        drawCaption(topCaption, windowBox.y + rowH + pad);
+        const auto topY = windowBox.y + rowH + pad + captionH;
         const auto panel = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
         if (std::ssize(top) > maxVisibleRows) {
             const auto content = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
@@ -11645,15 +11726,12 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             ctx().fontS.DrawText(empty, {left, topY + (rowH - measureGuiText(empty).y) * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
         }
         EndScissorMode();
-        // the player and the others at the table
-        auto y = topY + rowH * static_cast<float>(visibleTop) + rowH * 0.25f;
-        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
-        y += rowH * 0.25f;
-        for (const auto& row : table) {
-            drawRow(row, y, {left - pad, y, right - left + pad * 2.f, rowH}, right);
-            y += rowH;
-        }
+        // the footer under a line: where the player stands in the season
+        auto y = topY + rowH * static_cast<float>(visibleTop);
         if (not std::empty(footer)) {
+            y += rowH * 0.25f;
+            DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+            y += rowH * 0.25f;
             const auto own = board.players(0).league();
             ctx().fontS.DrawText(
                 footer,
@@ -11661,6 +11739,17 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 ctx().fontSizeS(),
                 FontSpacing,
                 own == LEAGUE_NONE ? textColor : leagueColor(own));
+            y += rowH;
+        }
+        // the player and the others at the table
+        y += rowH * 0.25f;
+        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+        y += rowH * 0.25f;
+        drawCaption(tableCaption, y);
+        y += captionH;
+        for (const auto& row : table) {
+            drawRow(row, y, {left - pad, y, right - left + pad * 2.f, rowH}, right);
+            y += rowH;
         }
     });
 }

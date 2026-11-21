@@ -83,7 +83,7 @@ together whoever they are.
 ### Seasons
 
 The rating (MMR) is counted per season. Starting a new season finishes the current one and everyone begins
-from zero MMR again. Every player with 10 games in a finished season at least is in a league by their place: the
+from zero MMR again. Every player who has played in a finished season is in a league by their place: the
 winner is Champion, then Diamond (the top 2%), Platinum (10%), Gold (30%), Silver (60%) and Bronze. The badge next
 to the name is the league of the latest season the player was ranked in, with a crown for each season won.
 

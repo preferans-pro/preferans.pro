@@ -683,8 +683,7 @@ message Announcement {
   int32 seconds_left = 5; // 0: until the player closes it
 }
 
-// The leagues of a season: the qualified players (with MinRankedGames games in it at least) by their places, the
-// winner is the champion (`leagueForPlace` in common.hpp)
+// The leagues of a season: the players who have played in it by their places, the winner is the champion (`leagueForPlace` in common.hpp)
 enum League {
   LEAGUE_NONE = 0; // not ranked
   LEAGUE_BRONZE = 1;
@@ -725,7 +724,7 @@ message LeaderboardEntry {
   string player_name = 2;
   int32 mmr = 3; // of the current season
   int32 games = 4; // of the current season
-  int32 place = 5; // among the ranked players, 0 for a player who isn't ranked (fewer games than min_games)
+  int32 place = 5; // among the ranked players, 0 for a player who isn't ranked (no game in the season yet)
   League league = 6; // the one they would get if the season ended now, NONE when they aren't ranked
   SeasonAwards awards = 7; // of the finished seasons, for the badge
   int64 avatar_version = 8;
@@ -740,8 +739,8 @@ message LeagueCutoff {
 
 message Leaderboard {
   int32 season = 1;
-  int32 ranked = 2; // the players with min_games games in the season at least
-  int32 min_games = 3;
+  int32 ranked = 2; // the players who have played in the season
+  reserved 3; // min_games: a season ranks whoever has played a game in it
   repeated LeaderboardEntry top = 4; // the best of the ranked, the first place first
   repeated LeaderboardEntry players = 5; // the player who asked first, then the ones they asked for
   repeated LeagueCutoff cutoffs = 6; // the lowest league first; a league no place has is left out

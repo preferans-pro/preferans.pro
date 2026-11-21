@@ -114,8 +114,8 @@ auto listUsers(const GameData& data) -> void
     });
 }
 
-// Everyone who played in the season, the best MMR first, with the league of the ranked ones (of the current season,
-// as it stands now) and "unranked" for the ones with too few games
+// Everyone who played in the season, the best MMR first, with their league (of the current season, as it stands now):
+// whoever has played a game in a season is ranked
 auto printStandings(const std::vector<SeasonStanding>& standings) -> void
 {
     auto nameWidth = std::size_t{};

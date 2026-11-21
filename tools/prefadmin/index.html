@@ -425,8 +425,8 @@ function ago(t) {
   const text = s < 0 ? `in ${fmtDuration(-s)}` : s < 45 ? "just now" : `${fmtDuration(s).split(" ")[0]} ago`;
   return `<span title="${esc(fmtDateTime(t))}">${text}</span>`;
 }
-// The leagues, the lowest first, as prefdata.LEAGUES: a league of a season is of the players with 10 games in it at
-// least, by their place (see Seasons in AGENTS.md)
+// The leagues, the lowest first, as prefdata.LEAGUES: a league of a season is of the players who have played in it,
+// by their place (see Seasons in AGENTS.md)
 const LEAGUES = ["bronze", "silver", "gold", "platinum", "diamond", "champion"];
 const LEAGUE_NAMES = { bronze: "Bronze", silver: "Silver", gold: "Gold", platinum: "Platinum", diamond: "Diamond", champion: "Champion" };
 const leagueRank = (name) => LEAGUES.indexOf(name);
@@ -1112,7 +1112,7 @@ PAGES.player = {
       tile("Games", fmtNumber(p.games), `${fmtNumber(p.season_games)} this season`, "accent"),
       tile("Season MMR", `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>`, data.season_place ? `place ${data.season_place} of ${data.season_players}` : "no games this season"),
       tile("League", league(p.league, p.champion_titles) || "—", data.awards.map((a) => `S${a.season}: ${LEAGUE_NAMES[a.league] || ""} ${a.place}/${a.ranked}`).join(", ") || "not ranked in a finished season"),
-      tile("Season league", league(data.season_league) || "unranked", data.season_league ? `if the season ended now: ${data.season_ranked_place} of ${data.season_ranked}` : "10 games in the season at least"),
+      tile("Season league", league(data.season_league) || "unranked", data.season_league ? `if the season ended now: ${data.season_ranked_place} of ${data.season_ranked}` : "no games this season"),
       tile("Average game", fmtDuration(avgGame)),
       tile("Friends", fmtNumber(p.friends), `${p.requests_received} received · ${p.requests_sent} sent`),
     ].join("");
@@ -1325,7 +1325,7 @@ PAGES.seasons = {
     const anyGame = (live?.tables_game || 0) > 0;
     const canStart = live && live.maintenance.on && !anyGame;
     const steps = `<div class="section"><h2>Start a new season</h2>
-      <p class="soft" style="margin-top:0">The current season ends with its awards (a league for everyone with 10 games in it at least, Champion for the winner) and everyone begins from zero. No game may be on meanwhile, which the maintenance takes care of.</p>
+      <p class="soft" style="margin-top:0">The current season ends with its awards (a league for everyone who has played in it, Champion for the winner) and everyone begins from zero. No game may be on meanwhile, which the maintenance takes care of.</p>
       <div class="row">
         <span class="badge ${live?.maintenance?.on ? "online" : "plain"}">1 · maintenance ${live?.maintenance?.on ? "on" : "off"}</span>
         <span class="badge ${live && !anyGame ? "online" : "plain"}">2 · ${anyGame ? `${plural(live.tables_game, "game")} on` : "no game on"}</span>

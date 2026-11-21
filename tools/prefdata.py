@@ -114,10 +114,9 @@ def open_database(data_path: Path) -> sqlite3.Connection | None:
 # first_game_id), the last season is the current one, and no seasons at all means that everything belongs to the
 # implicit season #1.
 FIRST_SEASON_ID = 1
-# The leagues of a finished season, as `leagueForPlace` in common/common.hpp: a season ranks the players with
-# MIN_RANKED_GAMES games in it at least; place 1 is the champion, then each league goes to the place that is its share
+# The leagues of a finished season, as `leagueForPlace` in common/common.hpp: a season ranks everyone who has played
+# a game in it; place 1 is the champion, then each league goes to the place that is its share
 # of the ranked players (rounded up), the rest are bronze. Their names are the names of `League` in proto/pref.proto.
-MIN_RANKED_GAMES = 10
 LEAGUE_BANDS = (("diamond", 2), ("platinum", 10), ("gold", 30), ("silver", 60))
 LEAGUES = ("bronze", "silver", "gold", "platinum", "diamond", "champion")  # the lowest first
 ALL_SEASONS = "all"
@@ -157,7 +156,7 @@ def league_for_place(place: int, ranked: int) -> str | None:
 
 def season_leagues(standings: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """The award of every ranked player of a finished season: the league, the place and how many were ranked."""
-    ranked = rank_standings([dict(row) for row in standings if row["games"] >= MIN_RANKED_GAMES])
+    ranked = rank_standings([dict(row) for row in standings if row["games"] > 0])
     if not ranked:
         return {}
     is_level = ranked[0]["mmr"] == ranked[-1]["mmr"]  # all the players are level: all are bronze, nobody wins

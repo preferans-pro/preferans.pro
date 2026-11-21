@@ -280,6 +280,7 @@ enum class GameLang : std::size_t {
     PREF_X(GiveMoreTotal, "Give {} more, total {}", "Віддаю ще {}, всього {}", "Отдаю ещё {}, всего {}")               \
     PREF_X(GoDownThreeTricks, "Go down three tricks?", "Піти без трьох взяток?", "Уйти без трёх взяток?")              \
     PREF_X(HalfWhist, PREF_HALF_WHIST, "Піввіста", "Полвиста")                                                         \
+    PREF_X(IfSeasonEndedNow, "If the season ended now: {}", "Якби сезон скінчився: {}", "Если б сезон закончился: {}") \
     PREF_X(Jungle, "Jungle", "Джунглі", "Джунгли")                                                                     \
     PREF_X(Ladder, "LADDER", "ЛІДЕРИ", "ЛИДЕРЫ")                                                                       \
     PREF_X(Language, "Language", "Мова", "Язык")                                                                       \
@@ -288,7 +289,9 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueChampion, "Champion", "Чемпіон", "Чемпион")                                                           \
     PREF_X(LeagueDiamond, "Diamond", "Діамант", "Алмаз")                                                               \
     PREF_X(LeagueGold, "Gold", "Золото", "Золото")                                                                     \
-    PREF_X(LeagueNext, "{} — +{} MMR to {}", "{} — +{} MMR до {}", "{} — +{} MMR до {}")                               \
+    PREF_X(LeagueLead, "You lead the season: {}", "Ви лідер сезону: {}", "Вы лидер сезона: {}")                        \
+    PREF_X(LeagueNext, "You're {} — +{} MMR to {}", "У вас {} — +{} MMR до {}", "У вас {} — +{} MMR до {}")            \
+    PREF_X(LeagueNow, "You're {} now", "Зараз у вас {}", "Сейчас у вас {}")                                           \
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
@@ -448,7 +451,9 @@ enum class GameLang : std::size_t {
     PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
     PREF_X(SeasonLeague, "Season {}: {}, {} of {}", "Сезон {}: {}, {} з {}", "Сезон {}: {}, {} из {}")                \
-    PREF_X(Unranked, "Unranked: {}/{} games", "Поза рейтингом: {}/{} ігор", "Вне рейтинга: {}/{} игр")                 \
+    PREF_X(Unranked, "You are unranked: no games yet",                                                                 \
+                     "Ви поза рейтингом: ще без ігор",                                                                 \
+                     "Вы вне рейтинга: ещё без игр")                                                                   \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\
@@ -738,6 +743,7 @@ enum class GameLang : std::size_t {
                                      "Можно объявить мизер без прикупа, чтобы перебить\n"                              \
                                      "девятерную игру, а девятерную без прикупа — чтобы\n"                             \
                                      "перебить мизер без прикупа.")                                                    \
+    PREF_X(TopOfSeason, "TOP OF THE SEASON:", "ТОП СЕЗОНУ:", "ТОП СЕЗОНА:")                                            \
     PREF_X(Total, "TOTAL", "УСЬОГО", "ВСЕГО")                                                                          \
     PREF_X(Trust, PREF_TRUST, "Довіряю", "Доверяю")                                                                    \
     PREF_X(Type, "TYPE", "ТИП", "ТИП")                                                                                 \
@@ -748,6 +754,7 @@ enum class GameLang : std::size_t {
     PREF_X(Win, "Win", "Перемога", "Победа")                                                                           \
     PREF_X(WinRate, "WIN RATE", "ПЕРЕМОГ", "ПОБЕД")                                                                    \
     PREF_X(Yes, "Yes", "Так", "Да")                                                                                    \
+    PREF_X(YourTable, "YOUR TABLE:", "ВАШ СТІЛ:", "ВАШ СТОЛ:")                                                         \
     PREF_X(YourTurn, "Your turn", "Ваш хід", "Ваш ход")                                                                \
     PREF_X(YourTurnFor, "Your turn for", "Ваш хід за", "Ваш ход за")
 // clang-format on

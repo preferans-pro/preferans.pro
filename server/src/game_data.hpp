@@ -411,10 +411,10 @@ struct SeasonStanding {
     return rankSeasonStandings(std::move(result));
 }
 
-// The players a season ranks: the ones with MinRankedGames games in it at least, in their places among themselves
+// The players a season ranks: everyone who has played a game in it, in their places among themselves
 [[nodiscard]] inline auto rankedStandings(std::vector<SeasonStanding> standings) -> std::vector<SeasonStanding>
 {
-    std::erase_if(standings, [](const SeasonStanding& standing) { return standing.games < MinRankedGames; });
+    std::erase_if(standings, [](const SeasonStanding& standing) { return standing.games == 0; });
     return rankSeasonStandings(std::move(standings));
 }
 
@@ -1478,7 +1478,7 @@ struct GameStore {
         auto all = std::vector<SeasonStanding>{};
         all.reserve(std::size(current.players));
         for (const auto& [playerId, player] : current.players) {
-            if (std::ssize(player.games) < MinRankedGames) { continue; }
+            if (std::empty(player.games)) { continue; }
             all.push_back(SeasonStanding{
                  .playerId = playerId,
                  .playerName = PlayerName{data.users(player.user).player_name()},

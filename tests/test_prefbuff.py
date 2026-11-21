@@ -119,7 +119,7 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
     db = tmp_path / 'game.db'
     names = [f'p{i:02}' for i in range(40)]
     ids = dict(zip(names, make_users(cli_path, db, names)))
-    # season 1: games 1-12, MMR with ties, some players short of the games to be ranked; season 2: all level
+    # season 1: games 1-12, MMR with ties, some players with fewer games (ranked all the same); season 2: all level
     seasons = {
         1: {name: ((i * 37) % 23 - 8, 12 if i % 7 else 9) for i, name in enumerate(names)},
         2: {name: (0, 10) for name in names[:5]},
@@ -150,4 +150,6 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
             award = leagues.get(ids[name])
             assert by_cli[(season, name)] == (award['league'] if award else 'unranked'), (season, name)
     assert {by_cli[(2, name)] for name in names[:5]} == {'bronze'}
-    assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver', 'unranked']
+    # whoever has played in a season is ranked, however few their games
+    assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver']
+    assert by_cli[(1, names[0])] != 'unranked' and seasons[1][names[0]][1] == 9

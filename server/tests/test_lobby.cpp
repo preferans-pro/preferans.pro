@@ -58,6 +58,8 @@
 namespace pref {
 namespace {
 
+inline constexpr auto SeasonGames = std::int32_t{10}; // the games of a season the tests play, any number would do
+
 // The log of the tests has the pattern of the server (with the function), not the default one of spdlog
 struct LogPattern : Catch::EventListenerBase {
     using EventListenerBase::EventListenerBase;
@@ -2065,7 +2067,7 @@ TEST_CASE("the database")
         };
         // games at zero, as many as a season needs for the players to be ranked
         const auto fill = [&](const std::vector<const char*>& names, const std::int32_t firstId, const std::int32_t already) {
-            for (auto gameId = firstId; gameId < firstId + MinRankedGames - already; ++gameId) {
+            for (auto gameId = firstId; gameId < firstId + SeasonGames - already; ++gameId) {
                 for (const auto* name : names) { played(name, gameId, 0); }
             }
         };
@@ -2603,7 +2605,7 @@ TEST_CASE("the administrators and the activity in the database")
     {
         auto store = GameStore{path};
         const auto mmrOf = std::map<std::string_view, std::int32_t>{{"anna", 10}, {"boris", -5}, {"clara", -5}};
-        for (auto game = 1; game <= MinRankedGames + 1; ++game) {
+        for (auto game = 1; game <= SeasonGames + 1; ++game) {
             const auto gameId = store.nextGameId();
             REQUIRE(gameId == game);
             for (const auto& [name, mmr] : mmrOf) {
@@ -2611,21 +2613,21 @@ TEST_CASE("the administrators and the activity in the database")
                 store.recordUserGame(idOf(name), makeUserGame(gameId, 60, 1, 0, 0, mmr));
             }
         }
-        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 10 * (MinRankedGames + 1));
+        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 10 * (SeasonGames + 1));
         REQUIRE(toSet(store.voidGame(2)) == idsOf({"anna", "boris", "clara"}));
         REQUIRE(std::empty(store.voidGame(2)));
-        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 10 * MinRankedGames);
-        REQUIRE(store.currentSeasonGames(idOf("boris")).games_size() == MinRankedGames);
+        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 10 * SeasonGames);
+        REQUIRE(store.currentSeasonGames(idOf("boris")).games_size() == SeasonGames);
         REQUIRE(store.flush());
         REQUIRE(query("SELECT count(*) FROM user_games WHERE game_id = 2") == 0);
-        REQUIRE(query("SELECT count(*) FROM user_games") == 3 * MinRankedGames);
-        REQUIRE(GameStore{path}.currentSeasonMmr(idOf("anna")) == 10 * MinRankedGames);
+        REQUIRE(query("SELECT count(*) FROM user_games") == 3 * SeasonGames);
+        REQUIRE(GameStore{path}.currentSeasonMmr(idOf("anna")) == 10 * SeasonGames);
 
         // anna wins the season, boris and clara share the second place
         const auto season = store.startSeason(5000);
         REQUIRE(season);
         REQUIRE(season->id() == 2);
-        REQUIRE(season->first_game_id() == MinRankedGames + 2);
+        REQUIRE(season->first_game_id() == SeasonGames + 2);
         REQUIRE(store.currentSeasonMmr(idOf("anna")) == 0);
         REQUIRE(std::empty(userOf(store.data, "anna").games())); // the games of the finished season go
         REQUIRE_FALSE(store.startSeason(6000)); // the new one has no games yet
@@ -2647,7 +2649,7 @@ TEST_CASE("the administrators and the activity in the database")
         REQUIRE(store.finishedSeasonAwards().at(idOf("clara")).awards(0).league() == LEAGUE_SILVER);
         REQUIRE(store.flush());
         REQUIRE(query("SELECT count(*) FROM seasons") == 2);
-        REQUIRE(query("SELECT first_game_id FROM seasons WHERE id = 2") == MinRankedGames + 2);
+        REQUIRE(query("SELECT first_game_id FROM seasons WHERE id = 2") == SeasonGames + 2);
 
         // as a restart has it
         auto restarted = GameStore{path};
@@ -2655,8 +2657,8 @@ TEST_CASE("the administrators and the activity in the database")
         REQUIRE(restarted.data.seasons_size() == 2);
         REQUIRE(restarted.currentSeasonMmr(idOf("anna")) == 0);
         REQUIRE(std::empty(userOf(restarted.data, "anna").games()));
-        REQUIRE(restarted.nextGameId() == MinRankedGames + 2);
-        REQUIRE(seasonIdByGameId(restarted.data, MinRankedGames + 2) == 2);
+        REQUIRE(restarted.nextGameId() == SeasonGames + 2);
+        REQUIRE(seasonIdByGameId(restarted.data, SeasonGames + 2) == 2);
         // a game of a finished season isn't voided live: the server doesn't have it
         REQUIRE(std::empty(restarted.voidGame(1)));
     }
@@ -4116,15 +4118,15 @@ TEST_CASE("the leaderboard")
             *user.add_games() = game;
         }
     };
-    // 59 players are ranked in season 2, one by 10 MMR behind the other; p59 has played 7 games only
+    // 59 players are ranked in season 2, one by 10 MMR behind the other; p59 hasn't played in it
     static constexpr auto Players = 60;
     const auto nameOf = [](const int i) { return fmt::format("p{:02}", i); };
     auto ids = std::vector<std::string>{};
     for (auto i = 0; i < Players; ++i) {
         auto& user = addUser(data, nameOf(i));
         ids.emplace_back(user.player_id());
-        if (i < 2) { play(user, 1, MinRankedGames, i == 0 ? 5 : -5); }
-        play(user, 100, i == Players - 1 ? 7 : MinRankedGames, 600 - (10 * i));
+        if (i < 2) { play(user, 1, SeasonGames, i == 0 ? 5 : -5); }
+        if (i < Players - 1) { play(user, 100, SeasonGames, 600 - (10 * i)); }
     }
     auto& player = test.auth("p55");
     const auto idOf = [&](const int i) { return ids.at(static_cast<std::size_t>(i)); };
@@ -4142,14 +4144,13 @@ TEST_CASE("the leaderboard")
         const auto board = ask(player, {idOf(59), "nobody", player.id, idOf(3), idOf(4)});
         REQUIRE(board.season() == 2);
         REQUIRE(board.ranked() == Players - 1);
-        REQUIRE(board.min_games() == MinRankedGames);
         REQUIRE(board.top_size() == MaxLeaderboardTop);
         for (auto i = 0; i < MaxLeaderboardTop; ++i) {
             const auto& entry = board.top(i);
             REQUIRE(entry.player_name() == nameOf(i));
             REQUIRE(entry.place() == i + 1);
             REQUIRE(entry.mmr() == 600 - (10 * i));
-            REQUIRE(entry.games() == MinRankedGames);
+            REQUIRE(entry.games() == SeasonGames);
         }
         // the bands of 59 players: the champion, Diamond to the place ceil(2% * 59) = 2, Platinum to 6, Gold to 18,
         // Silver to 36, Bronze
@@ -4188,8 +4189,8 @@ TEST_CASE("the leaderboard")
         REQUIRE(unranked.player_name() == nameOf(59));
         REQUIRE(unranked.place() == 0);
         REQUIRE(unranked.league() == LEAGUE_NONE);
-        REQUIRE(unranked.games() == 7);
-        REQUIRE(unranked.mmr() == 10);
+        REQUIRE(unranked.games() == 0);
+        REQUIRE(unranked.mmr() == 0);
     }
 
     SECTION("a game played moves the player in the standings")
@@ -4393,12 +4394,14 @@ TEST_CASE("the strands")
             REQUIRE(std::size(received<DealFinished>(*client)) == 1);
             REQUIRE(std::size(received<DealCards>(*client)) == 2);
         }
-        // one game each is not enough to be ranked
+        // one game each ranks everyone who played
         auto& asking = *clients.front();
         test.send(asking, makeFrom<LeaderboardRequest>(asking.id));
         const auto leaderboard = received<Leaderboard>(asking).back();
-        REQUIRE(leaderboard.ranked() == 0);
+        REQUIRE(leaderboard.ranked() == static_cast<std::int32_t>(std::size(clients)));
+        REQUIRE(leaderboard.top_size() == MaxLeaderboardTop);
         REQUIRE(leaderboard.players(0).games() == 1);
+        REQUIRE(leaderboard.players(0).place() > 0);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
         const auto stored = loadGameData(server.shared.store.path);
         REQUIRE(std::size(stored.games()) == Tables);

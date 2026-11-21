@@ -311,8 +311,6 @@ template<typename Value>
 
 constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::forward<Rng>(rng), 0, std::plus{}); };
 
-// A season ranks the players who have played this many games in it at least
-inline constexpr auto MinRankedGames = std::int32_t{10};
 inline constexpr auto MaxLeaderboardTop = 50; // the rows of the best players a leaderboard has
 
 // The leagues of a season by the place among its ranked players: the winner is the champion, the others are in the

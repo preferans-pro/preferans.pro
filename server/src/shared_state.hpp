@@ -1039,7 +1039,6 @@ struct SharedState {
         auto result = Leaderboard{};
         result.set_season(standings.seasonId);
         result.set_ranked(static_cast<std::int32_t>(std::ssize(standings.ranked)));
-        result.set_min_games(MinRankedGames);
         const auto fill = [&](LeaderboardEntry& entry, const PlayerId& id) {
             entry.set_player_id(id);
             if (const auto it = awards.find(id); it != std::end(awards)) { *entry.mutable_awards() = it->second; }
