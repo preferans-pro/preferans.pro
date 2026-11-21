@@ -11586,15 +11586,17 @@ auto drawOverallScoreboard() -> void
         leagueText(next->league()));
 }
 
-// The standings of everyone: the best of the season (scrolled), then the player and the others at the table, then
-// the footer. Each row: a bar at its left edge and the place, in the color of the league the player would get if the
-// season ended now (hovered, they say which), the name, the badge of the finished seasons, the MMR.
+// The standings of everyone: the best of the season (scrolled) with the footer under it, then the player and the
+// others at the table, each group under a caption. Each row: a bar at its left edge and the place, in the color of
+// the league the player would get if the season ended now (hovered, they say which), the name, the badge of the
+// finished seasons, the MMR.
 auto drawLeaderboard(const Leaderboard& board) -> void
 {
     static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
     static constexpr auto pad = rowH * 0.6f;
     static constexpr auto gap = rowH * 0.8f;
     static constexpr auto maxVisibleRows = 10;
+    static constexpr auto captionH = rowH * 0.8f;
     auto& menu = ctx().ladderMenu;
     withGuiFont(ctx().fontS, [&] {
         const auto badgeGap = getGuiTextSize() * 0.35f;
@@ -11628,7 +11630,13 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             "{} — {} {}", ctx().localizeText(GameText::Ladder), ctx().localizeText(GameText::Season), board.season());
         const auto footer = std::empty(board.players()) ? std::string{} : leaderboardFooter(board, board.players(0));
         const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
-        auto textW = std::max(measureGuiText(footer).x, measureGuiText(empty).x);
+        const auto topCaption = ctx().localizeText(GameText::TopOfSeason);
+        const auto tableCaption = ctx().localizeText(GameText::YourTable);
+        auto textW = std::max(
+            {measureGuiText(footer).x,
+             measureGuiText(empty).x,
+             measureGuiText(topCaption).x,
+             measureGuiText(tableCaption).x});
         auto mmrW = 0.f;
         for (const auto& row : rv::concat(top, table)) {
             textW = std::max(
@@ -11638,8 +11646,9 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
         const auto contentW = textW + gap + mmrW;
         const auto windowW = std::max(measureGuiText(title).x + rowH * 2.f, contentW + pad * 2.f + rowH);
-        const auto windowH = rowH + pad * 2.f + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
-            + rowH * static_cast<float>(std::ssize(table)) + rowH;
+        const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
+        const auto windowH = rowH + pad * 2.f + captionH + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
+            + captionH + rowH * static_cast<float>(std::ssize(table)) + footerH;
         menu.windowBoxW = windowW;
         const auto windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, windowW, windowH};
         menu.windowBox = windowBox;
@@ -11647,6 +11656,15 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         const auto left = windowBox.x + pad;
         const auto right = windowBox.x + windowBox.width - pad;
         const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        // a caption over a group of rows
+        const auto drawCaption = [&](const std::string& caption, const float y) {
+            ctx().fontS.DrawText(
+                caption,
+                {left, y + (captionH - measureGuiText(caption).y) * 0.5f},
+                ctx().fontSizeS(),
+                FontSpacing,
+                Fade(textColor, 0.6f));
+        };
         // the rows end at `rowRight`: the view of the scroll panel is narrower than the window by its scroll bar
         const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
             if (row.isOwn) {
@@ -11686,7 +11704,8 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
         // the best of the season, scrolled
-        const auto topY = windowBox.y + rowH + pad;
+        drawCaption(topCaption, windowBox.y + rowH + pad);
+        const auto topY = windowBox.y + rowH + pad + captionH;
         const auto panel = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
         if (std::ssize(top) > maxVisibleRows) {
             const auto content = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
@@ -11707,15 +11726,12 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             ctx().fontS.DrawText(empty, {left, topY + (rowH - measureGuiText(empty).y) * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
         }
         EndScissorMode();
-        // the player and the others at the table
-        auto y = topY + rowH * static_cast<float>(visibleTop) + rowH * 0.25f;
-        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
-        y += rowH * 0.25f;
-        for (const auto& row : table) {
-            drawRow(row, y, {left - pad, y, right - left + pad * 2.f, rowH}, right);
-            y += rowH;
-        }
+        // the footer under a line: where the player stands in the season
+        auto y = topY + rowH * static_cast<float>(visibleTop);
         if (not std::empty(footer)) {
+            y += rowH * 0.25f;
+            DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+            y += rowH * 0.25f;
             const auto own = board.players(0).league();
             ctx().fontS.DrawText(
                 footer,
@@ -11723,6 +11739,17 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 ctx().fontSizeS(),
                 FontSpacing,
                 own == LEAGUE_NONE ? textColor : leagueColor(own));
+            y += rowH;
+        }
+        // the player and the others at the table
+        y += rowH * 0.25f;
+        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+        y += rowH * 0.25f;
+        drawCaption(tableCaption, y);
+        y += captionH;
+        for (const auto& row : table) {
+            drawRow(row, y, {left - pad, y, right - left + pad * 2.f, rowH}, right);
+            y += rowH;
         }
     });
 }

@@ -165,32 +165,54 @@
     </div>
     <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()"></canvas>
     <script type="text/javascript">
-      function applyLoadingTitleLanguage() {
-        var language = "english";
+      // The language of the game: the one of a link (`?lang=`, which becomes the player's choice), the one the player
+      // has chosen (saved by the client as `preferans_language`), or the browser's: Ukrainian, Russian, else English.
+      var languages = ["english", "ukrainian", "russian"];
+
+      function pickLanguage() {
+        var fromLink = new URLSearchParams(window.location.search).get("lang");
+        if (languages.indexOf(fromLink) >= 0) {
+          try { localStorage.setItem("preferans_language", fromLink); } catch (e) {}
+          return fromLink;
+        }
         try {
-          language = localStorage.getItem("preferans_language")
-            || localStorage.getItem("language")
-            || "english";
+          var saved = localStorage.getItem("preferans_language");
+          if (saved === "alternative") { return "russian"; } // the old name of Russian
+          if (languages.indexOf(saved) >= 0) { return saved; }
         } catch (e) {
         }
-
-        var title = "PREFERANS";
-        if (language === "ukrainian") {
-          title = "ПРЕФЕРАНС";
-        } else if (language === "alternative") {
-          title = "ПРЕФЕРАНС";
+        var browser = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ""];
+        for (var i = 0; i < browser.length; ++i) {
+          var code = String(browser[i]).toLowerCase();
+          if (code.indexOf("uk") === 0) { return "ukrainian"; }
+          if (code.indexOf("ru") === 0) { return "russian"; }
         }
+        return "english";
+      }
 
+      var language = pickLanguage();
+      var loadingTexts = {
+        english: { title: "PREFERANS", loading: "Loading game...", remaining: "Loading game... {n} remaining",
+                   failed: "Loading failed. Check the browser console." },
+        ukrainian: { title: "ПРЕФЕРАНС", loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
+                     failed: "Не вдалося завантажити. Перевірте консоль браузера." },
+        russian: { title: "ПРЕФЕРАНС", loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
+                   failed: "Не удалось загрузить. Проверьте консоль браузера." },
+      }[language];
+      document.documentElement.lang = { english: "en", ukrainian: "uk", russian: "ru" }[language];
+
+      function applyLoadingTitleLanguage() {
         var shadow = document.getElementById("loading-title-main-shadow");
         var text = document.getElementById("loading-title-main-text");
-        if (shadow) { shadow.textContent = title; }
-        if (text) { text.textContent = title; }
+        if (shadow) { shadow.textContent = loadingTexts.title; }
+        if (text) { text.textContent = loadingTexts.title; }
+        setLoadingStatus("");
       }
 
       function setLoadingStatus(text) {
         var status = document.getElementById("loading-status");
         if (status) {
-          status.textContent = text || "Loading game...";
+          status.textContent = text || loadingTexts.loading;
         }
       }
 
@@ -290,18 +312,22 @@
           return canvas;
         })(),
         setStatus: function (text) {
-          setLoadingStatus(text);
+          // Emscripten's texts are English ("Downloading data... (1/2)", "Running..."): only the progress is kept
+          var progress = /\((\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\)/.exec(text || "");
+          setLoadingStatus(progress && Number(progress[2]) > 0
+            ? loadingTexts.loading + " " + Math.floor(100 * Number(progress[1]) / Number(progress[2])) + "%"
+            : "");
           console.log("status: " + text);
         },
         monitorRunDependencies: function (left) {
           if (left > 0) {
-            setLoadingStatus("Loading game... " + left + " step" + (left === 1 ? "" : "s") + " remaining");
+            setLoadingStatus(loadingTexts.remaining.replace("{n}", left));
           }
         },
-        arguments: ["--url=@CMAKE_WEBSOCKET_URL@", "--language=english", "--color-scheme=dracula"],
+        arguments: ["--url=@CMAKE_WEBSOCKET_URL@", "--language=" + language, "--color-scheme=dracula"],
       };
       window.onerror = function () {
-        setLoadingStatus("Loading failed. Check the browser console.");
+        setLoadingStatus(loadingTexts.failed);
         console.log("onerror: " + event);
       };
     </script>

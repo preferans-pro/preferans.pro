@@ -291,7 +291,7 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueGold, "Gold", "Золото", "Золото")                                                                     \
     PREF_X(LeagueLead, "You lead the season: {}", "Ви лідер сезону: {}", "Вы лидер сезона: {}")                        \
     PREF_X(LeagueNext, "You're {} — +{} MMR to {}", "У вас {} — +{} MMR до {}", "У вас {} — +{} MMR до {}")            \
-    PREF_X(LeagueNow, "You're {}", "У вас {}", "У вас {}")                                                             \
+    PREF_X(LeagueNow, "You're {} now", "Зараз у вас {}", "Сейчас у вас {}")                                           \
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
@@ -743,6 +743,7 @@ enum class GameLang : std::size_t {
                                      "Можно объявить мизер без прикупа, чтобы перебить\n"                              \
                                      "девятерную игру, а девятерную без прикупа — чтобы\n"                             \
                                      "перебить мизер без прикупа.")                                                    \
+    PREF_X(TopOfSeason, "TOP OF THE SEASON:", "ТОП СЕЗОНУ:", "ТОП СЕЗОНА:")                                            \
     PREF_X(Total, "TOTAL", "УСЬОГО", "ВСЕГО")                                                                          \
     PREF_X(Trust, PREF_TRUST, "Довіряю", "Доверяю")                                                                    \
     PREF_X(Type, "TYPE", "ТИП", "ТИП")                                                                                 \
@@ -753,6 +754,7 @@ enum class GameLang : std::size_t {
     PREF_X(Win, "Win", "Перемога", "Победа")                                                                           \
     PREF_X(WinRate, "WIN RATE", "ПЕРЕМОГ", "ПОБЕД")                                                                    \
     PREF_X(Yes, "Yes", "Так", "Да")                                                                                    \
+    PREF_X(YourTable, "YOUR TABLE:", "ВАШ СТІЛ:", "ВАШ СТОЛ:")                                                         \
     PREF_X(YourTurn, "Your turn", "Ваш хід", "Ваш ход")                                                                \
     PREF_X(YourTurnFor, "Your turn for", "Ваш хід за", "Ваш ход за")
 // clang-format on
