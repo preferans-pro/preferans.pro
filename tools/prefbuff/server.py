@@ -219,7 +219,7 @@ def _hash_auth_token(token: str) -> str | None:
 # of a player or the totals of them in a season (a range of game IDs, see `user_games_by_game` there), the deals of
 # one game. All the requests of a page see the changes as they are made. The one thing kept is what the finished
 # seasons give, see `_finished_seasons`.
-DATABASE_VERSION = 1  # `PRAGMA user_version`
+DATABASE_VERSIONS = (1, 2)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
 def _wal_path(data_path: Path) -> Path:
@@ -237,7 +237,7 @@ def _open_database(data_path: Path) -> sqlite3.Connection | None:
     db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
     try:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != DATABASE_VERSION:
+        if version not in DATABASE_VERSIONS:
             raise RuntimeError(f"{data_path} is not a database of the game: its version is {version}")
     except BaseException:
         db.close()

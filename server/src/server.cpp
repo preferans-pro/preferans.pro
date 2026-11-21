@@ -900,8 +900,9 @@ auto takeSeat(
     session.id = sessionId;
     session.playerId = playerId;
     session.tableId = table.id;
-    PREF_DD(session.tableId, session.playerId, session.playerName, session.id);
-    table.players.emplace(session.playerId, Player{session.playerId, session.playerName, session.id, ch});
+    PREF_DD(session.tableId, session.playerId, session.playerName, session.id, session.subscription);
+    table.players.emplace(
+        session.playerId, Player{session.playerId, session.playerName, session.subscription, session.id, ch});
 }
 
 // What a player who gets to a table is answered with
@@ -933,6 +934,7 @@ auto joinTable(
     const ChannelPtr ch,
     const Player::Id playerId,
     Player::Name playerName,
+    const bool subscription,
     const PlayerSession::Id sessionId,
     JoinedAs joinedAs) -> task<PlayerSession>
 {
@@ -949,6 +951,7 @@ auto joinTable(
         co_return session;
     }
     session.playerName = std::move(playerName);
+    session.subscription = subscription;
     if (isNew) { takeSeat(table, ch, playerId, session, sessionId); }
     PREF_DD(table.id, session.playerName, playerId);
     // the one who made the table what it is may be still on the way here
@@ -997,6 +1000,7 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
             ch,
             session.playerId,
             session.playerName,
+            session.subscription,
             session.id,
             ChangedTable{.kind = moved->kind}));
 }
@@ -1021,6 +1025,7 @@ auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, Player
             ch,
             playerId,
             std::move(playerName),
+            seat->subscription,
             seat->sessionId,
             LoggedIn{.authToken = std::move(authToken)}));
 }
@@ -1120,6 +1125,7 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
             ch,
             Player::Id{playerId},
             std::move(*playerName),
+            seat->subscription,
             seat->sessionId,
             Authenticated{}));
 }
@@ -1536,15 +1542,31 @@ auto handleSpeechBubble(Table& table, const Message& msg) -> task<>
     co_await forwardToAllExcept(table, msg, playerId);
 }
 
-auto handleAudioSignal(Table& table, const Message& msg) -> task<>
+// Voice chat is between the players who have a subscription: a signal from or to anyone else goes nowhere
+auto handleAudioSignal(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     const auto audioSignal = makeMethod<AudioSignal>(msg);
     if (not audioSignal) { co_return; }
-    const auto fromPlayerId = audioSignal->from_player_id();
-    const auto toPlayerId = audioSignal->to_player_id();
+    const auto& fromPlayerId = audioSignal->from_player_id();
+    const auto& toPlayerId = audioSignal->to_player_id();
     PREF_DD(table.id, fromPlayerId, toPlayerId);
-    if (not table.players.contains(fromPlayerId) or not table.players.contains(toPlayerId)) {
+    if (fromPlayerId != session.playerId) {
+        PREF_W(
+            "{}, error: AudioSignal names a player who didn't send it, {}", PREF_V(table.id), PREF_V(session.playerId));
+        co_return;
+    }
+    const auto from = table.players.find(fromPlayerId);
+    const auto to = table.players.find(toPlayerId);
+    if (from == std::end(table.players) or to == std::end(table.players)) {
         PREF_W("{}, error: AudioSignal names a player who is not at the table", PREF_V(table.id));
+        co_return;
+    }
+    if (not from->second.subscription or not to->second.subscription) {
+        PREF_W(
+            "{}, error: AudioSignal of a player without a subscription, {}, {}",
+            PREF_V(table.id),
+            PREF_V(fromPlayerId),
+            PREF_V(toPlayerId));
         co_return;
     }
     co_await forwardToOne(table, toPlayerId, msg);
@@ -1702,7 +1724,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     if (method == "MakeOffer") { co_await handleMakeOffer(table, msg); co_return false; }
     if (method == "PlayCard") { co_await handlePlayCard(table, msg); co_return false; }
     if (method == "SpeechBubble") { co_await handleSpeechBubble(table, msg); co_return false; }
-    if (method == "AudioSignal") { co_await handleAudioSignal(table, msg); co_return false; }
+    if (method == "AudioSignal") { co_await handleAudioSignal(table, session, msg); co_return false; }
     PREF_W("{}, error: unknown {}", PREF_V(table.id), PREF_V(method));
     co_return false;
 } // clang-format on
@@ -1778,9 +1800,10 @@ auto launchSession(Server& server, Stream ws) -> task<>
 
 } // namespace
 
-Player::Player(Id aId, Name aName, PlayerSession::Id aSessionId, const ChannelPtr& ch)
+Player::Player(Id aId, Name aName, const bool aSubscription, PlayerSession::Id aSessionId, const ChannelPtr& ch)
     : id{std::move(aId)}
     , name{std::move(aName)}
+    , subscription{aSubscription}
     , sessionId{aSessionId}
     , conn{ch}
 {

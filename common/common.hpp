@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace pref {
@@ -86,7 +87,7 @@ using PlayerIdView = std::string_view;
 using PlayerName = std::string;
 using PlayerNameView = std::string_view;
 
-using PlayerIdent = std::pair<PlayerId, PlayerName>;
+using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
 

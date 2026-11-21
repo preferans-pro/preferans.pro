@@ -374,6 +374,7 @@ struct Player {
     int tricksTaken{};
     int totalMmr{}; // of the current season
     SeasonAwards awards; // of the finished seasons
+    bool subscription{}; // talks to the other players who have one (voice chat); not shown
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
@@ -1051,6 +1052,9 @@ struct Context {
     Voice voice;
     PlayerId myPlayerId;
     PlayerName myPlayerName;
+    // Voice chat is for the players with a subscription, with each other: without one there are no mic and voice
+    // buttons, and the microphone isn't asked for
+    bool hasSubscription{};
     std::string password;
     std::string authToken;
     // the name and the password sent, handed to the browser's password manager once the server accepts them
@@ -3189,6 +3193,8 @@ auto setParty(const auto& response) -> void
     for (const auto& p : response.players()) {
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
+        player.subscription = p.subscription();
+        if (playerId == ctx().myPlayerId) { ctx().hasSubscription = p.subscription(); }
         if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
         if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
@@ -3208,8 +3214,10 @@ auto finishLogin(auto& response) -> void
     repeatPingPong();
     ctx().isLoggedIn = true;
     ctx().isLoginInProgress = false;
-    initMic();
-    initAudioEngine();
+    if (ctx().hasSubscription) {
+        initMic();
+        initAudioEngine();
+    }
     if (ctx().isGameStarted) { playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused); }
 }
 
@@ -3383,6 +3391,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     auto playerName = std::string{playerJoined->player_name()};
     PREF_DD(playerId, playerName);
     auto player = Player{playerId, std::move(playerName)};
+    player.subscription = playerJoined->subscription();
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
     if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
     ctx().friendsPanel.invited.erase(playerId);
@@ -4026,7 +4035,7 @@ auto handleSpeechBubble(const Message& msg) -> void
 auto handleAudioSignal(const Message& msg) -> void
 {
     const auto signal = makeMethod<AudioSignal>(msg);
-    if (not signal) { return; }
+    if (not signal or not ctx().hasSubscription) { return; }
     // clang-format off
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
@@ -5387,6 +5396,7 @@ auto drawLogoutMessage() -> void
         ctx().scoreSheet.clear();
         ctx().isGameStarted = false;
         teardownAudioEngine();
+        ctx().hasSubscription = false;
         emscripten_websocket_close(ctx().ws, 1000, "Logout");
     }
     ctx().logoutMessage.isVisible = false;
@@ -7342,8 +7352,13 @@ auto drawMicButton() -> void
 auto drawLadderButton() -> void
 {
     withGuiState(STATE_PRESSED, ctx().ladderMenu.isVisible, [&] {
+        // after the voice and mic buttons, which are there with a subscription only
         drawToolbarButton(
-            3, LadderIcon, [&] { ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible; }, false, false);
+            ctx().hasSubscription ? 3 : 1,
+            LadderIcon,
+            [&] { ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible; },
+            false,
+            false);
     });
 }
 
@@ -8584,8 +8599,9 @@ auto drawPing(const r::Vector2& pos, const Font& font, const float fontSize, con
 [[nodiscard]] auto audioPeerIds() -> std::vector<std::string>
 {
     auto ids = std::vector<std::string>{};
-    for (const auto& playerId : ctx().players | rv::keys) {
-        if (playerId == ctx().myPlayerId) { continue; }
+    if (not ctx().hasSubscription) { return ids; }
+    for (const auto& [playerId, player] : ctx().players) {
+        if (playerId == ctx().myPlayerId or not player.subscription) { continue; }
         ids.push_back(playerId);
     }
     return ids;
@@ -8978,8 +8994,10 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     }
     if (ctx().isLoggedIn) {
         drawOverallScoreboardButton();
-        drawMicButton();
-        drawVoiceButton();
+        if (ctx().hasSubscription) {
+            drawMicButton();
+            drawVoiceButton();
+        }
         drawLadderButton();
         drawStatButton();
     }

@@ -529,8 +529,10 @@ namespace detail {
     }
     if (const auto size = fs::file_size(path, error); not error and size == 0) { return std::nullopt; }
     auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY, gsl::narrow<int>(DatabaseBusyTimeout.count())};
-    if (const auto version = db.execAndGet("PRAGMA user_version").getInt(); version != DatabaseVersion) {
-        throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
+    if (const auto version = db.execAndGet("PRAGMA user_version").getInt();
+        version < OldestReadableDatabaseVersion or version > DatabaseVersion) {
+        throw std::runtime_error{
+            fmt::format("its version is {}, not {} to {}", version, OldestReadableDatabaseVersion, DatabaseVersion)};
     }
     return db;
 }

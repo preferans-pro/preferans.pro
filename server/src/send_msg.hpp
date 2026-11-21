@@ -54,7 +54,7 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
 [[nodiscard]] inline auto playersIdents(const Table& table) -> PlayersIdents
 {
     return players(table)
-        | rv::transform([](const Player& player) { return PlayerIdent{player.id, player.name}; })
+        | rv::transform([](const Player& player) { return PlayerIdent{player.id, player.name, player.subscription}; })
         | rng::to_vector;
 }
 
@@ -119,7 +119,12 @@ inline auto sendAuthError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeAuthError(std::move(error))); }
 
 inline auto sendPlayerJoined(const Table& table, const PlayerSession& session) -> task<>
-{ return sendToAllExcept(table, makePlayerJoined(table.id, session.playerName, session.playerId), session.playerId); }
+{
+    return sendToAllExcept(
+        table,
+        makePlayerJoined(table.id, session.playerName, session.playerId, session.subscription),
+        session.playerId);
+}
 
 inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
 { return sendToAll(table, makePlayerLeft(table.id, std::move(playerId))); }

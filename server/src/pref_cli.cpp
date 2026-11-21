@@ -35,6 +35,7 @@ Usage:
   pref-cli <path> add --user <name> <password>
   pref-cli <path> add --friend <id> <friend>
   pref-cli <path> add --season
+  pref-cli <path> add --subscription <id>
   pref-cli <path> show --users
   pref-cli <path> show --user <id>
   pref-cli <path> show --games <id>
@@ -48,6 +49,7 @@ Usage:
   pref-cli <path> remove --tokens <id> [--token=<token>]
   pref-cli <path> remove --friend <id> <friend>
   pref-cli <path> remove --season
+  pref-cli <path> remove --subscription <id>
   pref-cli (-h | --help)
 )";
 
@@ -70,12 +72,13 @@ auto listUsers(const GameData& data) -> void
     const auto halfStars = halfStarsByPlayerId(data);
     rng::for_each(data.users(), [&](const auto& user) {
         std::println(
-            "{} | {:<{}} | {:+d} | {}",
+            "{} | {:<{}} | {:+d} | {}{}",
             user.player_id(),
             user.player_name(),
             nameWidth,
             seasonMmr(data, user, season),
-            formatStars(halfStarsOf(halfStars, user.player_id())));
+            formatStars(halfStarsOf(halfStars, user.player_id())),
+            user.subscription() ? " | subscription" : "");
     });
 }
 
@@ -141,6 +144,7 @@ auto showUser(const GameData& data, const PlayerIdView playerId) -> void
         std::println("Tokens:   {}", user.auth_tokens_size());
         std::println("Games:    {}", user.games_size());
         std::println("Friends:  {}", user.friends_size());
+        std::println("Subscription: {}", user.subscription() ? "yes" : "no");
     });
 }
 
@@ -429,6 +433,21 @@ auto removeGame(GameData& data, const PlayerNameView playerId, const std::int32_
     });
 }
 
+// A subscription lets the user talk to the other players who have one (voice chat)
+auto setSubscription(GameData& data, const PlayerIdView playerId, const bool subscription) -> void
+{
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([playerId, subscription](User& user) {
+        if (user.subscription() == subscription) {
+            PREF_W("{} {} a subscription already", PREF_V(playerId), subscription ? "has" : "has no");
+            return;
+        }
+        user.set_subscription(subscription);
+        PREF_I("{} a subscription: {}", subscription ? "Added" : "Removed", PREF_V(playerId));
+        std::println(
+            "Note: the server must be stopped while subscriptions are changed, otherwise it doesn't see the change");
+    });
+}
+
 } // namespace
 } // namespace pref
 
@@ -485,6 +504,8 @@ auto main(int argc, char** argv) -> int
                 pref::removeFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
             } else if (args.at("--season").asBool()) {
                 pref::removeSeason(data);
+            } else if (args.at("--subscription").asBool()) {
+                pref::setSubscription(data, args.at("<id>").asString(), false);
             } else if (args.at("--games").asBool()) {
                 pref::removeGames(data, args.at("<id>").asString());
             } else if (args.at("--game").asBool()) {
@@ -504,6 +525,8 @@ auto main(int argc, char** argv) -> int
                 pref::addFriend(data, args.at("<id>").asString(), args.at("<friend>").asString());
             } else if (args.at("--season").asBool()) {
                 pref::addSeason(data);
+            } else if (args.at("--subscription").asBool()) {
+                pref::setSubscription(data, args.at("<id>").asString(), true);
             }
             pref::storeGameData(path, data, pref::Games::None);
         }

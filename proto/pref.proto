@@ -12,6 +12,7 @@ package pref;
 message PPlayer {
   string player_id = 1;
   string player_name = 2;
+  bool subscription = 3; // talks to the other players who have one (voice chat)
 }
 
 message LoginRequest {
@@ -68,6 +69,7 @@ message Logout {
 message PlayerJoined {
   string player_id = 1;
   string player_name = 2;
+  bool subscription = 3;
 }
 
 message PlayerLeft {
@@ -380,6 +382,8 @@ message User {
   repeated string auth_tokens = 4;
   repeated UserGame games = 5;
   repeated string /*player_id*/ friends = 6;
+  // Given and taken with pref-cli only. Voice chat is between the players who have one.
+  bool subscription = 7;
   int32 version = 100;
 }
 

@@ -69,6 +69,16 @@ auto addUser(GameData& data, const std::string_view name) -> User&
     return user;
 }
 
+// The users get a subscription (voice chat)
+auto subscribe(GameData& data, const std::initializer_list<std::string_view> names) -> void
+{
+    for (const auto name : names) {
+        auto user = userByPlayerId(data, idOf(name));
+        REQUIRE(user);
+        user->get().set_subscription(true);
+    }
+}
+
 // Everyone with everyone
 auto befriend(GameData& data, const std::initializer_list<std::string_view> names) -> void
 {
@@ -1756,9 +1766,55 @@ TEST_CASE("lobbies")
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
     }
 
+    SECTION("voice is between the players with a subscription")
+    {
+        befriend(data, {"anna", "boris", "clara"});
+        subscribe(data, {"anna", "boris"});
+        const auto clients = test.party({"anna", "boris", "clara"});
+        auto& anna = *clients[0];
+        auto& boris = *clients[1];
+        auto& clara = *clients[2];
+
+        // everyone knows who has one: of the players at the table, and of the one who joins
+        for (const auto* client : clients) {
+            const auto responses = received<AuthResponse>(*client);
+            REQUIRE(std::size(responses) == 1);
+            for (const auto& player : responses.front().players()) {
+                REQUIRE(player.subscription() == (player.player_id() != clara.id));
+            }
+        }
+        const auto states = received<PartyState>(clara);
+        REQUIRE_FALSE(std::empty(states));
+        REQUIRE(std::size(states.back().players()) == 3);
+        for (const auto& player : states.back().players()) {
+            REQUIRE(player.subscription() == (player.player_id() != clara.id));
+        }
+        const auto joined = received<PlayerJoined>(anna);
+        REQUIRE(std::size(joined) == 2);
+        for (const auto& player : joined) { REQUIRE(player.subscription() == (player.player_id() != clara.id)); }
+        REQUIRE(test.tableOf("anna")->player(anna.id).subscription);
+        REQUIRE_FALSE(test.tableOf("anna")->player(clara.id).subscription);
+
+        const auto signalsTo = [](const Client& client) { return std::size(received<AudioSignal>(client)); };
+        test.send(anna, makeAudioSignal(anna.id, boris.id));
+        test.send(boris, makeAudioSignal(boris.id, anna.id));
+        REQUIRE(signalsTo(anna) == 1);
+        REQUIRE(signalsTo(boris) == 1);
+
+        // not to or from a player without one
+        test.send(anna, makeAudioSignal(anna.id, clara.id));
+        test.send(clara, makeAudioSignal(clara.id, anna.id));
+        // nor in the name of another player
+        test.send(clara, makeAudioSignal(boris.id, anna.id));
+        REQUIRE(signalsTo(anna) == 1);
+        REQUIRE(signalsTo(boris) == 1);
+        REQUIRE(signalsTo(clara) == 0);
+    }
+
     SECTION("a message of a table doesn't reach or change another table")
     {
         befriend(data, {"anna", "boris", "clara"});
+        subscribe(data, {"anna", "boris", "clara", "dmitri", "elena", "fedor"});
         befriend(data, {"dmitri", "elena", "fedor"});
         const auto firstClients = test.party({"anna", "boris", "clara"});
         const auto secondClients = test.party({"dmitri", "elena", "fedor"});
@@ -2056,6 +2112,7 @@ TEST_CASE("the database")
             user.set_player_name(std::string{user.player_name()});
             user.set_password(std::string{user.password()});
             user.set_version(user.version());
+            user.set_subscription(user.subscription());
             for (auto& game : *user.mutable_games()) {
                 game.set_id(game.id());
                 game.set_game_type(game.game_type());
@@ -2131,6 +2188,32 @@ TEST_CASE("the database")
         REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
         REQUIRE(countOf("users") == 2);
         REQUIRE(countOf("deals") == 2);
+    }
+
+    SECTION("a subscription is stored, and a database of version 1 has none")
+    {
+        subscribe(data, {"boris"});
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+        REQUIRE(userByPlayerId(GameStore{path}, idOf("boris"))->get().subscription());
+        REQUIRE_FALSE(userByPlayerId(GameStore{path}, idOf("anna"))->get().subscription());
+
+        // version 1, as it was made: no column of the subscriptions
+        {
+            auto db = openDatabase(path);
+            db.exec("ALTER TABLE users DROP COLUMN subscription");
+            db.exec("PRAGMA user_version = 1");
+        }
+        auto withoutSubscriptions = data;
+        for (auto& user : *withoutSubscriptions.mutable_users()) { user.set_subscription(false); }
+        // read as it is
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(withoutSubscriptions));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == 1);
+        // and upgraded by whoever writes
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(withoutSubscriptions));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
     }
 
     SECTION("the games are read and written only when asked for")
@@ -2509,7 +2592,7 @@ TEST_CASE("the database")
         REQUIRE(std::size(GameStore{path}.data.users()) == 2);
 
         // a database of another version
-        openDatabase(path).exec("PRAGMA user_version = 2");
+        openDatabase(path).exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion + 1));
         REQUIRE_THROWS(GameStore{path});
         REQUIRE_THROWS(loadGameData(path));
         REQUIRE_FALSE(storeGameData(path, data));

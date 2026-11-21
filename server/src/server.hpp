@@ -40,6 +40,7 @@ struct PlayerSession {
     Id id{}; // unique within the server, zero until the player is logged in
     std::string playerId;
     std::string playerName;
+    bool subscription{}; // talks to the other players who have one (voice chat)
     TableId tableId{};
 };
 
@@ -51,10 +52,11 @@ struct Player {
     using NameView = PlayerNameView;
 
     Player() = default;
-    Player(Id aId, Name aName, PlayerSession::Id aSessionId, const ChannelPtr& ch);
+    Player(Id aId, Name aName, bool aSubscription, PlayerSession::Id aSessionId, const ChannelPtr& ch);
 
     Id id;
     Name name;
+    bool subscription{}; // talks to the other players at the table who have one (voice chat)
     PlayerSession::Id sessionId{};
     Connection conn;
     Hand hand;

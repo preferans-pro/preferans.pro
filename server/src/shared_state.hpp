@@ -45,6 +45,7 @@ using SessionId = std::uint64_t;
 struct Seat {
     TablePtr table;
     SessionId sessionId{}; // of the connection that asked: the latest one of a player holds the seat
+    bool subscription{}; // of the player
 };
 
 enum class Unseated {
@@ -178,12 +179,15 @@ struct SharedState {
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        const auto subscription = userByPlayerId(std::as_const(store), playerId)
+                                      .transform([](const User& user) { return user.subscription(); })
+                                      .value_or(false);
         if (auto table = tableByPlayer(playerId)) {
-            co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
+            co_return Seat{.table = std::move(table), .sessionId = newSession(playerId), .subscription = subscription};
         }
         auto table = openTableFor(playerId);
         if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
-        co_return Seat{.table = std::move(table), .sessionId = newSession(playerId)};
+        co_return Seat{.table = std::move(table), .sessionId = newSession(playerId), .subscription = subscription};
     }
 
     // The player leaves the table, unless the seat isn't of that session anymore: the player may have come back
