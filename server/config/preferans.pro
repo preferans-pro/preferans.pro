@@ -13,6 +13,9 @@
 # sudo chmod o+x $HOME/Work/workspace/preferans
 # sudo nginx
 
+# The logins of Prefadmin, at most 10 a minute per address: Prefadmin limits the failed ones too
+limit_req_zone $binary_remote_addr zone=prefadmin_login:10m rate=10r/m;
+
 server {
     listen 80;
     listen [::]:80;
@@ -46,6 +49,10 @@ server {
         return 301 https://preferans.pro/prefbuff;
     }
 
+    location = /prefadmin {
+        return 301 https://preferans.pro/prefadmin/;
+    }
+
     location / {
         return 404;
     }
@@ -72,6 +79,31 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Prefadmin, the admin web tool (tools/prefadmin), on the loopback: its own login, sessions and headers
+    location = /prefadmin {
+        return 301 /prefadmin/;
+    }
+
+    location = /prefadmin/api/login {
+        limit_req zone=prefadmin_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:9091/api/login;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /prefadmin/ {
+        proxy_pass http://127.0.0.1:9091/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 64k;
     }
 
     location = /prefbuff/favicon.ico {
@@ -143,6 +175,10 @@ server {
 
     location = /prefbuff/ {
         return 301 https://preferans.pro/prefbuff;
+    }
+
+    location = /prefadmin {
+        return 301 https://preferans.pro/prefadmin/;
     }
 
     location / {

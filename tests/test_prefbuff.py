@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2025 Oleksandr Kozlov
+
+"""Prefbuff, the viewer of the stats: who may see what, read of a database the way the server writes it."""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from conftest import PASSWORD, free_port, pref_pb2, wait_for_port
+
+
+def make_users(cli_path, db, names):
+    ids = []
+    for name in names:
+        out = subprocess.run([str(cli_path), str(db), 'add', '--user', name, PASSWORD], capture_output=True, text=True)
+        ids.append(re.search(r'profileId: (\S+)', out.stdout + out.stderr).group(1))
+    return ids
+
+
+def add_token(db, player_id, token):
+    token_hash = hashlib.blake2b(bytes.fromhex(token), digest_size=32).hexdigest()
+    with sqlite3.connect(db) as conn:
+        conn.execute('INSERT INTO auth_tokens VALUES (?, ?)', (player_id, token_hash))
+
+
+@pytest.fixture
+def prefbuff(project_dir, cli_path, tmp_path):
+    db = tmp_path / 'game.db'
+    alice, bob, carol = make_users(cli_path, db, ['Alice', 'Bob', 'Carol'])
+    subprocess.run([str(cli_path), str(db), 'add', '--friend', alice, bob], check=True, capture_output=True)
+    subprocess.run([str(cli_path), str(db), 'add', '--subscription', alice], check=True, capture_output=True)
+    tokens = {alice: 'aa' * 32, bob: 'bb' * 32}
+    for player_id, token in tokens.items():
+        add_token(db, player_id, token)
+    deal = pref_pb2.Deal()
+    deal.id = 1
+    deal.declarer_id = alice
+    deal.contract = '6S'
+    deal.scores[alice].mmr = 4
+    with sqlite3.connect(db) as conn:
+        for game_id, mmr in ((1, 4), (2, -2)):
+            for player_id, sign in ((alice, 1), (bob, -1)):
+                conn.execute('INSERT INTO user_games VALUES (?, ?, 1, ?, 600, 0, 0, 0, ?)',
+                             (player_id, game_id, 1_700_000_000 + game_id, sign * mmr))
+        conn.execute('INSERT INTO games VALUES (1)')
+        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
+    port = free_port()
+    env = {key: value for key, value in os.environ.items() if key != 'ANTHROPIC_API_KEY'}
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(project_dir) / 'tools' / 'prefbuff' / 'server.py'), str(db),
+         '--host', '127.0.0.1', '--port', str(port)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for_port('127.0.0.1', port, timeout=10.0)
+    except Exception:
+        proc.kill()
+        raise
+
+    def get(path, as_player=None):
+        request = urllib.request.Request(f'http://127.0.0.1:{port}/{path}')
+        if as_player:
+            request.add_header('Cookie', f'preferans_player_id={as_player}; preferans_auth_token={tokens[as_player]}')
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                body = response.read()
+                return response.status, body
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    get.ids = (alice, bob, carol)
+    yield get
+    proc.terminate()
+    proc.wait(timeout=5)
+
+
+def test_who_may_see_what(prefbuff):
+    alice, bob, carol = prefbuff.ids
+    assert prefbuff('api/health') == (200, b'{"ok": true}')
+    assert json.loads(prefbuff('api/version')[1])['version'] > 0
+    status, body = prefbuff('')
+    assert status == 200 and b'PREFBUFF' in body
+    assert prefbuff('api/users')[0] == 401
+    status, body = prefbuff('api/users', as_player=bob)
+    assert status == 403 and json.loads(body)['subscription_required']
+
+    status, body = prefbuff('api/users', as_player=alice)
+    assert status == 200
+    users = json.loads(body)
+    assert [user['player_name'] for user in users] == ['Alice', 'Bob']
+    assert users[0]['total_mmr'] == 2 and users[0]['games_count'] == 2
+    assert json.loads(prefbuff('api/seasons', as_player=alice)[1])[0]['current']
+    assert prefbuff('api/users?season=7', as_player=alice)[0] == 400
+
+    games = json.loads(prefbuff(f'api/users/{bob}/games', as_player=alice)[1])
+    assert [game['id'] for game in games] == [2, 1]
+    assert prefbuff(f'api/users/{carol}/games', as_player=alice)[0] == 403
+    game = json.loads(prefbuff('api/games/1', as_player=alice)[1])
+    assert game['deals'][0]['contract'] == '6S'
+    assert game['player_names'][alice] == 'Alice'

@@ -169,6 +169,7 @@ inline constexpr auto PrintError = [](const std::string_view func, const std::ex
              "bad method",
              "bad target",
              "bad version",
+             "end of stream",
              "http request",
              "no shared cipher",
              "packet length too long",

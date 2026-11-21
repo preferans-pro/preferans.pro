@@ -2144,6 +2144,8 @@ auto closeTable(const TablePtr table) -> task<>
 
 auto launchSession(Server& server, Stream ws) -> task<>
 {
+    ++server.openConnections;
+    auto counted = ex::scope_guard{[&] noexcept { --server.openConnections; }};
     ws.binary(true);
     ws.set_option(web::stream_base::timeout::suggested(beast::role_type::server));
     ws.set_option(web::stream_base::decorator([](web::response_type& res) {

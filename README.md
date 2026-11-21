@@ -114,6 +114,7 @@ nginx
 * Start the WebSocket and HTTP server:
 ```
 nohup ./<build>/bin/server <ip-address> 8080 ./server/data/game.db \
+    --admin-port=9090 \
     --cert=/path/to/fullchain.pem \
     --key=/path/to/privkey.pem \
     --dh=/path/to/ssl-dhparams.pem &
@@ -121,6 +122,12 @@ nohup ./<build>/bin/server <ip-address> 8080 ./server/data/game.db \
 ```
 python3 ./tools/prefbuff/server.py ./server/data/game.db \
     --host 127.0.0.1 --port 8081  > prefbuff.log 2>&1 &
+```
+* Start Prefadmin, the admin web tool (served by Nginx at `/prefadmin/`). Its administrators are users of the game
+  made so with `pref-cli <data> add --admin <id>` (with the server stopped), who log in with their name and password:
+```
+python3 ./tools/prefadmin/server.py ./server/data/game.db \
+    --host 127.0.0.1 --port 9091 --game-server 127.0.0.1:9090 > prefadmin.log 2>&1 &
 ```
 
 ### Data

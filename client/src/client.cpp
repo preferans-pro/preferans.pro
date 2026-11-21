@@ -1372,19 +1372,29 @@ struct Sound {
     { stopMusic(soundTrack, isSoundTrackPaused); }
 };
 
-// An announcement of the administrators to everyone, or their message or warning to the player
+// An announcement of the administrators to everyone, or their message or warning to the player. Or, at the login
+// window, the whole of what they have written about a session that has ended or a login they don't let in (until when
+// and why a ban lasts, the reason of a kick, the message of the maintenance), which the hint there has no room for.
 struct AnnouncementWindow {
     std::int64_t id{};
     std::string text; // empty: none is shown
     AnnouncementKind kind = AnnouncementKind::ANNOUNCEMENT_ALL;
     double visibleUntil{}; // of the clock of the window; 0: until the player closes it
+    bool isLoginNotice{}; // shown at the login window, without a session, until the player logs in
     r::Rectangle rect; // where it is, see `drawAnnouncementWindow`
 
     [[nodiscard]] auto isVisible() const -> bool
     { return not std::empty(text); }
 
+    // an announcement is shown during a session, a notice of the login without one
+    [[nodiscard]] auto isShownNow(const bool isLoggedIn) const -> bool
+    { return isVisible() and isLoggedIn != isLoginNotice; }
+
     auto clear() -> void
-    { text.clear(); }
+    {
+        text.clear();
+        isLoginNotice = false;
+    }
 };
 
 struct Context {
@@ -3588,6 +3598,15 @@ auto failLogin(const GameText error, std::string detail = {}) -> void
     ctx().credentialToRemember.reset();
     ctx().isLoginPending = false;
     ctx().loginError = error;
+    // what the administrators have written: the hint has one line for it, the window all of it
+    if (not std::empty(detail)) {
+        auto& window = ctx().announcementWindow;
+        window.id = 0;
+        window.text = fmt::format("{} {}", ctx().localizeText(error), detail);
+        window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
+        window.visibleUntil = 0.0;
+        window.isLoginNotice = true;
+    }
     ctx().loginErrorDetail = std::move(detail);
 }
 
@@ -4039,6 +4058,7 @@ auto handleAnnouncement(const Message& msg) -> void
     window.id = announcement->id();
     window.text = std::string{announcement->text()};
     window.kind = announcement->kind();
+    window.isLoginNotice = false; // in a session
     window.visibleUntil
         = announcement->seconds_left() > 0 ? ctx().window.GetTime() + announcement->seconds_left() : 0.0;
 }
@@ -6320,8 +6340,9 @@ auto drawLoginHint(
         ctx().fontS.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, color);
     };
     const auto hasDetail = hint.text != GameText::None and not std::empty(detail);
-    const auto lines = (hint.text != GameText::None ? 1.f : 0.f) + (other != GameText::None ? 1.f : 0.f)
-        + (hasDetail ? 1.f : 0.f);
+    // a detail takes the place of the other line: the area has two
+    const auto hasOther = other != GameText::None and not hasDetail;
+    const auto lines = (hint.text != GameText::None ? 1.f : 0.f) + (hasOther ? 1.f : 0.f) + (hasDetail ? 1.f : 0.f);
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     auto y = area.y + (area.height - lineH * lines - lineGap * std::max(lines - 1.f, 0.f)) * 0.5f;
     if (hint.text != GameText::None) {
@@ -6344,7 +6365,7 @@ auto drawLoginHint(
             y += lineH + lineGap;
         }
     }
-    if (other != GameText::None) { drawLine(other, y, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED)); }
+    if (hasOther) { drawLine(other, y, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED)); }
 }
 
 // A text field (`TextField`, typed in with `editTextField` while it is active): a password is shown as stars unless the
@@ -7821,7 +7842,9 @@ auto drawAnnouncementWindow() -> void
 {
     auto& window = ctx().announcementWindow;
     if (not window.isVisible()) { return; }
-    if (not ctx().isLoggedIn or (window.visibleUntil > 0.0 and ctx().window.GetTime() >= window.visibleUntil)) {
+    // an announcement ends with the session, a notice of the login with the login
+    if (not window.isShownNow(ctx().isLoggedIn)
+        or (window.visibleUntil > 0.0 and ctx().window.GetTime() >= window.visibleUntil)) {
         window.clear();
         return;
     }
@@ -7839,7 +7862,10 @@ auto drawAnnouncementWindow() -> void
     const auto lines = wrapText(ctx().fontS, fontSize, window.text, textW);
     const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f
         + lineH * static_cast<float>(std::size(lines)) + rowH;
-    window.rect = r::Rectangle{(VirtualW - width) * 0.5f, VirtualH * 0.18f, width, height};
+    // a notice of the login stays above the login window, over the title if it has to
+    static constexpr auto loginTop = (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY;
+    const auto top = window.isLoginNotice ? std::max(pad, loginTop - height - pad * 2.f) : VirtualH * 0.18f;
+    window.rect = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
     const auto title = ctx().localizeText(std::invoke([&] {
         if (window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING) { return GameText::AdminWarningTitle; }
         if (window.kind == AnnouncementKind::ANNOUNCEMENT_MESSAGE) { return GameText::AdminMessageTitle; }
@@ -12040,7 +12066,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .rect = [] { return lobbyPopUpRect(); }},
     {.id = WindowId::Announcement,
-     .isOpen = [] { return ctx().isLoggedIn and ctx().announcementWindow.isVisible(); },
+     .isOpen = [] { return ctx().announcementWindow.isShownNow(ctx().isLoggedIn); },
      .draw = [](float) { drawAnnouncementWindow(); },
      .rect = [] { return ctx().announcementWindow.rect; },
      .close =

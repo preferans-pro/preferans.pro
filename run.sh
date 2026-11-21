@@ -23,6 +23,9 @@ if [ -n "$DH" ]; then
   ssl_opts+=( "--dh=${DH}" )
 fi
 
-./build-dbg-server/bin/server $IP_ADDRESS $WS_PORT ./server/data/game.db "${ssl_opts[@]}" > /dev/tty 2>&1 &
+ADMIN_PORT=9090 # the admin API of the server, on the loopback only
+./build-dbg-server/bin/server $IP_ADDRESS $WS_PORT ./server/data/game.db --admin-port=$ADMIN_PORT "${ssl_opts[@]}" > /dev/tty 2>&1 &
 python3 -m http.server -d ./build-dbg-client/bin -b $IP_ADDRESS $HTTP_PORT > /dev/tty 2>&1 &
 python3 ./tools/prefbuff/server.py ./server/data/game.db --host $IP_ADDRESS --port 8081 &
+# Prefadmin, on the loopback: nginx serves it at /prefadmin/ (server/config/preferans.pro)
+python3 ./tools/prefadmin/server.py ./server/data/game.db --host 127.0.0.1 --port 9091 --game-server 127.0.0.1:$ADMIN_PORT &

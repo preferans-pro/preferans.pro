@@ -7,18 +7,15 @@ import argparse
 import hashlib
 import json
 import os
-import sqlite3
-import subprocess
 import sys
 import threading
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any
+from urllib.parse import unquote, urlparse
 
 
 ANALYSIS_CACHE: dict[str, str] = {}
@@ -110,203 +107,43 @@ def _call_claude(stats_payload: dict[str, Any]) -> str:
     return "".join(chunks).strip()
 
 
-ROOT = Path(__file__).resolve().parents[2]
+# What Prefbuff shares with Prefadmin: the database, the season rules, the tokens (tools/prefdata.py)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import prefdata  # noqa: E402
+
+ROOT = prefdata.ROOT
 PREF_PB2 = None
 EXCLUDED_PLAYER_IDS = {
     "f427c3ed-025c-4f12-af1c-b0bab1ebbba6",
 }
 
+
 def _load_pref_pb2() -> Any:
-    gen_dir = Path(__file__).with_name("_generated")
-    gen_dir.mkdir(parents=True, exist_ok=True)
-    pref_proto = ROOT / "proto" / "pref.proto"
-    cpp_features_proto = ROOT / "client" / "deps" / "protobuf" / "src" / "google" / "protobuf" / "cpp_features.proto"
-    cmd = [
-        "protoc",
-        f"--python_out={gen_dir}",
-        f"--proto_path={ROOT / 'proto'}",
-        f"--proto_path={ROOT / 'client' / 'deps' / 'protobuf' / 'src'}",
-        str(pref_proto),
-        str(cpp_features_proto),
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if str(gen_dir) not in sys.path:
-        sys.path.insert(0, str(gen_dir))
-
-    import google.protobuf  # type: ignore
-
-    extra_google_protobuf = gen_dir / "google" / "protobuf"
-    if extra_google_protobuf.exists() and str(extra_google_protobuf) not in google.protobuf.__path__:
-        google.protobuf.__path__.append(str(extra_google_protobuf))
-
-    import pref_pb2  # type: ignore
-
-    return pref_pb2
+    return prefdata.load_protos(Path(__file__).with_name("_generated"), ["pref.proto"])[0]
 
 
-# Seasons mirror server/src/game_data.hpp: a season owns the games with IDs in
-# [first_game_id, the next season's first_game_id), the last season is the current one,
-# and no seasons at all means that everything belongs to the implicit season #1.
-FIRST_SEASON_ID = 1
-WINNER_HALF_STARS = 2
-RUNNER_UP_HALF_STARS = 1
-ALL_SEASONS = "all"
-
-
-def _season_id_by_game_id(seasons: list[dict[str, Any]], game_id: int) -> int:
-    result = seasons[0]["id"]
-    for season in seasons:
-        if game_id < season["first_game_id"]:
-            break
-        result = season["id"]
-    return result
-
-
-def _rank_standings(standings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The table of a season: the best MMR first, players with equal MMR share a place."""
-    standings.sort(key=lambda row: (-row["mmr"], row["player_name"], row["player_id"]))
-    for index, row in enumerate(standings):
-        is_tied = index > 0 and row["mmr"] == standings[index - 1]["mmr"]
-        row["place"] = standings[index - 1]["place"] if is_tied else index + 1
-    return standings
-
-
-def _season_half_stars(standings: list[dict[str, Any]]) -> dict[str, int]:
-    """A star (two halves) for a season won, half a star for a season finished second."""
-    if not standings or standings[0]["mmr"] == standings[-1]["mmr"]:
-        return {}  # all the players are level: nobody is awarded
-    by_place = {1: WINNER_HALF_STARS, 2: RUNNER_UP_HALF_STARS}
-    return {row["player_id"]: by_place[row["place"]] for row in standings if row["place"] in by_place}
-
-
-def _parse_season(seasons: list[dict[str, Any]], query: str) -> tuple[bool, int | None]:
-    """Returns (ok, season ID); the ID is None for all the seasons. No season in the query means the current one."""
-    raw = parse_qs(query).get("season", [""])[0].strip()
-    if raw in ("", "current"):
-        return True, seasons[-1]["id"]
-    if raw == ALL_SEASONS:
-        return True, None
-    if raw.isascii() and raw.isdigit() and any(season["id"] == int(raw) for season in seasons):
-        return True, int(raw)
-    return False, None
-
+FIRST_SEASON_ID = prefdata.FIRST_SEASON_ID
+WINNER_HALF_STARS = prefdata.WINNER_HALF_STARS
+RUNNER_UP_HALF_STARS = prefdata.RUNNER_UP_HALF_STARS
+ALL_SEASONS = prefdata.ALL_SEASONS
+ANY_GAME = prefdata.ANY_GAME
+_season_id_by_game_id = prefdata.season_id_by_game_id
+_rank_standings = prefdata.rank_standings
+_season_half_stars = prefdata.season_half_stars
+_parse_season = prefdata.parse_season
 
 PLAYER_ID_COOKIE = "preferans_player_id"
 AUTH_TOKEN_COOKIE = "preferans_auth_token"
+_cookie = prefdata.cookie
+_hash_auth_token = prefdata.hash_auth_token
+
+DATABASE_VERSIONS = prefdata.DATABASE_VERSIONS
+_wal_path = prefdata.wal_path
+_open_database = prefdata.open_database
 
 
-def _cookie(header: str, name: str) -> str:
-    for part in header.split(";"):
-        key, sep, value = part.strip().partition("=")
-        if sep and key == name:
-            return unquote(value)
-    return ""
-
-
-def _hash_auth_token(token: str) -> str | None:
-    try:
-        raw = bytes.fromhex(token)
-    except ValueError:
-        return None
-    return hashlib.blake2b(raw, digest_size=32).hexdigest()
-
-
-# The data is an SQLite database in the WAL mode, see server/src/database.hpp: the tables follow GameData, a Deal is
-# stored whole, serialized, and the rows are read in the order they were added. Keep them in sync.
-#
-# Nothing of the data is kept between the requests: the data only grows, and the server writes to it all the time.
-# A request reads what it needs (`Database`), by the indexes of the tables: the viewer and their friends, the games
-# of a player or the totals of them in a season (a range of game IDs, see `user_games_by_game` there), the deals of
-# one game. All the requests of a page see the changes as they are made. The one thing kept is what the finished
-# seasons give, see `_finished_seasons`.
-# Version 4 has the friend requests that wait for an answer (`friend_requests`), which Prefbuff doesn't read: only the
-# accepted friendships (`friends`) decide whose stats a viewer sees. Version 5 has the pictures of the users
-# (`avatars`), which Prefbuff doesn't read either. Version 6 has the administrators, the bans and the dates of the users
-# (`users.admin`, `banned`, `created`, ...), the sessions (`logins`) and the history of the accounts (`events`), which
-# Prefadmin reads and Prefbuff doesn't.
-DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
-
-
-def _wal_path(data_path: Path) -> Path:
-    return data_path.with_name(data_path.name + "-wal")
-
-
-def _open_database(data_path: Path) -> sqlite3.Connection | None:
-    """The database, to be only read; nothing when the file is missing or empty, which is no data yet."""
-    try:
-        if os.stat(data_path).st_size == 0:
-            return None
-    except FileNotFoundError:
-        return None
-    uri = "file:" + urllib.parse.quote(str(data_path)) + "?mode=ro"
-    db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
-    try:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in DATABASE_VERSIONS:
-            raise RuntimeError(f"{data_path} is not a database of the game: its version is {version}")
-    except BaseException:
-        db.close()
-        raise
-    return db
-
-
-# The games of a season are the ones with the IDs in [first, last): a season starts with its first game and ends where
-# the next one starts, and the first one has whatever is before it as well. As `seasonGameIds` of the game server.
-ANY_GAME = (-(2**63), 2**63 - 1)
-
-
-class Database:
-    """What one request reads, as one view of the data: the server may be writing meanwhile. Only read."""
-
-    def __init__(self, db: sqlite3.Connection) -> None:
-        self.db = db
-        self.db.execute("BEGIN")
-        self._seasons: list[dict[str, Any]] | None = None
-
-    def close(self) -> None:
-        self.db.close()
-
-    def seasons(self) -> list[dict[str, Any]]:
-        """The seasons in their order, the last one is current; the implicit season #1 when there are none."""
-        if self._seasons is None:
-            seasons = [
-                {"id": season_id, "first_game_id": first_game_id}
-                for season_id, first_game_id in self.db.execute("SELECT id, first_game_id FROM seasons ORDER BY id")
-            ] or [{"id": FIRST_SEASON_ID, "first_game_id": 1}]
-            for index, season in enumerate(seasons):
-                season["current"] = index + 1 == len(seasons)
-                season["games"] = (
-                    ANY_GAME[0] if index == 0 else season["first_game_id"],
-                    ANY_GAME[1] if season["current"] else seasons[index + 1]["first_game_id"],
-                )
-            self._seasons = seasons
-        return self._seasons
-
-    def games_of(self, season_id: int | None) -> tuple[int, int]:
-        """The range of the game IDs of the season, of all the seasons for None."""
-        return next((s["games"] for s in self.seasons() if s["id"] == season_id), ANY_GAME)
-
-    def season_dates(self, season: dict[str, Any]) -> tuple[int | None, int | None]:
-        """A season is shown as started with its first game and ended with its last one, None without games."""
-        return self.db.execute(
-            "SELECT min(timestamp), max(timestamp) FROM user_games WHERE game_id >= ? AND game_id < ? "
-            "AND timestamp > 0 AND player_id IN (SELECT player_id FROM users)",
-            season["games"],
-        ).fetchone()
-
-    def season_standings(self, season: dict[str, Any]) -> list[dict[str, Any]]:
-        """The table of a season: only the users who played in it, the best MMR first."""
-        return _rank_standings(
-            [
-                {"player_id": player_id, "player_name": player_name, "mmr": mmr, "games": games}
-                for player_id, player_name, mmr, games in self.db.execute(
-                    "SELECT g.player_id, u.player_name, sum(g.mmr), count(*) FROM user_games g "
-                    "JOIN users u ON u.player_id = g.player_id WHERE g.game_id >= ? AND g.game_id < ? "
-                    "GROUP BY g.player_id",
-                    season["games"],
-                )
-            ]
-        )
+class Database(prefdata.DataView):
+    """What one request of Prefbuff reads, see `prefdata.DataView`. Only read."""
 
     def authenticate(self, player_id: str, token: str) -> str | None:
         """The player the login session of the game belongs to, None when there is no such session."""
@@ -331,17 +168,6 @@ class Database:
         """The viewer and their friends: the ones whose stats the viewer is shown."""
         friends = self.db.execute("SELECT friend_id FROM friends WHERE player_id = ?", (viewer_id,))
         return frozenset({viewer_id}) | frozenset(friend_id for (friend_id,) in friends)
-
-    def user_names(self, player_ids: Iterable[str]) -> dict[str, str]:
-        """The names of the players that are users, in the order of the users."""
-        ids = sorted(set(player_ids))
-        return dict(
-            self.db.execute(
-                f"SELECT player_id, player_name FROM users WHERE player_id IN ({', '.join('?' * len(ids))}) "
-                "ORDER BY id",
-                ids,
-            )
-        )
 
     def user_totals(self, player_id: str, season_id: int | None) -> tuple[int, int]:
         """How many games the player has in the season, and the MMR they made in them."""
@@ -392,35 +218,7 @@ class Database:
         return deals if is_known or deals else None
 
 
-# What the finished seasons give: who is awarded in them, and when they were played. It takes all the games of all
-# their players, and a finished season doesn't change while the game server runs, so it is made once for the seasons
-# as they are, and again when a season is added or removed. Whoever changes the games of a finished season with
-# pref-cli starts Prefbuff again.
-FINISHED_SEASONS: tuple[Any, dict[str, Any]] | None = None
-FINISHED_SEASONS_LOCK = threading.Lock()
-
-
-def _finished_seasons(database: Database) -> dict[str, Any]:
-    """`awards`: per player, for all the seasons but the current one; `dates`: (started, ended) per season."""
-    global FINISHED_SEASONS
-    seasons = database.seasons()
-    key = tuple((season["id"], season["first_game_id"]) for season in seasons)
-    with FINISHED_SEASONS_LOCK:
-        if FINISHED_SEASONS is None or FINISHED_SEASONS[0] != key:
-            awards: dict[str, list[dict[str, int]]] = {}
-            dates = {}
-            for season in seasons:
-                if season["current"]:
-                    continue
-                dates[season["id"]] = database.season_dates(season)
-                standings = database.season_standings(season)
-                places = {row["player_id"]: row["place"] for row in standings}
-                for player_id, half_stars in _season_half_stars(standings).items():
-                    awards.setdefault(player_id, []).append(
-                        {"season": season["id"], "place": places[player_id], "half_stars": half_stars}
-                    )
-            FINISHED_SEASONS = (key, {"awards": awards, "dates": dates})
-        return FINISHED_SEASONS[1]
+_finished_seasons = prefdata.finished_seasons
 
 
 def _parse_game_id(text: str) -> int | None:
@@ -486,11 +284,7 @@ def _game_payload(
     }
 
 
-def _mtime_ns(path: Path) -> int:
-    try:
-        return os.stat(path).st_mtime_ns
-    except FileNotFoundError:
-        return 0
+_mtime_ns = prefdata.mtime_ns
 
 
 @dataclass
@@ -508,33 +302,13 @@ class DataStore:
         return Database(db) if db is not None else None
 
     def version(self) -> int:
-        # The data changes with the write-ahead log, which a commit is appended to, or with the database file, which
-        # the log is moved into: whichever is the latest.
-        return max(_mtime_ns(self.data_path), _mtime_ns(_wal_path(self.data_path)))
+        return prefdata.data_version(self.data_path)
 
 
-def _safe_write(handler: BaseHTTPRequestHandler, status: int, content_type: str, body: bytes) -> None:
-    try:
-        handler.send_response(status)
-        handler.send_header("Content-Type", content_type)
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
-    except (BrokenPipeError, ConnectionResetError):
-        pass
-
-
-def _json_response(handler: BaseHTTPRequestHandler, payload: Any, status: int = 200) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    _safe_write(handler, status, "application/json; charset=utf-8", body)
-
-
-def _text_response(handler: BaseHTTPRequestHandler, text: str, status: int = 200) -> None:
-    _safe_write(handler, status, "text/plain; charset=utf-8", text.encode("utf-8"))
-
-
-def _binary_response(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, status: int = 200) -> None:
-    _safe_write(handler, status, content_type, body)
+_safe_write = prefdata.safe_write
+_json_response = prefdata.json_response
+_text_response = prefdata.text_response
+_binary_response = prefdata.binary_response
 
 
 def make_handler(store: DataStore):

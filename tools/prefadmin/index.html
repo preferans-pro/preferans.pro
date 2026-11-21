@@ -1,0 +1,1769 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="favicon.ico" sizes="any" />
+  <title>PREFADMIN</title>
+  <style nonce="{{NONCE}}">
+    @font-face {
+      font-family: "PreferansClient";
+      src: url("assets/fonts/DejaVuSans.ttf") format("truetype");
+      font-display: swap;
+    }
+    /* The colors of Prefbuff (tools/prefbuff/index.html), the Dracula scheme: keep them in sync */
+    :root {
+      --bg: #282a36;
+      --panel: #44475a;
+      --panel-2: #6272a4;
+      --text: #f8f8f2;
+      --muted: #6272a4;
+      --soft: #d7def5;
+      --accent: #8be9fd;
+      --red: #ff5555;
+      --line: #6272a4;
+      --green: #50fa7b;
+      --orange: #ffb86c;
+      --yellow: #f1fa8c;
+      --pink: #ff79c6;
+      --purple: #bd93f9;
+      --table-border: #7e8aa8;
+      --table-bg: #2e3448;
+      --table-bg-alt: #2b3043;
+      --table-head-bg: #252b3c;
+      --table-total-bg: #3a415a;
+      --chart-bg: #252b3c;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; }
+    body {
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      background: radial-gradient(1200px 800px at 10% 10%, #44475a 0%, var(--bg) 55%) fixed;
+      color: var(--text);
+      font-size: 14px;
+      min-height: 100vh;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .app { display: grid; grid-template-columns: 196px 1fr; min-height: 100vh; }
+    .app.no-nav { grid-template-columns: 1fr; }
+    .app.no-nav > .nav { display: none; }
+
+    /* the rail of the pages */
+    .nav {
+      position: sticky; top: 0; height: 100vh; overflow: auto;
+      border-right: 1px solid var(--line);
+      background: rgba(40, 42, 54, 0.85);
+      backdrop-filter: blur(3px);
+      padding: 14px 10px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .brand {
+      display: flex; flex-direction: column; align-items: center; gap: 3px; margin: 4px 0 14px;
+      font-family: "PreferansClient", ui-sans-serif, system-ui, sans-serif; cursor: pointer; user-select: none;
+    }
+    .brand-top { display: flex; align-items: flex-start; gap: 4px; text-shadow: 1px 1px 0 rgba(126, 138, 168, 0.35); }
+    .brand-main { font-size: 18px; line-height: 1; }
+    .brand-mark { display: inline-flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+    .brand-pro { color: var(--orange); font-size: 8px; letter-spacing: 0.05em; line-height: 1; }
+    .brand-pro-line { height: 1px; background: var(--orange); transform: rotate(-6deg); transform-origin: left center; opacity: 0.85; }
+    .brand-sub { color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
+    .nav a.item {
+      display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px;
+      color: var(--soft); border: 1px solid transparent;
+    }
+    .nav a.item:hover { text-decoration: none; border-color: var(--table-border); background: var(--table-bg-alt); }
+    .nav a.item.active { border-color: var(--accent); background: var(--table-bg); color: var(--text); }
+    .nav a.item svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; }
+    .nav .count { margin-left: auto; font-size: 11px; color: var(--bg); background: var(--accent); border-radius: 999px; padding: 0 7px; font-weight: 700; }
+    .nav .count.warn { background: var(--orange); }
+    .nav-foot { margin-top: auto; padding: 10px 6px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+    .nav-foot .who { color: var(--soft); font-weight: 700; display: block; margin-bottom: 6px; overflow-wrap: anywhere; }
+
+    .main { padding: 16px 20px 40px; min-width: 0; }
+    .topbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .topbar h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: 0.02em; }
+    .topbar .sub { color: var(--muted); font-size: 13px; }
+    .spacer { flex: 1; }
+    .search { position: relative; }
+    .search input#search {
+      width: 280px; max-width: 60vw; padding: 7px 10px 7px 30px; border-radius: 9px;
+      border: 1px solid var(--table-border); background: var(--table-bg-alt);
+    }
+    .search input:focus { outline: none; border-color: var(--accent); }
+    .search svg { position: absolute; left: 9px; top: 9px; width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 2; }
+    .search .results {
+      position: absolute; top: 38px; left: 0; right: 0; z-index: 30; background: var(--table-head-bg);
+      border: 1px solid var(--table-border); border-radius: 10px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    }
+    .search .results a { display: flex; align-items: center; gap: 8px; padding: 7px 10px; color: var(--text); }
+    .search .results a:hover, .search .results a.sel { background: var(--table-bg); text-decoration: none; }
+    .kbd { font-size: 11px; color: var(--muted); border: 1px solid var(--table-border); border-radius: 5px; padding: 0 5px; }
+
+    .banner {
+      border-radius: 10px; padding: 9px 12px; margin-bottom: 10px; border: 1px solid; display: flex; gap: 10px; align-items: center;
+    }
+    .banner.warn { border-color: var(--orange); background: rgba(255, 184, 108, 0.08); color: var(--orange); }
+    .banner.info { border-color: var(--accent); background: rgba(139, 233, 253, 0.07); color: var(--accent); }
+    .banner.bad { border-color: var(--red); background: rgba(255, 85, 85, 0.08); color: var(--red); }
+    .banner .text { color: var(--text); }
+
+    .section {
+      border: 1px solid var(--table-border); border-radius: 12px; background: var(--table-bg);
+      padding: 12px 14px; margin-bottom: 14px; min-width: 0;
+    }
+    .section > h2 { margin: 0 0 10px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .section > h2 .sub { color: var(--muted); font-size: 12px; font-weight: 400; }
+    .section > h2 .right { margin-left: auto; display: flex; gap: 6px; align-items: center; font-weight: 400; }
+    .grid { display: grid; gap: 14px; }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid.side { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+    @media (max-width: 1200px) { .grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 900px) {
+      .grid.two, .grid.three, .grid.side { grid-template-columns: 1fr; }
+      .app { grid-template-columns: 1fr; }
+      .nav { position: static; height: auto; flex-direction: row; flex-wrap: wrap; }
+      .nav-foot, .brand { display: none; }
+    }
+
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; }
+    .tile {
+      border: 1px solid var(--table-border); border-radius: 10px; background: var(--table-bg-alt);
+      padding: 8px 10px; min-width: 0; position: relative;
+    }
+    .tile[data-href] { cursor: pointer; }
+    .tile[data-href]:hover { border-color: var(--accent); }
+    .tile .label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; margin-bottom: 3px; }
+    .tile .value { font-size: 20px; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
+    .tile .value small { font-size: 12px; color: var(--soft); font-weight: 600; }
+    .tile .hint { font-size: 11px; color: var(--soft); margin-top: 2px; }
+    .tile .bar { height: 4px; border-radius: 3px; background: var(--table-head-bg); margin-top: 6px; overflow: hidden; }
+    .tile .bar i { display: block; height: 100%; background: var(--accent); }
+    .tile.good .value { color: var(--green); }
+    .tile.warn .value { color: var(--orange); }
+    .tile.bad .value { color: var(--red); }
+    .tile.accent .value { color: var(--accent); }
+    .tile.purple .value { color: var(--purple); }
+
+    table { width: 100%; border-collapse: separate; border-spacing: 0; }
+    .table-wrap { overflow: auto; border: 1px solid var(--table-border); border-radius: 10px; max-height: 70vh; }
+    .table-wrap.short { max-height: 420px; }
+    th, td { padding: 6px 9px; text-align: left; border-bottom: 1px solid rgba(126, 138, 168, 0.35); white-space: nowrap; }
+    td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
+    th {
+      position: sticky; top: 0; z-index: 2; background: var(--table-head-bg); color: var(--soft);
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; user-select: none;
+    }
+    th.sortable { cursor: pointer; }
+    th.sortable:hover { color: var(--accent); }
+    tbody tr:nth-child(even) td { background: var(--table-bg-alt); }
+    tbody tr:hover td { background: var(--table-total-bg); }
+    tbody tr[data-href] { cursor: pointer; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .muted { color: var(--muted); }
+    .soft { color: var(--soft); }
+    .empty { color: var(--muted); padding: 16px; text-align: center; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 3px; border-radius: 999px; padding: 1px 7px; font-size: 10px;
+      font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; border: 1px solid; line-height: 1.5;
+    }
+    .badge.admin { color: var(--purple); border-color: var(--purple); }
+    .badge.sub { color: var(--pink); border-color: var(--pink); }
+    .badge.banned { color: var(--red); border-color: var(--red); }
+    .badge.terms { color: var(--yellow); border-color: var(--yellow); }
+    .badge.online { color: var(--green); border-color: var(--green); }
+    .badge.game { color: var(--accent); border-color: var(--accent); }
+    .badge.away { color: var(--orange); border-color: var(--orange); }
+    .badge.plain { color: var(--soft); border-color: var(--table-border); }
+    .stars { color: var(--yellow); font-weight: 700; font-size: 12px; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+    .dot.on { background: var(--green); box-shadow: 0 0 6px rgba(80, 250, 123, 0.6); }
+    .dot.away { background: var(--orange); }
+    .dot.game { background: var(--accent); }
+
+    .avatar {
+      width: 26px; height: 26px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center;
+      background: var(--panel); color: var(--soft); font-weight: 700; font-size: 12px; object-fit: cover; vertical-align: middle;
+      border: 1px solid var(--table-border);
+    }
+    .avatar.big { width: 88px; height: 88px; font-size: 34px; border-width: 2px; }
+    .avatar.mid { width: 40px; height: 40px; font-size: 16px; }
+    .who-cell { display: inline-flex; align-items: center; gap: 8px; }
+
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 8px; cursor: pointer;
+      border: 1px solid var(--table-border); background: var(--table-bg-alt); color: var(--text); font-size: 13px; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; border-color: var(--table-border); }
+    .btn.primary { border-color: var(--accent); color: var(--accent); }
+    .btn.danger { border-color: var(--red); color: var(--red); }
+    .btn.danger:hover { background: rgba(255, 85, 85, 0.1); }
+    .btn.warn { border-color: var(--orange); color: var(--orange); }
+    .btn.good { border-color: var(--green); color: var(--green); }
+    .btn.small { padding: 2px 8px; font-size: 12px; border-radius: 6px; }
+    .btn.icon { padding: 3px 7px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 4px 10px; border-radius: 999px; border: 1px solid var(--table-border); background: var(--table-bg-alt);
+      cursor: pointer; font-size: 12px; color: var(--soft);
+    }
+    .chip:hover { border-color: var(--accent); }
+    .chip.active { border-color: var(--accent); color: var(--bg); background: var(--accent); font-weight: 700; }
+    .chip .n { opacity: 0.75; margin-left: 4px; }
+    .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 10px; flex-wrap: wrap; }
+    .tab { padding: 7px 12px; cursor: pointer; color: var(--soft); border: 1px solid transparent; border-bottom: none; border-radius: 9px 9px 0 0; }
+    .tab:hover { color: var(--accent); }
+    .tab.active { color: var(--text); border-color: var(--line); background: var(--table-bg); margin-bottom: -1px; }
+    .tab .n { color: var(--muted); margin-left: 4px; font-size: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+    .field label { font-size: 11px; color: var(--soft); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; }
+    .field .help { font-size: 12px; color: var(--muted); }
+    input[type=text], input[type=password], input[type=number], select, textarea {
+      padding: 7px 10px; border-radius: 8px; border: 1px solid var(--table-border); background: var(--table-head-bg); width: 100%;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    textarea { resize: vertical; min-height: 70px; }
+    input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; }
+    select.inline, input.inline { width: auto; }
+
+    /* the charts */
+    .chart { position: relative; background: var(--chart-bg); border-radius: 10px; border: 1px solid rgba(126,138,168,0.4); }
+    .chart svg { display: block; width: 100%; height: auto; }
+    .chart .axis { fill: var(--muted); font-size: 10px; }
+    .chart .grid-line { stroke: rgba(126, 138, 168, 0.18); }
+    .chart .hover-line { stroke: var(--soft); stroke-dasharray: 3 3; }
+    .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--soft); margin: 6px 2px 0; }
+    .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+    .tooltip {
+      position: fixed; z-index: 60; pointer-events: none; background: var(--table-head-bg); border: 1px solid var(--table-border);
+      border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); max-width: 340px;
+    }
+    .tooltip b { color: var(--accent); }
+    .heat { display: grid; gap: 2px; font-size: 10px; color: var(--muted); }
+    .heat .cell { height: 14px; border-radius: 3px; background: var(--table-head-bg); }
+    .calendar { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 11px); gap: 3px; overflow-x: auto; padding-bottom: 4px; }
+    .calendar .cell { width: 11px; height: 11px; border-radius: 2px; background: var(--table-head-bg); }
+
+    /* the live tables */
+    .tables { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
+    .tcard { border: 1px solid var(--table-border); border-radius: 12px; background: var(--table-bg-alt); padding: 10px; }
+    .tcard.game { border-color: rgba(139, 233, 253, 0.6); }
+    .tcard.match { border-color: rgba(255, 184, 108, 0.6); }
+    .tcard .head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+    .tcard .head .id { font-weight: 700; }
+    .tcard .seat { display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-top: 1px solid rgba(126,138,168,0.25); }
+    .tcard .seat .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tcard .seat .score { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; }
+    .tcard .seat .turn { color: var(--yellow); font-size: 11px; }
+    .tcard .foot { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; color: var(--soft); font-size: 12px; }
+    .empty-seat { color: var(--muted); font-style: italic; }
+
+    /* the player */
+    .profile { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+    .profile h2 { margin: 0; font-size: 24px; }
+    .profile .id { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
+    .profile .badges { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+    .actions-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+    .actions-grid .btn { justify-content: center; }
+    .feed { display: flex; flex-direction: column; }
+    .feed .ev { display: flex; gap: 10px; padding: 6px 2px; border-bottom: 1px solid rgba(126,138,168,0.25); align-items: baseline; }
+    .feed .ev:last-child { border-bottom: none; }
+    .feed .ev .when { color: var(--muted); font-size: 12px; min-width: 76px; white-space: nowrap; }
+    .feed .ev .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .kind { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; border-radius: 5px; padding: 1px 6px; border: 1px solid; white-space: nowrap; }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; }
+    .gallery .pic { border: 1px solid var(--table-border); border-radius: 10px; padding: 8px; text-align: center; background: var(--table-bg-alt); }
+    .gallery img { width: 96px; height: 96px; border-radius: 50%; display: block; margin: 0 auto 6px; border: 1px solid var(--table-border); }
+    .gallery .pic .name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 5px; }
+
+    .log { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--table-head-bg); border-radius: 10px; border: 1px solid var(--table-border); max-height: 60vh; overflow: auto; padding: 6px 0; }
+    .log .line { padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .log .line:hover { background: var(--table-bg); }
+    .log .t { color: var(--muted); }
+    .log .lv-warning { color: var(--orange); }
+    .log .lv-error, .log .lv-critical { color: var(--red); }
+    .log .lv-info { color: var(--soft); }
+    .log .lv-debug, .log .lv-trace { color: var(--muted); }
+    .config { font-family: ui-monospace, monospace; font-size: 12px; color: var(--soft); margin: 0; padding-left: 18px; }
+    .config li { padding: 2px 0; }
+
+    /* the dialogs and the toasts */
+    .modal-back { position: fixed; inset: 0; background: rgba(20, 21, 28, 0.66); z-index: 50; display: flex; align-items: flex-start; justify-content: center; padding: 9vh 16px; }
+    .modal {
+      width: min(520px, 100%); background: var(--table-bg); border: 1px solid var(--table-border); border-radius: 14px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); padding: 16px 18px; max-height: 82vh; overflow: auto;
+    }
+    .modal h3 { margin: 0 0 6px; font-size: 16px; }
+    .modal .what { color: var(--soft); margin: 0 0 14px; font-size: 13px; }
+    .modal .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+    .modal .error { color: var(--red); font-size: 13px; min-height: 18px; }
+    .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 70; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+    .toast {
+      border-radius: 10px; padding: 9px 13px; background: var(--table-head-bg); border: 1px solid var(--table-border);
+      box-shadow: 0 10px 30px rgba(0,0,0,0.4); max-width: 420px; animation: toast-in 0.18s ease-out;
+    }
+    .toast.ok { border-color: var(--green); }
+    .toast.bad { border-color: var(--red); }
+    @keyframes toast-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+    .skeleton { border-radius: 10px; background: linear-gradient(90deg, var(--table-bg-alt) 0%, var(--table-bg) 50%, var(--table-bg-alt) 100%); background-size: 200% 100%; animation: shimmer 1.2s infinite linear; height: 90px; margin-bottom: 14px; }
+    @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+    .login {
+      width: min(380px, calc(100% - 32px)); margin: 14vh auto 0; border: 1px solid var(--table-border); border-radius: 14px;
+      background: var(--table-bg); padding: 22px; box-shadow: 0 20px 60px rgba(0,0,0,0.4);
+    }
+    .login .brand { margin-bottom: 18px; }
+    .login .brand-main { font-size: 30px; }
+    .login .brand-pro { font-size: 12px; }
+    .login .brand-sub { font-size: 13px; }
+    .login .error { color: var(--red); min-height: 20px; font-size: 13px; margin-bottom: 6px; }
+    .login .note { color: var(--muted); font-size: 12px; margin-top: 12px; line-height: 1.5; }
+    .preview { border: 1px dashed var(--table-border); border-radius: 10px; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 40px; }
+    .preview .title { font-weight: 700; color: var(--soft); letter-spacing: 0.06em; margin-bottom: 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <div id="tooltip" class="tooltip" hidden></div>
+  <div id="toasts" class="toasts"></div>
+  <script nonce="{{NONCE}}">
+"use strict";
+
+// ---- what is shared by every page -----------------------------------------------------------------------------
+
+const ROUTES = [
+  ["overview", "Overview", '<path d="M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-6H3zM13 3v6h8V3z"/>'],
+  ["live", "Live", '<circle cx="12" cy="12" r="3"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7"/>'],
+  ["players", "Players", '<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-5.5-4.5-6.5"/>'],
+  ["analytics", "Analytics", '<path d="M3 3v18h18M7 15l4-5 3 3 5-7"/>'],
+  ["moderation", "Moderation", '<path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/>'],
+  ["seasons", "Seasons", '<path d="M12 2l3 7h7l-5.5 4 2 7L12 16l-6.5 4 2-7L2 9h7z"/>'],
+  ["server", "Server", '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>'],
+];
+
+const state = {
+  me: null,
+  live: null,          // what the game server is now (api/live), null while it can't be reached
+  liveError: null,
+  clockOffset: 0,      // the clock of the data minus the one of the browser, in seconds
+  dataVersion: null,
+  cache: {},           // what the pages read of the database, by its path
+  route: { page: "overview", arg: null },
+  ui: {                // what the pages remember of how they are looked at
+    players: { filter: "all", sort: "last_seen", desc: true, query: "", selected: new Set() },
+    player: { tab: "sessions" },
+    live: { filter: "all", range: 6 },
+    analytics: {},
+    moderation: { kind: "", actor: "", player: "" },
+    log: { level: "info", table: "", contains: "", follow: true, lines: [], last: 0 },
+  },
+  searchIndex: [],
+};
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+// Everything a player or an administrator has made (names, reasons, texts) goes through here before it is HTML
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+const fmtNumber = (n) => (n ?? 0).toLocaleString("en-US");
+const plural = (n, word) => `${fmtNumber(n)} ${n === 1 ? word : /[^aeiou]y$/.test(word) ? `${word.slice(0, -1)}ies` : `${word}s`}`;
+const signed = (n) => (n > 0 ? `+${n}` : `${n}`);
+const signClass = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
+
+// The times of the data are the wall-clock seconds of the server counted as UTC: they are shown as they are
+function fmtDate(t) {
+  if (!t) return "—";
+  return new Date(t * 1000).toLocaleDateString("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric" });
+}
+function fmtDateTime(t) {
+  if (!t) return "—";
+  return new Date(t * 1000).toLocaleString("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function fmtDuration(seconds) {
+  if (seconds == null) return "—";
+  seconds = Math.max(0, Math.round(seconds));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.floor(seconds / 60);
+  if (m < 60) return `${m}m ${seconds % 60 ? `${seconds % 60}s` : ""}`.trim();
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
+}
+function fmtHours(seconds) {
+  if (!seconds) return "0h";
+  const h = seconds / 3600;
+  return h < 10 ? `${h.toFixed(1)}h` : `${Math.round(h).toLocaleString("en-US")}h`;
+}
+function fmtBytes(bytes) {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i += 1; }
+  return `${bytes.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+const dataNow = () => Math.floor(Date.now() / 1000 + state.clockOffset);
+function ago(t) {
+  if (!t) return '<span class="muted">never</span>';
+  const s = dataNow() - t;
+  const text = s < 0 ? `in ${fmtDuration(-s)}` : s < 45 ? "just now" : `${fmtDuration(s).split(" ")[0]} ago`;
+  return `<span title="${esc(fmtDateTime(t))}">${text}</span>`;
+}
+function stars(halfStars) {
+  if (!halfStars) return "";
+  const whole = Math.floor(halfStars / 2);
+  return `<span class="stars" title="${halfStars / 2} stars of the finished seasons">★${whole || ""}${halfStars % 2 ? "½" : ""}</span>`;
+}
+function avatar(id, name, version, size = "") {
+  if (version) return `<img class="avatar ${size}" alt="" loading="lazy" src="api/avatar/${encodeURIComponent(id)}?v=${version}">`;
+  const letter = (name || "?").trim().charAt(0).toUpperCase() || "?";
+  return `<span class="avatar ${size}">${esc(letter)}</span>`;
+}
+const playerLink = (id, name) => id ? `<a href="#/players/${encodeURIComponent(id)}">${esc(name || id.slice(0, 8))}</a>` : '<span class="muted">—</span>';
+const shortId = (id) => (id || "").slice(0, 8);
+
+// ---- the server ------------------------------------------------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(status, body) { super(body?.error || `HTTP ${status}`); this.status = status; this.body = body || {}; }
+}
+
+async function request(method, path, body) {
+  const options = { method, headers: {}, credentials: "same-origin" };
+  if (method !== "GET") {
+    options.headers["Content-Type"] = "application/json";
+    options.headers["X-Prefadmin"] = "1";
+    options.body = JSON.stringify(body || {});
+  }
+  const response = await fetch(path, options);
+  let payload = null;
+  const type = response.headers.get("Content-Type") || "";
+  if (type.startsWith("application/json")) payload = await response.json();
+  if (response.status === 401 && path !== "api/login") {
+    const wasLoggedIn = !!state.me;
+    state.me = null;
+    renderLogin(wasLoggedIn ? "Your session has ended: log in again." : "");
+    throw new HttpError(401, payload);
+  }
+  if (!response.ok) throw new HttpError(response.status, payload);
+  return payload;
+}
+const api = (path) => request("GET", path);
+const post = (path, body) => request("POST", path, body);
+
+// An action of the admin API: told how it went
+async function act(action, params, done) {
+  try {
+    const answer = await post("api/action", { action, params });
+    toast(done || "Done", "ok");
+    if (answer?.detail) toast(answer.detail);
+    await refreshAll(true);
+    return answer;
+  } catch (error) {
+    if (error.status !== 401) toast(describeError(error), "bad");
+    throw error;
+  }
+}
+
+const ERRORS = {
+  ADMIN_UNAUTHORIZED: "Not allowed",
+  ADMIN_BAD_REQUEST: "Not a valid request",
+  ADMIN_NOT_FOUND: "Not found",
+  ADMIN_IN_GAME: "The player is in a game",
+  ADMIN_NAME_TAKEN: "The name is taken",
+  ADMIN_INVALID_NAME: "Not a valid name",
+  ADMIN_INVALID_PASSWORD: "Not a valid password",
+  ADMIN_NOT_IDLE: "A game is on",
+  ADMIN_NEEDS_MAINTENANCE: "Turn the maintenance on first",
+  ADMIN_LAST_ADMIN: "The last administrator stays one",
+  ADMIN_NO_GAMES: "The season has no games",
+  ADMIN_SELF: "Not to yourself",
+  ADMIN_NOT_ONLINE: "The player isn't online",
+  ADMIN_FAILED: "It didn't work out",
+};
+function describeError(error) {
+  if (error.body?.offline) return "The game server can't be reached: nothing can be changed now";
+  const code = error.body?.error;
+  const text = ERRORS[code] || code || error.message;
+  return error.body?.detail ? `${text}: ${error.body.detail}` : text;
+}
+
+// ---- the toasts, the tooltips, the dialogs ---------------------------------------------------------------------
+
+function toast(text, kind = "") {
+  const element = document.createElement("div");
+  element.className = `toast ${kind}`;
+  element.textContent = text;
+  $("#toasts").append(element);
+  setTimeout(() => element.remove(), kind === "bad" ? 7000 : 3500);
+}
+
+function showTip(event, html) {
+  const tip = $("#tooltip");
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const x = Math.min(event.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
+  const y = Math.min(event.clientY + 14, window.innerHeight - tip.offsetHeight - 8);
+  tip.style.left = `${x}px`;
+  tip.style.top = `${y}px`;
+}
+const hideTip = () => { $("#tooltip").hidden = true; };
+document.addEventListener("mousemove", (event) => {
+  const target = event.target.closest?.("[data-tip]");
+  if (target) showTip(event, target.dataset.tip);
+  else if (!event.target.closest?.(".chart")) hideTip();
+});
+
+// A dialog with fields: resolves with their values, or null when it is cancelled. `confirmText`: a text to type to
+// confirm, for what can't be undone.
+function dialog({ title, what = "", fields = [], ok = "OK", danger = false, confirmText = null }) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const fieldHtml = fields.map((f) => {
+      const id = `f-${f.name}`;
+      let input;
+      if (f.type === "select") {
+        input = `<select id="${id}" name="${f.name}">${f.options.map(([value, label]) => `<option value="${esc(value)}" ${String(value) === String(f.value ?? "") ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>`;
+      } else if (f.type === "textarea") {
+        input = `<textarea id="${id}" name="${f.name}" maxlength="${f.max || 1000}" placeholder="${esc(f.placeholder || "")}">${esc(f.value || "")}</textarea>`;
+      } else if (f.type === "checkbox") {
+        input = `<label class="row"><input type="checkbox" id="${id}" name="${f.name}" ${f.value ? "checked" : ""}> <span>${esc(f.text || "")}</span></label>`;
+      } else {
+        input = `<input id="${id}" name="${f.name}" type="${f.type || "text"}" value="${esc(f.value ?? "")}" placeholder="${esc(f.placeholder || "")}" ${f.max ? `maxlength="${f.max}"` : ""} autocomplete="off">`;
+      }
+      return `<div class="field">${f.label ? `<label for="${id}">${esc(f.label)}</label>` : ""}${input}${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}</div>`;
+    }).join("");
+    const confirmHtml = confirmText ? `<div class="field"><label for="f-confirm">Type <b>${esc(confirmText)}</b> to confirm</label><input id="f-confirm" type="text" autocomplete="off"></div>` : "";
+    back.innerHTML = `<div class="modal" role="dialog" aria-modal="true"><h3>${esc(title)}</h3>${what ? `<p class="what">${what}</p>` : ""}${fieldHtml}${confirmHtml}<div class="error"></div><div class="buttons"><button class="btn" data-dialog="cancel">Cancel</button><button class="btn ${danger ? "danger" : "primary"}" data-dialog="ok">${esc(ok)}</button></div></div>`;
+    document.body.append(back);
+    const okButton = $('[data-dialog="ok"]', back);
+    const confirmInput = $("#f-confirm", back);
+    const update = () => { if (confirmInput) okButton.disabled = confirmInput.value !== confirmText; };
+    update();
+    confirmInput?.addEventListener("input", update);
+    const close = (value) => { back.remove(); resolve(value); };
+    const submit = () => {
+      if (okButton.disabled) return;
+      const values = {};
+      for (const f of fields) {
+        const element = $(`#f-${f.name}`, back);
+        values[f.name] = f.type === "checkbox" ? element.checked : element.value;
+      }
+      const problem = fields.map((f) => f.check?.(values[f.name], values)).find(Boolean);
+      if (problem) { $(".error", back).textContent = problem; return; }
+      close(values);
+    };
+    back.addEventListener("click", (event) => {
+      if (event.target === back) close(null);
+      const button = event.target.closest("[data-dialog]");
+      if (button?.dataset.dialog === "cancel") close(null);
+      if (button?.dataset.dialog === "ok") submit();
+    });
+    back.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") close(null);
+      if (event.key === "Enter" && event.target.tagName !== "TEXTAREA") { event.preventDefault(); submit(); }
+    });
+    (back.querySelector("input, textarea, select") || okButton).focus();
+  });
+}
+const confirmDialog = (title, what, ok = "Confirm", danger = true, confirmText = null) =>
+  dialog({ title, what, ok, danger, confirmText }).then((values) => values !== null);
+
+// ---- the charts: SVG, drawn here -------------------------------------------------------------------------------
+
+const PALETTE = ["#8be9fd", "#50fa7b", "#ffb86c", "#ff79c6", "#bd93f9", "#f1fa8c", "#ff5555"];
+let chartId = 0;
+const charts = new Map(); // the data behind each chart, for its tooltip
+
+function niceMax(value) {
+  if (value <= 0) return 1;
+  const power = 10 ** Math.floor(Math.log10(value));
+  const step = [1, 2, 2.5, 5, 10].find((s) => s * power >= value / 4) * power;
+  return Math.ceil(value / step) * step;
+}
+
+// Lines (or bars) over x: `series` [{name, color, values: [y...], bars}], `labels` the x of each point
+function lineChart({ labels, series, height = 200, format = fmtNumber, labelFormat = (l) => l, minZero = true }) {
+  const id = `chart-${chartId += 1}`;
+  const width = 760;
+  const pad = { l: 44, r: 12, t: 12, b: 26 };
+  const drawn = series.filter((s) => !s.hidden);
+  const all = drawn.flatMap((s) => s.values).filter((v) => v != null);
+  const isWhole = all.every((v) => Number.isInteger(v));
+  const hasBars = drawn.some((s) => s.bars);
+  let max = all.length ? Math.max(...all) : 1;
+  let min = minZero ? 0 : (all.length ? Math.min(...all) : 0);
+  if (min > 0 && minZero) min = 0;
+  if (max === min) max = min + 1;
+  max = min < 0 ? max + (max - min) * 0.08 : niceMax(max);
+  const n = labels.length;
+  // bars are a step each, centred on their x; lines go from edge to edge
+  const x = hasBars
+    ? (i) => pad.l + ((i + 0.5) * (width - pad.l - pad.r)) / Math.max(n, 1)
+    : (i) => pad.l + (n <= 1 ? (width - pad.l - pad.r) / 2 : (i * (width - pad.l - pad.r)) / (n - 1));
+  const y = (v) => pad.t + ((max - v) * (height - pad.t - pad.b)) / (max - min || 1);
+  let svg = "";
+  for (let k = 0; k <= 4; k += 1) {
+    const v = min + ((max - min) * k) / 4;
+    const tick = isWhole && max - min >= 4 ? Math.round(v) : Math.round(v * 10) / 10;
+    svg += `<line class="grid-line" x1="${pad.l}" x2="${width - pad.r}" y1="${y(v)}" y2="${y(v)}"/><text class="axis" x="${pad.l - 6}" y="${y(v) + 3}" text-anchor="end">${esc(format(tick))}</text>`;
+  }
+  const ticks = Math.min(n, 7);
+  for (let k = 0; k < ticks; k += 1) {
+    const i = ticks === 1 ? 0 : Math.round((k * (n - 1)) / (ticks - 1));
+    svg += `<text class="axis" x="${x(i)}" y="${height - 8}" text-anchor="middle">${esc(labelFormat(labels[i]))}</text>`;
+  }
+  series.forEach((s, index) => {
+    const color = s.color || PALETTE[index % PALETTE.length];
+    if (s.hidden) return; // only in the tooltip
+    if (s.bars) {
+      const barW = Math.max(1.5, ((width - pad.l - pad.r) / Math.max(n, 1)) * 0.72);
+      s.values.forEach((v, i) => {
+        if (!v) return;
+        svg += `<rect x="${x(i) - barW / 2}" y="${y(Math.max(v, 0))}" width="${barW}" height="${Math.abs(y(v) - y(0))}" rx="1.5" fill="${color}" opacity="0.55"/>`;
+      });
+      return;
+    }
+    const points = s.values.map((v, i) => (v == null ? null : `${x(i)},${y(v)}`)).filter(Boolean);
+    if (!points.length) return;
+    if (s.area) svg += `<polygon points="${x(0)},${y(min)} ${points.join(" ")} ${x(n - 1)},${y(min)}" fill="${color}" opacity="0.12"/>`;
+    svg += `<polyline points="${points.join(" ")}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    if (n <= 40) s.values.forEach((v, i) => { if (v != null) svg += `<circle cx="${x(i)}" cy="${y(v)}" r="2.5" fill="${color}"/>`; });
+  });
+  if (min < 0) svg += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${y(0)}" y2="${y(0)}" stroke="var(--soft)" stroke-width="0.8"/>`;
+  svg += `<line class="hover-line" x1="0" x2="0" y1="${pad.t}" y2="${height - pad.b}" visibility="hidden"/>`;
+  charts.set(id, { labels, series, format, labelFormat, x, n, width, pad });
+  const legend = drawn.length > 1 ? `<div class="legend">${series.map((s, i) => (s.hidden ? "" : `<span><i style="background:${s.color || PALETTE[i % PALETTE.length]}"></i>${esc(s.name)}</span>`)).join("")}</div>` : "";
+  return `<div class="chart" data-chart="${id}"><svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${svg}</svg></div>${legend}`;
+}
+
+document.addEventListener("mousemove", (event) => {
+  const holder = event.target.closest?.("[data-chart]");
+  if (!holder) return;
+  const chart = charts.get(holder.dataset.chart);
+  const svg = holder.querySelector("svg");
+  if (!chart || !svg || chart.n === 0) return;
+  const box = svg.getBoundingClientRect();
+  const sx = ((event.clientX - box.left) / box.width) * chart.width;
+  let best = 0;
+  for (let i = 0; i < chart.n; i += 1) if (Math.abs(chart.x(i) - sx) < Math.abs(chart.x(best) - sx)) best = i;
+  const line = svg.querySelector(".hover-line");
+  line.setAttribute("x1", chart.x(best));
+  line.setAttribute("x2", chart.x(best));
+  line.setAttribute("visibility", "visible");
+  const rows = chart.series.map((s, i) => `<div><span style="color:${s.color || PALETTE[i % PALETTE.length]}">●</span> ${esc(s.name)}: <b>${esc(chart.format(s.values[best] ?? 0))}</b></div>`).join("");
+  showTip(event, `<div class="soft">${esc(chart.labelFormat(chart.labels[best]))}</div>${rows}`);
+});
+document.addEventListener("mouseout", (event) => {
+  const holder = event.target.closest?.("[data-chart]");
+  if (holder && !holder.contains(event.relatedTarget)) {
+    holder.querySelector(".hover-line")?.setAttribute("visibility", "hidden");
+    hideTip();
+  }
+});
+
+// Bars of categories
+function barList(items, { format = fmtNumber, color = "var(--accent)" } = {}) {
+  const max = Math.max(1, ...items.map((item) => item.value));
+  if (!items.length) return '<div class="empty">Nothing yet</div>';
+  return `<div>${items.map((item) => `<div class="row" style="margin:4px 0;flex-wrap:nowrap"><span style="width:130px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" class="soft" title="${esc(item.label)}">${item.html ?? esc(item.label)}</span><span style="flex:1;background:var(--table-head-bg);border-radius:4px;height:14px;overflow:hidden"><i style="display:block;height:100%;width:${(item.value / max) * 100}%;background:${item.color || color};opacity:0.75"></i></span><span style="width:96px;text-align:right;white-space:nowrap" class="num">${esc(format(item.value))}</span></div>`).join("")}</div>`;
+}
+
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+// A weekday × hour grid of counts
+function heatmap(grid, what = "logins") {
+  const max = Math.max(1, ...grid.flat());
+  let html = `<div class="heat" style="grid-template-columns: 34px repeat(24, 1fr)"><span></span>`;
+  for (let h = 0; h < 24; h += 1) html += `<span style="text-align:center">${h % 3 === 0 ? h : ""}</span>`;
+  grid.forEach((row, d) => {
+    html += `<span>${WEEKDAYS[d]}</span>`;
+    row.forEach((value, h) => {
+      const alpha = value ? 0.15 + (0.85 * value) / max : 0;
+      html += `<span class="cell" style="${value ? `background: rgba(139, 233, 253, ${alpha.toFixed(2)})` : ""}" data-tip="${WEEKDAYS[d]} ${String(h).padStart(2, "0")}:00 — <b>${value}</b> ${what}"></span>`;
+    });
+  });
+  return `${html}</div>`;
+}
+
+// A day per cell, a week per column, the last 53 weeks: the darker, the more
+function calendar(days, now) {
+  const today = Math.floor(now / 86400);
+  const start = today - 52 * 7 - ((new Date(today * 86400000).getUTCDay() + 6) % 7);
+  const values = [];
+  for (let d = start; d <= today; d += 1) {
+    const key = new Date(d * 86400000).toISOString().slice(0, 10);
+    const value = days[key] || { logins: 0, games: 0, seconds: 0 };
+    values.push([key, value]);
+  }
+  const max = Math.max(1, ...values.map(([, v]) => v.seconds || v.games * 900 || v.logins * 300));
+  return `<div class="calendar">${values.map(([key, v]) => {
+    const weight = v.seconds || v.games * 900 || v.logins * 300;
+    const alpha = weight ? 0.2 + (0.8 * weight) / max : 0;
+    const tip = `${key}: <b>${fmtDuration(v.seconds)}</b> online, ${plural(v.logins, "session")}, ${plural(v.games, "game")}`;
+    return `<span class="cell" style="${weight ? `background: rgba(80, 250, 123, ${alpha.toFixed(2)})` : ""}" data-tip="${esc(tip)}"></span>`;
+  }).join("")}</div>`;
+}
+
+// ---- sortable tables -------------------------------------------------------------------------------------------
+
+// `columns` [{key, label, num, sort (a value to sort by), render}], the sort of the table in `sortState`
+function dataTable(rows, columns, sortState, { id = "", rowHref = null, empty = "Nothing here", short = false } = {}) {
+  const column = columns.find((c) => c.key === sortState.sort) || columns[0];
+  const value = (row) => (column.sort ? column.sort(row) : row[column.key]);
+  const sorted = [...rows].sort((a, b) => {
+    const va = value(a), vb = value(b);
+    const order = typeof va === "string" || typeof vb === "string" ? String(va ?? "").localeCompare(String(vb ?? ""), "en", { sensitivity: "base" }) : (va ?? -Infinity) - (vb ?? -Infinity);
+    return sortState.desc ? -order : order;
+  });
+  const head = columns.map((c) => `<th class="${c.num ? "num" : ""} ${c.nosort ? "" : "sortable"}" ${c.nosort ? "" : `data-sort="${c.key}" data-table="${id}"`}>${c.label}${c.key === column.key && !c.nosort ? (sortState.desc ? " ▼" : " ▲") : ""}</th>`).join("");
+  const body = sorted.length
+    ? sorted.map((row) => `<tr ${rowHref ? `data-href="${esc(rowHref(row))}"` : ""}>${columns.map((c) => `<td class="${c.num ? "num" : ""} ${c.wrap ? "wrap" : ""}">${c.render ? c.render(row) : esc(row[c.key])}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="${columns.length}" class="empty">${esc(empty)}</td></tr>`;
+  return `<div class="table-wrap ${short ? "short" : ""}"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+// ---- the events of the accounts and of the server ---------------------------------------------------------------
+
+const EVENT_KINDS = {
+  "sign-up": ["Signed up", "green"], "rename": ["Renamed", "accent"], "password-changed": ["Password changed", "muted"],
+  "avatar-changed": ["New avatar", "accent"], "terms-accepted": ["Terms accepted", "muted"],
+  "account-deleted": ["Account deleted", "red"], "user-created": ["User created", "purple"], "admin": ["Administrator", "purple"],
+  "subscription": ["Subscription", "pink"], "terms-reset": ["Terms reset", "yellow"], "ban": ["Banned", "red"], "unban": ["Unbanned", "green"],
+  "kick": ["Kicked", "orange"], "tokens-revoked": ["Logged out everywhere", "orange"], "password-reset": ["Password reset", "orange"],
+  "avatar-removed": ["Avatar removed", "orange"], "friendship": ["Friendship", "accent"], "friend-request-dropped": ["Request dropped", "muted"],
+  "message": ["Message", "accent"], "game-voided": ["Game voided", "orange"], "table-closed": ["Table closed", "orange"],
+  "season-started": ["Season started", "yellow"], "announcement": ["Announcement", "accent"], "maintenance": ["Maintenance", "orange"],
+  "stop": ["Stop", "red"], "admin-login": ["Admin login", "purple"], "server-start": ["Server started", "green"], "server-stop": ["Server stopped", "muted"],
+};
+function kindBadge(kind, event) {
+  let [label, color] = EVENT_KINDS[kind] || [kind, "soft"];
+  if (event && ["admin", "subscription"].includes(kind)) label += event.number ? " on" : " off";
+  if (event && kind === "message" && event.number) { label = "Warning"; color = "red"; }
+  if (event && kind === "maintenance") label += event.number ? " on" : " off";
+  if (event && kind === "friendship") label += event.number ? " made" : " ended";
+  return `<span class="kind" style="color: var(--${color}); border-color: var(--${color})">${esc(label)}</span>`;
+}
+function describeEvent(e, { withPlayer = true } = {}) {
+  const who = withPlayer && e.player_id ? playerLink(e.player_id, e.player_name || (e.kind === "account-deleted" ? `${shortId(e.player_id)} (deleted)` : null)) : "";
+  const by = e.actor_id && e.actor_id !== e.player_id ? ` <span class="muted">by</span> ${playerLink(e.actor_id, e.actor_name)}` : "";
+  let detail = "";
+  switch (e.kind) {
+    case "rename": detail = `${esc(e.old_value)} → <b>${esc(e.new_value)}</b>`; break;
+    case "sign-up": case "user-created": detail = esc(e.new_value); break;
+    case "ban": detail = `${e.number ? `until ${esc(fmtDateTime(e.number))}` : "for good"}${e.new_value ? ` — “${esc(e.new_value)}”` : ""}`; break;
+    case "kick": case "message": case "announcement": case "maintenance": detail = e.new_value ? `“${esc(e.new_value)}”` : ""; break;
+    case "friendship": case "friend-request-dropped": detail = `with ${playerLink(e.new_value, null)}`; break;
+    case "game-voided": detail = `game #${e.number}`; break;
+    case "table-closed": detail = `table #${e.number}${e.new_value ? ` — “${esc(e.new_value)}”` : ""}`; break;
+    case "season-started": detail = `season ${e.number}`; break;
+    case "stop": detail = e.number ? "when idle" : "now"; break;
+    case "server-start": detail = esc(e.new_value); break;
+    default: break;
+  }
+  return `${kindBadge(e.kind, e)} ${who} ${detail}${by}`;
+}
+function eventFeed(events, options) {
+  if (!events?.length) return '<div class="empty">No events yet</div>';
+  return `<div class="feed">${events.map((e) => `<div class="ev"><span class="when">${ago(e.time)}</span><span class="what">${describeEvent(e, options)}</span></div>`).join("")}</div>`;
+}
+
+// ---- live: where every player is -------------------------------------------------------------------------------
+
+// The seats of the live state by player: where each player is now
+function livePlayers() {
+  const result = new Map();
+  for (const table of state.live?.tables_info || []) {
+    for (const seat of table.seats) result.set(seat.player_id, { table, seat });
+  }
+  return result;
+}
+function liveStatus(playerId) {
+  const at = livePlayers().get(playerId);
+  if (!at) return null;
+  const { table, seat } = at;
+  if (!seat.connected) return { label: "reconnecting", cls: "away", table, seat };
+  if (table.phase === "PHASE_GAME") return { label: "in game", cls: "game", table, seat };
+  if (table.kind === "MATCH" && table.phase === "PHASE_LOBBY") return { label: "searching", cls: "online", table, seat };
+  return { label: "online", cls: "online", table, seat };
+}
+const PHASES = { PHASE_LOBBY: "Lobby", PHASE_SEATED: "Ready check", PHASE_GAME: "Game", PHASE_CLOSED: "Closed" };
+const STAGES = { UNKNOWN: "", BIDDING: "Bidding", TALON_PICKING: "Talon", WITHOUT_TALON: "Without talon", WHISTING: "Whisting", HOW_TO_PLAY: "How to play", PLAYING: "Playing" };
+function tableKind(table) {
+  if (table.kind === "MATCH") return '<span class="badge away">Match</span>';
+  return table.seats.length > 1 ? '<span class="badge plain">Party</span>' : '<span class="badge plain">Solo</span>';
+}
+
+// ---- the layout ------------------------------------------------------------------------------------------------
+
+function renderLogin(message = "") {
+  $("#root").innerHTML = `<div class="login">
+    <div class="brand"><div class="brand-top"><span class="brand-main">PREF</span><span class="brand-mark"><span class="brand-pro">ADMIN</span><span class="brand-pro-line"></span></span></div><div class="brand-sub">Preferans · administration</div></div>
+    <form id="login-form" autocomplete="on">
+      <div class="field"><label for="login-name">Name</label><input id="login-name" type="text" autocomplete="username" required></div>
+      <div class="field"><label for="login-password">Password</label><input id="login-password" type="password" autocomplete="current-password" required></div>
+      <div class="error">${esc(message)}</div>
+      <button class="btn primary" style="width:100%;justify-content:center" type="submit">Log in</button>
+    </form>
+    <div class="note">The name and the password of your account of the game: an administrator's. The game server checks them, so it has to be running.</div>
+  </div>`;
+  $("#login-name").focus();
+}
+
+document.addEventListener("submit", async (event) => {
+  if (event.target.id !== "login-form") return;
+  event.preventDefault();
+  const error = $("#login-form .error");
+  error.textContent = "";
+  try {
+    await post("api/login", { player_name: $("#login-name").value, password: $("#login-password").value });
+    await start();
+  } catch (e) {
+    error.textContent = e.status === 429 ? "Too many failed logins: try again later." : e.status === 503 ? "The game server can't be reached." : "Wrong name or password, or not an administrator.";
+  }
+});
+
+function renderShell() {
+  if ($("#shell")) return;
+  $("#root").innerHTML = `<div class="app" id="shell">
+    <nav class="nav" id="nav"></nav>
+    <main class="main">
+      <div class="topbar"><h1 id="title"></h1><span class="sub" id="subtitle"></span><span class="spacer"></span>
+        <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><input id="search" type="text" placeholder="Find a player by name or ID" autocomplete="off"><div class="results" id="search-results" hidden></div></div>
+        <span class="kbd" title="Press / to search">/</span>
+      </div>
+      <div id="banners"></div>
+      <div id="page"></div>
+    </main>
+  </div>`;
+}
+
+function renderNav() {
+  const live = state.live;
+  const counts = { live: live ? live.seated : null, moderation: null };
+  const bans = state.cache["api/moderation"]?.bans?.length;
+  $("#nav").innerHTML = `<div class="brand" data-go="overview"><div class="brand-top"><span class="brand-main">PREF</span><span class="brand-mark"><span class="brand-pro">ADMIN</span><span class="brand-pro-line"></span></span></div><div class="brand-sub">administration</div></div>
+    ${ROUTES.map(([page, label, icon]) => {
+      const count = page === "live" && counts.live != null ? `<span class="count">${counts.live}</span>` : page === "moderation" && bans ? `<span class="count warn">${bans}</span>` : page === "server" && live?.maintenance?.on ? '<span class="count warn">!</span>' : "";
+      return `<a class="item ${state.route.page === page || (page === "players" && state.route.page === "player") ? "active" : ""}" href="#/${page}"><svg viewBox="0 0 24 24">${icon}</svg>${label}${count}</a>`;
+    }).join("")}
+    <div class="nav-foot"><span class="who">${esc(state.me?.player_name)}</span>
+      <span class="row" style="gap:6px"><span class="dot ${live ? "on" : ""}"></span>${live ? `server up ${fmtDuration(live.uptime_sec)}` : "server offline"}</span>
+      <div style="margin-top:8px"><button class="btn small" data-act="logout">Log out</button></div></div>`;
+}
+
+function renderBanners() {
+  const live = state.live;
+  const banners = [];
+  if (!live) banners.push(`<div class="banner bad">⚠ <span class="text">The game server can't be reached${state.liveError ? ` (${esc(state.liveError)})` : ""}: the history is shown, nothing can be changed.</span></div>`);
+  if (live?.maintenance?.on) banners.push(`<div class="banner warn">🛠 <span class="text">Maintenance is on since ${ago(live.maintenance.since)}: only seated players and administrators get in, no game starts${live.maintenance.stop_when_idle ? ", and the server stops when the last game is over" : ""}.${live.maintenance.message ? ` Players are told: “${esc(live.maintenance.message)}”` : ""}</span><span class="spacer"></span><a class="btn small" href="#/server">Server</a></div>`);
+  if (live?.announcement) banners.push(`<div class="banner info">📣 <span class="text">Announced for ${fmtDuration(live.announcement.until - dataNow())} more: “${esc(live.announcement.text)}”</span></div>`);
+  $("#banners").innerHTML = banners.join("");
+}
+
+// ---- the pages -------------------------------------------------------------------------------------------------
+
+const PAGES = {};
+
+PAGES.overview = {
+  title: "Overview",
+  needs: ["api/overview"],
+  render() {
+    const o = state.cache["api/overview"];
+    const live = state.live;
+    const kpi = (label, value, { cls = "", hint = "", href = "", bar = null } = {}) =>
+      `<div class="tile ${cls}" ${href ? `data-href="${href}"` : ""}><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}${bar != null ? `<div class="bar"><i style="width:${Math.min(100, bar * 100)}%"></i></div>` : ""}</div>`;
+    const liveTiles = live ? [
+      kpi("Online now", fmtNumber(live.seated), { cls: "good", hint: `${fmtNumber(live.connected)} connected`, href: "#/live" }),
+      kpi("In game", fmtNumber(live.in_game), { cls: "accent", hint: `${plural(live.tables_game, "table")}`, href: "#/live" }),
+      kpi("Looking for a match", fmtNumber(live.searching), { cls: "warn", hint: `${plural(live.open_match_seats, "open seat")}`, href: "#/live" }),
+      kpi("In the lobby", fmtNumber(live.in_lobby), { hint: `${plural(live.parties, "party")}`, href: "#/live" }),
+      kpi("Ready check", fmtNumber(live.ready_check), { href: "#/live" }),
+      kpi("Reconnecting", fmtNumber(live.reconnecting), { cls: live.reconnecting ? "warn" : "", href: "#/live" }),
+      kpi("Tables", `${fmtNumber(live.tables)} <small>/ ${fmtNumber(live.max_tables)}</small>`, { bar: live.tables / Math.max(1, live.max_tables) }),
+      kpi("Connections", fmtNumber(live.connections), { hint: "open sockets of the game" }),
+      kpi("Uptime", fmtDuration(live.uptime_sec), { hint: `since ${fmtDateTime(live.started)}` }),
+      kpi("Season", fmtNumber(live.season), { cls: "purple", hint: `last game #${fmtNumber(live.last_game_id)}`, href: "#/seasons" }),
+    ].join("") : '<div class="empty">The game server can\'t be reached: no live numbers</div>';
+    const range = state.ui.live.range;
+    const samples = (live?.samples || []).filter((s) => s.time >= dataNow() - range * 3600);
+    const liveChart = samples.length > 1
+      ? lineChart({
+        labels: samples.map((s) => s.time),
+        labelFormat: (t) => new Date(t * 1000).toLocaleTimeString("en-GB", { timeZone: "UTC", hour: "2-digit", minute: "2-digit" }),
+        series: [
+          { name: "Online", values: samples.map((s) => s.seated), color: "#50fa7b", area: true },
+          { name: "In game", values: samples.map((s) => s.in_game), color: "#8be9fd" },
+          { name: "Searching", values: samples.map((s) => s.searching), color: "#ffb86c" },
+        ],
+        height: 210,
+      })
+      : '<div class="empty">The server samples itself every 30 seconds: the chart fills as it runs</div>';
+    const activity = o ? [
+      kpi("Players", fmtNumber(o.users), { hint: `${plural(o.admins, "admin")} · ${fmtNumber(o.subscriptions)} subscribed`, href: "#/players" }),
+      kpi("Active today", fmtNumber(o.active.day), { cls: "good", hint: `${plural(o.logins.day, "session")}` }),
+      kpi("Active this week", fmtNumber(o.active.week), { hint: `${plural(o.logins.week, "session")}` }),
+      kpi("Active this month", fmtNumber(o.active.month), { hint: o.users ? `${Math.round((o.active.month / o.users) * 100)}% of all` : "" }),
+      kpi("Sign-ups today", fmtNumber(o.sign_ups.day), { cls: o.sign_ups.day ? "accent" : "", hint: `${fmtNumber(o.sign_ups.week)} this week · ${fmtNumber(o.sign_ups.month)} this month` }),
+      kpi("Games today", fmtNumber(o.games.day), { cls: "accent", hint: `${fmtNumber(o.games.week)} this week · ${fmtNumber(o.games.month)} this month` }),
+      kpi("Banned", fmtNumber(o.banned), { cls: o.banned ? "bad" : "", href: "#/moderation" }),
+    ].join("") : "";
+    const p = live?.process, s = live?.store;
+    const health = live ? [
+      kpi("Memory", fmtBytes(p.rss_bytes), { hint: "resident" }),
+      kpi("CPU time", fmtDuration((p.cpu_user_ms + p.cpu_system_ms) / 1000), { hint: `${fmtDuration(p.cpu_system_ms / 1000)} system` }),
+      kpi("Threads", fmtNumber(p.threads), { hint: `${p.game_threads} game threads` }),
+      kpi("Open files", fmtNumber(p.open_files), { hint: p.files_limit ? `of ${fmtNumber(p.files_limit)}` : "", bar: p.files_limit ? p.open_files / p.files_limit : null }),
+      kpi("Writes", fmtNumber(s.writes), { cls: s.failed_writes ? "bad" : "", hint: s.failed_writes ? `${s.failed_writes} failed` : `last ${s.last_write ? ago(s.last_write) : "none yet"}` }),
+      kpi("Pending changes", fmtNumber(s.pending_changes + s.writing_changes), { cls: s.pending_changes > 1000 ? "warn" : "" }),
+      kpi("Log lines dropped", fmtNumber(p.log_dropped), { cls: p.log_dropped ? "warn" : "" }),
+    ].join("") : "";
+    return `
+      <div class="section"><h2>Now <span class="sub">live, every 5 seconds</span></h2><div class="tiles">${liveTiles}</div></div>
+      <div class="grid side">
+        <div class="section"><h2>Players online <span class="right chips">${[1, 6, 24].map((h) => `<span class="chip ${range === h ? "active" : ""}" data-range="${h}">${h}h</span>`).join("")}</span></h2>${liveChart}</div>
+        <div class="section"><h2>Server health</h2><div class="tiles">${health || '<div class="empty">Offline</div>'}</div></div>
+      </div>
+      <div class="grid side">
+        <div class="section"><h2>Activity <span class="sub">from the database</span></h2><div class="tiles">${activity}</div></div>
+        <div class="section"><h2>Latest events <span class="right"><a class="btn small" href="#/moderation">Audit log</a></span></h2><div style="max-height:420px;overflow:auto">${eventFeed(o?.events)}</div></div>
+      </div>`;
+  },
+};
+
+PAGES.live = {
+  title: "Live",
+  needs: [],
+  render() {
+    const live = state.live;
+    if (!live) return '<div class="section"><div class="empty">The game server can\'t be reached: nothing is live</div></div>';
+    const filter = state.ui.live.filter;
+    const tables = live.tables_info || [];
+    const counts = {
+      all: tables.length,
+      game: tables.filter((t) => t.phase === "PHASE_GAME").length,
+      seated: tables.filter((t) => t.phase === "PHASE_SEATED").length,
+      match: tables.filter((t) => t.kind === "MATCH" && t.phase === "PHASE_LOBBY").length,
+      lobby: tables.filter((t) => t.kind !== "MATCH" && t.phase === "PHASE_LOBBY").length,
+      away: tables.filter((t) => t.seats.some((s) => !s.connected)).length,
+    };
+    const shown = tables.filter((t) => ({
+      all: true, game: t.phase === "PHASE_GAME", seated: t.phase === "PHASE_SEATED",
+      match: t.kind === "MATCH" && t.phase === "PHASE_LOBBY", lobby: t.kind !== "MATCH" && t.phase === "PHASE_LOBBY",
+      away: t.seats.some((s) => !s.connected),
+    })[filter]).sort((a, b) => b.seats.length - a.seats.length || a.table_id - b.table_id);
+    const now = live.now;
+    const card = (t) => {
+      const seats = t.seats.map((seat) => {
+        const status = seat.connected ? '<span class="dot on" title="connected"></span>' : `<span class="dot away" title="reconnecting"></span>`;
+        const away = seat.connected ? "" : `<span class="badge away" title="disconnected ${fmtDuration(now - seat.disconnected_at)} ago">${fmtDuration(seat.reconnect_left_sec)} left</span>`;
+        const score = t.phase === "PHASE_GAME" ? `<span class="score" title="pool / dump / whists">${seat.pool}/${seat.dump}/${seat.whists}</span>` : seat.ready_check !== "NOT_REQUESTED" ? `<span class="score">${esc(seat.ready_check.toLowerCase())}</span>` : "";
+        return `<div class="seat">${status}${avatar(seat.player_id, seat.player_name, seat.avatar_version)}<span class="name">${playerLink(seat.player_id, seat.player_name)} ${seat.subscription ? '<span class="badge sub" title="subscription">sub</span>' : ""}</span>${seat.is_turn ? '<span class="turn" title="to move">▶</span>' : ""}${away}${score}
+          <button class="btn icon small" data-act="message" data-id="${esc(seat.player_id)}" data-name="${esc(seat.player_name)}" title="Message">✉</button>
+          <button class="btn icon small danger" data-act="kick" data-id="${esc(seat.player_id)}" data-name="${esc(seat.player_name)}" title="Kick">⏏</button></div>`;
+      }).join("");
+      const free = Math.max(0, 3 - t.seats.length);
+      const freeSeats = free && t.kind === "MATCH" ? `<div class="seat empty-seat">${plural(free, "free seat")}</div>` : "";
+      const gameLine = t.phase === "PHASE_GAME"
+        ? `<span>game <b>#${t.game_id}</b> · deal ${t.deal_id}</span><span>· ${fmtDuration(now - t.game_started)}</span>`
+        : t.kind === "MATCH" ? `<span>searching for ${fmtDuration(now - t.kind_since)}</span>` : `<span>open ${fmtDuration(now - t.created)}</span>`;
+      return `<div class="tcard ${t.phase === "PHASE_GAME" ? "game" : t.kind === "MATCH" ? "match" : ""}">
+        <div class="head"><span class="id">#${t.table_id}</span>${tableKind(t)}<span class="badge ${t.phase === "PHASE_GAME" ? "game" : "plain"}">${PHASES[t.phase] || t.phase}${t.phase === "PHASE_GAME" && STAGES[t.stage] ? ` · ${STAGES[t.stage]}` : ""}</span>${t.is_game_starting ? '<span class="badge game">starting</span>' : ""}</div>
+        ${seats}${freeSeats}
+        <div class="foot">${gameLine}<span class="spacer"></span><button class="btn small danger" data-act="close-table" data-table="${t.table_id}">Close</button></div></div>`;
+    };
+    const queue = tables.filter((t) => t.kind === "MATCH" && t.phase === "PHASE_LOBBY").flatMap((t) => t.seats.map((s) => ({ ...s, table: t })));
+    const queueHtml = queue.length
+      ? dataTable(queue, [
+        { key: "player_name", label: "Player", render: (r) => `<span class="who-cell">${avatar(r.player_id, r.player_name, r.avatar_version)}${playerLink(r.player_id, r.player_name)}</span>` },
+        { key: "wait", label: "Waiting", num: true, sort: (r) => now - Math.max(r.seated_since, r.table.kind_since), render: (r) => fmtDuration(now - Math.max(r.seated_since, r.table.kind_since)) },
+        { key: "table", label: "Match", num: true, sort: (r) => r.table.table_id, render: (r) => `#${r.table.table_id} (${r.table.seats.length}/3)` },
+      ], { sort: "wait", desc: true }, { short: true })
+      : '<div class="empty">Nobody looks for a match</div>';
+    const chip = (key, label) => `<span class="chip ${filter === key ? "active" : ""}" data-live-filter="${key}">${label}<span class="n">${counts[key]}</span></span>`;
+    return `
+      <div class="tiles" style="margin-bottom:14px">
+        <div class="tile good"><div class="label">Seated</div><div class="value">${live.seated}</div></div>
+        <div class="tile accent"><div class="label">In game</div><div class="value">${live.in_game}</div></div>
+        <div class="tile warn"><div class="label">Searching</div><div class="value">${live.searching}</div></div>
+        <div class="tile"><div class="label">Ready check</div><div class="value">${live.ready_check}</div></div>
+        <div class="tile ${live.reconnecting ? "warn" : ""}"><div class="label">Reconnecting</div><div class="value">${live.reconnecting}</div></div>
+        <div class="tile"><div class="label">Invitations</div><div class="value">${live.invites}</div><div class="hint">waiting for an answer</div></div>
+        <div class="tile"><div class="label">Friend lists open</div><div class="value">${live.friend_subscribers}</div></div>
+      </div>
+      <div class="grid side">
+        <div class="section"><h2>Tables <span class="sub">${plural(tables.length, "table")}</span><span class="right chips">${chip("all", "All")}${chip("game", "In game")}${chip("seated", "Ready check")}${chip("match", "Matches")}${chip("lobby", "Lobby")}${chip("away", "Reconnecting")}</span></h2>
+          ${shown.length ? `<div class="tables">${shown.map(card).join("")}</div>` : '<div class="empty">No table here</div>'}</div>
+        <div class="section"><h2>Matchmaking queue <span class="sub">${plural(live.open_match_seats, "open seat")}</span></h2>${queueHtml}</div>
+      </div>`;
+  },
+};
+
+const PLAYER_FILTERS = [
+  ["all", "All", () => true],
+  ["online", "Online", (p) => !!liveStatus(p.player_id)],
+  ["game", "In game", (p) => liveStatus(p.player_id)?.cls === "game"],
+  ["banned", "Banned", (p) => p.banned],
+  ["admins", "Admins", (p) => p.admin],
+  ["subs", "Subscribers", (p) => p.subscription],
+  ["new", "New this week", (p) => p.created && dataNow() - p.created < 7 * 86400],
+  ["inactive", "Away 30+ days", (p) => !p.last_seen || dataNow() - p.last_seen > 30 * 86400],
+  ["never", "Never played", (p) => !p.games],
+  ["terms", "Terms pending", (p) => !p.terms_accepted],
+];
+
+PAGES.players = {
+  title: "Players",
+  needs: ["api/players"],
+  rows() {
+    const ui = state.ui.players;
+    const players = state.cache["api/players"] || [];
+    const [, , test] = PLAYER_FILTERS.find(([key]) => key === ui.filter) || PLAYER_FILTERS[0];
+    const query = ui.query.trim().toLowerCase();
+    return players.filter(test).filter((p) => !query || p.player_name.toLowerCase().includes(query) || p.player_id.startsWith(query));
+  },
+  render() {
+    const ui = state.ui.players;
+    const players = state.cache["api/players"] || [];
+    const rows = this.rows();
+    const chips = PLAYER_FILTERS.map(([key, label, test]) => `<span class="chip ${ui.filter === key ? "active" : ""}" data-player-filter="${key}">${label}<span class="n">${players.filter(test).length}</span></span>`).join("");
+    const selected = [...ui.selected].filter((id) => players.some((p) => p.player_id === id));
+    const columns = [
+      { key: "select", label: `<input type="checkbox" data-select-all ${rows.length && rows.every((r) => ui.selected.has(r.player_id)) ? "checked" : ""}>`, nosort: true, render: (p) => `<input type="checkbox" data-select="${esc(p.player_id)}" ${ui.selected.has(p.player_id) ? "checked" : ""}>` },
+      { key: "player_name", label: "Player", render: (p) => `<span class="who-cell">${avatar(p.player_id, p.player_name, p.avatar_version)}${playerLink(p.player_id, p.player_name)} <span class="muted" style="font-family:ui-monospace,monospace;font-size:11px">${shortId(p.player_id)}</span></span>` },
+      { key: "status", label: "Status", sort: (p) => ({ game: 3, online: 2, away: 1 })[liveStatus(p.player_id)?.cls] || (p.banned ? -1 : 0), render: (p) => {
+        const live = liveStatus(p.player_id);
+        const badges = [];
+        if (live) badges.push(`<span class="badge ${live.cls}">${live.label}</span>`);
+        if (p.banned) badges.push(`<span class="badge banned" title="${esc(p.ban_reason)}">banned${p.banned_until ? ` ${fmtDate(p.banned_until)}` : ""}</span>`);
+        if (p.admin) badges.push('<span class="badge admin">admin</span>');
+        if (p.subscription) badges.push('<span class="badge sub">sub</span>');
+        if (!p.terms_accepted) badges.push('<span class="badge terms" title="hasn\'t accepted the terms of use">terms</span>');
+        return badges.join(" ") || '<span class="muted">offline</span>';
+      } },
+      { key: "created", label: "Signed up", num: true, render: (p) => p.created ? ago(p.created) : '<span class="muted">before</span>' },
+      { key: "last_seen", label: "Last seen", num: true, sort: (p) => (liveStatus(p.player_id) ? Infinity : p.last_seen), render: (p) => (liveStatus(p.player_id) ? '<span class="pos">now</span>' : ago(p.last_seen)) },
+      { key: "season_games", label: "Season", num: true, render: (p) => fmtNumber(p.season_games) },
+      { key: "games", label: "Games", num: true, render: (p) => fmtNumber(p.games) },
+      { key: "season_mmr", label: "MMR", num: true, render: (p) => `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>` },
+      { key: "half_stars", label: "★", num: true, render: (p) => stars(p.half_stars) },
+      { key: "seconds_online", label: "Online", num: true, render: (p) => fmtHours(p.seconds_online) },
+      { key: "logins", label: "Sessions", num: true, render: (p) => fmtNumber(p.logins) },
+      { key: "friends", label: "Friends", num: true, render: (p) => fmtNumber(p.friends) },
+    ];
+    const bulk = selected.length ? `<div class="banner info"><span class="text">${plural(selected.length, "player")} selected</span><span class="spacer"></span>
+      <button class="btn small" data-bulk="subscription-on">Subscription on</button><button class="btn small" data-bulk="subscription-off">Subscription off</button>
+      <button class="btn small warn" data-bulk="kick">Kick</button><button class="btn small warn" data-bulk="revoke">Log out everywhere</button>
+      <button class="btn small danger" data-bulk="ban">Ban…</button><button class="btn small" data-bulk="clear">Clear</button></div>` : "";
+    return `${bulk}<div class="section"><h2>${plural(rows.length, "player")} <span class="sub">of ${fmtNumber(players.length)}</span><span class="right"><input class="inline" type="text" id="players-query" placeholder="Filter by name or ID" value="${esc(ui.query)}" style="width:200px"><button class="btn small" data-act="csv">CSV</button><button class="btn small primary" data-act="create-user">+ New user</button></span></h2>
+      <div class="chips" style="margin-bottom:10px">${chips}</div>
+      ${dataTable(rows, columns, ui, { id: "players", rowHref: (p) => `#/players/${p.player_id}`, empty: "No player matches" })}</div>`;
+  },
+};
+
+PAGES.player = {
+  title: "Player",
+  needs: () => [`api/players/${state.route.arg}`],
+  render() {
+    const data = state.cache[`api/players/${state.route.arg}`];
+    if (!data) return '<div class="section"><div class="empty">No such player</div></div>';
+    const p = data.profile;
+    const ui = state.ui.player;
+    const live = liveStatus(p.player_id);
+    const now = dataNow();
+    const closed = data.sessions.filter((s) => s.duration != null);
+    const avgSession = closed.length ? closed.reduce((sum, s) => sum + s.duration, 0) / closed.length : null;
+    const avgGame = data.games.length ? data.games.reduce((sum, g) => sum + g.duration, 0) / data.games.length : null;
+    const badges = [
+      live ? `<span class="badge ${live.cls}">${live.label} · table #${live.table.table_id}</span>` : '<span class="badge plain">offline</span>',
+      p.banned ? `<span class="badge banned" title="${esc(p.ban_reason)}">banned ${p.banned_until ? `until ${fmtDateTime(p.banned_until)}` : "for good"}</span>` : "",
+      p.admin ? '<span class="badge admin">admin</span>' : "",
+      p.subscription ? '<span class="badge sub">subscription</span>' : "",
+      p.terms_accepted ? "" : '<span class="badge terms">terms not accepted</span>',
+    ].join(" ");
+    const tile = (label, value, hint = "", cls = "") => `<div class="tile ${cls}"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+    const tiles = [
+      tile("Signed up", p.created ? fmtDate(p.created) : "—", p.created ? `${fmtDuration(now - p.created).split(" ")[0]} ago` : "before the tracking"),
+      tile("Last seen", live ? '<span class="pos">now</span>' : ago(p.last_seen), live ? `${live.label}` : ""),
+      tile("Time online", fmtHours(p.seconds_online), `${plural(p.logins, "session")}`),
+      tile("Average session", fmtDuration(avgSession)),
+      tile("Games", fmtNumber(p.games), `${fmtNumber(p.season_games)} this season`, "accent"),
+      tile("Season MMR", `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>`, data.season_place ? `place ${data.season_place} of ${data.season_players}` : "no games this season"),
+      tile("Stars", stars(p.half_stars) || "—", data.awards.map((a) => `S${a.season} #${a.place}`).join(", ")),
+      tile("Average game", fmtDuration(avgGame)),
+      tile("Friends", fmtNumber(p.friends), `${p.requests_received} received · ${p.requests_sent} sent`),
+    ].join("");
+    const seasons = Object.keys(data.mmr_series).map(Number).sort((a, b) => b - a);
+    const season = seasons.includes(ui.season) ? ui.season : seasons[0];
+    const series = data.mmr_series[season] || [];
+    const mmrChart = series.length > 1
+      ? lineChart({ labels: series.map((g) => `#${g[0]} · ${fmtDate(g[2])}`), series: [{ name: `MMR, season ${season}`, values: series.map((g) => g[1]), color: "#bd93f9" }], minZero: false, format: signed, labelFormat: (l) => l.split(" · ")[1] || l, height: 190 })
+      : `<div class="empty">${series.length ? "One game this season" : "No games"}</div>`;
+    const weeks = {};
+    for (const g of data.games) {
+      const week = Math.floor((g.timestamp - 4 * 86400) / (7 * 86400));
+      weeks[week] = (weeks[week] || 0) + 1;
+    }
+    const weekKeys = Object.keys(weeks).map(Number).sort((a, b) => a - b).slice(-26);
+    const weeksChart = weekKeys.length ? lineChart({ labels: weekKeys.map((w) => fmtDate(w * 7 * 86400 + 4 * 86400)), series: [{ name: "Games", values: weekKeys.map((w) => weeks[w]), bars: true, color: "#8be9fd" }], height: 170 }) : '<div class="empty">No games</div>';
+    const tabs = [
+      ["sessions", "Sessions", data.sessions.length],
+      ["games", "Games", data.games.length],
+      ["friends", "Friends", data.relations.friends.length + data.relations.requests_received.length + data.relations.requests_sent.length],
+      ["co", "Plays with", data.co_players.length],
+      ["timeline", "Timeline", data.events.length],
+      ...(p.admin ? [["acted", "As admin", data.acted.length]] : []),
+    ];
+    const tab = tabs.some(([key]) => key === ui.tab) ? ui.tab : "sessions";
+    let body = "";
+    if (tab === "sessions") {
+      body = dataTable(data.sessions, [
+        { key: "started", label: "Started", render: (s) => fmtDateTime(s.started) },
+        { key: "duration", label: "Duration", num: true, render: (s) => (s.is_open ? `<span class="pos">${fmtDuration(s.duration)} · on</span>` : s.duration == null ? '<span class="muted">until a server stop</span>' : fmtDuration(s.duration)) },
+        { key: "kind", label: "How", render: (s) => esc(s.kind) },
+        { key: "client", label: "Client", render: (s) => `<span class="badge plain">${esc(s.client)}</span>` },
+        { key: "client_version", label: "Version", render: (s) => `<span class="muted">${esc(s.client_version)}</span>` },
+      ], ui.sessionsSort ||= { sort: "started", desc: true }, { id: "sessions", empty: "No sessions recorded yet" });
+    } else if (tab === "games") {
+      body = dataTable(data.games, [
+        { key: "id", label: "Game", num: true, render: (g) => `#${g.id}` },
+        { key: "season", label: "Season", num: true },
+        { key: "timestamp", label: "Date", render: (g) => fmtDateTime(g.timestamp) },
+        { key: "duration", label: "Duration", num: true, render: (g) => fmtDuration(g.duration) },
+        { key: "pool", label: "Pool", num: true }, { key: "dump", label: "Dump", num: true }, { key: "whists", label: "Whists", num: true },
+        { key: "mmr", label: "MMR", num: true, render: (g) => `<span class="${signClass(g.mmr)}">${signed(g.mmr)}</span>` },
+        { key: "actions", label: "", nosort: true, render: (g) => (g.season === data.season ? `<button class="btn small warn" data-act="void-game" data-game="${g.id}">Void</button>` : "") },
+      ], ui.gamesSort ||= { sort: "id", desc: true }, { id: "games", empty: "No games" });
+    } else if (tab === "friends") {
+      const row = (r, kind) => `<tr><td>${playerLink(r.player_id, r.player_name || `${shortId(r.player_id)} (gone)`)}</td><td>${kind}</td><td class="num">${
+        kind === "friend" ? `<button class="btn small danger" data-act="unfriend" data-id="${esc(r.player_id)}" data-name="${esc(r.player_name)}">End friendship</button>`
+          : kind === "request sent" ? `<button class="btn small" data-act="drop-request" data-from="${esc(p.player_id)}" data-to="${esc(r.player_id)}">Drop</button>`
+            : `<button class="btn small" data-act="drop-request" data-from="${esc(r.player_id)}" data-to="${esc(p.player_id)}">Drop</button>`}</td></tr>`;
+      const rows = [
+        ...data.relations.friends.map((r) => row(r, "friend")),
+        ...data.relations.requests_received.map((r) => row(r, "request received")),
+        ...data.relations.requests_sent.map((r) => row(r, "request sent")),
+      ];
+      body = `<div class="row" style="margin-bottom:8px"><button class="btn small primary" data-act="befriend">+ Make friends with…</button></div><div class="table-wrap"><table><thead><tr><th>Player</th><th>Relation</th><th></th></tr></thead><tbody>${rows.join("") || '<tr><td colspan="3" class="empty">No friends</td></tr>'}</tbody></table></div>`;
+    } else if (tab === "co") {
+      body = barList(data.co_players.map((c) => ({ label: c.player_name || shortId(c.player_id), html: playerLink(c.player_id, c.player_name), value: c.games })), { format: (n) => plural(n, "game") });
+    } else if (tab === "timeline") {
+      body = eventFeed(data.events, { withPlayer: false });
+    } else if (tab === "acted") {
+      body = eventFeed(data.acted);
+    }
+    const disabled = state.live ? "" : "disabled";
+    const action = (key, label, cls = "") => `<button class="btn ${cls}" data-act="${key}" data-id="${esc(p.player_id)}" data-name="${esc(p.player_name)}" ${disabled}>${label}</button>`;
+    return `
+      <div class="section"><div class="profile">${avatar(p.player_id, p.player_name, p.avatar_version, "big")}
+        <div style="flex:1;min-width:240px"><h2>${esc(p.player_name)}</h2>
+          <div class="id">${esc(p.player_id)} <button class="btn icon small" data-copy="${esc(p.player_id)}" title="Copy the ID">⧉</button></div>
+          <div class="badges">${badges}</div></div>
+        <div class="row">${live ? action("message", "✉ Message") : ""}${live ? action("kick", "⏏ Kick", "warn") : ""}${p.banned ? action("unban", "Unban", "good") : action("ban", "⛔ Ban…", "danger")}</div></div></div>
+      <div class="tiles" style="margin-bottom:14px">${tiles}</div>
+      <div class="grid two">
+        <div class="section"><h2>When they play <span class="sub">sessions by weekday and hour, the last year</span></h2>${heatmap(data.heatmap, "sessions")}</div>
+        <div class="section"><h2>Days played <span class="sub">the last 53 weeks</span></h2>${calendar(data.calendar, now)}</div>
+      </div>
+      <div class="grid two">
+        <div class="section"><h2>MMR <span class="right">${seasons.length > 1 ? `<select class="inline" id="mmr-season">${seasons.map((s) => `<option value="${s}" ${s === season ? "selected" : ""}>Season ${s}</option>`).join("")}</select>` : ""}</span></h2>${mmrChart}</div>
+        <div class="section"><h2>Games per week</h2>${weeksChart}</div>
+      </div>
+      <div class="grid side">
+        <div class="section"><div class="tabs">${tabs.map(([key, label, n]) => `<span class="tab ${tab === key ? "active" : ""}" data-tab="${key}">${label}<span class="n">${n}</span></span>`).join("")}</div>${body}</div>
+        <div class="section"><h2>Actions ${state.live ? "" : '<span class="sub">the game server is offline</span>'}</h2><div class="actions-grid">
+          ${action("message", "✉ Message")}${action("warn", "⚠ Warning", "warn")}${action("kick", "⏏ Kick", "warn")}
+          ${p.banned ? action("unban", "Unban", "good") : action("ban", "⛔ Ban…", "danger")}
+          ${action("rename", "✎ Rename…")}${action("reset-password", "🔑 New password…", "warn")}${action("revoke", "Log out everywhere", "warn")}
+          ${action("toggle-subscription", p.subscription ? "Subscription off" : "Subscription on")}
+          ${action("toggle-admin", p.admin ? "Not an admin" : "Make an admin", p.admin ? "" : "primary")}
+          ${action("reset-terms", "Ask the terms again")}
+          ${p.avatar_version ? action("remove-avatar", "Remove the avatar", "warn") : ""}
+          ${action("delete-user", "🗑 Delete the account…", "danger")}
+        </div><p class="muted" style="font-size:12px;margin:10px 0 0">Every action goes to the running server and is kept in the audit log with your name.</p></div>
+      </div>`;
+  },
+};
+
+PAGES.analytics = {
+  title: "Analytics",
+  needs: ["api/analytics"],
+  render() {
+    const a = state.cache["api/analytics"];
+    if (!a) return "";
+    const labels = a.days.map((d) => d.day);
+    const dayLabel = (d) => fmtDate(Date.parse(`${d}T00:00:00Z`) / 1000).replace(/ \d{4}$/, "");
+    const growth = lineChart({ labels, labelFormat: dayLabel, series: [
+      { name: "Players", values: a.days.map((d) => d.users), color: "#bd93f9", area: true },
+      { name: "Sign-ups", values: a.days.map((d) => d.sign_ups), color: "#50fa7b", bars: true },
+    ] });
+    const active = lineChart({ labels, labelFormat: dayLabel, series: [
+      { name: "Monthly active", values: a.days.map((d) => d.mau), color: "#bd93f9" },
+      { name: "Weekly active", values: a.days.map((d) => d.wau), color: "#8be9fd" },
+      { name: "Daily active", values: a.days.map((d) => d.dau), color: "#50fa7b", area: true },
+    ] });
+    const games = lineChart({ labels, labelFormat: dayLabel, series: [
+      { name: "Games", values: a.days.map((d) => d.games), color: "#8be9fd", bars: true },
+      { name: "Average minutes", values: a.days.map((d) => d.game_minutes), color: "#ffb86c", hidden: true },
+    ] });
+    const lengthLabels = ["< 1m", "1–5m", "5–15m", "15–30m", "30–60m", "1–2h", "2–4h", "> 4h"];
+    const lengths = barList(a.session_lengths.counts.map((value, i) => ({ label: lengthLabels[i], value })), { format: (n) => plural(n, "session"), color: "var(--green)" });
+    const concurrency = lineChart({ labels: a.concurrency_by_hour.map((_, h) => `${String(h).padStart(2, "0")}:00`), series: [{ name: "Players online on average", values: a.concurrency_by_hour, bars: true, color: "#50fa7b" }], format: (n) => (Math.round(n * 10) / 10).toString(), height: 170 });
+    const retention = `<div class="table-wrap short"><table><thead><tr><th>Week of sign-up</th><th class="num">Players</th>${Array.from({ length: 12 }, (_, k) => `<th class="num">W${k}</th>`).join("")}</tr></thead><tbody>${a.retention.map((r) => `<tr><td>${esc(fmtDate(Date.parse(`${r.week}T00:00:00Z`) / 1000))}</td><td class="num">${r.size}</td>${Array.from({ length: 12 }, (_, k) => {
+      const v = r.kept[k];
+      if (v == null || !r.size) return '<td class="num muted">·</td>';
+      return `<td class="num" style="background: rgba(80, 250, 123, ${(0.08 + v * 0.75).toFixed(2)})" data-tip="${Math.round(v * 100)}% of ${r.size} came back in week ${k}">${Math.round(v * 100)}%</td>`;
+    }).join("")}</tr>`).join("")}</tbody></table></div>`;
+    const totalClients = a.clients.reduce((sum, c) => sum + c.logins, 0) || 1;
+    const clients = barList(a.clients.map((c) => ({ label: c.client, value: c.logins, color: c.client === "web" ? "var(--accent)" : c.client === "native" ? "var(--purple)" : "var(--muted)" })), { format: (n) => `${Math.round((n / totalClients) * 100)}%` });
+    const versions = dataTable(a.versions, [
+      { key: "version", label: "Version", render: (v) => `<span class="badge plain">${esc(v.client)}</span> ${esc(v.version)}` },
+      { key: "players", label: "Players", num: true },
+    ], { sort: "players", desc: true }, { short: true, empty: "No sessions this month" });
+    const kinds = Object.entries(a.login_kinds).map(([label, value]) => ({ label, value }));
+    const t = (label, value, hint = "", cls = "") => `<div class="tile ${cls}"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+    const last = a.days[a.days.length - 1] || {};
+    return `
+      <div class="tiles" style="margin-bottom:14px">
+        ${t("Daily active", fmtNumber(last.dau), "today", "good")}${t("Weekly active", fmtNumber(last.wau))}${t("Monthly active", fmtNumber(last.mau))}
+        ${t("Stickiness", last.mau ? `${Math.round((last.dau / last.mau) * 100)}%` : "—", "daily of monthly")}
+        ${t("Gone quiet", fmtNumber(a.churn.count), `of ${fmtNumber(a.churn.of)} active before`, a.churn.count ? "warn" : "")}
+        ${t("Friends on average", a.friends.average, `${fmtNumber(a.friends.isolated)} without any`)}
+      </div>
+      <div class="grid two">
+        <div class="section"><h2>Growth <span class="sub">90 days</span></h2>${growth}</div>
+        <div class="section"><h2>Active players <span class="sub">by the day, the week and the month</span></h2>${active}</div>
+      </div>
+      <div class="grid two">
+        <div class="section"><h2>Games <span class="sub">per day, and how long they last</span></h2>${games}</div>
+        <div class="section"><h2>When they are online <span class="sub">the average by the hour, 30 days</span></h2>${concurrency}</div>
+      </div>
+      <div class="section"><h2>Retention <span class="sub">who comes back, by the week of the sign-up</span></h2>${retention}</div>
+      <div class="grid three">
+        <div class="section"><h2>Session lengths <span class="sub">30 days</span></h2>${lengths}</div>
+        <div class="section"><h2>Logins <span class="sub">by weekday and hour, 30 days</span></h2>${heatmap(a.heatmap, "logins")}</div>
+        <div class="section"><h2>Clients <span class="sub">30 days</span></h2>${clients}<h2 style="margin-top:14px">How they log in</h2>${barList(kinds)}</div>
+      </div>
+      <div class="grid three">
+        <div class="section"><h2>Versions <span class="sub">players, 30 days</span></h2>${versions}</div>
+        <div class="section"><h2>Most online <span class="sub">30 days</span></h2>${barList(a.top_online.map((p) => ({ label: p.player_name || shortId(p.player_id), html: playerLink(p.player_id, p.player_name), value: p.seconds })), { format: fmtHours, color: "var(--purple)" })}</div>
+        <div class="section"><h2>Gone quiet <span class="sub">active 15–60 days ago, not since</span></h2>${a.churn.players.length ? `<div class="chips">${a.churn.players.map((p) => `<a class="chip" href="#/players/${encodeURIComponent(p.player_id)}">${esc(p.player_name || shortId(p.player_id))}</a>`).join("")}</div>` : '<div class="empty">Nobody</div>'}</div>
+      </div>`;
+  },
+};
+
+PAGES.moderation = {
+  title: "Moderation",
+  needs: () => {
+    const m = state.ui.moderation;
+    const query = new URLSearchParams(Object.entries({ kind: m.kind, actor: m.actor, player: m.player }).filter(([, v]) => v)).toString();
+    return [`api/moderation${query ? `?${query}` : ""}`];
+  },
+  render() {
+    const data = state.cache[this.needs()[0]] || state.cache["api/moderation"];
+    if (!data) return "";
+    const m = state.ui.moderation;
+    const now = dataNow();
+    const bans = dataTable(data.bans, [
+      { key: "player_name", label: "Player", render: (b) => playerLink(b.player_id, b.player_name) },
+      { key: "banned_until", label: "Until", sort: (b) => b.banned_until || Infinity, render: (b) => (b.banned_until ? `${fmtDateTime(b.banned_until)} <span class="muted">(${fmtDuration(b.banned_until - now)} left)</span>` : '<span class="neg">for good</span>') },
+      { key: "ban_reason", label: "Reason", wrap: true, render: (b) => esc(b.ban_reason) || '<span class="muted">—</span>' },
+      { key: "actor_name", label: "By", render: (b) => esc(b.actor_name || "pref-cli") },
+      { key: "since", label: "Since", render: (b) => ago(b.since) },
+      { key: "unban", label: "", nosort: true, render: (b) => `<button class="btn small good" data-act="unban" data-id="${esc(b.player_id)}" data-name="${esc(b.player_name)}">Unban</button>` },
+    ], m.bansSort ||= { sort: "banned_until", desc: false }, { short: true, empty: "Nobody is banned" });
+    const kinds = Object.keys(EVENT_KINDS);
+    const audit = dataTable(data.audit, [
+      { key: "time", label: "When", render: (e) => `<span title="${esc(fmtDateTime(e.time))}">${fmtDateTime(e.time)}</span>` },
+      { key: "kind", label: "What", wrap: true, render: (e) => describeEvent(e) },
+    ], { sort: "time", desc: true }, { empty: "Nothing yet" });
+    const gallery = data.avatars.length
+      ? `<div class="gallery">${data.avatars.map((a) => `<div class="pic"><img alt="" loading="lazy" src="api/avatar/${encodeURIComponent(a.player_id)}?v=${a.avatar_version}"><div class="name">${playerLink(a.player_id, a.player_name)}</div><button class="btn small danger" data-act="remove-avatar" data-id="${esc(a.player_id)}" data-name="${esc(a.player_name)}">Remove</button></div>`).join("")}</div>`
+      : '<div class="empty">Nobody has an avatar</div>';
+    return `
+      <div class="section"><h2>Banned players <span class="sub">${plural(data.bans.length, "ban")}</span></h2>${bans}</div>
+      <div class="grid side">
+        <div class="section"><h2>Audit log <span class="sub">what the administrators did</span>
+          <span class="right"><select class="inline" id="audit-kind"><option value="">Every kind</option>${kinds.map((k) => `<option value="${k}" ${m.kind === k ? "selected" : ""}>${esc(EVENT_KINDS[k][0])}</option>`).join("")}</select>
+          ${m.actor || m.player ? '<button class="btn small" data-act="audit-clear">Clear the filter</button>' : ""}</span></h2>${audit}
+          ${data.audit.length === 100 ? `<div class="row" style="margin-top:8px"><button class="btn small" data-act="audit-more" data-before="${data.audit[data.audit.length - 1].id}">Older…</button></div>` : ""}</div>
+        <div class="section"><h2>Renames <span class="sub">the latest</span></h2>${eventFeed(data.renames)}</div>
+      </div>
+      <div class="section"><h2>Avatars <span class="sub">the latest first: remove what breaks the terms</span></h2>${gallery}</div>`;
+  },
+};
+
+PAGES.seasons = {
+  title: "Seasons",
+  needs: ["api/seasons"],
+  render() {
+    const seasons = [...(state.cache["api/seasons"] || [])].reverse();
+    const live = state.live;
+    const anyGame = (live?.tables_game || 0) > 0;
+    const canStart = live && live.maintenance.on && !anyGame;
+    const steps = `<div class="section"><h2>Start a new season</h2>
+      <p class="soft" style="margin-top:0">The current season ends with its awards (a star for the winner, half a star for the second) and everyone begins from zero. No game may be on meanwhile, which the maintenance takes care of.</p>
+      <div class="row">
+        <span class="badge ${live?.maintenance?.on ? "online" : "plain"}">1 · maintenance ${live?.maintenance?.on ? "on" : "off"}</span>
+        <span class="badge ${live && !anyGame ? "online" : "plain"}">2 · ${anyGame ? `${plural(live.tables_game, "game")} on` : "no game on"}</span>
+        <span class="spacer"></span>
+        ${live?.maintenance?.on ? "" : `<button class="btn warn" data-act="maintenance-on" ${live ? "" : "disabled"}>Turn the maintenance on</button>`}
+        <button class="btn primary" data-act="start-season" ${canStart ? "" : "disabled"}>Start season ${seasons[0] ? seasons[0].id + 1 : 2}</button>
+      </div></div>`;
+    const card = (s) => `<div class="section"><h2>Season ${s.id} ${s.current ? '<span class="badge online">current</span>' : '<span class="badge plain">finished</span>'}
+        <span class="sub">${s.started ? `${fmtDate(s.started)} – ${s.current ? "now" : fmtDate(s.ended)}` : "no games yet"} · ${plural(s.games, "game")} · ${plural(s.players, "player")} · from game #${s.first_game_id}</span></h2>
+      ${dataTable(s.standings, [
+        { key: "place", label: "#", num: true },
+        { key: "player_name", label: "Player", render: (r) => playerLink(r.player_id, r.player_name) },
+        { key: "mmr", label: "MMR", num: true, render: (r) => `<span class="${signClass(r.mmr)}">${signed(r.mmr)}</span>` },
+        { key: "games", label: "Games", num: true },
+        { key: "half_stars", label: "★", num: true, render: (r) => stars(r.half_stars) },
+      ], { sort: "place", desc: false }, { short: true, empty: "Nobody has played" })}</div>`;
+    return `${steps}<div class="grid two">${seasons.map(card).join("")}</div>`;
+  },
+};
+
+PAGES.server = {
+  title: "Server",
+  needs: ["api/database"],
+  render() {
+    const live = state.live;
+    const db = state.cache["api/database"];
+    const log = state.ui.log;
+    const c = live?.counters;
+    const t = (label, value, hint = "", cls = "") => `<div class="tile ${cls}"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+    const maintenance = live ? `<div class="section"><h2>Maintenance ${live.maintenance.on ? '<span class="badge away">on</span>' : '<span class="badge plain">off</span>'}</h2>
+        <p class="soft" style="margin-top:0">While it is on, only the players who sit at a table and the administrators get in, nobody looks for a match and no game starts. The games that are on go on.</p>
+        <div class="field"><label for="maintenance-message">The message for the players who aren't let in</label><input id="maintenance-message" type="text" maxlength="500" value="${esc(live.maintenance.message)}" placeholder="Back in ten minutes"></div>
+        <div class="row">${live.maintenance.on
+          ? `<button class="btn good" data-act="maintenance-off">Turn it off</button><button class="btn" data-act="maintenance-on">Update the message</button>`
+          : `<button class="btn warn" data-act="maintenance-on">Turn it on</button>`}
+          <span class="spacer"></span>
+          <button class="btn warn" data-act="stop-idle" ${live.maintenance.on && !live.maintenance.stop_when_idle ? "" : "disabled"} title="Needs the maintenance on">${live.maintenance.stop_when_idle ? "Stops when idle…" : "Stop when the last game is over"}</button>
+          <button class="btn danger" data-act="stop-now">Stop now</button></div></div>` : "";
+    const a = live?.announcement;
+    const announce = live ? `<div class="section"><h2>Announcement ${a ? '<span class="badge game">shown</span>' : ""}</h2>
+        ${a ? `<div class="banner info"><span class="text">“${esc(a.text)}” — ${fmtDuration(a.until - dataNow())} left</span><span class="spacer"></span><button class="btn small" data-act="announce-clear">Take it away</button></div>` : ""}
+        <div class="field"><label for="announce-text">To everyone online, and to whoever logs in while it lasts</label><textarea id="announce-text" maxlength="1000" placeholder="The server restarts at 22:00 for an update."></textarea></div>
+        <div class="row"><label class="soft">For <input id="announce-minutes" class="inline" type="number" min="1" max="10080" value="60" style="width:80px"> minutes</label><span class="spacer"></span><button class="btn primary" data-act="announce">Announce</button></div>
+        <div class="preview" style="margin-top:10px"><div class="title">ANNOUNCEMENT</div><span id="announce-preview" class="muted">What the players see</span></div></div>` : "";
+    const status = live ? `<div class="section"><h2>Status <span class="badge online">running</span></h2>
+        <div class="tiles">${t("Uptime", fmtDuration(live.uptime_sec), `since ${fmtDateTime(live.started)}`, "good")}${t("Memory", fmtBytes(live.process.rss_bytes))}
+        ${t("CPU", fmtDuration((live.process.cpu_user_ms + live.process.cpu_system_ms) / 1000))}${t("Threads", live.process.threads, `${live.process.game_threads} game threads`)}
+        ${t("Open files", fmtNumber(live.process.open_files), live.process.files_limit ? `of ${fmtNumber(live.process.files_limit)}` : "")}${t("Connections", fmtNumber(live.connections))}</div>
+        <h2 style="margin-top:14px">Since the start</h2><div class="tiles">${t("Password logins", fmtNumber(c.logins_password))}${t("Token logins", fmtNumber(c.logins_token))}${t("Sign-ups", fmtNumber(c.sign_ups))}
+        ${t("Refused logins", fmtNumber(c.refused_logins), "", c.refused_logins ? "warn" : "")}${t("Games", fmtNumber(c.games_started))}${t("Deals", fmtNumber(c.deals))}${t("Kicks", fmtNumber(c.kicks))}${t("Admin actions", fmtNumber(c.admin_actions))}</div>
+        <h2 style="margin-top:14px">Configuration</h2><ul class="config">${live.configuration.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`
+      : '<div class="section"><h2>Status <span class="badge banned">offline</span></h2><div class="empty">The game server can\'t be reached</div></div>';
+    const store = live?.store;
+    const database = db ? `<div class="section"><h2>Database <span class="sub">version ${db.version}</span><span class="right"><button class="btn small primary" data-act="backup">Back up now</button></span></h2>
+        <div class="tiles">${t("File", fmtBytes(db.bytes))}${t("Write-ahead log", fmtBytes(db.wal_bytes))}
+        ${store ? `${t("Writes", fmtNumber(store.writes), store.last_write ? `last ${ago(store.last_write)}` : "none yet")}${t("Failed writes", fmtNumber(store.failed_writes), "", store.failed_writes ? "bad" : "")}${t("Pending", fmtNumber(store.pending_changes + store.writing_changes), store.is_saving ? "writing" : "")}` : ""}</div>
+        <div class="grid two" style="margin-top:12px"><div>${dataTable(Object.entries(db.rows).map(([table, rows]) => ({ table, rows })), [{ key: "table", label: "Table" }, { key: "rows", label: "Rows", num: true, render: (r) => fmtNumber(r.rows) }], { sort: "rows", desc: true }, { short: true })}</div>
+        <div>${dataTable(db.backups, [{ key: "name", label: "Backup" }, { key: "bytes", label: "Size", num: true, render: (b) => fmtBytes(b.bytes) }], { sort: "name", desc: true }, { short: true, empty: "No backups yet" })}</div></div>
+        <p class="muted" style="font-size:12px">${esc(db.path)}</p></div>` : "";
+    const lines = log.lines.map((l) => `<div class="line"><span class="t">${new Date(l.time).toLocaleTimeString("en-GB")}</span> <span class="lv-${esc(l.level)}">${esc(l.level.padEnd(7))}</span> <span class="lv-${esc(l.level)}">${esc(l.text)}</span></div>`).join("");
+    const logSection = `<div class="section"><h2>Log <span class="sub">the latest lines of the server</span>
+        <span class="right"><select class="inline" id="log-level">${["debug", "info", "warning", "error"].map((l) => `<option ${log.level === l ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <input class="inline" id="log-table" type="text" placeholder="table" value="${esc(log.table)}" style="width:80px">
+        <input class="inline" id="log-contains" type="text" placeholder="contains" value="${esc(log.contains)}" style="width:160px">
+        <label class="soft row" style="gap:4px"><input type="checkbox" id="log-follow" ${log.follow ? "checked" : ""}>follow</label></span></h2>
+        <div class="log" id="log-lines">${lines || '<div class="empty">No lines</div>'}</div></div>`;
+    return `<div class="grid two"><div>${status}${database}</div><div>${maintenance}${announce}</div></div>${logSection}`;
+  },
+};
+
+// ---- the routes, the refresh -----------------------------------------------------------------------------------
+
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (parts[0] === "players" && parts[1]) return { page: "player", arg: parts[1] };
+  return { page: PAGES[parts[0]] ? parts[0] : "overview", arg: null };
+}
+
+const needsOf = (page) => (typeof PAGES[page].needs === "function" ? PAGES[page].needs() : PAGES[page].needs);
+
+async function load(paths, force) {
+  await Promise.all(paths.map(async (path) => {
+    if (!force && state.cache[path]) return;
+    try {
+      state.cache[path] = await api(path);
+    } catch (error) {
+      if (error.status === 404) state.cache[path] = null;
+      else if (error.status !== 401) toast(`Couldn't read ${path}: ${describeError(error)}`, "bad");
+    }
+  }));
+}
+
+async function loadLive() {
+  try {
+    const answer = await api("api/live");
+    state.live = answer.result;
+    state.liveError = null;
+    state.clockOffset = state.live.now - Date.now() / 1000;
+  } catch (error) {
+    if (error.status === 401) return;
+    state.live = null;
+    state.liveError = error.body?.offline ? null : describeError(error);
+  }
+}
+
+// A page is drawn again when what it shows changes, unless the administrator is typing in it
+function isTyping() {
+  const active = document.activeElement;
+  return !!$(".modal-back") || (active && $("#page")?.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName));
+}
+
+function renderPage(force = false) {
+  if (!state.me) return;
+  if (!force && isTyping()) return;
+  renderShell();
+  const page = PAGES[state.route.page];
+  const title = state.route.page === "player" ? (state.cache[`api/players/${state.route.arg}`]?.profile?.player_name || "Player") : page.title;
+  $("#title").textContent = title;
+  document.title = `${title} · PREFADMIN`;
+  $("#subtitle").innerHTML = state.route.page === "player" ? `<a href="#/players">← all players</a>` : "";
+  charts.clear();
+  hideTip();
+  $("#page").innerHTML = page.render();
+  renderNav();
+  renderBanners();
+  wirePage();
+}
+
+async function go() {
+  state.route = parseRoute();
+  const needs = needsOf(state.route.page);
+  if (needs.some((path) => !(path in state.cache))) $("#page") && ($("#page").innerHTML = '<div class="skeleton"></div><div class="skeleton"></div>');
+  await load(needs, false);
+  if (state.route.page === "server") await refreshLog(true);
+  renderPage(true);
+  window.scrollTo(0, 0);
+}
+
+// The live state every 5 s; the database when it has changed
+async function refreshAll(force = false) {
+  if (!state.me) return;
+  await loadLive();
+  try {
+    const { version } = await api("api/version");
+    if (force || version !== state.dataVersion) {
+      state.dataVersion = version;
+      const keep = new Set([...needsOf(state.route.page), "api/players", "api/moderation"]);
+      for (const path of Object.keys(state.cache)) if (!keep.has(path)) delete state.cache[path];
+      await load([...keep], true);
+      buildSearchIndex();
+    }
+  } catch (error) {
+    if (error.status === 401) return;
+  }
+  if (state.route.page === "server") await refreshLog(false);
+  renderPage(force);
+}
+
+async function refreshLog(reset) {
+  const log = state.ui.log;
+  if (!state.live) return;
+  if (reset) { log.lines = []; log.last = 0; }
+  if (!reset && !log.follow) return;
+  const query = new URLSearchParams({ after: String(log.last), max_lines: "400", min_level: log.level, contains: log.contains });
+  if (/^\d+$/.test(log.table)) query.set("table_id", log.table);
+  try {
+    const answer = await api(`api/log?${query}`);
+    const result = answer.result || { lines: [], last: log.last };
+    log.lines = [...log.lines, ...result.lines].slice(-1000);
+    log.last = result.last || log.last;
+  } catch (error) { /* the server is gone: the banner tells */ }
+}
+
+// ---- the search of a player ------------------------------------------------------------------------------------
+
+function buildSearchIndex() {
+  state.searchIndex = (state.cache["api/players"] || []).map((p) => ({ id: p.player_id, name: p.player_name, key: p.player_name.toLowerCase(), avatar: p.avatar_version }));
+}
+let searchSelection = 0;
+function renderSearch() {
+  const input = $("#search");
+  const results = $("#search-results");
+  const query = input.value.trim().toLowerCase();
+  if (!query) { results.hidden = true; return; }
+  const found = state.searchIndex.filter((p) => p.key.includes(query) || p.id.startsWith(query)).sort((a, b) => (a.key.startsWith(query) ? 0 : 1) - (b.key.startsWith(query) ? 0 : 1) || a.key.localeCompare(b.key)).slice(0, 8);
+  searchSelection = Math.min(searchSelection, Math.max(0, found.length - 1));
+  results.innerHTML = found.length ? found.map((p, i) => `<a href="#/players/${encodeURIComponent(p.id)}" class="${i === searchSelection ? "sel" : ""}">${avatar(p.id, p.name, p.avatar)} ${esc(p.name)} <span class="muted" style="font-size:11px">${shortId(p.id)}</span></a>`).join("") : '<div class="empty">No player</div>';
+  results.hidden = false;
+}
+document.addEventListener("input", (event) => {
+  if (event.target.id === "search") { searchSelection = 0; renderSearch(); }
+  if (event.target.id === "players-query") {
+    state.ui.players.query = event.target.value;
+    const position = event.target.selectionStart;
+    renderPage(true);
+    const input = $("#players-query");
+    input.focus();
+    input.setSelectionRange(position, position);
+  }
+  if (event.target.id === "announce-text") {
+    const preview = $("#announce-preview");
+    preview.textContent = event.target.value || "What the players see";
+    preview.className = event.target.value ? "" : "muted";
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+    event.preventDefault();
+    $("#search")?.focus();
+  }
+  if (event.target.id === "search") {
+    const links = $$("#search-results a");
+    if (event.key === "ArrowDown") { searchSelection = Math.min(searchSelection + 1, links.length - 1); renderSearch(); event.preventDefault(); }
+    if (event.key === "ArrowUp") { searchSelection = Math.max(searchSelection - 1, 0); renderSearch(); event.preventDefault(); }
+    if (event.key === "Enter" && links[searchSelection]) { location.hash = links[searchSelection].getAttribute("href"); event.target.value = ""; event.target.blur(); renderSearch(); }
+    if (event.key === "Escape") { event.target.value = ""; event.target.blur(); renderSearch(); }
+  }
+});
+document.addEventListener("focusout", (event) => {
+  if (event.target.id === "search") setTimeout(() => { if ($("#search-results")) $("#search-results").hidden = true; }, 150);
+});
+
+// ---- what the clicks do ----------------------------------------------------------------------------------------
+
+function wirePage() {
+  $("#mmr-season")?.addEventListener("change", (event) => { state.ui.player.season = Number(event.target.value); renderPage(true); });
+  $("#audit-kind")?.addEventListener("change", async (event) => { state.ui.moderation.kind = event.target.value; await go(); });
+  for (const id of ["log-level", "log-table", "log-contains"]) {
+    $(`#${id}`)?.addEventListener("change", async (event) => {
+      state.ui.log[{ "log-level": "level", "log-table": "table", "log-contains": "contains" }[id]] = event.target.value;
+      await refreshLog(true);
+      renderPage(true);
+    });
+  }
+  $("#log-follow")?.addEventListener("change", (event) => { state.ui.log.follow = event.target.checked; });
+  const logLines = $("#log-lines");
+  if (logLines && state.ui.log.follow) logLines.scrollTop = logLines.scrollHeight;
+}
+
+const BAN_TIMES = [["1", "1 hour"], ["24", "1 day"], ["72", "3 days"], ["168", "1 week"], ["720", "30 days"], ["0", "For good"]];
+
+async function banDialog(ids, names) {
+  const values = await dialog({
+    title: ids.length > 1 ? `Ban ${plural(ids.length, "player")}` : `Ban ${names[0]}`,
+    what: "The player is disconnected and can't log in until the ban ends. They are told the reason and the end.",
+    fields: [
+      { name: "hours", label: "For", type: "select", options: BAN_TIMES, value: "24" },
+      { name: "reason", label: "Reason", type: "textarea", max: 500, placeholder: "What they did: they see it", check: (v) => (v.trim() ? null : "Give a reason") },
+    ],
+    ok: "Ban",
+    danger: true,
+  });
+  if (!values) return;
+  for (const id of ids) await act("ban", { player_id: id, hours: Number(values.hours), reason: values.reason.trim() }, "Banned").catch(() => {});
+}
+
+const CLICKS = {
+  async logout() {
+    await post("api/logout").catch(() => {});
+    state.me = null;
+    renderLogin("You have logged out.");
+  },
+  async kick(el) {
+    const values = await dialog({ title: `Kick ${el.dataset.name}`, what: "The player leaves the table and is disconnected; a game they are in ends for the others. They may come back.", fields: [{ name: "reason", label: "What they are told (optional)", type: "text", max: 500 }], ok: "Kick", danger: true });
+    if (values) await act("kick", { player_id: el.dataset.id, reason: values.reason }, `${el.dataset.name} kicked`);
+  },
+  async message(el, warning = false) {
+    const values = await dialog({ title: `${warning ? "Warn" : "Message"} ${el.dataset.name}`, what: warning ? "Shown to the player as a WARNING, and kept in the history of their account." : "Shown to the player at once, in a window FROM THE ADMINISTRATORS.", fields: [{ name: "text", label: "Text", type: "textarea", max: 1000, check: (v) => (v.trim() ? null : "Write something") }], ok: "Send" });
+    if (values) await act("notify", { player_id: el.dataset.id, text: values.text.trim(), is_warning: warning }, "Sent");
+  },
+  warn(el) { return CLICKS.message(el, true); },
+  ban(el) { return banDialog([el.dataset.id], [el.dataset.name]); },
+  async unban(el) { if (await confirmDialog(`Unban ${el.dataset.name}?`, "They can log in again at once.", "Unban", false)) await act("unban", { player_id: el.dataset.id }, "Unbanned"); },
+  async rename(el) {
+    const values = await dialog({ title: `Rename ${el.dataset.name}`, what: "The new name is the one they log in with. Not during a game.", fields: [{ name: "name", label: "New name", value: el.dataset.name, max: 10, help: "3 to 10 Latin letters and digits, starting with a letter; single spaces, _, - or . between them", check: (v) => (/^[A-Za-z][A-Za-z0-9]*(?:[ _.-][A-Za-z0-9]+)*$/.test(v) && v.length >= 3 && v.length <= 10 ? null : "Not a name of the rules") }], ok: "Rename" });
+    if (values) await act("rename", { player_id: el.dataset.id, name: values.name }, "Renamed");
+  },
+  async "reset-password"(el) {
+    const suggestion = Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
+    const values = await dialog({ title: `A new password for ${el.dataset.name}`, what: "Every device of the player is logged out. Give them the password some safe way.", fields: [{ name: "password", label: "Password", value: suggestion, max: 32, help: "8 to 32 printable characters", check: (v) => (v.length >= 8 && v.length <= 32 && /^[ -~]+$/.test(v) ? null : "8 to 32 printable ASCII characters") }], ok: "Set the password", danger: true });
+    if (values) { await act("reset_password", { player_id: el.dataset.id, password: values.password }, "Password set"); }
+  },
+  async revoke(el) { if (await confirmDialog(`Log ${el.dataset.name} out everywhere?`, "Every token of theirs is revoked: they log in with the password again.", "Log out")) await act("revoke_tokens", { player_id: el.dataset.id }, "Logged out everywhere"); },
+  async "toggle-subscription"(el) {
+    const player = state.cache[`api/players/${el.dataset.id}`]?.profile;
+    await act("set_flag", { player_id: el.dataset.id, flag: "FLAG_SUBSCRIPTION", value: !player?.subscription }, "Subscription changed — from their next login");
+  },
+  async "toggle-admin"(el) {
+    const player = state.cache[`api/players/${el.dataset.id}`]?.profile;
+    const making = !player?.admin;
+    if (await confirmDialog(making ? `Make ${el.dataset.name} an administrator?` : `${el.dataset.name} is no administrator anymore?`, making ? "They can log in here and do everything you can." : "Their sessions here end.", making ? "Make an admin" : "Remove", !making)) {
+      await act("set_flag", { player_id: el.dataset.id, flag: "FLAG_ADMIN", value: making }, "Done");
+    }
+  },
+  async "reset-terms"(el) { if (await confirmDialog(`Ask ${el.dataset.name} to accept the terms again?`, "They aren't logged in until they accept them at the next login.", "Ask again", false)) await act("set_flag", { player_id: el.dataset.id, flag: "FLAG_TERMS_ACCEPTED", value: false }, "Done"); },
+  async "remove-avatar"(el) { if (await confirmDialog(`Remove the avatar of ${el.dataset.name}?`, "The table and their friends see it go.", "Remove")) await act("remove_avatar", { player_id: el.dataset.id }, "Avatar removed"); },
+  async "delete-user"(el) {
+    const values = await dialog({ title: `Delete the account of ${el.dataset.name}`, what: "The account, its friends, requests, results, sessions and history are removed for good; the record of the moderation stays. This can't be undone.", fields: [{ name: "force", type: "checkbox", text: "Even during a game (it ends for the others)" }], ok: "Delete for good", danger: true, confirmText: el.dataset.name });
+    if (values) { await act("delete_user", { player_id: el.dataset.id, force: values.force }, "Account deleted"); location.hash = "#/players"; }
+  },
+  async "create-user"() {
+    const values = await dialog({ title: "A new user", what: "They accept the terms of use at their first login.", fields: [
+      { name: "player_name", label: "Name", max: 10, check: (v) => (/^[A-Za-z][A-Za-z0-9]*(?:[ _.-][A-Za-z0-9]+)*$/.test(v) && v.length >= 3 ? null : "Not a name of the rules") },
+      { name: "password", label: "Password", type: "text", max: 32, check: (v, all) => (v.length < 8 ? "8 characters at least" : v === all.player_name ? "Not the name" : null) },
+    ], ok: "Create" });
+    if (!values) return;
+    const answer = await act("create_user", values, `${values.player_name} created`).catch(() => null);
+    if (answer?.result?.player_id) location.hash = `#/players/${answer.result.player_id}`;
+  },
+  async befriend(el) {
+    const id = state.route.arg;
+    const values = await dialog({ title: "Make friends", what: "Both sides at once, as pref-cli does.", fields: [{ name: "friend", label: "The name or the ID of the other player", check: (v) => (findPlayer(v) ? null : "No such player") }], ok: "Make friends" });
+    if (values) await act("set_friendship", { player_id: id, friend_id: findPlayer(values.friend).player_id, on: true }, "Friends made");
+  },
+  async unfriend(el) { if (await confirmDialog(`End the friendship with ${el.dataset.name || "them"}?`, "On both sides.", "End it")) await act("set_friendship", { player_id: state.route.arg, friend_id: el.dataset.id, on: false }, "Friendship ended"); },
+  async "drop-request"(el) { await act("drop_friend_request", { from_id: el.dataset.from, to_id: el.dataset.to }, "Request dropped"); },
+  async "void-game"(el) { if (await confirmDialog(`Void game #${el.dataset.game}?`, "It doesn't count for anyone who played it anymore: their MMR changes. The deals stay.", "Void it")) await act("void_game", { game_id: Number(el.dataset.game) }, "Game voided"); },
+  async "close-table"(el) {
+    const values = await dialog({ title: `Close table #${el.dataset.table}`, what: "Everyone at it is kicked.", fields: [{ name: "reason", label: "What they are told (optional)", max: 500 }], ok: "Close", danger: true });
+    if (values) await act("close_table", { table_id: Number(el.dataset.table), reason: values.reason }, "Table closed");
+  },
+  async "maintenance-on"() { await act("set_maintenance", { on: true, message: $("#maintenance-message")?.value || "" }, "Maintenance on"); },
+  async "maintenance-off"() { await act("set_maintenance", { on: false, message: "" }, "Maintenance off"); },
+  async "stop-idle"() { if (await confirmDialog("Stop the server once no game is on?", "The games that are on finish, then the server stops. Turning the maintenance off calls it off.", "Stop when idle")) await act("stop", { when_idle: true }, "The server stops when idle"); },
+  async "stop-now"() { if (await confirmDialog("Stop the server now?", "Every game that is on ends, and everyone is disconnected. Something has to start it again.", "Stop now", true, "STOP")) await act("stop", { when_idle: false }, "The server stops"); },
+  async announce() {
+    const text = $("#announce-text").value.trim();
+    if (!text) { toast("Write the announcement first", "bad"); return; }
+    await act("announce", { text, minutes: Number($("#announce-minutes").value) || 60 }, "Announced");
+  },
+  async "announce-clear"() { await act("announce", { text: "", minutes: 0 }, "Announcement taken away"); },
+  async "start-season"() { if (await confirmDialog("Start a new season?", "The current one ends with its awards, and everyone begins from zero MMR. Pref-cli undoes it (remove --season, with the server stopped).", "Start the season")) await act("start_season", {}, "The new season has started"); },
+  async backup() {
+    try { const answer = await post("api/backup"); toast(`Backed up: ${answer.name}`, "ok"); await refreshAll(true); } catch (error) { toast(describeError(error), "bad"); }
+  },
+  csv() {
+    const rows = PAGES.players.rows();
+    const keys = ["player_id", "player_name", "created", "last_seen", "admin", "banned", "banned_until", "subscription", "terms_accepted", "games", "season_games", "season_mmr", "half_stars", "friends", "logins", "seconds_online"];
+    const quote = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const csv = [keys.join(","), ...rows.map((r) => keys.map((k) => quote(r[k])).join(","))].join("\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    link.download = "players.csv";
+    link.click();
+  },
+  async "audit-more"(el) {
+    const path = `api/moderation?before=${el.dataset.before}${state.ui.moderation.kind ? `&kind=${encodeURIComponent(state.ui.moderation.kind)}` : ""}`;
+    const older = await api(path);
+    const current = state.cache[PAGES.moderation.needs()[0]];
+    current.audit = [...current.audit, ...older.audit];
+    renderPage(true);
+  },
+  async "audit-clear"() { Object.assign(state.ui.moderation, { kind: "", actor: "", player: "" }); await go(); },
+};
+
+function findPlayer(text) {
+  const query = text.trim().toLowerCase();
+  const players = state.cache["api/players"] || [];
+  return players.find((p) => p.player_name.toLowerCase() === query || p.player_id === query) || players.filter((p) => p.player_id.startsWith(query)).length === 1 && players.find((p) => p.player_id.startsWith(query));
+}
+
+async function bulk(kind) {
+  const ui = state.ui.players;
+  const ids = [...ui.selected];
+  const names = ids.map((id) => (state.cache["api/players"] || []).find((p) => p.player_id === id)?.player_name || id);
+  if (kind === "clear") { ui.selected.clear(); renderPage(true); return; }
+  if (kind === "ban") { await banDialog(ids, names); return; }
+  const what = { "subscription-on": "Give a subscription to", "subscription-off": "Take the subscription of", kick: "Kick", revoke: "Log out everywhere" }[kind];
+  if (!(await confirmDialog(`${what} ${plural(ids.length, "player")}?`, esc(names.join(", ")), "Go", kind === "kick" || kind === "revoke"))) return;
+  for (const id of ids) {
+    const run = {
+      "subscription-on": () => post("api/action", { action: "set_flag", params: { player_id: id, flag: "FLAG_SUBSCRIPTION", value: true } }),
+      "subscription-off": () => post("api/action", { action: "set_flag", params: { player_id: id, flag: "FLAG_SUBSCRIPTION", value: false } }),
+      kick: () => post("api/action", { action: "kick", params: { player_id: id } }),
+      revoke: () => post("api/action", { action: "revoke_tokens", params: { player_id: id } }),
+    }[kind];
+    try { await run(); } catch (error) { if (!(kind === "kick" && error.body?.error === "ADMIN_NOT_ONLINE")) toast(`${names[ids.indexOf(id)]}: ${describeError(error)}`, "bad"); }
+  }
+  toast("Done", "ok");
+  await refreshAll(true);
+}
+
+document.addEventListener("click", async (event) => {
+  const target = event.target;
+  const go_ = target.closest("[data-go]");
+  if (go_) { location.hash = `#/${go_.dataset.go}`; return; }
+  const copy = target.closest("[data-copy]");
+  if (copy) { await navigator.clipboard?.writeText(copy.dataset.copy).catch(() => {}); toast("The ID is copied", "ok"); return; }
+  const sort = target.closest("th[data-sort]");
+  if (sort) {
+    const sorts = { players: state.ui.players, sessions: state.ui.player.sessionsSort, games: state.ui.player.gamesSort };
+    const sortState = sorts[sort.dataset.table];
+    if (sortState) {
+      if (sortState.sort === sort.dataset.sort) sortState.desc = !sortState.desc;
+      else { sortState.sort = sort.dataset.sort; sortState.desc = true; }
+      renderPage(true);
+    }
+    return;
+  }
+  const select = target.closest("[data-select]");
+  if (select) { const set = state.ui.players.selected; select.checked ? set.add(select.dataset.select) : set.delete(select.dataset.select); renderPage(true); return; }
+  if (target.closest("[data-select-all]")) {
+    const set = state.ui.players.selected;
+    const rows = PAGES.players.rows();
+    const all = rows.every((r) => set.has(r.player_id));
+    rows.forEach((r) => (all ? set.delete(r.player_id) : set.add(r.player_id)));
+    renderPage(true);
+    return;
+  }
+  const row = target.closest("tr[data-href]");
+  if (row && !target.closest("a, button, input")) { location.hash = row.dataset.href; return; }
+  const tile = target.closest(".tile[data-href]");
+  if (tile) { location.hash = tile.dataset.href; return; }
+  const filter = target.closest("[data-player-filter]");
+  if (filter) { state.ui.players.filter = filter.dataset.playerFilter; renderPage(true); return; }
+  const liveFilter = target.closest("[data-live-filter]");
+  if (liveFilter) { state.ui.live.filter = liveFilter.dataset.liveFilter; renderPage(true); return; }
+  const range = target.closest("[data-range]");
+  if (range) { state.ui.live.range = Number(range.dataset.range); renderPage(true); return; }
+  const tab = target.closest("[data-tab]");
+  if (tab) { state.ui.player.tab = tab.dataset.tab; renderPage(true); return; }
+  const bulkButton = target.closest("[data-bulk]");
+  if (bulkButton) { await bulk(bulkButton.dataset.bulk); return; }
+  const button = target.closest("[data-act]");
+  if (button && CLICKS[button.dataset.act] && !button.disabled) {
+    event.preventDefault();
+    try { await CLICKS[button.dataset.act](button); } catch (error) { /* told by a toast */ }
+  }
+});
+
+// ---- the start -------------------------------------------------------------------------------------------------
+
+async function start() {
+  try {
+    state.me = await api("api/me");
+  } catch (error) {
+    if (error.status !== 401) renderLogin(describeError(error));
+    return;
+  }
+  renderShell();
+  await loadLive();
+  try { state.dataVersion = (await api("api/version")).version; } catch (error) { /* drawn anyway */ }
+  await load(["api/players", "api/moderation"], true);
+  buildSearchIndex();
+  await go();
+}
+
+window.addEventListener("hashchange", () => { if (state.me) go(); });
+setInterval(() => { if (state.me && document.visibilityState === "visible") refreshAll(false); }, 5000);
+setInterval(() => { if (state.me && state.route.page === "server" && state.ui.log.follow && document.visibilityState === "visible" && !isTyping()) refreshLog(false).then(() => renderPage(false)); }, 2000);
+start();
+  </script>
+</body>
+</html>
