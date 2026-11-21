@@ -4,8 +4,9 @@
 import asyncio
 import pytest
 import sqlite3
+import subprocess
 import pref_pb2
-from conftest import open_client, recv_until, send_message
+from conftest import PASSWORD, open_client, recv_until, send_message
 from websockets import connect
 
 
@@ -164,3 +165,40 @@ async def test_sign_up(server_proc, tmp_path):
         await asyncio.sleep(0.2)
     assert [name for _, name in rows] == ['Player0', 'Player1', 'Player2', 'Max K', 'Max_K.2']
     assert rows[3][0] == signed_up.player_id
+
+
+def test_cli_player_id_prefix(cli_path, tmp_path):
+    """pref-cli takes a unique prefix of a player ID, as git takes a short hash."""
+    db = tmp_path / 'game.db'
+
+    def run(*args, check=True):
+        return subprocess.run([str(cli_path), str(db), *args], check=check, capture_output=True, text=True)
+
+    for name in ('Alice', 'Bob', 'Carol'):
+        run('add', '--user', name, PASSWORD)
+    # IDs of our own choice, so that two of them share a prefix
+    alice, bob, carol = ('ea2e9ef0-27aa-47d1-94ca-a7914952d1b5', 'ea2e1234-0000-4000-8000-000000000000',
+                         '0b5c7d1e-1111-4111-8111-111111111111')
+    with sqlite3.connect(db) as conn:
+        for rowid, player_id in enumerate((alice, bob, carol), start=1):
+            conn.execute('UPDATE users SET player_id = ? WHERE id = ?', (player_id, rowid))
+    conn.close()
+
+    # A unique prefix, in any case, and a full ID
+    assert f'ID:       {alice}' in run('show', '--user', 'ea2e9ef0').stdout
+    assert f'ID:       {alice}' in run('show', '--user', 'EA2E9').stdout
+    assert f'ID:       {carol}' in run('show', '--user', carol).stdout
+    # Both IDs of a command are resolved
+    run('add', '--friend', 'ea2e9', '0b5c')
+    assert run('show', '--friends', carol).stdout.count(alice) == 1
+
+    # An ambiguous prefix lists the candidates; no match and a short prefix are errors
+    ambiguous = run('show', '--user', 'ea2e', check=False)
+    assert ambiguous.returncode != 0
+    assert 'ambiguous' in ambiguous.stdout and alice in ambiguous.stdout and bob in ambiguous.stdout
+    for missing in ('ffff', '0b5'):
+        result = run('remove', '--user', missing, check=False)
+        assert result.returncode != 0 and 'not found' in result.stdout
+    # Nothing was removed
+    users = run('show', '--users').stdout
+    assert all(player_id in users for player_id in (alice, bob, carol))

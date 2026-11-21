@@ -21,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <print>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -53,6 +54,9 @@ Usage:
   pref-cli <path> remove --season
   pref-cli <path> remove --subscription <id>...
   pref-cli (-h | --help)
+
+A player ID (<id>, <friend>) can be abbreviated, as git abbreviates hashes: a unique prefix of 4 characters at least,
+in any case (ea2e9ef0 for ea2e9ef0-27aa-47d1-94ca-a7914952d1b5).
 )";
 
 // Where a command takes several values (`<id>...`), it does the same for each of them, and the changes of all go in
@@ -463,12 +467,11 @@ auto printSubscriptionNote() -> void
 
 using Errors = std::vector<std::string>;
 
-// The one place where an argument becomes a player ID: the ID of a user, as it is written
+// The one place where an argument becomes a player ID: the full ID of a user or a unique prefix of it
 [[nodiscard]] auto parsePlayerId(const GameData& data, const std::string_view arg)
     -> std::expected<PlayerId, std::string>
 {
-    if (userByPlayerId(data, arg)) { return PlayerId{arg}; }
-    return std::unexpected{fmt::format("player {} not found", arg)};
+    return resolvePlayerId(data, arg);
 }
 
 // A game ID is a number, all of the argument

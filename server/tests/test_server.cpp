@@ -556,6 +556,56 @@ TEST_CASE("friends")
     }
 }
 
+TEST_CASE("resolvePlayerId")
+{
+    auto data = GameData{};
+    const auto addUser = [&](const std::string_view id, const std::string_view name) {
+        auto& user = *data.add_users();
+        user.set_player_id(std::string{id});
+        user.set_player_name(std::string{name});
+    };
+    addUser("ea2e9ef0-27aa-47d1-94ca-a7914952d1b5", "Alice");
+    addUser("ea2e1234-0000-4000-8000-000000000000", "Bob");
+    addUser("0b5c7d1e-1111-4111-8111-111111111111", "Carol");
+    addUser("bob", "Short");
+    const auto resolve = [&](const std::string_view idOrPrefix) { return resolvePlayerId(data, idOrPrefix); };
+
+    SECTION("a full ID is itself")
+    {
+        REQUIRE(resolve("ea2e9ef0-27aa-47d1-94ca-a7914952d1b5") == "ea2e9ef0-27aa-47d1-94ca-a7914952d1b5");
+        REQUIRE(resolve("bob") == "bob"); // shorter than a prefix may be
+    }
+
+    SECTION("a unique prefix is the full ID, in any case")
+    {
+        REQUIRE(resolve("ea2e9") == "ea2e9ef0-27aa-47d1-94ca-a7914952d1b5");
+        REQUIRE(resolve("ea2e9ef0") == "ea2e9ef0-27aa-47d1-94ca-a7914952d1b5");
+        REQUIRE(resolve("EA2E9EF0-27") == "ea2e9ef0-27aa-47d1-94ca-a7914952d1b5");
+        REQUIRE(resolve("0b5c") == "0b5c7d1e-1111-4111-8111-111111111111");
+    }
+
+    SECTION("an ambiguous prefix lists the candidates")
+    {
+        const auto result = resolve("ea2e");
+        REQUIRE_FALSE(result);
+        REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("ambiguous"));
+        REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("ea2e9ef0-27aa-47d1-94ca-a7914952d1b5 Alice"));
+        REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("ea2e1234-0000-4000-8000-000000000000 Bob"));
+        REQUIRE_THAT(result.error(), not Catch::Matchers::ContainsSubstring("Carol"));
+    }
+
+    SECTION("no match, or a prefix too short, is an error")
+    {
+        REQUIRE_THAT(resolve("ffff").error(), Catch::Matchers::ContainsSubstring("not found"));
+        REQUIRE_THAT(
+            resolve("ea2e9ef0-27aa-47d1-94ca-a7914952d1b6").error(), Catch::Matchers::ContainsSubstring("not found"));
+        REQUIRE_THAT(resolve("0b5").error(), Catch::Matchers::ContainsSubstring("4 characters at least"));
+        REQUIRE_FALSE(resolve(""));
+        REQUIRE_FALSE(resolve("bo")); // a prefix of "bob", but too short
+        REQUIRE_FALSE(resolvePlayerId(GameData{}, "ea2e9ef0"));
+    }
+}
+
 TEST_CASE("seasons")
 {
     auto data = GameData{};

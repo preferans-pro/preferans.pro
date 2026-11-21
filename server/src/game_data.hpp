@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -92,6 +94,39 @@ concept Users = std::same_as<std::remove_const_t<T>, GameData> or std::same_as<s
 
 [[nodiscard]] inline auto userByPlayerName(const GameData& data, const PlayerNameView playerName)
 { return pref::find(data.users(), playerName, &User::player_name); }
+
+// The shortest prefix of a player ID that resolvePlayerId takes, as git takes 4 hex digits of a hash at least
+constexpr auto MinPlayerIdPrefix = std::size_t{4};
+
+// A player ID as pref-cli takes it, the way git takes a short hash: the full ID of a user is that user, whatever its
+// length; otherwise a prefix of MinPlayerIdPrefix characters at least, in any case (the IDs are lowercase UUIDs), is
+// the one user whose ID starts with it. No such user, or more than one, is an error that says so (with the candidates)
+[[nodiscard]] inline auto resolvePlayerId(const GameData& data, const std::string_view idOrPrefix)
+    -> std::expected<PlayerId, std::string>
+{
+    if (userByPlayerId(data, idOrPrefix)) { return PlayerId{idOrPrefix}; }
+    if (std::size(idOrPrefix) < MinPlayerIdPrefix) {
+        return std::unexpected{fmt::format(
+            "player ID '{}' not found (a prefix takes {} characters at least)", idOrPrefix, MinPlayerIdPrefix)};
+    }
+    const auto lower = [](const unsigned char c) { return static_cast<char>(std::tolower(c)); };
+    const auto startsWith = [&](const User& user) {
+        const auto& id = user.player_id();
+        return std::size(id) >= std::size(idOrPrefix)
+            and rng::equal(id | rv::take(std::size(idOrPrefix)) | rv::transform(lower), idOrPrefix | rv::transform(lower));
+    };
+    const auto matches = data.users() | rv::filter(startsWith) | rv::transform([](const User& user) { return &user; })
+        | rng::to_vector;
+    if (matches.empty()) { return std::unexpected{fmt::format("player ID '{}' not found", idOrPrefix)}; }
+    if (std::size(matches) > 1) {
+        const auto candidates = matches | rv::transform([](const User* user) {
+            return fmt::format("  {} {}", user->player_id(), user->player_name());
+        }) | rng::to_vector;
+        return std::unexpected{
+            fmt::format("player ID '{}' is ambiguous, candidates:\n{}", idOrPrefix, fmt::join(candidates, "\n"))};
+    }
+    return PlayerId{matches.front()->player_id()};
+}
 
 template<Users Data>
 [[nodiscard]] auto userPlayerId(const Data& data, const PlayerNameView playerName)
