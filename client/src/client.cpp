@@ -859,6 +859,7 @@ struct DeleteAccountWindow {
     bool isPending{}; // sent, not answered yet
     TextField password;
     GameText error = GameText::None; // what the server didn't accept
+    r::Rectangle windowBox{}; // where it was drawn last
 
     auto show() -> void
     {
@@ -1086,6 +1087,49 @@ struct OfferStatusMessage {
     }
 };
 
+// The windows of the client, which are stacked (`WindowStack`) and drawn over the scene from one table
+// (`windowTable`)
+enum class WindowId : std::uint8_t {
+    Login, // with the virtual keyboard under it
+    SignUp, // its terms of use first, then its fields, with the virtual keyboard under them
+    LoginTerms, // the terms of use at a login of a user who hasn't accepted them yet
+    Friends, // the friends panel of the lobby: always open there
+    ScoreSheet,
+    Scoreboard, // the overall scoreboard
+    Ladder,
+    Phrases,
+    Settings,
+    Logout, // the confirmation of the logout
+    DeleteAccount,
+    TalonDiscard, // the confirmation of the discard, or of going down three tricks
+    PlayerLeft,
+    PartyPopUp, // an invitation to a party, or a notice about the party
+    Count,
+};
+
+inline constexpr auto WindowCount = static_cast<std::size_t>(WindowId::Count);
+
+[[nodiscard]] constexpr auto windowIndex(const WindowId id) noexcept -> std::size_t
+{ return static_cast<std::size_t>(id); }
+
+// The stacking order of the windows, and who gets the mouse and the keys in this frame: the scene (the table, the
+// lobby, the toolbar) or a window, and which one
+struct WindowStack {
+    // bottom to top, every window, closed ones too: a window that opens goes on top
+    std::vector<WindowId> order = std::invoke([] {
+        auto ids = std::vector<WindowId>{};
+        for (auto i = 0uz; i < WindowCount; ++i) { ids.push_back(static_cast<WindowId>(i)); }
+        return ids;
+    });
+    std::array<std::vector<r::Rectangle>, WindowCount> rects; // where each open window was drawn in the last frame
+    std::array<bool, WindowCount> isOpen{}; // since the last look (at the start of the frame and before the windows)
+    std::optional<WindowId> hovered; // the topmost open window under the mouse
+    std::optional<WindowId> keyboard; // the topmost open window that takes the keys (typing, Enter)
+    bool isDragging{}; // a window is moved by its title bar: nothing gets the mouse
+    bool isMouseActive{}; // a button or the wheel of the mouse is used in this frame
+    bool areSceneKeysFree = true; // no open window takes a key: the lobby and the table get Enter and Escape
+};
+
 struct Mic {
     std::string status;
     bool isError{};
@@ -1250,6 +1294,7 @@ struct Context {
     OfferButton offerButton;
     OfferPopUp offerPopUp;
     OfferStatusMessage offerStatusMessage;
+    WindowStack windows;
     Ping ping;
     std::string url;
     std::map<CardNameView, r::Vector2> cardPositions;
@@ -1374,6 +1419,49 @@ struct Context {
     static auto ctx = Context{};
     return ctx;
 }
+
+// The window goes on top of the others
+auto raiseWindow(const WindowId id) -> void
+{
+    auto& order = ctx().windows.order;
+    if (const auto it = rng::find(order, id); it != std::end(order)) {
+        std::rotate(it, std::next(it), std::end(order));
+    }
+}
+
+// `upper` is stacked over `lower`
+[[nodiscard]] auto isWindowAbove(const WindowId upper, const WindowId lower) -> bool
+{
+    const auto& order = ctx().windows.order;
+    return rng::find(order, upper) > rng::find(order, lower);
+}
+
+// The mouse is for this window, for what it does with the mouse itself (raygui's widgets are locked instead): it isn't
+// over a window above this one, and no window is being moved. Over this window or over nothing, or a lower window.
+[[nodiscard]] auto ownsMouse(const WindowId id) -> bool
+{
+    const auto& windows = ctx().windows;
+    return not windows.isDragging and not(windows.hovered and isWindowAbove(*windows.hovered, id));
+}
+
+// The mouse is for the scene (the table, the lobby, the toolbar): it isn't over any window, and none is being moved
+[[nodiscard]] auto sceneOwnsMouse() -> bool
+{ return not ctx().windows.isDragging and not ctx().windows.hovered; }
+
+// The keys are for this window (typing, Enter, Tab, the arrows): it is the topmost open window that takes them.
+// Escape is not among them: it closes one window, see `beginWindowFrame`.
+[[nodiscard]] auto hasKeyboard(const WindowId id) -> bool
+{ return ctx().windows.keyboard == id; }
+
+// A key of the scene (the lobby: Enter is PLAY or ACCEPT, Escape is CANCEL or DECLINE; the table: Escape hides the
+// offer), unless an open window takes keys: they are of that window then
+[[nodiscard]] auto isSceneKeyPressed(const int key) -> bool
+{ return ctx().windows.areSceneKeysFree and r::Keyboard::IsKeyPressed(key); }
+
+// The window has drawn this (of several, e.g., the login and the virtual keyboard under it): the mouse over it is
+// over the window in the next frame
+auto addWindowRect(const WindowId id, const r::Rectangle& rect) -> void
+{ ctx().windows.rects[windowIndex(id)].push_back(rect); }
 
 [[nodiscard]] auto isAtlasDeck() noexcept -> bool
 { return ctx().settingsMenu.loadedDeck == "atlas"; }
@@ -4856,7 +4944,7 @@ auto drawAgreements(const float reservedTop) -> void
             const auto rowRect = r::Rectangle{anchor.x + pad, y, groupBoxWidth - pad * 2.f, pad};
             const auto nameLabelRect = r::Rectangle{anchor.x + pad, y, nameLabelWidth, pad};
             const auto valueLabelRect = r::Rectangle{valueColumnX, y, valueLabelWidth, pad};
-            const auto isRowHovered = mousePos.CheckCollision(rowRect);
+            const auto isRowHovered = sceneOwnsMouse() and mousePos.CheckCollision(rowRect);
             withGuiStyle(
                 LABEL,
                 TEXT_COLOR_NORMAL,
@@ -5170,8 +5258,9 @@ auto endKeyInputFrame() -> void
 // The keys of the login and the sign-up screens, for those without a keyboard: all the printable ASCII, laid out as an
 // ANSI keyboard. The caps lock stays on until pressed again and changes the letters only; the shift (either of the two)
 // changes every key and is off again after the next character or Tab. What is pressed goes to the field that has the
-// focus as the keys of a real keyboard do (`pushKeyInput`), the Tab and the Enter to its form.
-auto drawVirtualKeyboard(const float startY) -> void
+// focus as the keys of a real keyboard do (`pushKeyInput`), the Tab and the Enter to its form. It is a part of the
+// window `id` (the login, the sign-up), drawn with it.
+auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
 {
     static constexpr auto keyW = 100.f;
     static constexpr auto keyH = 80.f;
@@ -5251,6 +5340,7 @@ auto drawVirtualKeyboard(const float startY) -> void
     const auto spaceX = keyX(rows[3].keys.find('x')) + keyW * 0.5f;
     const auto spaceEndX = keyX(rows[3].keys.find('.')) + keyW * 2.f / 3.f;
     if (drawKey(spaceX, y, spaceEndX - spaceX, "␣")) { type(' '); }
+    addWindowRect(id, {startX, startY, keyboardWidth, y + keyH - startY});
 }
 
 // Under the fields of the login, where the player is told why it didn't work out
@@ -5451,10 +5541,12 @@ auto drawLoginScreen() -> void
     // again. What is typed then is not a change of the player: the answer stays told.
     static auto wasLoginPending = false;
     if (std::exchange(wasLoginPending, ctx().isLoginPending) and not ctx().isLoginPending) { typed = typedNow(); }
-
+    // the keys are of the window on top that takes them (see `hasKeyboard`), the mouse of the one under it
+    const auto isKeyboard = hasKeyboard(WindowId::Login);
+    const auto isPressed = ownsMouse(WindowId::Login) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
     // the field clicked is the one typed in, and the one Tab leaves; the eye leaves the field as it is
     const auto mousePos = r::Mouse::GetPosition();
-    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and not mousePos.CheckCollision(eye)) {
+    if (isPressed and not mousePos.CheckCollision(eye)) {
         isEditing = true;
         if (mousePos.CheckCollision(loginInputBox)) {
             activeField = LoginInputField::login;
@@ -5467,10 +5559,11 @@ auto drawLoginScreen() -> void
     // a click on the virtual keyboard doesn't take the field out of the edit mode
     if (ctx().virtualKeyboard.isVisible) {
         isEditing = true;
-        drawVirtualKeyboard(keyboardStartY);
+        drawVirtualKeyboard(WindowId::Login, keyboardStartY);
     }
     // what is sent stays as it is until the answer
-    const auto formKey = std::invoke([&] {
+    const auto formKey = std::invoke([&] -> std::optional<KeyInput::Kind> {
+        if (not isKeyboard) { return std::nullopt; }
         if (not isEditing or ctx().isLoginPending) { return takeFormKey(); }
         if (activeField == LoginInputField::login) {
             return editTextField(loginField, false, isLoginNameCharacter).formKey;
@@ -5485,6 +5578,8 @@ auto drawLoginScreen() -> void
 
     const auto loginText = ctx().localizeText(GameText::Login);
     withGuiFont(ctx().fontS, [&] { GuiWindowBox(textInputBox, loginText.c_str()); });
+    addWindowRect(WindowId::Login, textInputBox);
+    addWindowRect(WindowId::Login, switchButton);
     // hide x (close) button
     r::Rectangle{
         textInputBox.x + textInputBox.width - statusBarH - 2, textInputBox.y + 2, statusBarH - 4, statusBarH - 4}
@@ -5499,7 +5594,7 @@ auto drawLoginScreen() -> void
         not passwordViewActive,
         isActive(LoginInputField::password),
         GameText::Password);
-    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and mousePos.CheckCollision(eye)) {
+    if (isPressed and mousePos.CheckCollision(eye)) {
         passwordViewActive = not passwordViewActive;
     }
     drawEyeIcon(eye, passwordViewActive);
@@ -5794,8 +5889,6 @@ auto openUrl(const std::string& url) -> void
     return *layout;
 }
 
-[[nodiscard]] auto isMouseOverBlockingOverlay(r::Vector2 mousePos) -> bool;
-
 // What the player has done in the window of the terms of use, in this frame
 enum class TermsAnswer : std::uint8_t {
     None,
@@ -5804,11 +5897,13 @@ enum class TermsAnswer : std::uint8_t {
 };
 
 // The terms of use, in a window of their own, titled `title`: at the sign-up, before the fields, and at a login of a
-// user who hasn't accepted them yet. The player reads them to the end and accepts them (the button or Enter), or
-// declines them (the button, the cross of the window or Escape). The text is scrolled with the wheel, the keys (the
-// arrows, Page Up, Page Down, Home, End), the scroll bar, or by dragging the text itself, as on a touch screen; a click
-// on a link in it opens the link in a new tab.
-[[nodiscard]] auto drawTermsWindow(const float reservedTop, TermsWindow& terms, const GameText title) -> TermsAnswer
+// user who hasn't accepted them yet (the window `id`). The player reads them to the end and accepts them (the button or
+// Enter), or declines them (the button, the cross of the window or Escape, which the window stack handles: see the
+// `close` of the window in `windowTable`). The text is scrolled with the wheel, the keys (the arrows, Page Up, Page
+// Down, Home, End), the scroll bar, or by dragging the text itself, as on a touch screen; a click on a link in it opens
+// the link in a new tab.
+[[nodiscard]] auto drawTermsWindow(const WindowId id, const float reservedTop, TermsWindow& terms, const GameText title)
+    -> TermsAnswer
 {
     using Drag = TermsWindow::Drag;
     static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
@@ -5844,9 +5939,10 @@ enum class TermsAnswer : std::uint8_t {
         track.x - TermsBarGap * 0.5f, frame.y, frame.x + frame.width - track.x + TermsBarGap * 0.5f, frame.height};
 
     // The scroll, before anything is drawn: what is shown is where it is in this frame. A window over this one (the
-    // settings) takes the mouse.
+    // settings) takes the mouse, and one that takes the keys, the keys.
     const auto mousePos = r::Mouse::GetPosition();
-    const auto isMouseFree = not isMouseOverBlockingOverlay(mousePos);
+    const auto isMouseFree = ownsMouse(id);
+    const auto isKeyboard = hasKeyboard(id);
     const auto wasDragged = terms.drag != Drag::None;
     if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and isMouseFree) {
         if (const auto thumb = thumbAt(terms.scroll); maxScroll > 0.f and mousePos.CheckCollision(barArea)) {
@@ -5880,14 +5976,15 @@ enum class TermsAnswer : std::uint8_t {
     }
     // a page down leaves the last line of the previous one in sight
     const auto pageH = frame.height - TermsTextInsetY * 2.f - textLineH;
-    const auto isKeyPressed
-        = [](const KeyboardKey key) { return r::Keyboard::IsKeyPressed(key) or IsKeyPressedRepeat(key); };
+    const auto isKeyPressed = [&](const KeyboardKey key) {
+        return isKeyboard and (r::Keyboard::IsKeyPressed(key) or IsKeyPressedRepeat(key));
+    };
     if (isKeyPressed(KEY_DOWN)) { terms.scroll += textLineH; }
     if (isKeyPressed(KEY_UP)) { terms.scroll -= textLineH; }
     if (isKeyPressed(KEY_PAGE_DOWN)) { terms.scroll += pageH; }
     if (isKeyPressed(KEY_PAGE_UP)) { terms.scroll -= pageH; }
-    if (r::Keyboard::IsKeyPressed(KEY_HOME)) { terms.scroll = 0.f; }
-    if (r::Keyboard::IsKeyPressed(KEY_END)) { terms.scroll = maxScroll; }
+    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_HOME)) { terms.scroll = 0.f; }
+    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_END)) { terms.scroll = maxScroll; }
     terms.scroll = std::clamp(terms.scroll, 0.f, maxScroll);
     // they can be accepted once they have been seen to the end
     terms.isRead = terms.isRead or terms.scroll >= maxScroll - 1.f;
@@ -5896,6 +5993,7 @@ enum class TermsAnswer : std::uint8_t {
         const auto titleText = ctx().localizeText(title);
         return GuiWindowBox(window, titleText.c_str()) != 0;
     });
+    addWindowRect(id, window);
     DrawRectangleLinesEx(frame, 1.f, getGuiColor(LINE_COLOR));
     // the text, cut at the frame, which fades at an edge where there is more of it
     const auto textX = frame.x + TermsTextInsetX;
@@ -5966,13 +6064,10 @@ enum class TermsAnswer : std::uint8_t {
         // a drag of the text that ends over a button doesn't press it
         return std::pair{isAccepted and not wasDragged, isDeclined and not wasDragged};
     });
-    // Escape closes the settings first, when they are open over the window
-    const auto isEscaped = r::Keyboard::IsKeyPressed(KEY_ESCAPE) and not ctx().settingsMenu.isVisible;
-    if (isDeclineClicked or isClosed or isEscaped) { return TermsAnswer::Declined; }
-    if (terms.isRead
-        and (isAcceptClicked or r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER))) {
-        return TermsAnswer::Accepted;
-    }
+    if (isDeclineClicked or isClosed) { return TermsAnswer::Declined; }
+    const auto isEnterPressed
+        = isKeyboard and (r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER));
+    if (terms.isRead and (isAcceptClicked or isEnterPressed)) { return TermsAnswer::Accepted; }
     return TermsAnswer::None;
 }
 
@@ -5986,7 +6081,7 @@ auto drawSignUpScreen(const float reservedTop) -> void
     // the click that has shown it is not for it
     if (std::exchange(signUp.isJustShown, false)) { return; }
     if (not signUp.areTermsAccepted) {
-        switch (drawTermsWindow(reservedTop, signUp.terms, GameText::SignUp)) {
+        switch (drawTermsWindow(WindowId::SignUp, reservedTop, signUp.terms, GameText::SignUp)) {
         case TermsAnswer::None: break;
         case TermsAnswer::Accepted: signUp.areTermsAccepted = true; break;
         case TermsAnswer::Declined: signUp = {}; break; // the login is shown again
@@ -6021,9 +6116,13 @@ auto drawSignUpScreen(const float reservedTop) -> void
         return signUp.confirmation;
     };
     const auto mousePos = r::Mouse::GetPosition();
+    // the mouse of the window on top under it, the keys of the window on top that takes them
     const auto isClicked = [&](const r::Rectangle& rect) {
-        return r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and mousePos.CheckCollision(rect);
+        return ownsMouse(WindowId::SignUp)
+            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)
+            and mousePos.CheckCollision(rect);
     };
+    const auto isKeyboard = hasKeyboard(WindowId::SignUp);
     static constexpr auto fields = std::array{Field::Name, Field::Password, Field::Confirmation};
     // the field clicked is the one typed in
     for (const auto field : fields) {
@@ -6033,9 +6132,10 @@ auto drawSignUpScreen(const float reservedTop) -> void
     // the keyboard, and the virtual one
     const auto switchButton = loginSwitchButtonRect(window);
     if (ctx().virtualKeyboard.isVisible) {
-        drawVirtualKeyboard(switchButton.y + switchButton.height + LoginSwitchButtonGap);
+        drawVirtualKeyboard(WindowId::SignUp, switchButton.y + switchButton.height + LoginSwitchButtonGap);
     }
     const auto edit = std::invoke([&] {
+        if (not isKeyboard) { return TextEdit{}; }
         if (signUp.activeField == Field::Name) { return editTextField(signUp.name, false, isSignUpNameCharacter); }
         return editTextField(bufferOf(signUp.activeField), true, passwordCharacters(MaxPasswordLength));
     });
@@ -6065,6 +6165,8 @@ auto drawSignUpScreen(const float reservedTop) -> void
         const auto title = ctx().localizeText(GameText::SignUp);
         GuiWindowBox(window, title.c_str());
     });
+    addWindowRect(WindowId::SignUp, window);
+    addWindowRect(WindowId::SignUp, switchButton);
     // hide x (close) button
     r::Rectangle{window.x + window.width - statusBarH - 2, window.y + 2, statusBarH - 4, statusBarH - 4}.Draw(
         getGuiColor(BUTTON, BASE_COLOR_NORMAL));
@@ -6115,31 +6217,33 @@ auto drawSignUpScreen(const float reservedTop) -> void
     }
 }
 
-// A user who hasn't accepted the terms of use yet, at a login with the password or the token: the server has asked
-// them to accept the terms first. Accepted, the login is sent again, with them accepted; declined, the player isn't
-// logged in, and is told why at the window of the login (the token stays: the next login with it asks again).
-auto drawLoginTerms(const float reservedTop) -> void
+// The terms of use at a login are declined (DECLINE, the cross of the window, Escape): the player isn't logged in, and
+// is told why at the window of the login (the token stays: the next login with it asks again)
+auto declineLoginTerms() -> void
 {
-    auto& loginTerms = ctx().loginTerms;
-    if (ctx().isLoggedIn or not loginTerms.isVisible) { return; }
-    const auto answer = drawTermsWindow(reservedTop, loginTerms.window, GameText::Login);
-    if (answer == TermsAnswer::None) { return; }
-    loginTerms = {};
-    if (answer == TermsAnswer::Accepted) {
-        // on a new connection: the password, kept until now, or the token
-        ctx().acceptTermsOnLogin = true;
-        setupWebsocket();
-        return;
-    }
+    ctx().loginTerms = {};
     ctx().password.clear();
     ctx().isLoginInProgress = false; // the window of the login is shown again
     failLogin(GameText::AcceptTermsToLogIn);
 }
 
-[[nodiscard]] auto isVisible(auto& widget) -> bool
+// A user who hasn't accepted the terms of use yet, at a login with the password or the token: the server has asked
+// them to accept the terms first. Accepted, the login is sent again, with them accepted; declined, see
+// `declineLoginTerms`.
+auto drawLoginTerms(const float reservedTop) -> void
 {
-    if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)) { widget.isVisible = false; }
-    return widget.isVisible;
+    auto& loginTerms = ctx().loginTerms;
+    if (ctx().isLoggedIn or not loginTerms.isVisible) { return; }
+    const auto answer = drawTermsWindow(WindowId::LoginTerms, reservedTop, loginTerms.window, GameText::Login);
+    if (answer == TermsAnswer::None) { return; }
+    if (answer == TermsAnswer::Accepted) {
+        loginTerms = {};
+        // on a new connection: the password, kept until now, or the token
+        ctx().acceptTermsOnLogin = true;
+        setupWebsocket();
+        return;
+    }
+    declineLoginTerms();
 }
 
 [[nodiscard]] constexpr auto makeMessageBoxRect(const r::Vector2 pos) noexcept -> r::Rectangle
@@ -6193,41 +6297,9 @@ auto drawLoginTerms(const float reservedTop) -> void
     return rect;
 }
 
-[[nodiscard]] auto isMouseOverBlockingOverlay(const r::Vector2 mousePos = r::Mouse::GetPosition()) -> bool
-{
-    if (ctx().settingsMenu.isVisible
-        and hasArea(ctx().settingsMenu.windowBox)
-        and mousePos.CheckCollision(ctx().settingsMenu.windowBox)) {
-        return true;
-    }
-    if (ctx().speechBubbleMenu.isVisible
-        and hasArea(ctx().speechBubbleMenu.windowBox)
-        and mousePos.CheckCollision(ctx().speechBubbleMenu.windowBox)) {
-        return true;
-    }
-    if (ctx().overallScoreboard.isVisible
-        and hasArea(ctx().overallScoreboard.windowBox)
-        and mousePos.CheckCollision(ctx().overallScoreboard.windowBox)) {
-        return true;
-    }
-    if (ctx().ladderMenu.isVisible
-        and hasArea(ctx().ladderMenu.windowBox)
-        and mousePos.CheckCollision(ctx().ladderMenu.windowBox)) {
-        return true;
-    }
-    if (ctx().friendsPanel.isVisible and mousePos.CheckCollision(ctx().friendsPanel.windowBox)) { return true; }
-    if (ctx().scoreSheet.isVisible and mousePos.CheckCollision(scoreSheetRect())) { return true; }
-    if (ctx().logoutMessage.isVisible and mousePos.CheckCollision(logoutMessageRect())) { return true; }
-    if (ctx().talonDiscardPopUp.isVisible and mousePos.CheckCollision(talonDiscardPopUpRect())) { return true; }
-    if (ctx().playerLeftPopUp.isVisible
-        and mousePos.CheckCollision(makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f}))) {
-        return true;
-    }
-    const auto isPartyPopUpVisible = not ctx().isGameStarted
-        and (not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text));
-    if (isPartyPopUpVisible and mousePos.CheckCollision(partyPopUpRect())) { return true; }
-    return false;
-}
+// where `drawPlayerLeftPopUp` draws it
+[[nodiscard]] auto playerLeftPopUpRect() noexcept -> r::Rectangle
+{ return makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f}); }
 
 [[maybe_unused]] auto drawMessageBox(
     const r::Vector2& pos, const std::string& title, const std::string& message, const std::string& buttons) -> int;
@@ -6254,7 +6326,7 @@ auto forgetSession(const char* const reason) -> void
 
 auto drawLogoutMessage() -> void
 {
-    if (not isVisible(ctx().logoutMessage)) { return; }
+    if (not ctx().logoutMessage.isVisible) { return; }
     assert(ctx().isLoggedIn);
     const auto messageBox = logoutMessageRect();
     const auto clicked = withGuiFont(ctx().fontS, [&] {
@@ -6284,10 +6356,8 @@ auto drawDeleteAccountWindow() -> void
         window.hide();
         return;
     }
-    if (r::Keyboard::IsKeyPressed(KEY_ESCAPE) and not window.isPending) {
-        window.hide();
-        return;
-    }
+    // Escape closes it unless it is pending, see `windowTable`
+    const auto isKeyboard = hasKeyboard(WindowId::DeleteAccount);
     static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
     static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
     const auto fontSize = ctx().fontSizeS();
@@ -6303,6 +6373,7 @@ auto drawDeleteAccountWindow() -> void
     const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
                                                  : VirtualH * 0.42f - height * 0.5f;
     const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    window.windowBox = box;
     const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
     auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
     const auto isClosed = withGuiFont(ctx().fontS, [&] {
@@ -6323,7 +6394,7 @@ auto drawDeleteAccountWindow() -> void
     y += pad;
     const auto passwordBox = r::Rectangle{inner.x, y, inner.width, rowH};
     auto isEnterPressed = false;
-    if (not window.isPending) {
+    if (not window.isPending and isKeyboard) {
         // users made with pref-cli aren't held to the rules of the passwords: only a bound
         static constexpr auto maxPasswordSize = 256uz;
         const auto edit = editTextField(window.password, true, passwordCharacters(maxPasswordSize));
@@ -6361,8 +6432,11 @@ auto drawDeleteAccountWindow() -> void
 
 auto drawPlayerLeftPopUp() -> void
 {
-    if (r::Keyboard::IsKeyPressed(KEY_ENTER)) { ctx().playerLeftPopUp.isVisible = false; }
-    if (not isVisible(ctx().playerLeftPopUp) or not ctx().isLoggedIn) { return; }
+    // Enter is OK, Escape closes it as well (see `windowTable`)
+    if (hasKeyboard(WindowId::PlayerLeft) and r::Keyboard::IsKeyPressed(KEY_ENTER)) {
+        ctx().playerLeftPopUp.isVisible = false;
+    }
+    if (not ctx().playerLeftPopUp.isVisible or not ctx().isLoggedIn) { return; }
     if (ctx().window.GetTime() >= ctx().playerLeftPopUp.visibleUntil) {
         ctx().playerLeftPopUp.clear();
         return;
@@ -6525,11 +6599,6 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
     ctx().tooltip = formatAwards(awards);
 }
 
-// A key of the lobby (Enter: PLAY, ACCEPT; Escape: CANCEL, DECLINE), unless the window of the deletion of the account
-// is open: the keys are of that window then
-[[nodiscard]] auto isLobbyKeyPressed(const int key) -> bool
-{ return not ctx().deleteAccountWindow.isVisible and r::Keyboard::IsKeyPressed(key); }
-
 auto drawConnectedPlayers() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -6615,7 +6684,7 @@ auto drawConnectedPlayers() -> void
         const auto badgeRect
             = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + gap, namePos.y + nameSize.y * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
-        if (not isMouseOverBlockingOverlay()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
+        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
         const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
         const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
         fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
@@ -6664,7 +6733,7 @@ auto drawConnectedPlayers() -> void
     // FIXME: After reconnection, startGameButton is incorectly always visible
     if (not isMatch
         and ctx().startGameButton.isVisible
-        and (isLobbyKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
+        and (isSceneKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         startReadyCheck(ctx().myPlayerId);
         return;
@@ -6674,8 +6743,7 @@ auto drawConnectedPlayers() -> void
         and not ctx().startGameButton.isVisible
         and isReadyCheckAccepted(ctx().myPlayerId)
         and not isReadyCheckSucceeded()) {
-        if (isLobbyKeyPressed(KEY_ESCAPE)
-            or GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) {
+        if (isSceneKeyPressed(KEY_ESCAPE) or GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) {
             ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
             sendReadyCheck(ReadyCheckState::DECLINED);
             evaluateReadyCheck(ctx().myPlayerId);
@@ -6683,10 +6751,10 @@ auto drawConnectedPlayers() -> void
         return;
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
-    const auto isAccepted = isLobbyKeyPressed(KEY_ENTER)
+    const auto isAccepted = isSceneKeyPressed(KEY_ENTER)
         or GuiButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
                      ctx().localizeText(GameText::ACCEPT).c_str());
-    const auto isDeclined = isLobbyKeyPressed(KEY_ESCAPE)
+    const auto isDeclined = isSceneKeyPressed(KEY_ESCAPE)
         or GuiButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
                      ctx().localizeText(GameText::DECLINE).c_str());
     if (not isAccepted and not isDeclined) { return; }
@@ -6739,6 +6807,8 @@ auto drawFriendsPanel() -> void
             return;
         }
         const auto mousePos = r::Mouse::GetPosition();
+        // the bar and the wheel, and the tooltips of the buttons, are for the mouse that isn't over a window above
+        const auto isMouse = ownsMouse(WindowId::Friends);
         if (maxFirstRow > 0) {
             const auto trackH = rowH * rowCount;
             // as wide as the other scroll bars of the game, at the right edge inside the border
@@ -6747,10 +6817,12 @@ auto drawFriendsPanel() -> void
             const auto thumbH = trackH * rowCount / static_cast<float>(std::size(panel.friends));
             // the bar is grabbed a little beside it as well, between the buttons and the edge of the panel
             const auto grab = r::Rectangle{track.x - pad * 0.3f, track.y, track.width + pad * 0.3f, trackH};
-            if (r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) and mousePos.CheckCollision(grab)) {
+            if (isMouse and r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) and mousePos.CheckCollision(grab)) {
                 const auto part = std::clamp((mousePos.y - track.y - thumbH * 0.5f) / (trackH - thumbH), 0.f, 1.f);
                 panel.firstRow = static_cast<std::size_t>(std::lround(part * static_cast<float>(maxFirstRow)));
-            } else if (const auto wheel = r::Mouse::GetWheelMove(); wheel != 0.f and mousePos.CheckCollision(bounds)) {
+            } else if (
+                const auto wheel = r::Mouse::GetWheelMove();
+                isMouse and wheel != 0.f and mousePos.CheckCollision(bounds)) {
                 const auto row = static_cast<std::ptrdiff_t>(panel.firstRow) - (wheel > 0.f ? 1 : -1);
                 panel.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
             }
@@ -6831,7 +6903,7 @@ auto drawFriendsPanel() -> void
             if (isClicked and canAct) {
                 sendPartyInvite(f.id, isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE);
                 panel.invited.insert_or_assign(f.id, ctx().window.GetTime());
-            } else if (canAct and mousePos.CheckCollision(button)) {
+            } else if (canAct and isMouse and mousePos.CheckCollision(button)) {
                 ctx().tooltip = ctx().localizeText(isInParty ? GameText::AskToJoinParty : GameText::InviteToParty);
             }
         }
@@ -7009,6 +7081,7 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
                                          : r::Vector2{pos.x + offset, pos.y + static_cast<float>(i) * cardGapY};
     };
     const auto hoveredIndex = std::invoke([&] {
+        if (not sceneOwnsMouse()) { return -1; } // the mouse is over a window
         auto reversed = rv::iota(0, std::ssize(player.hand)) | rv::reverse;
         const auto it = rng::find_if(reversed, [&](const auto i) {
             const auto card = toPos(i);
@@ -7304,7 +7377,7 @@ auto drawOfferButton() -> void
             ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{extraTricks} : std::nullopt);
         const auto maxOfferText = currentOfferText(
             ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{maxTricks} : std::nullopt);
-        if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)) {
+        if (isSceneKeyPressed(KEY_ESCAPE)) {
             ctx().offerButton.isVisible = false;
             return;
         }
@@ -7730,7 +7803,7 @@ auto sendBid(const std::string& bid, const bool finalBid, const std::size_t rank
 auto drawBiddingMenu() -> void
 {
     if (not ctx().bidding.isVisible or isInitialDealAnimating()) { return; }
-    const auto isBlockedByOverlay = isMouseOverBlockingOverlay();
+    const auto isBlockedByOverlay = not sceneOwnsMouse();
     const auto finalBid = (std::size(ctx().discardedTalon) == 2) or (ctx().stage == WITHOUT_TALON);
     auto enabled = BidTable | rv::join | rv::filter([&](const std::string_view bid) {
                        return not std::empty(bid)
@@ -7793,7 +7866,8 @@ auto drawBiddingMenu() -> void
     }
 }
 
-// TODO: implement Z-ordering of windows
+// A decision of the table (whisting, how to play): a part of the scene, under the windows, which take the mouse over
+// them
 auto drawMenu(
     const auto& allButtons,
     const bool isVisible,
@@ -7801,7 +7875,7 @@ auto drawMenu(
     std::invocable<GameText> auto&& filterButton) -> void
 {
     if (not isVisible) { return; }
-    const auto isBlockedByOverlay = isMouseOverBlockingOverlay();
+    const auto isBlockedByOverlay = not sceneOwnsMouse();
     static constexpr auto cellW = VirtualW / 6.f;
     static constexpr auto cellH = cellW * 0.5f;
     static constexpr auto gap = cellH / 10.f;
@@ -8015,7 +8089,7 @@ auto handleTalonCardClick(std::list<const Card*>& hand) -> void
 {
     if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { return; }
     const auto mousePos = r::Mouse::GetPosition();
-    if (isMouseOverBlockingOverlay(mousePos)) { return; }
+    if (not sceneOwnsMouse()) { return; }
     const auto hit = [&](const Card* c) {
         return r::Rectangle{ctx().cardPositions[c->name], c->faceTexture().GetSize()}.CheckCollision(mousePos);
     };
@@ -8472,7 +8546,7 @@ auto speechBubbleCooldown() -> void
 
 auto drawSpeechBubbleMenu() -> void
 {
-    if (not isVisible(ctx().speechBubbleMenu)) { return; }
+    if (not ctx().speechBubbleMenu.isVisible) { return; }
     static const auto sendButtonOrInputH = ctx().fontSizeS() * 1.5f;
     const auto inputPos = r::Vector2{
         ctx().speechBubbleMenu.windowBoxPos.x + SpeechBubbleMenu::Margin,
@@ -8502,11 +8576,12 @@ auto drawSpeechBubbleMenu() -> void
             SpeechBubbleMenu::windowBoxW,
             phrasesWindowBoxH};
         ctx().speechBubbleMenu.isVisible = not GuiWindowBox(ctx().speechBubbleMenu.windowBox, phrasesText.c_str());
+        // typed in while the window is the one on top that takes the keys
         GuiTextBox(
             r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, sendButtonOrInputH},
             std::data(input),
             std::ssize(input),
-            true);
+            hasKeyboard(WindowId::Phrases));
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             GuiListView(
                 {phrasesListView.x, phrasesListView.y, SpeechBubbleMenu::ListViewW, phrasesListViewH},
@@ -8537,7 +8612,7 @@ auto drawSpeechBubbleMenu() -> void
 
 auto drawSettingsMenu() -> void
 {
-    if (not isVisible(ctx().settingsMenu)) { return; }
+    if (not ctx().settingsMenu.isVisible) { return; }
     const auto deck = std::vector{
         ctx().localizeText(GameText::Atlas),
         ctx().localizeText(GameText::Poker),
@@ -8916,7 +8991,7 @@ enum class ShapeRotation {
 
 auto drawScoreSheet() -> void
 {
-    if (not isVisible(ctx().scoreSheet)) { return; }
+    if (not ctx().scoreSheet.isVisible) { return; }
 
     const auto thick = getGuiButtonBorderWidth();
     const auto borderColor = getGuiColor(BORDER_COLOR_NORMAL);
@@ -9358,7 +9433,7 @@ auto drawScoreSheet() -> void
 
 auto drawOverallScoreboard() -> void
 {
-    if (not isVisible(ctx().overallScoreboard) or std::size(ctx().overallScoreboard.table) < 2) { return; }
+    if (not ctx().overallScoreboard.isVisible or std::size(ctx().overallScoreboard.table) < 2) { return; }
     static constexpr auto maxVisibleRowCount = 10.f;
     static const auto cellSize = r::Vector2{VirtualW / 10.f, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
     static auto panelView = r::Rectangle{};
@@ -9441,7 +9516,7 @@ auto drawOverallScoreboard() -> void
 
 auto drawLadder() -> void
 {
-    if (not isVisible(ctx().ladderMenu)) { return; }
+    if (not ctx().ladderMenu.isVisible) { return; }
     struct RankedPlayer {
         PlayerName name;
         int mmr{};
@@ -9515,7 +9590,7 @@ auto drawLadder() -> void
                     + static_cast<float>(GetTextWidth(left.c_str()));
                 const auto badgeRect
                     = drawStarsBadge(ctx().fontS, badge, leftTextEndX + badgeGap, rowTop + rowH * 0.5f);
-                showAwardsTooltip(badgeRect, awards);
+                if (ownsMouse(WindowId::Ladder)) { showAwardsTooltip(badgeRect, awards); }
                 const auto color
                     = mmrValue > 0 ? greenColor() : (mmrValue < 0 ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL));
                 ctx().fontS.DrawText(
@@ -9911,7 +9986,7 @@ auto drawVersion() -> void
 auto handleMousePress() -> void
 {
     if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) or ctx().isGameFreezed) { return; }
-    if (isMouseOverBlockingOverlay()) { return; }
+    if (not sceneOwnsMouse()) { return; } // a window under the mouse has it
     if (ctx().stage == GameStage::PLAYING) {
         if (isOfferPending()) { return; }
         if ((not isMyTurn() or isSomeonePlayingOnMyBehalf()) and not isMyTurnOnBehalfOfSomeone()) { return; }
@@ -9944,28 +10019,367 @@ auto handleMousePress() -> void
     handleTalonCardClick(ctx().myPlayer().hand);
 }
 
-// TODO: Prevent interaction with other buttons during settings menu movement
-template<typename Menu>
-auto updateMenuPosition(Menu& menu) -> void
+// How a window is moved by its title bar: what every movable window has (`moving`, `grabOffset`, `windowBoxPos`,
+// `windowBoxW`)
+struct WindowDrag {
+    bool* moving{};
+    r::Vector2* grabOffset{};
+    r::Vector2* windowBoxPos{};
+    float windowBoxW{};
+};
+
+[[nodiscard]] auto windowDrag(auto& window) -> WindowDrag
+{ return {&window.moving, &window.grabOffset, &window.windowBoxPos, window.windowBoxW}; }
+
+// The title bar of a window, without its close button: where it is grabbed to be moved
+[[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
 {
-    if (not menu.isVisible) { return; }
-    const auto mouse = r::Mouse::GetPosition();
-    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
-        const auto titleBar = r::Rectangle{
-            menu.windowBoxPos.x,
-            menu.windowBoxPos.y,
-            menu.windowBoxW - (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f,
-            RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
-        if (mouse.CheckCollision(titleBar)) {
-            GuiLock();
-            menu.moving = true;
-            menu.grabOffset = r::Vector2{mouse.x - menu.windowBoxPos.x, mouse.y - menu.windowBoxPos.y};
+    return {
+        drag.windowBoxPos->x,
+        drag.windowBoxPos->y,
+        drag.windowBoxW - (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f,
+        RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
+}
+
+// A window of the client, as the window stack sees it (see `windowTable`)
+struct WindowEntry {
+    WindowId id{};
+    // It is shown: drawn over the scene, under the mouse, maybe taking the keys. A window that becomes open goes on
+    // top of the others.
+    bool (*isOpen)() = nullptr;
+    // Draws it if it is open: called every frame, in the order of the stack, so that a window that does something while
+    // closed too (the login keeps its fields) goes on doing it. raygui is locked while the mouse is used over a window
+    // above it (`isWindowLocked`); what the window does with the mouse itself asks `ownsMouse`, and with the keys
+    // `hasKeyboard`.
+    void (*draw)(float reservedTop) = nullptr;
+    // Where it is, after `draw`. Empty for a window that `draw` places itself (`addWindowRect`): one of several pieces
+    // (the login with the virtual keyboard under it) or whose place is known only there.
+    r::Rectangle (*rect)() = nullptr;
+    // Escape closes it, when it is the topmost open window whose `close` closes it (returns true; false: not now, the
+    // window under it is tried). Empty: Escape doesn't close it.
+    bool (*close)() = nullptr;
+    // It takes the keys (typing, Enter, Tab, the arrows): it gets them when it is the topmost open window that does
+    bool takesKeys{};
+    // It is moved by its title bar (when there is one: the friends panel only once it is placed)
+    std::optional<WindowDrag> (*drag)() = nullptr;
+};
+
+[[nodiscard]] auto isTableShown() -> bool
+{ return ctx().isLoggedIn and ctx().isGameStarted and ctx().areAllPlayersJoined(); }
+
+// Every window of the client, one entry for each `WindowId`, in any order: windows that open in the same frame go on
+// top in the order of the table. A new window is registered with an entry here (and its `WindowId`): the stack draws it
+// over the scene, raises it when it opens or is clicked, gives it the mouse over it and, if it takes them, the keys.
+inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
+    {.id = WindowId::Login,
+     .isOpen =
+         [] {
+             return not ctx().isLoggedIn
+                 and not ctx().isLoginInProgress
+                 and not ctx().signUp.isVisible
+                 and not ctx().loginTerms.isVisible;
+         },
+     .draw = [](float) { drawLoginScreen(); },
+     .takesKeys = true},
+    {.id = WindowId::SignUp,
+     .isOpen = [] { return not ctx().isLoggedIn and not ctx().isLoginInProgress and ctx().signUp.isVisible; },
+     .draw = [](const float reservedTop) { drawSignUpScreen(reservedTop); },
+     .close =
+         [] {
+             if (ctx().signUp.areTermsAccepted) { return false; } // Escape declines the terms, not the fields
+             ctx().signUp = {}; // the login is shown again
+             return true;
+         },
+     .takesKeys = true},
+    {.id = WindowId::LoginTerms,
+     .isOpen = [] { return not ctx().isLoggedIn and ctx().loginTerms.isVisible; },
+     .draw = [](const float reservedTop) { drawLoginTerms(reservedTop); },
+     .close =
+         [] {
+             declineLoginTerms();
+             return true;
+         },
+     .takesKeys = true},
+    {.id = WindowId::Friends,
+     .isOpen = [] { return ctx().friendsPanel.isVisible; },
+     .draw = [](float) { drawFriendsPanel(); },
+     .rect = [] { return ctx().friendsPanel.windowBox; },
+     .drag = []() -> std::optional<WindowDrag> {
+         if (not ctx().friendsPanel.positioned) { return {}; } // it is placed when it is drawn first
+         return windowDrag(ctx().friendsPanel);
+     }},
+    {.id = WindowId::ScoreSheet,
+     .isOpen = [] { return isTableShown() and ctx().scoreSheet.isVisible; },
+     .draw =
+         [](float) {
+             if (isTableShown()) { drawScoreSheet(); }
+         },
+     .rect = [] { return scoreSheetRect(); },
+     .close =
+         [] {
+             ctx().scoreSheet.isVisible = false;
+             return true;
+         }},
+    {.id = WindowId::Scoreboard,
+     .isOpen =
+         [] {
+             return ctx().isLoggedIn
+                 and ctx().overallScoreboard.isVisible
+                 and std::size(ctx().overallScoreboard.table) >= 2;
+         },
+     .draw =
+         [](float) {
+             if (ctx().isLoggedIn) { drawOverallScoreboard(); }
+         },
+     .rect = [] { return ctx().overallScoreboard.windowBox; },
+     .close =
+         [] {
+             ctx().overallScoreboard.isVisible = false;
+             return true;
+         },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().overallScoreboard); }},
+    {.id = WindowId::Ladder,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().ladderMenu.isVisible; },
+     .draw =
+         [](float) {
+             if (ctx().isLoggedIn) { drawLadder(); }
+         },
+     .rect = [] { return ctx().ladderMenu.windowBox; },
+     .close =
+         [] {
+             ctx().ladderMenu.isVisible = false;
+             return true;
+         },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().ladderMenu); }},
+    {.id = WindowId::Phrases,
+     .isOpen = [] { return isTableShown() and ctx().speechBubbleMenu.isVisible; },
+     .draw =
+         [](float) {
+             if (isTableShown()) { drawSpeechBubbleMenu(); }
+         },
+     .rect = [] { return ctx().speechBubbleMenu.windowBox; },
+     .close =
+         [] {
+             ctx().speechBubbleMenu.isVisible = false;
+             return true;
+         },
+     .takesKeys = true, // the text of a phrase is typed
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().speechBubbleMenu); }},
+    {.id = WindowId::Settings,
+     .isOpen = [] { return ctx().settingsMenu.isVisible; },
+     .draw = [](float) { drawSettingsMenu(); },
+     .rect = [] { return ctx().settingsMenu.windowBox; },
+     .close =
+         [] {
+             ctx().settingsMenu.isVisible = false;
+             return true;
+         },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().settingsMenu); }},
+    {.id = WindowId::Logout,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().logoutMessage.isVisible; },
+     .draw = [](float) { drawLogoutMessage(); },
+     .rect = [] { return logoutMessageRect(); },
+     .close =
+         [] {
+             ctx().logoutMessage.isVisible = false;
+             return true;
+         },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().logoutMessage); }},
+    {.id = WindowId::DeleteAccount,
+     .isOpen = [] { return ctx().deleteAccountWindow.isVisible; },
+     .draw = [](float) { drawDeleteAccountWindow(); },
+     .rect = [] { return ctx().deleteAccountWindow.windowBox; },
+     .close =
+         [] {
+             if (ctx().deleteAccountWindow.isPending) { return false; } // until the server answers
+             ctx().deleteAccountWindow.hide();
+             return true;
+         },
+     .takesKeys = true}, // the password, Enter
+    {.id = WindowId::TalonDiscard,
+     .isOpen = [] { return isTableShown() and ctx().talonDiscardPopUp.isVisible; },
+     .draw =
+         [](float) {
+             if (isTableShown()) { drawTalonDiscardPopUp(); }
+         },
+     .rect = [] { return talonDiscardPopUpRect(); },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().talonDiscardPopUp); }},
+    {.id = WindowId::PlayerLeft,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().playerLeftPopUp.isVisible; },
+     .draw = [](float) { drawPlayerLeftPopUp(); },
+     .rect = [] { return playerLeftPopUpRect(); },
+     .close =
+         [] {
+             ctx().playerLeftPopUp.isVisible = false;
+             return true;
+         },
+     .takesKeys = true}, // Enter is OK
+    {.id = WindowId::PartyPopUp,
+     .isOpen =
+         [] {
+             return ctx().isLoggedIn
+                 and not ctx().isGameStarted
+                 and (not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text));
+         },
+     .draw =
+         [](float) {
+             drawPartyInvitePopUp();
+             drawPartyNotice(); // when there is no invitation
+         },
+     .rect = [] { return partyPopUpRect(); }},
+}};
+
+// Where the entry of each window is in the table
+inline constexpr auto windowSlots = std::invoke([] {
+    auto slots = std::array<std::size_t, WindowCount>{};
+    slots.fill(WindowCount);
+    for (auto i = 0uz; i < WindowCount; ++i) { slots[windowIndex(windowTable[i].id)] = i; }
+    return slots;
+});
+
+static_assert(
+    std::ranges::none_of(windowSlots, [](const std::size_t slot) { return slot == WindowCount; }),
+    "every window has an entry in the table, one");
+
+[[nodiscard]] auto windowEntry(const WindowId id) -> const WindowEntry&
+{ return windowTable[windowSlots[windowIndex(id)]]; }
+
+// A window that has opened since the last look goes on top (several at once in the order of the table); where a closed
+// one was drawn is forgotten
+auto updateOpenWindows() -> void
+{
+    auto& stack = ctx().windows;
+    for (const auto& window : windowTable) {
+        const auto i = windowIndex(window.id);
+        const auto isOpen = window.isOpen();
+        if (isOpen and not stack.isOpen[i]) { raiseWindow(window.id); }
+        if (not isOpen) { stack.rects[i].clear(); }
+        stack.isOpen[i] = isOpen;
+    }
+}
+
+// The topmost open window that is drawn under the mouse
+[[nodiscard]] auto windowUnderMouse(const r::Vector2& mouse) -> std::optional<WindowId>
+{
+    const auto& stack = ctx().windows;
+    for (const auto id : stack.order | rv::reverse) {
+        const auto i = windowIndex(id);
+        if (stack.isOpen[i]
+            and rng::any_of(stack.rects[i], [&](const r::Rectangle& rect) { return mouse.CheckCollision(rect); })) {
+            return id;
         }
     }
-    if (not menu.moving) { return; }
-    menu.windowBoxPos.x = mouse.x - menu.grabOffset.x;
-    menu.windowBoxPos.y = mouse.y - menu.grabOffset.y;
-    if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) { menu.moving = false; };
+    return {};
+}
+
+// A button or the wheel of the mouse is used in this frame
+[[nodiscard]] auto isMouseUsed() -> bool
+{
+    static constexpr auto buttons = std::array{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE};
+    return r::Mouse::GetWheelMove() != 0.f or rng::any_of(buttons, [](const int button) {
+               return IsMouseButtonPressed(button) or IsMouseButtonDown(button) or IsMouseButtonReleased(button);
+           });
+}
+
+// The start of a frame, before anything else sees the mouse or the keys:
+// - Escape closes one window: the topmost open one that it closes. The scene gets Enter and Escape only when no
+//   open window takes a key (closes on Escape or takes the keys); the friends panel takes none.
+// - A window that has opened since the last frame goes on top: every way of opening one is caught (a button, the
+//   server: an invitation, a player who left).
+// - The mouse is over the topmost open window that was drawn under it. A press there raises that window first, and
+//   starts moving it when it is on its title bar: only that window moves.
+// - The keys (but Escape) are of the topmost open window that takes them.
+auto beginWindowFrame() -> void
+{
+    auto& stack = ctx().windows;
+    stack.areSceneKeysFree = rng::none_of(windowTable, [](const WindowEntry& window) {
+        return (window.close != nullptr or window.takesKeys) and window.isOpen();
+    });
+    if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)) {
+        for (const auto id : stack.order | rv::reverse) {
+            if (const auto& window = windowEntry(id); window.close and window.isOpen() and window.close()) { break; }
+        }
+    }
+    updateOpenWindows();
+
+    const auto mouse = r::Mouse::GetPosition();
+    stack.isMouseActive = isMouseUsed();
+    stack.hovered = windowUnderMouse(mouse);
+    const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
+    if (isPressed and stack.hovered) { raiseWindow(*stack.hovered); }
+    // a window that is closed is not moved anymore
+    auto wasDragging = false;
+    for (const auto& window : windowTable) {
+        if (const auto drag = window.drag ? window.drag() : std::nullopt) {
+            if (not window.isOpen()) { *drag->moving = false; }
+            wasDragging = wasDragging or *drag->moving;
+        }
+    }
+    if (isPressed and stack.hovered and not wasDragging) {
+        if (const auto& window = windowEntry(*stack.hovered); window.drag) {
+            if (const auto drag = window.drag(); drag and mouse.CheckCollision(titleBarRect(*drag))) {
+                *drag->moving = true;
+                *drag->grabOffset = r::Vector2{mouse.x - drag->windowBoxPos->x, mouse.y - drag->windowBoxPos->y};
+            }
+        }
+    }
+    auto isDragging = false;
+    for (const auto& window : windowTable) {
+        const auto drag = window.drag ? window.drag() : std::nullopt;
+        if (not drag or not *drag->moving) { continue; }
+        *drag->windowBoxPos = r::Vector2{mouse.x - drag->grabOffset->x, mouse.y - drag->grabOffset->y};
+        if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) { *drag->moving = false; }
+        isDragging = true;
+    }
+    // the frame of the release too: what is under the mouse then isn't clicked
+    stack.isDragging = wasDragging or isDragging;
+
+    stack.keyboard.reset();
+    for (const auto id : stack.order | rv::reverse) {
+        if (windowEntry(id).takesKeys and stack.isOpen[windowIndex(id)]) {
+            stack.keyboard = id;
+            break;
+        }
+    }
+}
+
+// raygui's widgets of the window ignore the mouse: it is used (pressed, held, released, scrolled) over a window above
+// it, or a window is moved. Only when it is used: hovering alone is under the window above, unseen, and a text field
+// (raygui's ignores the keys too while locked) of a lower window that takes the keys keeps typing while the mouse
+// rests over another window.
+[[nodiscard]] auto isWindowLocked(const WindowId id) -> bool
+{
+    const auto& stack = ctx().windows;
+    return stack.isDragging or (stack.isMouseActive and stack.hovered and isWindowAbove(*stack.hovered, id));
+}
+
+// raygui's widgets of the scene (the table, the lobby, the toolbar) ignore the mouse used over a window, see
+// `isWindowLocked`
+[[nodiscard]] auto isSceneLocked() -> bool
+{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and ctx().windows.hovered); }
+
+auto setGuiLocked(const bool isLocked) -> void
+{
+    if (isLocked) {
+        GuiLock();
+    } else {
+        GuiUnlock();
+    }
+}
+
+// The windows over the scene, bottom to top
+auto drawWindows(const float reservedTop) -> void
+{
+    updateOpenWindows(); // the ones the scene has opened in this frame are on top already
+    const auto order = ctx().windows.order; // a copy: a window may raise another one as it is drawn
+    for (const auto id : order) {
+        const auto& window = windowEntry(id);
+        ctx().windows.rects[windowIndex(id)].clear();
+        setGuiLocked(isWindowLocked(id));
+        window.draw(reservedTop);
+        if (window.rect and window.isOpen()) { addWindowRect(id, window.rect()); }
+    }
+    GuiUnlock();
 }
 
 auto updateDrawFrame([[maybe_unused]] void* ud) -> void
@@ -9974,40 +10388,21 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
     ctx().friendsPanel.isVisible = ctx().isLoggedIn and not ctx().isGameStarted;
-    if (not ctx().friendsPanel.isVisible) { ctx().friendsPanel.moving = false; }
-    if (GuiIsLocked()
-        and not ctx().settingsMenu.moving
-        and not ctx().speechBubbleMenu.moving
-        and not ctx().overallScoreboard.moving
-        and not ctx().ladderMenu.moving
-        and not ctx().friendsPanel.moving
-        and not ctx().logoutMessage.moving
-        and not ctx().talonDiscardPopUp.moving) {
-        GuiUnlock();
-    }
+    beginWindowFrame();
     handleMousePress();
-    updateMenuPosition(ctx().settingsMenu);
-    updateMenuPosition(ctx().speechBubbleMenu);
-    updateMenuPosition(ctx().overallScoreboard);
-    updateMenuPosition(ctx().ladderMenu);
-    if (ctx().friendsPanel.positioned) { updateMenuPosition(ctx().friendsPanel); }
-    updateMenuPosition(ctx().logoutMessage);
-    updateMenuPosition(ctx().talonDiscardPopUp);
 
     ctx().target.BeginMode();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
+    // The scene: the table or the lobby, and the toolbar, under the windows
+    setGuiLocked(isSceneLocked());
     const auto reservedTop = drawWelcomeScreen();
-    drawLoginScreen();
-    drawSignUpScreen(reservedTop);
-    drawLoginTerms(reservedTop);
     drawLogoutButton();
-    if (ctx().isLoggedIn and ctx().isGameStarted and ctx().areAllPlayersJoined()) {
+    if (isTableShown()) {
         drawWhistingOrMiserMenu();
         drawHowToPlayMenu();
         drawBiddingMenu();
         drawMiserCards();
         drawMyHand();
-        drawTalonDiscardPopUp();
         drawOfferButton();
         drawRightHand();
         drawLeftHand();
@@ -10017,14 +10412,12 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawTalonTransfers();
         drawTalonDiscards();
         drawScoreSheetButton();
-        drawScoreSheet();
         drawLastTrickOrTalon();
         drawSpeechBubbleButton();
         drawHandshakeOfferButton();
         drawGoDownButton();
     } else {
         drawConnectedPlayers();
-        drawFriendsPanel();
     }
     if (ctx().isLoggedIn) {
         drawOverallScoreboardButton();
@@ -10041,15 +10434,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     drawPingAndFps();
     drawVersion();
     drawAgreements(reservedTop);
-    if (ctx().isLoggedIn) { drawOverallScoreboard(); }
-    if (ctx().isLoggedIn) { drawLadder(); }
-    if (ctx().isGameStarted and ctx().isLoggedIn and ctx().areAllPlayersJoined()) { drawSpeechBubbleMenu(); }
-    drawSettingsMenu();
-    drawLogoutMessage();
-    drawDeleteAccountWindow();
-    drawPlayerLeftPopUp();
-    drawPartyInvitePopUp();
-    drawPartyNotice();
+    drawWindows(reservedTop);
     drawPendingTooltip();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
