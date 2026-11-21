@@ -364,6 +364,8 @@ enum class GameLang : std::size_t {
     PREF_X(DeclineFriendRequest, "Decline the friend request", "Відхилити запит у друзі", "Отклонить заявку в друзья") \
     PREF_X(CancelFriendRequest, "Withdraw the friend request", "Скасувати запит у друзі", "Отменить заявку в друзья")  \
     PREF_X(RemoveFromFriends, "Remove from friends", "Видалити з друзів", "Удалить из друзей")                         \
+    PREF_X(RemoveFriendTitle, "REMOVE FRIEND", "ВИДАЛИТИ ДРУГА", "УДАЛИТЬ ДРУГА")                                      \
+    PREF_X(ConfirmRemoveFriend, "Remove {} from friends?", "Видалити {} з друзів?", "Удалить {} из друзей?")          \
     PREF_X(FriendRequestSent, "Friend request sent", "Запит у друзі надіслано", "Заявка в друзья отправлена")          \
     PREF_X(WantsToBeFriends, "wants to be your friend.", "хоче додати вас у друзі.", "хочет добавить вас в друзья.")   \
     PREF_X(AcceptedFriendRequest, "accepted your friend request.", "прийняв(ла) ваш запит у друзі.", "принял(а) вашу заявку в друзья.") \

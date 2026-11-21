@@ -1094,6 +1094,7 @@ struct FriendsPanel {
     r::Rectangle windowBox{};
     std::size_t firstRow{}; // the row the shown rows start with
     std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
+    std::optional<PlayerId> friendToRemove;
     double requestedAt = -RefreshPeriod;
 
     auto clear() -> void
@@ -1104,6 +1105,7 @@ struct FriendsPanel {
         hasSnapshot = false;
         viewerTableId = 0;
         invited.clear();
+        friendToRemove.reset();
         requestedAt = -RefreshPeriod;
     }
 };
@@ -1232,6 +1234,7 @@ enum class WindowId : std::uint8_t {
     SignUp, // its terms of use first, then its fields, with the virtual keyboard under them
     LoginTerms, // the terms of use at a login of a user who hasn't accepted them yet
     Friends, // the friends panel of the lobby: always open there
+    RemoveFriend, // confirmation opened from the friends panel
     ScoreSheet,
     Scoreboard, // the overall scoreboard
     Ladder,
@@ -6871,9 +6874,8 @@ auto drawLoginTerms(const float reservedTop) -> void
 [[nodiscard]] constexpr auto hasArea(const r::Rectangle& rect) noexcept -> bool
 { return rect.width > 0.f and rect.height > 0.f; }
 
-// The pop-up of an invitation or of a notice about the party: under the name of the game, and above the players of
-// the lobby, whose title it doesn't cover however large their tiles are (they grow with the names)
-[[nodiscard]] auto partyPopUpRect() -> r::Rectangle
+// Lobby pop-ups fit between the game title and the player tiles.
+[[nodiscard]] auto lobbyPopUpRect() -> r::Rectangle
 {
     static constexpr auto top = VirtualH * 0.105f;
     static constexpr auto gap = VirtualH * 0.01f;
@@ -7787,7 +7789,7 @@ auto drawRowButton(
 
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
 // player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend to
-// the party, and ✗ on the hovered row, which removes the friend at once, on both sides; at the end the requests the
+// the party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
 // player has sent (✗ withdraws one). ADD FRIEND under them opens the window of FIND FRIENDS.
 auto drawFriendsPanel() -> void
 {
@@ -8001,10 +8003,10 @@ auto drawFriendsPanel() -> void
                 withGuiState(STATE_DISABLED, not f.isOnline, [&] {
                     GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, name.c_str());
                 });
-                // removed at once, on both sides: the friend isn't asked
                 const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
                 if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
-                    sendRemoveFriend(f.id);
+                    panel.friendToRemove = f.id;
+                    raiseWindow(WindowId::RemoveFriend);
                     break;
                 }
                 if (not f.isOnline or ctx().players.contains(f.id)) { break; }
@@ -8069,6 +8071,33 @@ auto drawTableFriendButton(const r::Vector2& nameCenter, const Player& player, c
     const auto gap = size * 0.5f;
     const auto x = isRightPlayer ? nameCenter.x - nameW * 0.5f - gap - size : nameCenter.x + nameW * 0.5f + gap;
     drawFriendButton({x, nameCenter.y - size * 0.5f, size, size}, player.id, player.name);
+}
+
+auto drawRemoveFriendConfirmation() -> void
+{
+    auto& panel = ctx().friendsPanel;
+    if (not panel.friendToRemove) { return; }
+    const auto target = rng::find(panel.friends, *panel.friendToRemove, &FriendEntry::id);
+    if (not ctx().isLoggedIn or ctx().isGameStarted or target == std::end(panel.friends)) {
+        panel.friendToRemove.reset();
+        return;
+    }
+    const auto message = fmt::format(fmt::runtime(ctx().localizeText(GameText::ConfirmRemoveFriend)), target->name);
+    const auto buttons
+        = fmt::format("{};{}", ctx().localizeText(GameText::RemoveButton), ctx().localizeText(GameText::CancelButton));
+    const auto title = ctx().localizeText(GameText::RemoveFriendTitle);
+    const auto rect = lobbyPopUpRect();
+    const auto clicked = withGuiFont(ctx().fontS, [&] {
+        const auto textWidth = measureGuiText(message).x;
+        const auto availableWidth = rect.width - (RAYGUI_MESSAGEBOX_BUTTON_PADDING + 4.f) * 2.f;
+        const auto fontSize = static_cast<int>(getGuiTextSize() * std::min(1.f, availableWidth / textWidth));
+        return withGuiStyle(DEFAULT, TEXT_SIZE, std::max(1, fontSize), [&] {
+            return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str());
+        });
+    });
+    if (clicked == PREF_NO_CLICK) { return; }
+    if (clicked == PREF_OK_CLICK) { sendRemoveFriend(*panel.friendToRemove); }
+    panel.friendToRemove.reset();
 }
 
 // The player looks for other users by ID, and asks them to be friends (see `FindFriendsWindow`). The
@@ -8210,7 +8239,7 @@ auto drawFindFriendsWindow() -> void
 auto drawPartyPopUp(const std::string& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
     -> int
 {
-    const auto rect = partyPopUpRect();
+    const auto rect = lobbyPopUpRect();
     const auto title = ctx().localizeText(titleText);
     return withGuiFont(
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
@@ -11495,6 +11524,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().logoutMessage); }},
+    {.id = WindowId::RemoveFriend,
+     .isOpen = [] { return ctx().isLoggedIn and not ctx().isGameStarted and ctx().friendsPanel.friendToRemove.has_value(); },
+     .draw = [](float) { drawRemoveFriendConfirmation(); },
+     .rect = [] { return lobbyPopUpRect(); },
+     .close =
+         [] {
+             ctx().friendsPanel.friendToRemove.reset();
+             return true;
+         },
+     .takesKeys = true},
     {.id = WindowId::FindFriends,
      .isOpen = [] { return ctx().findFriendsWindow.isVisible; },
      .draw = [](float) { drawFindFriendsWindow(); },
@@ -11559,7 +11598,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              drawPartyInvitePopUp();
              drawPartyNotice(); // when there is no invitation
          },
-     .rect = [] { return partyPopUpRect(); }},
+     .rect = [] { return lobbyPopUpRect(); }},
 }};
 
 // Where the entry of each window is in the table
