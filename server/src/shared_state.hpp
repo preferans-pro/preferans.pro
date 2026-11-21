@@ -887,10 +887,10 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         if (not store.removeFriendship(playerId, friendId)) { co_return false; }
         store.save();
+        // what the other one sent, wherever they are now, and the invitations to their party
         for (const auto& [invitedId, inviterId] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
-            if (const auto partyId = lobbies->findByPlayer(inviterId)) {
-                std::ignore = takeInvite(invitedId, *partyId);
-            }
+            while (takeInvite(invitedId, inviterId)) {}
+            if (const auto partyId = lobbies->findByPlayer(inviterId)) { eraseInvite(invitedId, *partyId); }
         }
         notifyPlayers({playerId, friendId});
         co_return true;
@@ -917,7 +917,7 @@ struct SharedState {
         auto table = friendTableId ? tableById(*friendTableId) : nullptr;
         if (not table) { co_return error(PlayerIsOffline); }
         if (friendTableId == tableId) { co_return error(PlayerIsBusy); } // is in the party already
-        invites[PlayerId{friendId}].insert(tableId);
+        invites[PlayerId{friendId}][tableId].insert(PlayerId{playerId});
         invitesByTable[tableId].insert(PlayerId{friendId});
         co_return table;
     }
@@ -957,12 +957,14 @@ struct SharedState {
     [[nodiscard]] auto dropInvite(const PlayerIdView inviterId, const PlayerIdView playerId) -> task<TablePtr>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        const auto partyId = lobbies->findByPlayer(inviterId);
-        if (not partyId) { co_return nullptr; }
+        // the invitation is gone wherever the one who invited is now, and they are told where they are
+        const auto wasInvited = takeInvite(playerId, inviterId).has_value();
+        const auto inviterTableId = lobbies->findByPlayer(inviterId);
+        if (not inviterTableId) { co_return nullptr; }
         // NOLINTNEXTLINE(readability-suspicious-call-argument)
         const auto isFriend = areFriends(store, playerId, inviterId) and areFriends(store, inviterId, playerId);
-        if (not takeInvite(playerId, *partyId) and not isFriend) { co_return nullptr; }
-        co_return tableById(*partyId);
+        if (not wasInvited and not isFriend) { co_return nullptr; }
+        co_return tableById(*inviterTableId);
     }
 
     [[nodiscard]] auto findTable(const TableId tableId) -> task<TablePtr>
@@ -1106,9 +1108,10 @@ struct SharedState {
     net::any_io_executor writerEx;
     GameStore store;
     std::unique_ptr<LobbyDirectory> lobbies;
-    // The parties a player is invited to, and who is invited to a party. An invitation is to the party, whoever of
-    // it invited: it lasts until it is answered, the party is no more, or the invited player is gone.
-    std::map<PlayerId, std::set<TableId>, std::less<>> invites;
+    // The parties a player is invited to, with who invited them, and who is invited to a party. An invitation is to
+    // the party, whoever of it invited: it lasts until it is answered, the party is no more, or the invited player is
+    // gone. The answer names who invited, who may have left the party meanwhile: it finds the party by them.
+    std::map<PlayerId, std::map<TableId, std::set<PlayerId, std::less<>>>, std::less<>> invites;
     std::map<TableId, std::set<PlayerId>> invitesByTable;
     std::map<TableId, TablePtr> tables;
     std::function<TablePtr(TableId)> makeTable; // the shared state doesn't know what a table is made of
@@ -1143,11 +1146,10 @@ private:
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { return error(NotSeated); }
         const auto isAlone = std::size(lobby->players) == 1;
         if (const auto* toParty = std::get_if<ToParty>(&target)) {
-            const auto partyId = lobbies->findByPlayer(toParty->inviterId);
-            // an invitation is answered once
-            if (not partyId or not takeInvite(playerId, *partyId) or *partyId == tableId) {
-                return error(InvitationExpired);
-            }
+            // an invitation is answered once, and takes the player to the party it is to, which the one who invited
+            // may have left meanwhile
+            const auto partyId = takeInvite(playerId, toParty->inviterId);
+            if (not partyId or *partyId == tableId) { return error(InvitationExpired); }
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
             if (party->isFull()) { return error(PartyIsFull); }
@@ -1323,17 +1325,30 @@ private:
             .avatarVersion = {}};
     }
 
-    // Whether the player was invited to the party: the invitation is gone then
-    auto takeInvite(const PlayerIdView playerId, const TableId partyId) -> bool
+    // The party the player was invited to by the one who invited, if they were: the invitation is gone then (from
+    // whoever of the party it was)
+    auto takeInvite(const PlayerIdView playerId, const PlayerIdView inviterId) -> std::optional<TableId>
     {
         const auto it = invites.find(playerId);
-        if (it == std::end(invites) or it->second.erase(partyId) == 0) { return false; }
+        if (it == std::end(invites)) { return std::nullopt; }
+        const auto invitation
+            = rng::find_if(it->second, [&](const auto& entry) { return entry.second.contains(inviterId); });
+        if (invitation == std::end(it->second)) { return std::nullopt; }
+        const auto partyId = invitation->first;
+        eraseInvite(playerId, partyId);
+        return partyId;
+    }
+
+    // The invitation of the player to the party, whoever of it invited
+    auto eraseInvite(const PlayerIdView playerId, const TableId partyId) -> void
+    {
+        const auto it = invites.find(playerId);
+        if (it == std::end(invites) or it->second.erase(partyId) == 0) { return; }
         if (std::empty(it->second)) { invites.erase(it); }
         if (const auto byTable = invitesByTable.find(partyId); byTable != std::end(invitesByTable)) {
             byTable->second.erase(PlayerId{playerId});
             if (std::empty(byTable->second)) { invitesByTable.erase(byTable); }
         }
-        return true;
     }
 
     auto dropInvitesTo(const TableId partyId) -> void
@@ -1353,7 +1368,7 @@ private:
     {
         const auto it = invites.find(playerId);
         if (it == std::end(invites)) { return; }
-        for (const auto partyId : it->second) {
+        for (const auto& [partyId, _] : it->second) {
             const auto byTable = invitesByTable.find(partyId);
             if (byTable == std::end(invitesByTable)) { continue; }
             byTable->second.erase(PlayerId{playerId});

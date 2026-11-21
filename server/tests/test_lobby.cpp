@@ -601,6 +601,43 @@ TEST_CASE("lobbies")
             REQUIRE(std::empty(server.shared.invitesByTable));
         }
 
+        SECTION("an invitation is to the party, which the one who invited may have left before it is answered")
+        {
+            auto& dmitri = test.auth("dmitri");
+            auto& elena = test.auth("elena");
+            test.invite(anna, dmitri);
+            test.invite(anna, elena);
+            test.answer(anna, dmitri, PartyInviteState::INVITE_ACCEPTED);
+            test.leaveParty(anna); // dmitri stays in the party, elena is still invited to it
+            REQUIRE(test.tableOf("anna") != annasTable);
+            REQUIRE(std::size(server.shared.invites) == 1);
+
+            SECTION("accepted, it takes the player to the party")
+            {
+                test.answer(anna, elena, PartyInviteState::INVITE_ACCEPTED);
+                REQUIRE(seatedIds(*annasTable) == idsOf({"dmitri", "elena"}));
+            }
+
+            SECTION("declined, the one who invited is told where they are now")
+            {
+                const auto replies = std::size(received<PartyInviteReply>(anna));
+                test.answer(anna, elena, PartyInviteState::INVITE_DECLINED);
+                REQUIRE(std::size(received<PartyInviteReply>(anna)) == replies + 1);
+                REQUIRE(seatedIds(*annasTable) == idsOf({"dmitri"}));
+            }
+
+            SECTION("the friendship ended, it is gone")
+            {
+                auto request = makeFrom<RemoveFriend>(anna.id);
+                request.set_friend_id(elena.id);
+                test.send(anna, request);
+            }
+
+            // answered, it is gone
+            REQUIRE(std::empty(server.shared.invites));
+            REQUIRE(std::empty(server.shared.invitesByTable));
+        }
+
         SECTION("an invitation is gone with the party and with the invited player")
         {
             auto& dmitri = test.auth("dmitri");
