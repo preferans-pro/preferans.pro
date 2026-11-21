@@ -2613,10 +2613,10 @@ auto startInitialDealAnimations() -> void
     }
 }
 
-auto drawInitialDealAnimation(const PlayerId& playerId) -> bool
+auto drawInitialDealAnimation(const PlayerId& playerId) -> void
 {
     const auto it = ctx().initialDealAnimations.find(playerId);
-    if (it == ctx().initialDealAnimations.end()) { return false; }
+    if (it == ctx().initialDealAnimations.end()) { return; }
     const auto now = emscripten_get_now();
     auto isFinished = true;
     for (const auto& dealt : it->second.cards) {
@@ -2636,7 +2636,6 @@ auto drawInitialDealAnimation(const PlayerId& playerId) -> bool
         if (progress < 1.0) { isFinished = false; }
     }
     if (isFinished) { ctx().initialDealAnimations.erase(it); }
-    return true;
 }
 
 [[nodiscard]] auto isInitialDealAnimating() -> bool
@@ -9143,7 +9142,7 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     -> void
 {
     if (cardCount == 0) { return; }
-    if (drawInitialDealAnimation(player.id)) { return; }
+    if (ctx().initialDealAnimations.contains(player.id)) { return; }
     if (std::empty(player.hand)) {
         if (const auto progress = hiddenHandReflowProgress(player.id); progress.has_value()) {
             drawAnimatedHiddenHand(player.id, *progress);
@@ -9637,13 +9636,14 @@ auto drawMyHand() -> void
     const auto cardFirstLeftCenterPos = r::Vector2{cardFirstLeftTopPos.x, cardCenterY};
     const auto cardLastRightCenterPos = r::Vector2{cardFirstLeftTopPos.x + totalWidth, cardCenterY};
     static constexpr auto gap = CardHeight / 27.f;
-    if (drawInitialDealAnimation(player.id)) {
-    } else if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
-        drawAnimatedMyDiscardHand(player, *progress);
-    } else if (const auto reflowProgress = myHandReflowProgress(); reflowProgress.has_value()) {
-        drawAnimatedMyHandCards(player, *reflowProgress);
-    } else {
-        drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
+    if (!ctx().initialDealAnimations.contains(player.id)) {
+        if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
+            drawAnimatedMyDiscardHand(player, *progress);
+        } else if (const auto reflowProgress = myHandReflowProgress(); reflowProgress.has_value()) {
+            drawAnimatedMyHandCards(player, *reflowProgress);
+        } else {
+            drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
+        }
     }
     const auto playerNameCenter = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
     const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId);
@@ -12726,6 +12726,13 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawOfferButton();
         drawRightHand();
         drawLeftHand();
+        if (isInitialDealAnimating()) {
+            // Dealing cards pass in front of the names and avatars of all three players.
+            const auto [leftId, rightId] = getOpponentIds();
+            drawInitialDealAnimation(ctx().myPlayerId);
+            drawInitialDealAnimation(rightId);
+            drawInitialDealAnimation(leftId);
+        }
         drawPlayedCards();
         drawTrickCollections();
         drawPendingTalonReveal();
