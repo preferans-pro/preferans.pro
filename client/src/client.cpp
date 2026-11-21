@@ -880,6 +880,7 @@ struct DeleteAccountWindow {
     bool isVisible{};
     bool isPending{}; // sent, not answered yet
     TextField password;
+    bool isPasswordShown{}; // the eye next to the password: the password as typed rather than stars
     GameText error = GameText::None; // what the server didn't accept
     r::Rectangle windowBox{}; // where it was drawn last
     // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
@@ -894,6 +895,7 @@ struct DeleteAccountWindow {
         isVisible = true;
         isPending = false;
         password.wipe();
+        isPasswordShown = false;
         error = GameText::None;
     }
 
@@ -902,6 +904,7 @@ struct DeleteAccountWindow {
         isVisible = false;
         isPending = false;
         password.wipe();
+        isPasswordShown = false;
     }
 };
 
@@ -5468,10 +5471,11 @@ auto drawPendingTooltip() -> void
 inline constexpr auto AgreementsPad = 24.f;
 
 // The agreements of the game: the name, the value, what it means
-[[nodiscard]] auto makeAgreements()
+[[nodiscard]] auto makeAgreements(const GameLang lang = ctx().lang)
 {
-    const auto agreement = [](const GameText name, const GameText value, const GameText tooltip) {
-        return std::tuple{ctx().localizeText(name), ctx().localizeText(value), ctx().localizeText(tooltip)};
+    const auto agreement = [lang](const GameText name, const GameText value, const GameText tooltip) {
+        const auto text = [lang](const GameText t) { return std::string{localizeText(t, lang)}; };
+        return std::tuple{text(name), text(value), text(tooltip)};
     };
     return std::array{
         agreement(GameText::Variant, GameText::Sochi, GameText::TooltipVariant),
@@ -5508,24 +5512,31 @@ inline constexpr auto AgreementsPad = 24.f;
     return {nameLabelWidth, valueLabelWidth};
 }
 
-// How wide AGREEMENTS is, wherever it is asked (the profile window is as wide)
+// How wide AGREEMENTS is, wherever it is asked: as in the language where it is the widest, so that it doesn't change
+// with the language (the profile window is as wide)
 [[nodiscard]] auto agreementsWidth() -> float
 {
     return withGuiFont(ctx().fontS, [] {
-        const auto [nameW, valueW] = agreementsColumnWidths(makeAgreements());
-        return AgreementsPad * 3.f + nameW + valueW;
+        auto width = 0.f;
+        for (const auto lang : {GameLang::English, GameLang::Ukrainian, GameLang::Russian}) {
+            const auto [nameW, valueW] = agreementsColumnWidths(makeAgreements(lang));
+            width = std::max(width, AgreementsPad * 3.f + nameW + valueW);
+        }
+        return width;
     });
 }
 
 auto drawAgreements(const float reservedTop) -> float
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return 0.f; }
+    // the same in every language; measured before, as it sets the default font back when done
+    const auto groupBoxWidth = agreementsWidth();
     return withGuiFont(ctx().fontS, [&] {
         const auto agreementsGroupBoxText = ctx().localizeText(GameText::Agreements);
         const auto agreements = makeAgreements();
         static constexpr auto pad = AgreementsPad;
-        const auto [nameLabelWidth, valueLabelWidth] = agreementsColumnWidths(agreements);
-        const auto groupBoxWidth = pad + nameLabelWidth + pad + valueLabelWidth + pad;
+        const auto valueLabelWidth = agreementsColumnWidths(agreements).second;
+        const auto nameLabelWidth = groupBoxWidth - pad * 3.f - valueLabelWidth; // the names take what is left
         static constexpr auto groupBoxHeight = pad * static_cast<float>(agreements.size() + 2);
         const auto anchor = r::Vector2{BorderMargin, reservedTop + (VirtualH - reservedTop - groupBoxHeight) * 0.5f};
         const auto valueColumnX = anchor.x + pad + nameLabelWidth + pad;
@@ -6988,9 +6999,13 @@ auto drawDeleteAccountWindow() -> void
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto lines = std::array{GameText::DeleteAccountWarning, GameText::DeleteAccountConfirm};
+    // as wide as in the language where the text is the widest, so that it doesn't change with the language
     auto textW = 0.f;
-    for (const auto line : lines) {
-        textW = std::max(textW, ctx().fontS.MeasureText(ctx().localizeText(line), fontSize, FontSpacing).x);
+    for (const auto lang : {GameLang::English, GameLang::Ukrainian, GameLang::Russian}) {
+        for (const auto line : lines) {
+            const auto text = std::string{localizeText(line, lang)};
+            textW = std::max(textW, ctx().fontS.MeasureText(text, fontSize, FontSpacing).x);
+        }
     }
     const auto width = std::max(LoginWindowWidth, textW + pad * 4.f);
     const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 6.f + lineH * 3.f + rowH * 2.f;
@@ -7023,7 +7038,10 @@ auto drawDeleteAccountWindow() -> void
         y += lineH;
     }
     y += pad;
-    const auto passwordBox = r::Rectangle{inner.x, y, inner.width, rowH};
+    // the password, and the eye that shows it, as in the login
+    static constexpr auto eyeGap = 4.f;
+    const auto passwordBox = r::Rectangle{inner.x, y, inner.width - eyeGap - rowH, rowH};
+    const auto eye = r::Rectangle{passwordBox.x + passwordBox.width + eyeGap, y, rowH, rowH};
     auto isEnterPressed = false;
     if (not window.isPending and isKeyboard) {
         // users made with pref-cli aren't held to the rules of the passwords: only a bound
@@ -7032,7 +7050,13 @@ auto drawDeleteAccountWindow() -> void
         if (edit.isChanged) { window.error = GameText::None; }
         isEnterPressed = edit.formKey == KeyInput::Kind::Enter;
     }
-    drawInputField(passwordBox, window.password, true, not window.isPending, GameText::Password);
+    drawInputField(
+        passwordBox, window.password, not window.isPasswordShown, not window.isPending, GameText::Password);
+    if (ownsMouse(WindowId::DeleteAccount) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)
+        and r::Mouse::GetPosition().CheckCollision(eye)) {
+        window.isPasswordShown = not window.isPasswordShown;
+    }
+    drawEyeIcon(eye, window.isPasswordShown);
     y += rowH + pad;
     // only what the server didn't accept: an answer comes at once, a wait shown for it would flicker
     if (not window.isPending) { drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{window.error, true}); }
@@ -7190,6 +7214,7 @@ auto drawProfileWindow() -> void
     static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
     static constexpr auto eyeGap = 4.f;
     static constexpr auto avatarS = static_cast<float>(AvatarSize);
+    static constexpr auto avatarButtonH = (avatarS - pad) * 0.5f; // UPLOAD and REMOVE, one above the other
     static constexpr auto maxCurrentPassword = 256uz; // users made with pref-cli aren't held to the rules: only a bound
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
@@ -7237,14 +7262,14 @@ auto drawProfileWindow() -> void
         return lineH + pad + (rowH + pad) * fields + hintH(hint) + rowH + pad;
     };
     const auto avatarH = lineH + pad + avatarS + pad + hintH(avatarHint); // the title, the picture, the hint if any
-    const auto height = statusBarH + pad + lineH + pad + avatarH + sectionH(1.f, nameHint)
+    const auto height = statusBarH + pad + avatarButtonH + pad + avatarH + sectionH(1.f, nameHint)
         + sectionH(3.f, passwordHint) + rowH + pad;
     if (not std::exchange(window.isPlaced, true)) {
         static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
         // under the first button of the toolbar on the left (the voice, or the ladder), in line with it
         window.windowBoxPos = r::Vector2{BorderMargin, std::min(top, VirtualH - height)};
     }
-    window.windowBoxW = agreementsWidth(); // as wide as AGREEMENTS
+    window.windowBoxW = agreementsWidth(); // as wide as AGREEMENTS, the same in every language
     window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
     const auto& box = window.box;
     const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
@@ -7324,14 +7349,14 @@ auto drawProfileWindow() -> void
 
     const auto shortId = ctx().myPlayerId.substr(0, ShortPlayerIdLength);
     const auto playerIdLabel = fmt::format("{} {}", ctx().localizeText(GameText::PlayerIdLabel), shortId);
-    const auto playerIdButton = r::Rectangle{inner.x, y, inner.width, lineH};
+    const auto playerIdButton = r::Rectangle{inner.x, y, inner.width, avatarButtonH}; // as high as UPLOAD and REMOVE
     if (withGuiFont(ctx().fontS, [&] { return GuiButton(playerIdButton, playerIdLabel.c_str()) != 0; })) {
         copyPlayerId(shortId);
     }
     if (isMouse and mousePos.CheckCollision(playerIdButton)) {
         ctx().tooltip = ctx().localizeText(GameText::CopyPlayerId);
     }
-    y += lineH + pad;
+    y += avatarButtonH + pad;
 
     // the avatar: the picture, or the first letter of the name in its place
     drawSectionTitle(y, GameText::AvatarSection);
@@ -7354,7 +7379,6 @@ auto drawProfileWindow() -> void
     }
     const auto avatarButtonX = preview.x + avatarS + pad;
     const auto avatarButtonW = inner.x + inner.width - avatarButtonX;
-    const auto avatarButtonH = (avatarS - pad) * 0.5f;
     const auto uploadButton = r::Rectangle{avatarButtonX, y, avatarButtonW, avatarButtonH};
     const auto removeButton = r::Rectangle{avatarButtonX, y + avatarButtonH + pad, avatarButtonW, avatarButtonH};
     if (drawButton(uploadButton, GameText::UploadButton, not window.isAvatarPending)) {
