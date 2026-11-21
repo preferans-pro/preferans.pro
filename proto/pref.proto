@@ -145,14 +145,93 @@ message Friend {
   uint64 party_id = 5;
 }
 
+// Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
+// sends it, empty, to a player who has asked before, when that changes: the client asks again.
 message FriendsRequest {
   string player_id = 1;
+}
+
+// A friend request not answered yet: who has asked, or whom the player has asked
+message FriendRequestEntry {
+  string player_id = 1;
+  string player_name = 2;
 }
 
 message Friends {
   repeated Friend friends = 1;
   // The viewer's table, for recognizing their own party while table updates are in flight.
   uint64 viewer_table_id = 2;
+  repeated FriendRequestEntry incoming = 3; // the players who ask the viewer to be friends
+  repeated FriendRequestEntry outgoing = 4; // the players whom the viewer has asked
+}
+
+// A player looks for other users, to ask them to be friends: by the name, a part of it in any case (2 characters at
+// least), or by the ID, a full one or its first 4 characters at least in any case. Answered with SearchUsersResult.
+message SearchUsers {
+  string player_id = 1;
+  string query = 2 [features.(pb.cpp).string_type=STRING];
+}
+
+// What a found user is to the viewer
+enum UserRelation {
+  RELATION_NONE = 0;
+  RELATION_FRIEND = 1;
+  RELATION_REQUEST_SENT = 2; // the viewer has asked them to be friends
+  RELATION_REQUEST_RECEIVED = 3; // they have asked the viewer
+}
+
+message FoundUser {
+  string player_id = 1;
+  string player_name = 2;
+  UserRelation relation = 3;
+}
+
+// The users found, the viewer not among them, 20 at most: the best matches first (the ID, then the name as it is, a
+// name that starts with the query, one that has it)
+message SearchUsersResult {
+  string query = 1; // as it was asked: the client shows the results of the latest query only
+  repeated FoundUser users = 2;
+}
+
+// A player asks another one to be friends. A friendship exists only when the other one accepts (FriendRequestReply);
+// when the other one has asked already, it does at once. Answered with FriendRequestResponse.
+message FriendRequest {
+  string player_id = 1;
+  string to_player_id = 2;
+}
+
+enum FriendRequestError {
+  FRIEND_REQUEST_OK = 0; // sent: the other one is asked
+  FRIEND_REQUEST_ACCEPTED = 1; // the other one had asked already: they are friends now
+  FRIEND_REQUEST_NOT_FOUND = 2;
+  FRIEND_REQUEST_SELF = 3;
+  FRIEND_REQUEST_ALREADY_FRIENDS = 4;
+  FRIEND_REQUEST_ALREADY_SENT = 5;
+  FRIEND_REQUEST_TOO_MANY = 6; // the player has as many requests waiting for an answer as they may
+}
+
+message FriendRequestResponse {
+  string to_player_id = 1;
+  FriendRequestError error = 2;
+}
+
+// The player accepts or declines the friend request of another one
+message FriendRequestReply {
+  string player_id = 1;
+  string from_player_id = 2;
+  bool accept = 3;
+}
+
+// The player withdraws their friend request
+message CancelFriendRequest {
+  string player_id = 1;
+  string to_player_id = 2;
+}
+
+// The player ends a friendship, on both sides at once: the other one isn't asked
+message RemoveFriend {
+  string player_id = 1;
+  string friend_id = 2;
 }
 
 enum PartyInviteKind {
@@ -413,6 +492,9 @@ message User {
   // Has read and accepted the terms of use: at the sign-up, or at a login (the users made before the terms and with
   // pref-cli are asked then)
   bool terms_accepted = 8;
+  // The friend requests of the user not answered yet: whom they have asked to be friends. A friendship (`friends`,
+  // on both sides) exists only once the other one accepts.
+  repeated string /*player_id*/ friend_requests = 10;
   int32 version = 100;
 }
 

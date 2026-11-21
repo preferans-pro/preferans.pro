@@ -3081,6 +3081,459 @@ TEST_CASE("a player deletes their account")
     }
 }
 
+namespace {
+
+[[nodiscard]] auto makeFriendRequest(const Client& from, const Player::IdView toId) -> FriendRequest
+{
+    auto result = makeFrom<FriendRequest>(from.id);
+    result.set_to_player_id(std::string{toId});
+    return result;
+}
+
+[[nodiscard]] auto makeFriendRequestReply(const Client& client, const Player::IdView fromId, const bool accept)
+    -> FriendRequestReply
+{
+    auto result = makeFrom<FriendRequestReply>(client.id);
+    result.set_from_player_id(std::string{fromId});
+    result.set_accept(accept);
+    return result;
+}
+
+[[nodiscard]] auto makeCancelFriendRequest(const Client& client, const Player::IdView toId) -> CancelFriendRequest
+{
+    auto result = makeFrom<CancelFriendRequest>(client.id);
+    result.set_to_player_id(std::string{toId});
+    return result;
+}
+
+[[nodiscard]] auto makeRemoveFriend(const Client& client, const Player::IdView friendId) -> RemoveFriend
+{
+    auto result = makeFrom<RemoveFriend>(client.id);
+    result.set_friend_id(std::string{friendId});
+    return result;
+}
+
+[[nodiscard]] auto makeSearchUsers(const Client& client, const std::string_view query) -> SearchUsers
+{
+    auto result = makeFrom<SearchUsers>(client.id);
+    result.set_query(std::string{query});
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("friend requests")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& store = server.shared.store;
+    auto& data = store.data;
+    for (const auto* name : {"anna", "boris", "clara", "dmitri", "Annette", "Johanna"}) { addUser(data, name); }
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+
+    const auto request = [&](Client& from, const Client& to) {
+        test.send(from, makeFriendRequest(from, to.id));
+        const auto responses = received<FriendRequestResponse>(from);
+        REQUIRE_FALSE(std::empty(responses));
+        REQUIRE(responses.back().to_player_id() == to.id);
+        return responses.back().error();
+    };
+    const auto reply = [&](Client& client, const Client& from, const bool accept) {
+        test.send(client, makeFriendRequestReply(client, from.id, accept));
+    };
+    const auto friendsOf = [&](Client& client) {
+        test.send(client, makeFrom<FriendsRequest>(client.id));
+        return received<Friends>(client).back();
+    };
+    const auto namesOf = [](const auto& entries) {
+        auto result = std::set<PlayerName>{};
+        for (const auto& entry : entries) { result.emplace(entry.player_name()); }
+        return result;
+    };
+    // what the client sees: the friends, the requests it has got, the ones it has sent
+    const auto listOf = [&](Client& client) {
+        const auto friends = friendsOf(client);
+        return std::tuple{namesOf(friends.friends()), namesOf(friends.incoming()), namesOf(friends.outgoing())};
+    };
+    using Names = std::set<PlayerName>;
+    const auto areFriendsBothWays = [&](const Client& lhs, const Client& rhs) {
+        return areFriends(store, lhs.id, rhs.id) and areFriends(store, rhs.id, lhs.id);
+    };
+    const auto search = [&](Client& client, const std::string_view query) {
+        test.send(client, makeSearchUsers(client, query));
+        const auto result = received<SearchUsersResult>(client).back();
+        REQUIRE(result.query() == query);
+        auto found = std::vector<std::pair<PlayerName, UserRelation>>{};
+        for (const auto& user : result.users()) { found.emplace_back(user.player_name(), user.relation()); }
+        return found;
+    };
+    using Found = std::vector<std::pair<PlayerName, UserRelation>>;
+    using enum UserRelation;
+    using enum FriendRequestError;
+
+    SECTION("users are found by a part of the name in any case, and by the ID, the one who looks isn't")
+    {
+        // what starts with the query first, then what has it
+        REQUIRE(search(anna, "AN") == Found{{"Annette", RELATION_NONE}, {"Johanna", RELATION_NONE}});
+        REQUIRE(search(boris, "anna") == Found{{"anna", RELATION_NONE}, {"Johanna", RELATION_NONE}});
+        REQUIRE(search(boris, " nett ") == Found{{"Annette", RELATION_NONE}});
+        REQUIRE(std::empty(search(boris, "a"))); // too short
+        REQUIRE(std::empty(search(boris, "boris"))); // nobody else
+        REQUIRE(std::empty(search(boris, "xyz")));
+        // the full ID, or its first 4 characters at least, in any case
+        REQUIRE(search(boris, idOf("clara")) == Found{{"clara", RELATION_NONE}});
+        REQUIRE(search(boris, "ID-CLARA") == Found{{"clara", RELATION_NONE}});
+        REQUIRE(search(boris, "id-c") == Found{{"clara", RELATION_NONE}});
+        REQUIRE(search(boris, "Id-An") == Found{{"anna", RELATION_NONE}, {"Annette", RELATION_NONE}});
+        REQUIRE(std::empty(search(boris, "id-"))); // not a prefix of an ID, not a part of a name
+        // nobody asks in the name of somebody else
+        const auto size = std::size(boris.inbox);
+        test.send(boris, makeSearchUsers(anna, "clara"));
+        REQUIRE(std::size(boris.inbox) == size);
+    }
+
+    SECTION("at most 20 users are found, the best matches first")
+    {
+        for (auto i = 0; i < 25; ++i) { addUser(data, fmt::format("zed{:02}", 24 - i)); }
+        addUser(data, "zed");
+        const auto found = search(anna, "ZED");
+        REQUIRE(std::size(found) == MaxFoundUsers);
+        REQUIRE(found.front().first == "zed"); // the name as it is
+        for (auto i = 1uz; i < std::size(found); ++i) { REQUIRE(found[i].first == fmt::format("zed{:02}", i - 1)); }
+    }
+
+    SECTION("what a found user is to the one who looks")
+    {
+        befriend(data, {"anna", "dmitri"});
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        REQUIRE(request(clara, anna) == FRIEND_REQUEST_OK);
+        const auto relationOf = [&](Client& client, const std::string_view name) {
+            const auto found = search(client, name);
+            REQUIRE(std::size(found) == 1);
+            return found.front().second;
+        };
+        REQUIRE(relationOf(anna, "dmitri") == RELATION_FRIEND);
+        REQUIRE(relationOf(anna, "boris") == RELATION_REQUEST_SENT);
+        REQUIRE(relationOf(anna, "clara") == RELATION_REQUEST_RECEIVED);
+        REQUIRE(relationOf(anna, "johanna") == RELATION_NONE);
+        REQUIRE(relationOf(boris, idOf("anna")) == RELATION_REQUEST_RECEIVED);
+    }
+
+    SECTION("a request is no friendship until the other one accepts it")
+    {
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        REQUIRE_FALSE(areFriends(store, anna.id, boris.id));
+        REQUIRE_FALSE(areFriends(store, boris.id, anna.id));
+        REQUIRE(listOf(anna) == std::tuple{Names{}, Names{}, Names{"boris"}});
+        REQUIRE(listOf(boris) == std::tuple{Names{}, Names{"anna"}, Names{}});
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_ALREADY_SENT);
+        // nobody is invited by one who has only asked, nor asked to let them in
+        test.invite(anna, boris);
+        REQUIRE(received<PartyInviteReply>(anna).back().error() == NotFriends);
+        test.send(anna, makePartyInvite(anna.id, boris.id, PartyInviteKind::JOIN_REQUEST));
+        REQUIRE(received<PartyInviteReply>(anna).back().error() == NotFriends);
+        REQUIRE(std::empty(received<PartyInvite>(boris)));
+
+        reply(boris, anna, true);
+        REQUIRE(areFriendsBothWays(anna, boris));
+        REQUIRE(listOf(anna) == std::tuple{Names{"boris"}, Names{}, Names{}});
+        REQUIRE(listOf(boris) == std::tuple{Names{"anna"}, Names{}, Names{}});
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_ALREADY_FRIENDS);
+        REQUIRE(request(boris, anna) == FRIEND_REQUEST_ALREADY_FRIENDS);
+        // friends now: invited
+        test.join(anna, boris);
+        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "boris"}));
+        // accepted again, nothing changes
+        reply(boris, anna, true);
+        REQUIRE(std::size(userByPlayerId(store, anna.id)->get().friends()) == 1);
+    }
+
+    SECTION("nobody asks themselves, nor a user who isn't there, nor in the name of somebody else")
+    {
+        REQUIRE(request(anna, anna) == FRIEND_REQUEST_SELF);
+        auto& nobody = test.connect("nobody");
+        REQUIRE(request(anna, nobody) == FRIEND_REQUEST_NOT_FOUND);
+        const auto size = std::size(boris.inbox);
+        test.send(boris, makeFriendRequest(anna, clara.id));
+        REQUIRE(std::size(boris.inbox) == size);
+        REQUIRE(listOf(clara) == std::tuple{Names{}, Names{}, Names{}});
+        // nor answers a request that isn't there: no friendship comes of it
+        reply(clara, boris, true);
+        REQUIRE_FALSE(areFriends(store, clara.id, boris.id));
+        REQUIRE_FALSE(areFriends(store, boris.id, clara.id));
+    }
+
+    SECTION("a declined request is gone, so is a withdrawn one")
+    {
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        reply(boris, anna, false);
+        REQUIRE_FALSE(areFriends(store, anna.id, boris.id));
+        REQUIRE_FALSE(areFriends(store, boris.id, anna.id));
+        REQUIRE(listOf(anna) == std::tuple{Names{}, Names{}, Names{}});
+        REQUIRE(listOf(boris) == std::tuple{Names{}, Names{}, Names{}});
+        // asked again
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        test.send(anna, makeCancelFriendRequest(anna, boris.id));
+        REQUIRE(listOf(anna) == std::tuple{Names{}, Names{}, Names{}});
+        REQUIRE(listOf(boris) == std::tuple{Names{}, Names{}, Names{}});
+        REQUIRE(std::empty(store.incomingFriendRequests(boris.id)));
+        // the one who was asked doesn't withdraw it
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        test.send(boris, makeCancelFriendRequest(boris, anna.id));
+        REQUIRE(listOf(boris) == std::tuple{Names{}, Names{"anna"}, Names{}});
+    }
+
+    SECTION("two players who ask each other are friends")
+    {
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        REQUIRE(request(boris, anna) == FRIEND_REQUEST_ACCEPTED);
+        REQUIRE(areFriendsBothWays(anna, boris));
+        REQUIRE(listOf(anna) == std::tuple{Names{"boris"}, Names{}, Names{}});
+        REQUIRE(listOf(boris) == std::tuple{Names{"anna"}, Names{}, Names{}});
+    }
+
+    SECTION("the requests that wait for an answer are limited")
+    {
+        auto others = std::vector<Client*>{};
+        for (auto i = 0uz; i <= MaxPendingFriendRequests; ++i) {
+            addUser(data, fmt::format("p{}", i));
+            others.push_back(&test.connect(fmt::format("p{}", i)));
+        }
+        for (auto i = 0uz; i < MaxPendingFriendRequests; ++i) {
+            REQUIRE(request(anna, *others[i]) == FRIEND_REQUEST_OK);
+        }
+        REQUIRE(request(anna, *others.back()) == FRIEND_REQUEST_TOO_MANY);
+        REQUIRE(
+            static_cast<std::size_t>(userByPlayerId(store, anna.id)->get().friend_requests_size())
+            == MaxPendingFriendRequests);
+        // the ones asked of the player aren't limited by it, an answer frees a place
+        REQUIRE(request(boris, anna) == FRIEND_REQUEST_OK);
+        test.send(anna, makeCancelFriendRequest(anna, others.front()->id));
+        REQUIRE(request(anna, *others.back()) == FRIEND_REQUEST_OK);
+    }
+
+    SECTION("a friend is removed on both sides at once, and the invitations between them are gone")
+    {
+        befriend(data, {"anna", "boris", "clara"});
+        test.invite(anna, boris);
+        REQUIRE(std::size(received<PartyInvite>(boris)) == 1);
+        REQUIRE_FALSE(std::empty(server.shared.invites));
+        test.send(anna, makeRemoveFriend(anna, boris.id));
+        REQUIRE_FALSE(areFriends(store, anna.id, boris.id));
+        REQUIRE_FALSE(areFriends(store, boris.id, anna.id));
+        REQUIRE(areFriendsBothWays(anna, clara));
+        REQUIRE(listOf(anna) == std::tuple{Names{"clara"}, Names{}, Names{}});
+        REQUIRE(listOf(boris) == std::tuple{Names{"clara"}, Names{}, Names{}});
+        REQUIRE(std::empty(server.shared.invites));
+        REQUIRE(std::empty(server.shared.invitesByTable));
+        // the invitation that came before doesn't bring them together
+        test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+        REQUIRE(received<PartyState>(boris).back().error() == InvitationExpired);
+        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna"}));
+        REQUIRE(seatedIds(*test.tableOf("boris")) == idsOf({"boris"}));
+        // nor are they asked anymore, either way
+        test.invite(boris, anna);
+        REQUIRE(received<PartyInviteReply>(boris).back().error() == NotFriends);
+        // removed again, or by somebody else, nothing changes
+        test.send(boris, makeRemoveFriend(boris, anna.id));
+        test.send(boris, makeRemoveFriend(anna, clara.id));
+        REQUIRE(areFriendsBothWays(anna, clara));
+        // and they may ask each other again
+        REQUIRE(request(boris, anna) == FRIEND_REQUEST_OK);
+    }
+
+    SECTION("both are told to get the list of their friends again, and so are the friends of who logs in")
+    {
+        befriend(data, {"anna", "dmitri"});
+        std::ignore = friendsOf(anna);
+        std::ignore = friendsOf(boris);
+        std::ignore = friendsOf(clara);
+        const auto pushesTo = [](const Client& client) { return std::size(received<FriendsRequest>(client)); };
+        const auto requireBothTold = [&](const auto& change) {
+            const auto annaBefore = pushesTo(anna);
+            const auto borisBefore = pushesTo(boris);
+            const auto claraBefore = pushesTo(clara);
+            change();
+            REQUIRE(pushesTo(anna) > annaBefore);
+            REQUIRE(pushesTo(boris) > borisBefore);
+            REQUIRE(pushesTo(clara) == claraBefore); // nothing of hers has changed
+        };
+        requireBothTold([&] { REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK); });
+        requireBothTold([&] { reply(boris, anna, false); });
+        requireBothTold([&] { REQUIRE(request(boris, anna) == FRIEND_REQUEST_OK); });
+        requireBothTold([&] { test.send(boris, makeCancelFriendRequest(boris, anna.id)); });
+        requireBothTold([&] { REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK); });
+        requireBothTold([&] { reply(boris, anna, true); });
+        requireBothTold([&] { test.send(boris, makeRemoveFriend(boris, anna.id)); });
+        // nothing changes, nobody is told
+        const auto before = pushesTo(anna);
+        test.send(boris, makeRemoveFriend(boris, anna.id));
+        REQUIRE(pushesTo(anna) == before);
+        // a friend logs in: shown online at once
+        test.auth("dmitri");
+        REQUIRE(pushesTo(anna) > before);
+        REQUIRE(friendsOf(anna).friends(0).status() == FriendStatus::ONLINE);
+    }
+
+    SECTION("the requests of a user who is gone are gone with them")
+    {
+        REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
+        REQUIRE(request(clara, anna) == FRIEND_REQUEST_OK);
+        REQUIRE(request(clara, boris) == FRIEND_REQUEST_OK);
+        REQUIRE(store.incomingFriendRequests(boris.id) == std::vector<PlayerId>{anna.id, clara.id});
+        test.send(anna, makeFrom<Logout>(anna.id));
+        REQUIRE_FALSE(tableByPlayer(server, anna.id));
+        const auto removed
+            = stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.removeUser(anna.id)));
+        REQUIRE(removed);
+        REQUIRE(std::get<0>(*removed));
+        REQUIRE(store.incomingFriendRequests(boris.id) == std::vector<PlayerId>{clara.id});
+        REQUIRE(std::empty(store.incomingFriendRequests(anna.id)));
+        const auto& claraRequests = userByPlayerId(store, clara.id)->get().friend_requests();
+        REQUIRE(std::vector<PlayerId>(std::begin(claraRequests), std::end(claraRequests)) == std::vector{boris.id});
+        REQUIRE(listOf(boris) == std::tuple{Names{}, Names{"clara"}, Names{}});
+        REQUIRE(listOf(clara) == std::tuple{Names{}, Names{}, Names{"boris"}});
+    }
+}
+
+TEST_CASE("the friend requests in the database")
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-friend-requests-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto path = dir / "game.db";
+    auto data = GameData{};
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    REQUIRE(storeGameData(path, data));
+    const auto count = [&](const std::string_view sql) {
+        auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY};
+        return db.execAndGet(std::string{sql}).getInt();
+    };
+    const auto requestsOf = [](const GameData& gameData, const std::string_view name) {
+        const auto& requests = userByPlayerId(gameData, idOf(name))->get().friend_requests();
+        return std::vector<PlayerId>(std::begin(requests), std::end(requests));
+    };
+    const auto friendsOf = [](const GameData& gameData, const std::string_view name) {
+        const auto& friends = userByPlayerId(gameData, idOf(name))->get().friends();
+        return std::vector<PlayerId>(std::begin(friends), std::end(friends));
+    };
+    // what the store has changed goes to the disk, written twice as a write that is retried
+    const auto write = [&](GameStore& store) {
+        const auto changes = store.takeChanges();
+        REQUIRE(writeStoreChanges(path, *store.db, *changes));
+        REQUIRE(writeStoreChanges(path, *store.db, *changes));
+        store.onWritten();
+    };
+    using enum FriendRequestError;
+
+    SECTION("the requests and the friendships are written as they change")
+    {
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.requestFriend(idOf("anna"), idOf("boris")) == FRIEND_REQUEST_OK);
+            REQUIRE(store.requestFriend(idOf("clara"), idOf("boris")) == FRIEND_REQUEST_OK);
+            REQUIRE(store.requestFriend(idOf("anna"), idOf("clara")) == FRIEND_REQUEST_OK);
+            REQUIRE(std::holds_alternative<FriendRequestAdded>(store.pendingChanges.front()));
+            write(store);
+        }
+        auto stored = loadGameData(path);
+        REQUIRE(requestsOf(stored, "anna") == std::vector{idOf("boris"), idOf("clara")});
+        REQUIRE(requestsOf(stored, "clara") == std::vector{idOf("boris")});
+        REQUIRE(incomingFriendRequests(stored, idOf("boris")) == std::vector{idOf("anna"), idOf("clara")});
+        {
+            // the server finds them as it starts
+            auto store = GameStore{path};
+            REQUIRE(store.incomingFriendRequests(idOf("boris")) == std::vector{idOf("anna"), idOf("clara")});
+            REQUIRE(store.answerFriendRequest(idOf("boris"), idOf("anna"), true));
+            REQUIRE(store.answerFriendRequest(idOf("boris"), idOf("clara"), false));
+            REQUIRE_FALSE(store.answerFriendRequest(idOf("boris"), idOf("clara"), true)); // answered already
+            // asked of each other, the second request makes them friends
+            REQUIRE(store.requestFriend(idOf("clara"), idOf("anna")) == FRIEND_REQUEST_ACCEPTED);
+            write(store);
+        }
+        stored = loadGameData(path);
+        REQUIRE(friendsOf(stored, "anna") == std::vector{idOf("boris"), idOf("clara")});
+        REQUIRE(friendsOf(stored, "boris") == std::vector{idOf("anna")});
+        REQUIRE(friendsOf(stored, "clara") == std::vector{idOf("anna")});
+        REQUIRE(count("SELECT count(*) FROM friend_requests") == 0);
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.removeFriendship(idOf("boris"), idOf("anna")));
+            REQUIRE_FALSE(store.removeFriendship(idOf("boris"), idOf("anna")));
+            REQUIRE(store.requestFriend(idOf("boris"), idOf("clara")) == FRIEND_REQUEST_OK);
+            REQUIRE(store.requestFriend(idOf("anna"), idOf("boris")) == FRIEND_REQUEST_OK);
+            REQUIRE(store.cancelFriendRequest(idOf("anna"), idOf("boris")));
+            write(store);
+        }
+        stored = loadGameData(path);
+        REQUIRE(friendsOf(stored, "anna") == std::vector{idOf("clara")});
+        REQUIRE(std::empty(friendsOf(stored, "boris")));
+        REQUIRE(requestsOf(stored, "boris") == std::vector{idOf("clara")});
+        REQUIRE(std::empty(requestsOf(stored, "anna")));
+        REQUIRE(count("SELECT count(*) FROM friends") == 2);
+        {
+            // a user who is gone takes their requests with them, the ones they have sent and got
+            auto store = GameStore{path};
+            REQUIRE(store.requestFriend(idOf("clara"), idOf("boris")) == FRIEND_REQUEST_ACCEPTED);
+            REQUIRE(store.requestFriend(idOf("anna"), idOf("boris")) == FRIEND_REQUEST_OK);
+            REQUIRE(store.requestFriend(idOf("boris"), idOf("clara")) == FRIEND_REQUEST_ALREADY_FRIENDS);
+            write(store);
+            REQUIRE(count("SELECT count(*) FROM friend_requests") == 1);
+            REQUIRE(store.removeUser(idOf("boris")));
+            write(store);
+        }
+        REQUIRE(count("SELECT count(*) FROM friend_requests") == 0);
+        REQUIRE(count("SELECT count(*) FROM friends") == 2); // anna and clara
+    }
+
+    SECTION("pref-cli keeps the requests, and makes friends of who asked at once")
+    {
+        REQUIRE(addFriends(data, idOf("anna"), idOf("boris")));
+        userByPlayerId(data, idOf("clara"))->get().add_friend_requests(idOf("anna"));
+        userByPlayerId(data, idOf("clara"))->get().add_friend_requests(idOf("boris"));
+        REQUIRE(storeGameData(path, data, Games::None));
+        auto stored = loadGameData(path, Games::None);
+        REQUIRE(requestsOf(stored, "clara") == std::vector{idOf("anna"), idOf("boris")});
+        REQUIRE(addFriends(stored, idOf("anna"), idOf("clara")));
+        REQUIRE(storeGameData(path, stored, Games::None));
+        stored = loadGameData(path, Games::None);
+        REQUIRE(requestsOf(stored, "clara") == std::vector{idOf("boris")});
+        REQUIRE(friendsOf(stored, "clara") == std::vector{idOf("anna")});
+    }
+
+    SECTION("a database of version 3 has no friend requests, and is upgraded to version 4")
+    {
+        userByPlayerId(data, idOf("anna"))->get().add_friend_requests(idOf("boris"));
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(requestsOf(loadGameData(path), "anna") == std::vector{idOf("boris")});
+        // version 3, as it was made: no table of the requests
+        {
+            auto db = openDatabase(path);
+            db.exec("DROP TABLE friend_requests");
+            db.exec("PRAGMA user_version = 3");
+        }
+        // read as it is
+        REQUIRE(std::empty(requestsOf(loadGameData(path), "anna")));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == 3);
+        // and upgraded by whoever writes, with the index of whom they ask
+        {
+            auto store = GameStore{path};
+            REQUIRE(std::empty(store.incomingFriendRequests(idOf("boris"))));
+            REQUIRE(store.requestFriend(idOf("anna"), idOf("boris")) == FRIEND_REQUEST_OK);
+            write(store);
+        }
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
+        REQUIRE(DatabaseVersion == 4);
+        REQUIRE(count("SELECT count(*) FROM sqlite_master WHERE name = 'friend_requests_by_to'") == 1);
+        REQUIRE(requestsOf(loadGameData(path), "anna") == std::vector{idOf("boris")});
+    }
+}
+
 TEST_CASE("the password is checked off the thread of the tables")
 {
     auto passwordChecker = net::io_context{}; // runs only when the test runs it
@@ -3568,6 +4021,50 @@ TEST_CASE("the strands")
             REQUIRE(std::size(received<AuthResponse>(winner)) == 1);
             REQUIRE(loser.closeReason == AnotherTabConnected);
         }
+    }
+
+    SECTION("two players who ask each other to be friends at once are friends, once")
+    {
+        loadStore(); // nobody has friends
+        auto pairs = std::vector<std::array<Client*, 2>>{};
+        for (auto t = 0uz; t < Tables; ++t) {
+            auto& pair = pairs.emplace_back();
+            for (auto i = 0uz; i < std::size(pair); ++i) {
+                pair[i] = &connectWithToken(test, nameOf(t, i));
+                test.send(*pair[i], makeAuthRequest(*pair[i]));
+                REQUIRE(pair[i]->session.id != 0);
+            }
+        }
+        auto work = std::vector<task<>>{};
+        for (const auto& [lhs, rhs] : pairs) {
+            work.push_back(test.dispatch(*lhs, makeFriendRequest(*lhs, rhs->id)));
+            work.push_back(test.dispatch(*rhs, makeFriendRequest(*rhs, lhs->id)));
+        }
+        test.runAll(std::move(work));
+        const auto& store = server.shared.store;
+        for (const auto& pair : pairs) {
+            for (auto* client : pair) { TestServer::drain(*client); }
+            const auto& [lhs, rhs] = pair;
+            INFO(lhs->name);
+            for (const auto& [self, other] : {std::pair{lhs, rhs}, std::pair{rhs, lhs}}) {
+                const auto& user = userByPlayerId(store, self->id)->get();
+                REQUIRE(rng::count(user.friends(), other->id) == 1);
+                REQUIRE(std::empty(user.friend_requests()));
+                REQUIRE(std::empty(store.incomingFriendRequests(self->id)));
+            }
+            // one of them has asked, the other one has made them friends
+            const auto answers = std::multiset{
+                received<FriendRequestResponse>(*lhs).back().error(),
+                received<FriendRequestResponse>(*rhs).back().error()};
+            REQUIRE(
+                answers
+                == std::multiset{FriendRequestError::FRIEND_REQUEST_OK, FriendRequestError::FRIEND_REQUEST_ACCEPTED});
+        }
+        // the database has them once, as the memory of the server does
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+        auto db = SQLite::Database{server.shared.store.path.string(), SQLite::OPEN_READONLY};
+        REQUIRE(db.execAndGet("SELECT count(*) FROM friends").getInt() == static_cast<int>(Tables * 2));
+        REQUIRE(db.execAndGet("SELECT count(*) FROM friend_requests").getInt() == 0);
     }
 
     SECTION("a player comes back while they log out with the previous connection: they stay")

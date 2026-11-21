@@ -1618,7 +1618,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     const auto friends = co_await server.shared.friends(session.playerId);
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
-    for (const auto& [id, name, isOnline, partySize, partyId] : friends) {
+    for (const auto& [id, name, isOnline, partySize, partyId] : friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
         f->set_player_name(name);
@@ -1626,7 +1626,90 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
         f->set_party_size(partySize);
         f->set_party_id(partyId);
     }
+    const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
+        for (const auto& [id, name] : requests) {
+            auto* entry = entries.Add();
+            entry->set_player_id(id);
+            entry->set_player_name(name);
+        }
+    };
+    addRequests(*result.mutable_incoming(), friends.incoming);
+    addRequests(*result.mutable_outgoing(), friends.outgoing);
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
+// The users the player looks for, to ask them to be friends
+auto handleSearchUsers(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<SearchUsers>(session, msg, &SearchUsers::player_id);
+    if (not request) { co_return; }
+    const auto users = co_await server.shared.searchUsers(session.playerId, request->query());
+    PREF_D(
+        "{}, {}, query: {}, found: {}",
+        PREF_V(session.tableId),
+        PREF_V(session.playerId),
+        request->query(),
+        std::size(users));
+    auto result = SearchUsersResult{};
+    result.set_query(request->query());
+    for (const auto& [id, name, relation] : users) {
+        auto* user = result.add_users();
+        user->set_player_id(id);
+        user->set_player_name(name);
+        user->set_relation(relation);
+    }
+    co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
+auto handleFriendRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeSessionMethod<FriendRequest>(session, msg, &FriendRequest::player_id);
+    if (not request) { co_return; }
+    const auto toId = PlayerId{request->to_player_id()};
+    const auto error = co_await server.shared.requestFriend(session.playerId, toId);
+    PREF_I(
+        "{}, {}, {}, error: {}",
+        PREF_V(session.tableId),
+        PREF_V(session.playerId),
+        PREF_V(toId),
+        FriendRequestError_Name(error));
+    co_await sendToOne(ch, makeFriendRequestResponse(session.tableId, toId, error));
+}
+
+// The player accepts or declines a friend request: both get the list of their friends again, nothing else is told
+auto handleFriendRequestReply(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto reply = makeSessionMethod<FriendRequestReply>(session, msg, &FriendRequestReply::player_id);
+    if (not reply) { co_return; }
+    const auto fromId = PlayerId{reply->from_player_id()};
+    const auto isAnswered = co_await server.shared.answerFriendRequest(session.playerId, fromId, reply->accept());
+    PREF_I(
+        "{}, {}, {}, accept: {}, answered: {}",
+        PREF_V(session.tableId),
+        PREF_V(session.playerId),
+        PREF_V(fromId),
+        reply->accept(),
+        isAnswered);
+}
+
+auto handleCancelFriendRequest(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<CancelFriendRequest>(session, msg, &CancelFriendRequest::player_id);
+    if (not request) { co_return; }
+    const auto toId = PlayerId{request->to_player_id()};
+    const auto isCancelled = co_await server.shared.cancelFriendRequest(session.playerId, toId);
+    PREF_I("{}, {}, {}, cancelled: {}", PREF_V(session.tableId), PREF_V(session.playerId), PREF_V(toId), isCancelled);
+}
+
+// The player ends a friendship: it is over for both at once
+auto handleRemoveFriend(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<RemoveFriend>(session, msg, &RemoveFriend::player_id);
+    if (not request) { co_return; }
+    const auto friendId = PlayerId{request->friend_id()};
+    const auto isRemoved = co_await server.shared.removeFriend(session.playerId, friendId);
+    PREF_I("{}, {}, {}, removed: {}", PREF_V(session.tableId), PREF_V(session.playerId), PREF_V(friendId), isRemoved);
 }
 
 // The invitation gets to the invited player at their table, unless they play. Returns whether it has.
@@ -2116,6 +2199,11 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     if (method == "Log") { handleLog(session, *msg); co_return; }
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
+    if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
+    if (method == "FriendRequest") { co_await handleFriendRequest(server, ch, session, *msg); co_return; }
+    if (method == "FriendRequestReply") { co_await handleFriendRequestReply(server, session, *msg); co_return; }
+    if (method == "CancelFriendRequest") { co_await handleCancelFriendRequest(server, session, *msg); co_return; }
+    if (method == "RemoveFriend") { co_await handleRemoveFriend(server, session, *msg); co_return; }
     if (method == "PartyInvite") { co_await handlePartyInvite(server, ch, session, *msg); co_return; }
     if (method == "PartyInviteReply") { co_await handlePartyInviteReply(server, ch, session, *msg); co_return; }
     if (method == "FindMatch") { co_await handleFindMatch(server, ch, session, *msg); co_return; }

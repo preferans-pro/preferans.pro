@@ -45,10 +45,11 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 3; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 4; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
-// 2 have no `users.terms_accepted`: nobody has accepted the terms of use there.
+// 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
+// `friend_requests`: no friend request waits for an answer there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -107,6 +108,18 @@ CREATE TABLE IF NOT EXISTS deals (
     UNIQUE (game_id, deal_id)
 );
 )sql";
+
+// Version 4: the friend requests that wait for an answer, who has asked whom (a friendship is the two rows of
+// `friends`, made when a request is accepted), looked up by whom they ask too. Made with the rest of the schema, and
+// by the upgrade of an older database.
+inline constexpr auto FriendRequestsSchema = R"sql(
+CREATE TABLE IF NOT EXISTS friend_requests (
+    player_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    UNIQUE (player_id, to_id)
+);
+CREATE INDEX IF NOT EXISTS friend_requests_by_to ON friend_requests (to_id);
+)sql";
 // clang-format on
 
 // What is looked up by the game: the games of a season are a range of game IDs, so the server at its start and
@@ -148,13 +161,48 @@ struct TermsAccepted {
     PlayerId playerId;
 };
 
-// A user has deleted their account: the user, their tokens, both sides of their friendships and their games go
+// A user has deleted their account: the user, their tokens, both sides of their friendships, their friend requests
+// (the ones they have sent and the ones they have got) and their games go
 struct UserRemoved {
     PlayerId playerId;
 };
 
-using StoreChange = std::
-    variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded, TermsAccepted, UserRemoved>;
+// A user has asked another one to be friends: added, unless it is there already
+struct FriendRequestAdded {
+    PlayerId playerId;
+    PlayerId toId;
+};
+
+// A friend request is no more: declined or withdrawn
+struct FriendRequestRemoved {
+    PlayerId playerId;
+    PlayerId toId;
+};
+
+// Two users are friends: both sides are added, unless they are there, and the requests between them go, either way
+struct FriendshipAdded {
+    PlayerId playerId;
+    PlayerId friendId;
+};
+
+// Two users aren't friends anymore: both sides go
+struct FriendshipRemoved {
+    PlayerId playerId;
+    PlayerId friendId;
+};
+
+using StoreChange = std::variant<
+    UserGameChange,
+    DealChange,
+    AuthTokenAdded,
+    AuthTokenRevoked,
+    UserAdded,
+    TermsAccepted,
+    UserRemoved,
+    FriendRequestAdded,
+    FriendRequestRemoved,
+    FriendshipAdded,
+    FriendshipRemoved>;
 
 namespace detail {
 
@@ -212,12 +260,14 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
         if (version == 0) {
             auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
             db.exec(DatabaseSchema);
+            db.exec(FriendRequestsSchema);
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
         } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
             auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
             if (version < 2) { db.exec("ALTER TABLE users ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0"); }
-            db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0");
+            if (version < 3) { db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0"); }
+            if (version < 4) { db.exec(FriendRequestsSchema); }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
@@ -330,6 +380,15 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
          query.executeStep();) {
         if (auto* user = userOf(query.getColumn(0).getString())) { user->add_friends(query.getColumn(1).getString()); }
     }
+    // nor friend requests (1 to 3)
+    if (version >= 4) {
+        for (auto query = SQLite::Statement{db, "SELECT player_id, to_id FROM friend_requests ORDER BY rowid"};
+             query.executeStep();) {
+            if (auto* user = userOf(query.getColumn(0).getString())) {
+                user->add_friend_requests(query.getColumn(1).getString());
+            }
+        }
+    }
     const auto finishedCount = std::max(0, result.seasons_size() - 1);
     if (finished) { finished->assign(static_cast<std::size_t>(finishedCount), {}); }
     for (auto query = SQLite::Statement{
@@ -394,7 +453,7 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
 {
     using detail::run;
     auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
-    for (const auto* table : {"users", "auth_tokens", "friends", "user_games", "seasons"}) {
+    for (const auto* table : {"users", "auth_tokens", "friends", "friend_requests", "user_games", "seasons"}) {
         db.exec(fmt::format("DELETE FROM {}", table));
     }
     if (which == Games::All) {
@@ -408,6 +467,8 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     // a token or a friend that is there twice is there once
     auto addToken = SQLite::Statement{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
     auto addFriend = SQLite::Statement{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
+    auto addFriendRequest
+        = SQLite::Statement{db, "INSERT OR IGNORE INTO friend_requests (player_id, to_id) VALUES (?, ?)"};
     auto addUserGame = SQLite::Statement{
         db,
         "INSERT INTO user_games (player_id, game_id, game_type, timestamp, duration, pool, dump, whists, mmr) "
@@ -426,6 +487,7 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
             std::int32_t{user.terms_accepted() ? 1 : 0});
         for (const auto& token : user.auth_tokens()) { run(addToken, playerId, std::string_view{token}); }
         for (const auto& friendId : user.friends()) { run(addFriend, playerId, std::string_view{friendId}); }
+        for (const auto& toId : user.friend_requests()) { run(addFriendRequest, playerId, std::string_view{toId}); }
         for (const auto& game : user.games()) {
             run(addUserGame,
                 playerId,
@@ -604,7 +666,32 @@ private:
             detail::run(removeUser, playerId);
             detail::run(removeUserTokens, playerId);
             detail::run(removeUserFriends, playerId, playerId);
+            detail::run(removeUserFriendRequests, playerId, playerId);
             detail::run(removeUserGames, playerId);
+        }
+
+        auto apply(const FriendRequestAdded& change) -> void
+        { detail::run(addFriendRequest, std::string_view{change.playerId}, std::string_view{change.toId}); }
+
+        auto apply(const FriendRequestRemoved& change) -> void
+        { detail::run(removeFriendRequest, std::string_view{change.playerId}, std::string_view{change.toId}); }
+
+        auto apply(const FriendshipAdded& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            const auto friendId = std::string_view{change.friendId};
+            detail::run(addFriend, playerId, friendId);
+            detail::run(addFriend, friendId, playerId);
+            detail::run(removeFriendRequest, playerId, friendId);
+            detail::run(removeFriendRequest, friendId, playerId);
+        }
+
+        auto apply(const FriendshipRemoved& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            const auto friendId = std::string_view{change.friendId};
+            detail::run(removeFriend, playerId, friendId);
+            detail::run(removeFriend, friendId, playerId);
         }
 
         SQLite::Database db;
@@ -630,7 +717,13 @@ private:
         SQLite::Statement removeUser{db, "DELETE FROM users WHERE player_id = ?"};
         SQLite::Statement removeUserTokens{db, "DELETE FROM auth_tokens WHERE player_id = ?"};
         SQLite::Statement removeUserFriends{db, "DELETE FROM friends WHERE player_id = ? OR friend_id = ?"};
+        SQLite::Statement removeUserFriendRequests{db, "DELETE FROM friend_requests WHERE player_id = ? OR to_id = ?"};
         SQLite::Statement removeUserGames{db, "DELETE FROM user_games WHERE player_id = ?"};
+        SQLite::Statement addFriendRequest{
+            db, "INSERT OR IGNORE INTO friend_requests (player_id, to_id) VALUES (?, ?)"};
+        SQLite::Statement removeFriendRequest{db, "DELETE FROM friend_requests WHERE player_id = ? AND to_id = ?"};
+        SQLite::Statement addFriend{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
+        SQLite::Statement removeFriend{db, "DELETE FROM friends WHERE player_id = ? AND friend_id = ?"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <concepts>
@@ -158,6 +159,26 @@ template<Users Data>
         .value_or(false);
 }
 
+// Whether the user has asked the other one to be friends, and waits for the answer
+[[nodiscard]] inline auto hasFriendRequest(const User& user, const PlayerIdView toId) -> bool
+{ return rng::contains(user.friend_requests(), toId); }
+
+// Of the repeated strings (the friends, the friend requests of a user), the ones that are the ID go
+inline auto eraseId(google::protobuf::RepeatedPtrField<std::string>& ids, const PlayerIdView id) -> bool
+{
+    const auto it = rng::remove(ids, id);
+    const auto erased = it != rng::end(ids);
+    ids.erase(it, rng::end(ids));
+    return erased;
+}
+
+inline auto eraseFriend(User& user, const PlayerIdView friendId) -> bool
+{ return eraseId(*user.mutable_friends(), friendId); }
+
+inline auto eraseFriendRequest(User& user, const PlayerIdView toId) -> bool
+{ return eraseId(*user.mutable_friend_requests(), toId); }
+
+// Friends on both sides, made at once (pref-cli): the requests between the two, either way, are answered by it
 [[nodiscard]] inline auto addFriends(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
 {
     if (playerId == friendId) { return false; }
@@ -166,19 +187,11 @@ template<Users Data>
     if (not user or not friendUser) { return false; }
     const auto addFriend = [](User& to, const PlayerIdView id) {
         if (not rng::contains(to.friends(), id)) { to.add_friends(std::string{id}); }
+        eraseFriendRequest(to, id);
     };
     addFriend(user->get(), friendId);
     addFriend(friendUser->get(), playerId);
     return true;
-}
-
-inline auto eraseFriend(User& user, const PlayerIdView friendId) -> bool
-{
-    auto& friends = *user.mutable_friends();
-    const auto it = rng::remove(friends, friendId);
-    const auto erased = it != rng::end(friends);
-    friends.erase(it, rng::end(friends));
-    return erased;
 }
 
 inline auto removeFriends(GameData& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
@@ -189,9 +202,96 @@ inline auto removeFriends(GameData& data, const PlayerIdView playerId, const Pla
     return removed;
 }
 
+// The player is gone: nobody has them as a friend, nor waits for their answer to a friend request
 inline auto removeFromAllFriends(GameData& data, const PlayerIdView playerId) -> void
 {
-    for (auto& user : *data.mutable_users()) { eraseFriend(user, playerId); }
+    for (auto& user : *data.mutable_users()) {
+        eraseFriend(user, playerId);
+        eraseFriendRequest(user, playerId);
+    }
+}
+
+// Who has asked the user to be friends and waits for the answer, in the order of the users: a scan (pref-cli, tests)
+[[nodiscard]] inline auto incomingFriendRequests(const GameData& data, const PlayerIdView playerId)
+    -> std::vector<PlayerId>
+{
+    return data.users()
+        | rv::filter([&](const User& user) { return hasFriendRequest(user, playerId); })
+        | rv::transform([](const User& user) { return PlayerId{user.player_id()}; })
+        | rng::to_vector;
+}
+
+// What a user is to the viewer, who has looked them up (see `searchUsers`)
+[[nodiscard]] inline auto userRelation(const User& viewer, const User& user) -> UserRelation
+{
+    if (rng::contains(viewer.friends(), std::string_view{user.player_id()})) { return UserRelation::RELATION_FRIEND; }
+    if (hasFriendRequest(viewer, user.player_id())) { return UserRelation::RELATION_REQUEST_SENT; }
+    if (hasFriendRequest(user, viewer.player_id())) { return UserRelation::RELATION_REQUEST_RECEIVED; }
+    return UserRelation::RELATION_NONE;
+}
+
+// A user found by a search, with what they are to the one who searched
+struct FoundUserData {
+    PlayerId id;
+    PlayerName name;
+    UserRelation relation = UserRelation::RELATION_NONE;
+
+    [[nodiscard]] auto operator==(const FoundUserData&) const -> bool = default;
+};
+
+// The users a player looks for, to ask them to be friends (SearchUsers): by the name, a part of it in any case
+// (`MinSearchNameLength` characters at least), or by the ID, the full one or its first `MinPlayerIdPrefix` characters
+// at least in any case. The viewer isn't found. The best matches first, `MaxFoundUsers` at most: the ID, then the name
+// as it is (in any case), a name that starts with the query, one that has it; of as good ones, by the name. A scan of
+// all the users.
+[[nodiscard]] inline auto searchUsers(const GameData& data, const User& viewer, const std::string_view query)
+    -> std::vector<FoundUserData>
+{
+    const auto isSpace = [](const char c) { return c == ' '; };
+    auto trimmed = query;
+    while (not std::empty(trimmed) and isSpace(trimmed.front())) { trimmed.remove_prefix(1); }
+    while (not std::empty(trimmed) and isSpace(trimmed.back())) { trimmed.remove_suffix(1); }
+    if (std::size(trimmed) < MinSearchNameLength or std::size(trimmed) > MaxSearchQueryLength) { return {}; }
+    const auto folded = foldPlayerName(trimmed); // the IDs are lowercase UUIDs: folded the same way
+    struct Match {
+        int rank{};
+        PlayerName foldedName;
+        const User* user{};
+    };
+    auto matches = std::vector<Match>{};
+    for (const auto& user : data.users()) {
+        if (user.player_id() == viewer.player_id()) { continue; }
+        const auto id = foldPlayerName(user.player_id());
+        const auto name = foldPlayerName(user.player_name());
+        const auto rank = std::invoke([&] {
+            if (id == folded) { return 0; }
+            if (std::size(folded) >= MinPlayerIdPrefix and id.starts_with(folded)) { return 1; }
+            if (name == folded) { return 2; }
+            if (name.starts_with(folded)) { return 3; }
+            if (name.contains(folded)) { return 4; }
+            return -1;
+        });
+        if (rank >= 0) { matches.push_back({.rank = rank, .foldedName = name, .user = &user}); }
+    }
+    const auto key = [](const Match& match) {
+        return std::tuple{match.rank, std::string_view{match.foldedName}, std::string_view{match.user->player_id()}};
+    };
+    const auto byRank = [&](const Match& lhs, const Match& rhs) { return key(lhs) < key(rhs); };
+    const auto count = std::min(std::size(matches), MaxFoundUsers);
+    std::partial_sort(
+        std::begin(matches),
+        std::next(std::begin(matches), static_cast<std::ptrdiff_t>(count)),
+        std::end(matches),
+        byRank);
+    matches.resize(count);
+    return matches
+        | rv::transform([&](const Match& match) {
+               return FoundUserData{
+                   .id = PlayerId{match.user->player_id()},
+                   .name = PlayerName{match.user->player_name()},
+                   .relation = userRelation(viewer, *match.user)};
+           })
+        | rng::to_vector;
 }
 
 inline constexpr auto FirstSeasonId = std::int32_t{1};
@@ -738,7 +838,8 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 //
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
 // functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
-// `addUser`, `acceptTerms`):
+// `addUser`, `acceptTerms`, `removeUser`, `requestFriend`, `answerFriendRequest`, `cancelFriendRequest`,
+// `removeFriendship`):
 // what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
 // as everything ever played.
 struct GameStore {
@@ -773,6 +874,7 @@ struct GameStore {
         seasonAwards = std::move(awards);
         seasonAwardsKey = seasonsKey(data);
         season.reset();
+        incomingRequests.reset();
         prepareSeasons();
     }
 
@@ -868,10 +970,11 @@ struct GameStore {
         recordChange(TermsAccepted{.playerId = PlayerId{playerId}});
     }
 
-    // The user has deleted their account: they, their tokens, both sides of their friendships and their games are gone
-    // (the deals stay, naming no user). The index of the users and the current season are made anew, of fewer users.
-    // Of the awards of the finished seasons only theirs go: the places of the others move up at the next start, when
-    // the awards are made again of the database. Returns whether there was such a user.
+    // The user has deleted their account: they, their tokens, both sides of their friendships, their friend requests
+    // (sent and got) and their games are gone (the deals stay, naming no user). The index of the users, the one of the
+    // friend requests and the current season are made anew, of fewer users. Of the awards of the finished seasons
+    // only theirs go: the places of the others move up at the next start, when the awards are made again of the
+    // database. Returns whether there was such a user.
     auto removeUser(const PlayerIdView playerId) -> bool
     {
         const auto user = findUser(playerId);
@@ -879,9 +982,82 @@ struct GameStore {
         auto& users = *data.mutable_users();
         users.erase(std::next(std::begin(users), *user));
         removeFromAllFriends(data, playerId);
+        incomingRequests.reset();
         if (seasonAwards) { seasonAwards->erase(PlayerId{playerId}); }
         recordChange(UserRemoved{.playerId = PlayerId{playerId}});
         return true;
+    }
+
+    // The player asks another one to be friends (FriendRequest): the request waits for the answer of the other one.
+    // When the other one has asked already, they are friends at once (`FRIEND_REQUEST_ACCEPTED`). With any other error
+    // nothing changes.
+    [[nodiscard]] auto requestFriend(const PlayerIdView playerId, const PlayerIdView toId) -> FriendRequestError
+    {
+        if (playerId == toId) { return FriendRequestError::FRIEND_REQUEST_SELF; }
+        const auto user = findUser(playerId);
+        const auto toUser = findUser(toId);
+        if (not user or not toUser) { return FriendRequestError::FRIEND_REQUEST_NOT_FOUND; }
+        if (rng::contains(data.users(*user).friends(), toId)) {
+            return FriendRequestError::FRIEND_REQUEST_ALREADY_FRIENDS;
+        }
+        if (hasFriendRequest(data.users(*toUser), playerId)) {
+            addFriendship(playerId, toId);
+            return FriendRequestError::FRIEND_REQUEST_ACCEPTED;
+        }
+        if (hasFriendRequest(data.users(*user), toId)) { return FriendRequestError::FRIEND_REQUEST_ALREADY_SENT; }
+        if (std::cmp_greater_equal(data.users(*user).friend_requests_size(), MaxPendingFriendRequests)) {
+            return FriendRequestError::FRIEND_REQUEST_TOO_MANY;
+        }
+        auto& index = incoming(); // made of the data before the request is in it
+        data.mutable_users(*user)->add_friend_requests(std::string{toId});
+        index[PlayerId{toId}].push_back(PlayerId{playerId});
+        recordChange(FriendRequestAdded{.playerId = PlayerId{playerId}, .toId = PlayerId{toId}});
+        return FriendRequestError::FRIEND_REQUEST_OK;
+    }
+
+    // The player accepts the friend request of another one, and they are friends, or declines it, and it is gone.
+    // Returns whether there was such a request.
+    auto answerFriendRequest(const PlayerIdView playerId, const PlayerIdView fromId, const bool accept) -> bool
+    {
+        const auto from = findUser(fromId);
+        if (not findUser(playerId) or not from or not hasFriendRequest(data.users(*from), playerId)) { return false; }
+        if (accept) {
+            addFriendship(fromId, playerId);
+        } else {
+            removeFriendRequest(fromId, playerId);
+        }
+        return true;
+    }
+
+    // The player withdraws their friend request. Returns whether there was one.
+    auto cancelFriendRequest(const PlayerIdView playerId, const PlayerIdView toId) -> bool
+    {
+        const auto user = findUser(playerId);
+        if (not user or not hasFriendRequest(data.users(*user), toId)) { return false; }
+        removeFriendRequest(playerId, toId);
+        return true;
+    }
+
+    // The two aren't friends anymore, on both sides at once: the other one isn't asked. Returns whether they were.
+    auto removeFriendship(const PlayerIdView playerId, const PlayerIdView friendId) -> bool
+    {
+        auto removed = false;
+        for (const auto& [id, other] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
+            if (const auto user = findUser(id)) { removed = eraseFriend(*data.mutable_users(*user), other) or removed; }
+        }
+        if (removed) {
+            recordChange(FriendshipRemoved{.playerId = PlayerId{playerId}, .friendId = PlayerId{friendId}});
+        }
+        return removed;
+    }
+
+    // Who has asked the player to be friends and waits for the answer: the other side of `User.friend_requests`
+    [[nodiscard]] auto incomingFriendRequests(const PlayerIdView playerId) const -> const std::vector<PlayerId>&
+    {
+        static const auto none = std::vector<PlayerId>{};
+        const auto& index = incoming();
+        const auto it = index.find(playerId);
+        return it != std::end(index) ? it->second : none;
     }
 
     // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals
@@ -973,6 +1149,11 @@ struct GameStore {
     SeasonsKey seasonAwardsKey;
     std::optional<CurrentSeason> season;
     mutable UserIndex userIndex; // a cache: it doesn't change the data
+    // Who has asked each user to be friends (see `incomingFriendRequests`), so that the requests a player has got are
+    // found without a scan of all the users. Made of the data when it is first needed, made anew when the users are
+    // loaded or one of them is removed, and kept up to date by the functions of the store that change the requests,
+    // which are the only ones that do: a request put into `data` directly isn't seen here.
+    mutable std::optional<StringMap<std::vector<PlayerId>>> incomingRequests;
 
 private:
     auto recordChange(StoreChange change) -> void
@@ -980,6 +1161,51 @@ private:
         if (std::empty(path)) { return; } // the server runs without a database
         pendingChanges.push_back(std::move(change));
         isDirty = true;
+    }
+
+    [[nodiscard]] auto incoming() const -> StringMap<std::vector<PlayerId>>&
+    {
+        if (not incomingRequests) {
+            auto& index = incomingRequests.emplace();
+            for (const auto& user : data.users()) {
+                for (const auto& toId : user.friend_requests()) { index[toId].push_back(PlayerId{user.player_id()}); }
+            }
+        }
+        return *incomingRequests;
+    }
+
+    auto eraseIncoming(const PlayerIdView toId, const PlayerIdView fromId) -> void
+    {
+        auto& index = incoming();
+        const auto it = index.find(toId);
+        if (it == std::end(index)) { return; }
+        std::erase(it->second, fromId);
+        if (std::empty(it->second)) { index.erase(it); }
+    }
+
+    // Both users are there. They are friends on both sides, and the requests between them, either way, are answered.
+    auto addFriendship(const PlayerIdView playerId, const PlayerIdView friendId) -> void
+    {
+        for (const auto& [id, other] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
+            const auto u = findUser(id);
+            assert(u);
+            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+            auto& user = *data.mutable_users(*u);
+            if (not rng::contains(user.friends(), other)) { user.add_friends(std::string{other}); }
+            if (eraseFriendRequest(user, other)) { eraseIncoming(other, id); }
+        }
+        recordChange(FriendshipAdded{.playerId = PlayerId{playerId}, .friendId = PlayerId{friendId}});
+    }
+
+    // The user is there and has asked the other one
+    auto removeFriendRequest(const PlayerIdView playerId, const PlayerIdView toId) -> void
+    {
+        const auto u = findUser(playerId);
+        assert(u);
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        eraseFriendRequest(*data.mutable_users(*u), toId);
+        eraseIncoming(toId, playerId);
+        recordChange(FriendRequestRemoved{.playerId = PlayerId{playerId}, .toId = PlayerId{toId}});
     }
 
     // Returns the game as it is now

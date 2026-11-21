@@ -147,27 +147,36 @@ auto showSeasons(const GameData& data) -> void
 
 auto showUser(const GameData& data, const PlayerIdView playerId) -> void
 {
-    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([](const User& user) {
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data](const User& user) {
         std::println("Name:     {}", user.player_name());
         std::println("ID:       {}", user.player_id());
         std::println("Password: {}", user.password());
         std::println("Tokens:   {}", user.auth_tokens_size());
         std::println("Games:    {}", user.games_size());
         std::println("Friends:  {}", user.friends_size());
+        std::println(
+            "Friend requests: {} sent, {} received",
+            user.friend_requests_size(),
+            std::size(incomingFriendRequests(data, user.player_id())));
         std::println("Subscription: {}", user.subscription() ? "yes" : "no");
         std::println("Terms of use: {}", user.terms_accepted() ? "accepted" : "not accepted");
     });
 }
 
+// The friends, then the friend requests that wait for an answer: the ones the player has got, and the ones they have
+// sent, each marked so
 auto showFriends(const GameData& data, const PlayerIdView playerId) -> void
 {
-    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data](const User& user) {
-        rng::for_each(user.friends(), [&data](const std::string_view friendId) {
-            const auto name = userByPlayerId(data, friendId)
-                                  .transform([](const User& friendUser) { return friendUser.player_name(); })
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data, playerId](const User& user) {
+        const auto print = [&data](const std::string_view id, const std::string_view mark) {
+            const auto name = userByPlayerId(data, id)
+                                  .transform([](const User& other) { return other.player_name(); })
                                   .value_or("<unknown>");
-            std::println("{} | {}", friendId, name);
-        });
+            std::println("{} | {}{}", id, name, mark);
+        };
+        for (const auto& friendId : user.friends()) { print(friendId, ""); }
+        for (const auto& fromId : incomingFriendRequests(data, playerId)) { print(fromId, " | request received"); }
+        for (const auto& toId : user.friend_requests()) { print(toId, " | request sent"); }
     });
 }
 
@@ -370,6 +379,7 @@ auto addFriend(GameData& data, const PlayerIdView playerId, const PlayerIdView f
         PREF_W("Already friends: {}, {}", PREF_V(playerId), PREF_V(friendId));
         return;
     }
+    // the friend requests between them, either way, are answered by it
     if (addFriends(data, playerId, friendId)) { PREF_I("Added friends: {}, {}", PREF_V(playerId), PREF_V(friendId)); }
 }
 

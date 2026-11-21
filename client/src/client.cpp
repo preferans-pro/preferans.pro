@@ -985,13 +985,23 @@ struct FriendEntry {
     std::uint64_t partyId{};
 };
 
-// The friends of the player, whom they invite to the party or ask to be let into theirs
+// A friend request that waits for an answer: who asks the player to be friends, or whom the player has asked
+struct PendingFriendRequest {
+    PlayerId id;
+    PlayerName name;
+};
+
+// The friends of the player, whom they invite to the party or ask to be let into theirs, and the friend requests that
+// wait for an answer. Kept during a game too: it tells which players at the table aren't friends yet.
 struct FriendsPanel {
     static constexpr auto RefreshPeriod = 5.0; // seconds
     std::vector<FriendEntry> friends;
+    std::vector<PendingFriendRequest> incoming; // who asks the player to be friends
+    std::vector<PendingFriendRequest> outgoing; // whom the player has asked
+    bool hasSnapshot{}; // the server has told who the friends are since the login
     std::uint64_t viewerTableId{};
     static constexpr auto AnswerTimeout = 30.0; // seconds
-    static constexpr auto MaxRows = 19uz; // more friends than that are scrolled
+    static constexpr auto MaxRows = 19uz; // more rows than that are scrolled
     static constexpr auto windowBoxW = VirtualW / 5.5f;
     bool isVisible{};
     bool moving{};
@@ -999,16 +1009,58 @@ struct FriendsPanel {
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos{};
     r::Rectangle windowBox{};
-    std::size_t firstRow{}; // the friend the shown rows start with
+    std::size_t firstRow{}; // the row the shown rows start with
     std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
     double requestedAt = -RefreshPeriod;
 
     auto clear() -> void
     {
         friends.clear();
+        incoming.clear();
+        outgoing.clear();
+        hasSnapshot = false;
         viewerTableId = 0;
         invited.clear();
         requestedAt = -RefreshPeriod;
+    }
+};
+
+// A user found by a search of the window of FIND FRIENDS
+struct FoundUserEntry {
+    PlayerId id;
+    PlayerName name;
+    UserRelation relation{}; // when it was found: what the list of the friends tells counts from then on
+};
+
+// The window where the player looks for other users, by the name or the ID, to ask them to be friends (ADD FRIEND in
+// the friends panel). The query is sent 300 ms after the last key, or at once with Enter; only the results of the
+// latest one are shown, with what each user is to the player (see `relationTo`).
+struct FindFriendsWindow {
+    static constexpr auto SearchDelay = 0.3; // seconds after the last key
+    static constexpr auto MaxRows = 8uz; // more results than that are scrolled
+    bool isVisible{};
+    TextField query;
+    double typedAt{}; // when the query changed last
+    bool isQueryChanged{}; // and wasn't sent since
+    std::string sentQuery; // the latest one sent, which the results are of
+    std::optional<std::vector<FoundUserEntry>> results; // none until they come
+    std::size_t firstRow{}; // the result the shown rows start with
+    r::Rectangle windowBox{};
+
+    auto show() -> void
+    {
+        hide();
+        isVisible = true;
+    }
+
+    auto hide() -> void
+    {
+        isVisible = false;
+        query = {};
+        isQueryChanged = false;
+        sentQuery.clear();
+        results.reset();
+        firstRow = 0;
     }
 };
 
@@ -1023,15 +1075,17 @@ struct PartyInvitePopUp {
     std::deque<PartyInvitation> invitations;
 };
 
-// A short message about the party or the match, shown for a while
+// A short message about the party or the match, or about the friends, shown for a while
 struct PartyNotice {
     std::string text;
     double visibleUntil{};
+    GameText title = GameText::PARTY;
 
     auto clear() -> void
     {
         text.clear();
         visibleUntil = {};
+        title = GameText::PARTY;
     }
 };
 
@@ -1101,6 +1155,7 @@ enum class WindowId : std::uint8_t {
     Settings,
     Logout, // the confirmation of the logout
     DeleteAccount,
+    FindFriends, // the search of users to ask to be friends, opened from the friends panel
     TalonDiscard, // the confirmation of the discard, or of going down three tricks
     PlayerLeft,
     PartyPopUp, // an invitation to a party, or a notice about the party
@@ -1286,6 +1341,7 @@ struct Context {
     ReadyCheckPopUp readyCheckPopUp;
     PartyKind partyKind = PartyKind::PARTY; // a party, or solo players who look for a match
     FriendsPanel friendsPanel;
+    FindFriendsWindow findFriendsWindow;
     PartyInvitePopUp partyInvitePopUp;
     PartyNotice partyNotice;
     float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
@@ -3300,6 +3356,69 @@ auto sendFriendsRequest() -> void
     sendMessage(ctx().ws, makeMessage(request));
 }
 
+auto sendSearchUsers(const std::string& query) -> void
+{
+    auto request = SearchUsers{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_query(query);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
+// What the player sees of the friends changes at once, before the server tells it again (`FriendsRequest`)
+auto erasePendingFriendRequest(std::vector<PendingFriendRequest>& requests, const PlayerIdView playerId) -> void
+{
+    std::erase_if(requests, [&](const PendingFriendRequest& request) { return request.id == playerId; });
+}
+
+// Asks the player to be friends: the request waits for their answer
+auto sendFriendRequest(const PlayerId& toId, const PlayerName& name) -> void
+{
+    auto request = FriendRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_to_player_id(toId);
+    sendMessage(ctx().ws, makeMessage(request));
+    auto& outgoing = ctx().friendsPanel.outgoing;
+    if (not rng::contains(outgoing, toId, &PendingFriendRequest::id)) {
+        outgoing.push_back({.id = toId, .name = name});
+    }
+}
+
+// Accepts or declines the friend request of the player
+auto sendFriendRequestReply(const PlayerId& fromId, const bool accept) -> void
+{
+    auto reply = FriendRequestReply{};
+    reply.set_player_id(ctx().myPlayerId);
+    reply.set_from_player_id(fromId);
+    reply.set_accept(accept);
+    sendMessage(ctx().ws, makeMessage(reply));
+    auto& panel = ctx().friendsPanel;
+    const auto it = rng::find(panel.incoming, fromId, &PendingFriendRequest::id);
+    if (accept and it != std::end(panel.incoming) and not rng::contains(panel.friends, fromId, &FriendEntry::id)) {
+        panel.friends.push_back({.id = fromId, .name = it->name, .isOnline = false, .partySize = 0, .partyId = 0});
+    }
+    erasePendingFriendRequest(panel.incoming, fromId);
+}
+
+auto sendCancelFriendRequest(const PlayerId& toId) -> void
+{
+    auto request = CancelFriendRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_to_player_id(toId);
+    sendMessage(ctx().ws, makeMessage(request));
+    erasePendingFriendRequest(ctx().friendsPanel.outgoing, toId);
+}
+
+// The friendship is over for both at once: the friend isn't asked
+auto sendRemoveFriend(const PlayerId& friendId) -> void
+{
+    auto request = RemoveFriend{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_friend_id(friendId);
+    sendMessage(ctx().ws, makeMessage(request));
+    std::erase_if(ctx().friendsPanel.friends, [&](const FriendEntry& f) { return f.id == friendId; });
+    ctx().friendsPanel.invited.erase(friendId);
+}
+
 // Invites the friend to the party of the player, asks the friend to let the player into theirs, or lets in the
 // friend who has asked
 auto sendPartyInvite(const PlayerId& friendId, const PartyInviteKind kind = PartyInviteKind::INVITE) -> void
@@ -3453,10 +3572,15 @@ auto finishLogin(auto& response) -> void
 {
     setParty(response);
     ctx().friendsPanel.clear();
+    ctx().findFriendsWindow.hide();
     ctx().partyInvitePopUp.invitations.clear();
     ctx().partyNotice.clear();
     repeatPingPong();
     ctx().isLoggedIn = true;
+    // who the friends are, also for a player who comes back to a game: the players at the table who aren't friends
+    // get a `+`. Asking for them, the player is told whenever they change.
+    sendFriendsRequest();
+    ctx().friendsPanel.requestedAt = ctx().window.GetTime();
     ctx().isLoginInProgress = false;
     if (ctx().hasSubscription) {
         initMic();
@@ -3717,12 +3841,17 @@ auto handlePlayerLeft(const Message& msg) -> void
     syncAudioPeers();
 }
 
-auto showPartyNotice(std::string text) -> void
+auto showPartyNotice(std::string text, const GameText title = GameText::PARTY) -> void
 {
     static constexpr auto ShownFor = 4.0; // seconds
+    PREF_DD(text);
     ctx().partyNotice.text = std::move(text);
     ctx().partyNotice.visibleUntil = ctx().window.GetTime() + ShownFor;
+    ctx().partyNotice.title = title;
 }
+
+auto showFriendsNotice(std::string text) -> void
+{ showPartyNotice(std::move(text), GameText::FRIENDS); }
 
 // What the server says when a player can't be invited or a table can't be changed, in the language of the player
 [[nodiscard]] auto localizePartyError(const std::string_view error) -> std::string
@@ -3748,11 +3877,41 @@ auto handleFriendsRequest(const Message&) -> void
     if (ctx().isLoggedIn) { sendFriendsRequest(); }
 }
 
+// A request has come, or the player whom the player has asked has accepted: told outside a game, not of what the list
+// had before it came for the first time since the login
+auto noticeFriendRequests(
+    const std::vector<PendingFriendRequest>& oldIncoming, const std::vector<PendingFriendRequest>& oldOutgoing) -> void
+{
+    const auto& panel = ctx().friendsPanel;
+    for (const auto& request : panel.incoming) {
+        if (rng::contains(oldIncoming, request.id, &PendingFriendRequest::id)) { continue; }
+        showFriendsNotice(fmt::format("{} {}", request.name, ctx().localizeText(GameText::WantsToBeFriends)));
+    }
+    for (const auto& request : oldOutgoing) {
+        if (not rng::contains(panel.friends, request.id, &FriendEntry::id)) { continue; }
+        showFriendsNotice(fmt::format("{} {}", request.name, ctx().localizeText(GameText::AcceptedFriendRequest)));
+    }
+}
+
 auto handleFriends(const Message& msg) -> void
 {
     const auto friends = makeMethod<Friends>(msg);
     if (not friends) { return; }
     auto& panel = ctx().friendsPanel;
+    const auto hadSnapshot = std::exchange(panel.hasSnapshot, true);
+    auto oldIncoming = std::exchange(panel.incoming, {});
+    auto oldOutgoing = std::exchange(panel.outgoing, {});
+    const auto byName = [](const PendingFriendRequest& lhs, const PendingFriendRequest& rhs) {
+        return std::tie(lhs.name, lhs.id) < std::tie(rhs.name, rhs.id);
+    };
+    for (const auto& request : friends->incoming()) {
+        panel.incoming.push_back({.id = PlayerId{request.player_id()}, .name = PlayerName{request.player_name()}});
+    }
+    for (const auto& request : friends->outgoing()) {
+        panel.outgoing.push_back({.id = PlayerId{request.player_id()}, .name = PlayerName{request.player_name()}});
+    }
+    rng::sort(panel.incoming, byName);
+    rng::sort(panel.outgoing, byName);
     panel.viewerTableId = friends->viewer_table_id();
     panel.friends.clear();
     for (const auto& f : friends->friends()) {
@@ -3784,6 +3943,75 @@ auto handleFriends(const Message& msg) -> void
         return now - askedAt >= FriendsPanel::AnswerTimeout
             or not rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == id and f.isOnline; });
     });
+    if (hadSnapshot and not ctx().isGameStarted) { noticeFriendRequests(oldIncoming, oldOutgoing); }
+}
+
+// What a user is to the player: of the list of the friends, which the server tells again whenever it changes
+[[nodiscard]] auto relationTo(const PlayerIdView playerId) -> UserRelation
+{
+    const auto& panel = ctx().friendsPanel;
+    if (rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == playerId; })) {
+        return UserRelation::RELATION_FRIEND;
+    }
+    const auto isOf = [&](const PendingFriendRequest& request) { return request.id == playerId; };
+    if (rng::any_of(panel.outgoing, isOf)) { return UserRelation::RELATION_REQUEST_SENT; }
+    if (rng::any_of(panel.incoming, isOf)) { return UserRelation::RELATION_REQUEST_RECEIVED; }
+    return UserRelation::RELATION_NONE;
+}
+
+// The users found by the latest query of the window of FIND FRIENDS; the results of an older one are late
+auto handleSearchUsersResult(const Message& msg) -> void
+{
+    const auto result = makeMethod<SearchUsersResult>(msg);
+    if (not result) { return; }
+    auto& window = ctx().findFriendsWindow;
+    if (not window.isVisible or result->query() != window.sentQuery) { return; }
+    PREF_D("query: {}, found: {}", result->query(), result->users_size());
+    auto users = std::vector<FoundUserEntry>{};
+    for (const auto& user : result->users()) {
+        users.push_back(
+            {.id = PlayerId{user.player_id()}, .name = PlayerName{user.player_name()}, .relation = user.relation()});
+    }
+    window.results = std::move(users);
+    window.firstRow = 0;
+}
+
+// What came of a friend request: it waits for the answer, the two are friends at once (the other one had asked), or
+// it isn't sent and the player is told why
+auto handleFriendRequestResponse(const Message& msg) -> void
+{
+    const auto response = makeMethod<FriendRequestResponse>(msg);
+    if (not response) { return; }
+    const auto toId = PlayerId{response->to_player_id()};
+    const auto error = response->error();
+    PREF_D("{}, error: {}", PREF_V(toId), FriendRequestError_Name(error));
+    if (error == FriendRequestError::FRIEND_REQUEST_OK or error == FriendRequestError::FRIEND_REQUEST_ALREADY_SENT) {
+        return; // waits for the answer, as it is shown
+    }
+    auto& panel = ctx().friendsPanel;
+    const auto it = rng::find(panel.outgoing, toId, &PendingFriendRequest::id);
+    const auto name = it != std::end(panel.outgoing) ? it->name : PlayerName{};
+    erasePendingFriendRequest(panel.outgoing, toId);
+    erasePendingFriendRequest(panel.incoming, toId);
+    sendFriendsRequest(); // the list as it is now
+    const auto text = std::invoke([&] {
+        if (error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) { return GameText::NowFriends; }
+        if (error == FriendRequestError::FRIEND_REQUEST_NOT_FOUND) { return GameText::PlayerNotFound; }
+        if (error == FriendRequestError::FRIEND_REQUEST_SELF) { return GameText::CantAddYourself; }
+        if (error == FriendRequestError::FRIEND_REQUEST_ALREADY_FRIENDS) { return GameText::AlreadyFriends; }
+        if (error == FriendRequestError::FRIEND_REQUEST_TOO_MANY) { return GameText::TooManyFriendRequests; }
+        return GameText::None;
+    });
+    if (text == GameText::None) { return; }
+    // a friend made at once is told outside a game only, as the other news of the friends; what went wrong always
+    if (error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) {
+        if (not ctx().isGameStarted) {
+            showFriendsNotice(
+                std::empty(name) ? ctx().localizeText(text) : fmt::format("{}: {}", name, ctx().localizeText(text)));
+        }
+        return;
+    }
+    showFriendsNotice(ctx().localizeText(text));
 }
 
 auto handlePartyInvite(const Message& msg) -> void
@@ -4518,6 +4746,7 @@ auto updateWindowSize() -> void
     PREF_X(DeleteAccountResponse) \
     PREF_X(FindMatch) \
     PREF_X(Forehand) \
+    PREF_X(FriendRequestResponse) \
     PREF_X(Friends) \
     PREF_X(FriendsRequest) \
     PREF_X(GameState) \
@@ -4537,6 +4766,7 @@ auto updateWindowSize() -> void
     PREF_X(PlayerLeft) \
     PREF_X(PlayerTurn) \
     PREF_X(ReadyCheck) \
+    PREF_X(SearchUsersResult) \
     PREF_X(SignUpResponse) \
     PREF_X(SpeechBubble) \
     PREF_X(TableOrder) \
@@ -6321,6 +6551,7 @@ auto forgetSession(const char* const reason) -> void
     teardownAudioEngine();
     ctx().hasSubscription = false;
     ctx().deleteAccountWindow.hide();
+    ctx().findFriendsWindow.hide();
     emscripten_websocket_close(ctx().ws, 1000, reason);
 }
 
@@ -6599,6 +6830,8 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
     ctx().tooltip = formatAwards(awards);
 }
 
+auto drawFriendButton(const r::Rectangle& button, const PlayerId& playerId, const PlayerName& name) -> void;
+
 auto drawConnectedPlayers() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -6688,6 +6921,9 @@ auto drawConnectedPlayers() -> void
         const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
         const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
         fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
+        // in the corner of a player who isn't a friend: `+` asks them to be friends
+        static constexpr auto friendButtonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+        drawFriendButton({x + maxSide - pad - friendButtonS, y + pad, friendButtonS, friendButtonS}, id, name);
         x += maxSide + fontSpacingX;
     }
     const auto isFull = ctx().areAllPlayersJoined();
@@ -6766,7 +7002,54 @@ auto drawConnectedPlayers() -> void
     evaluateReadyCheck(ctx().myPlayerId);
 }
 
-// The friends of the player in the lobby: who is online, and `+`, which invites a friend to the party
+// A row of the friends panel
+enum class FriendsRowKind : std::uint8_t {
+    IncomingHeading, // over the requests the player has got, with how many there are
+    Incoming, // a request the player has got: ✓ accepts it, ✗ declines it
+    NoFriends,
+    Friend, // `+` invites the friend, ✗ on the hovered row removes them
+    OutgoingHeading,
+    Outgoing, // a request the player has sent, which waits for the answer: ✗ withdraws it
+};
+
+struct FriendsRow {
+    FriendsRowKind kind{};
+    std::size_t index{}; // of the request or of the friend
+};
+
+[[nodiscard]] auto makeFriendsRows(const FriendsPanel& panel) -> std::vector<FriendsRow>
+{
+    using enum FriendsRowKind;
+    auto rows = std::vector<FriendsRow>{};
+    if (not std::empty(panel.incoming)) { rows.push_back({.kind = IncomingHeading, .index = 0}); }
+    for (auto i = 0uz; i < std::size(panel.incoming); ++i) { rows.push_back({.kind = Incoming, .index = i}); }
+    if (std::empty(panel.friends)) { rows.push_back({.kind = NoFriends, .index = 0}); }
+    for (auto i = 0uz; i < std::size(panel.friends); ++i) { rows.push_back({.kind = Friend, .index = i}); }
+    if (not std::empty(panel.outgoing)) { rows.push_back({.kind = OutgoingHeading, .index = 0}); }
+    for (auto i = 0uz; i < std::size(panel.outgoing); ++i) { rows.push_back({.kind = Outgoing, .index = i}); }
+    return rows;
+}
+
+// A small button of a row (✓, ✗, `+`) with its tooltip: returns whether it is clicked
+// `isMouse`: the mouse is of the window (or the scene) the button is in, see `ownsMouse`: its tooltip is shown then
+auto drawRowButton(
+    const r::Rectangle& button,
+    const char* const text,
+    const GameText tooltip,
+    const bool isMouse,
+    const bool isEnabled = true) -> bool
+{
+    const auto isClicked = withGuiState(STATE_DISABLED, not isEnabled, [&] { return GuiButton(button, text) != 0; });
+    if (isMouse and isEnabled and r::Mouse::GetPosition().CheckCollision(button)) {
+        ctx().tooltip = ctx().localizeText(tooltip);
+    }
+    return isClicked and isEnabled;
+}
+
+// The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
+// player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend to
+// the party, and ✗ on the hovered row, which removes the friend at once, on both sides; at the end the requests the
+// player has sent (✗ withdraws one). ADD FRIEND under them opens the window of FIND FRIENDS.
 auto drawFriendsPanel() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -6779,18 +7062,22 @@ auto drawFriendsPanel() -> void
     static constexpr auto pad = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.6f;
     static constexpr auto dotR = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.22f;
     static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+    static constexpr auto buttonGap = pad * 0.4f;
+    static constexpr auto addButtonH = rowH * 0.85f;
     static constexpr auto panelW = FriendsPanel::windowBoxW;
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
     // only who has no party asks to be let into one
     const auto isSolo = std::size(ctx().players) == 1 and ctx().partyKind == PartyKind::PARTY;
     withGuiFont(ctx().fontS, [&] {
-        // The panel is as high as the friends it shows, `MaxRows` at most: the rest is scrolled to, with the wheel or
+        using enum FriendsRowKind;
+        const auto rows = makeFriendsRows(panel);
+        // The panel is as high as the rows it shows, `MaxRows` at most: the rest is scrolled to, with the wheel or
         // by the bar at the right edge
-        const auto shownRows = std::clamp(std::size(panel.friends), 1uz, FriendsPanel::MaxRows);
-        const auto maxFirstRow = std::size(panel.friends) - std::min(std::size(panel.friends), shownRows);
+        const auto shownRows = std::min(std::size(rows), FriendsPanel::MaxRows);
+        const auto maxFirstRow = std::size(rows) - shownRows;
         const auto rowCount = static_cast<float>(shownRows);
-        const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
+        const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 3.f + rowH * rowCount + addButtonH;
         if (not panel.positioned) {
             panel.windowBoxPos = r::Vector2{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f};
             panel.positioned = true;
@@ -6799,13 +7086,9 @@ auto drawFriendsPanel() -> void
         panel.windowBox = bounds;
         GuiPanel(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
         const auto top = bounds.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
-        if (std::empty(panel.friends)) {
-            withGuiState(STATE_DISABLED, true, [&] {
-                GuiLabel(
-                    {bounds.x + pad, top, panelW - pad * 2.f, rowH}, ctx().localizeText(GameText::NoFriends).c_str());
-            });
-            return;
-        }
+        const auto addButton
+            = r::Rectangle{bounds.x + pad, top + rowH * rowCount + pad, panelW - pad * 2.f, addButtonH};
+        if (GuiButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) { ctx().findFriendsWindow.show(); }
         const auto mousePos = r::Mouse::GetPosition();
         // the bar and the wheel, and the tooltips of the buttons, are for the mouse that isn't over a window above
         const auto isMouse = ownsMouse(WindowId::Friends);
@@ -6814,7 +7097,7 @@ auto drawFriendsPanel() -> void
             // as wide as the other scroll bars of the game, at the right edge inside the border
             const auto barW = static_cast<float>(ScrollBarWidth);
             const auto track = r::Rectangle{bounds.x + panelW - barW - 1.f, top, barW, trackH};
-            const auto thumbH = trackH * rowCount / static_cast<float>(std::size(panel.friends));
+            const auto thumbH = trackH * rowCount / static_cast<float>(std::size(rows));
             // the bar is grabbed a little beside it as well, between the buttons and the edge of the panel
             const auto grab = r::Rectangle{track.x - pad * 0.3f, track.y, track.width + pad * 0.3f, trackH};
             if (isMouse and r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) and mousePos.CheckCollision(grab)) {
@@ -6840,6 +7123,9 @@ auto drawFriendsPanel() -> void
         const auto outlineRight = bounds.x + panelW - (maxFirstRow > 0 ? ScrollBarWidth + 5.f : pad * 0.3f);
         const auto outlineColor = getGuiColor(BORDER_COLOR_NORMAL);
         const auto visibleEnd = panel.firstRow + shownRows;
+        // the rows of the friends follow the requests the player has got
+        const auto friendsRow
+            = static_cast<std::size_t>(rng::distance(std::begin(rows), rng::find(rows, Friend, &FriendsRow::kind)));
         for (auto first = 0uz; first < std::size(panel.friends);) {
             const auto& f = panel.friends[first];
             auto end = first + 1;
@@ -6851,69 +7137,319 @@ auto drawFriendsPanel() -> void
                 continue;
             }
             while (end < std::size(panel.friends) and panel.friends[end].partyId == f.partyId) { ++end; }
-            if (first < visibleEnd and end > panel.firstRow) {
+            const auto firstRow = friendsRow + first;
+            const auto endRow = friendsRow + end;
+            if (firstRow < visibleEnd and endRow > panel.firstRow) {
                 const auto y1 = top
-                    + rowH * static_cast<float>(std::max(first, panel.firstRow) - panel.firstRow)
-                    + (first >= panel.firstRow ? 3.f : 0.f);
+                    + rowH * static_cast<float>(std::max(firstRow, panel.firstRow) - panel.firstRow)
+                    + (firstRow >= panel.firstRow ? 3.f : 0.f);
                 const auto y2 = top
-                    + rowH * static_cast<float>(std::min(end, visibleEnd) - panel.firstRow)
-                    - (end <= visibleEnd ? 3.f : 0.f);
+                    + rowH * static_cast<float>(std::min(endRow, visibleEnd) - panel.firstRow)
+                    - (endRow <= visibleEnd ? 3.f : 0.f);
                 DrawLineEx({outlineLeft, y1}, {outlineLeft, y2}, 2.f, outlineColor);
                 DrawLineEx({outlineRight, y1}, {outlineRight, y2}, 2.f, outlineColor);
-                if (first >= panel.firstRow) { DrawLineEx({outlineLeft, y1}, {outlineRight, y1}, 2.f, outlineColor); }
-                if (end <= visibleEnd) { DrawLineEx({outlineLeft, y2}, {outlineRight, y2}, 2.f, outlineColor); }
+                if (firstRow >= panel.firstRow) {
+                    DrawLineEx({outlineLeft, y1}, {outlineRight, y1}, 2.f, outlineColor);
+                }
+                if (endRow <= visibleEnd) { DrawLineEx({outlineLeft, y2}, {outlineRight, y2}, 2.f, outlineColor); }
             }
             first = end;
         }
-        for (auto&& [i, f] : panel.friends | rv::drop(panel.firstRow) | rv::take(shownRows) | rv::enumerate) {
+        // the buttons move left just enough to leave room for the scroll bar
+        static constexpr auto barGap = 8.f;
+        const auto rightEdge = maxFirstRow > 0
+            ? std::min(panelW - pad, panelW - static_cast<float>(ScrollBarWidth) - 1.f - barGap)
+            : panelW - pad;
+        const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
+            withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
+        };
+        for (auto i = 0uz; i < shownRows; ++i) {
+            const auto rowIndex = panel.firstRow + i;
+            const auto& row = rows[rowIndex];
             const auto rowTop = top + rowH * static_cast<float>(i);
             const auto centerY = rowTop + rowH * 0.5f;
-            const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
-            if (f.isOnline) {
-                DrawCircleV(dot, dotR, greenColor());
-            } else {
-                DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
-            }
-            const auto nameX = dot.x + dotR + pad * 0.5f;
-            // the button moves left just enough to leave room for the scroll bar
-            static constexpr auto barGap = 8.f;
-            const auto rightEdge = maxFirstRow > 0
-                ? std::min(panelW - pad, panelW - static_cast<float>(ScrollBarWidth) - 1.f - barGap)
-                : panelW - pad;
             const auto button
                 = r::Rectangle{bounds.x + rightEdge - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
-            // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
-            const auto isInParty = f.partySize > 1
-                and not ctx().players.contains(f.id)
-                and (f.partyId == 0 or f.partyId != panel.viewerTableId);
-            const auto name
-                = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
-            withGuiState(STATE_DISABLED, not f.isOnline, [&] {
-                GuiLabel({nameX, rowTop, button.x - nameX - pad * 0.5f, rowH}, name.c_str());
-            });
-            if (not f.isOnline or ctx().players.contains(f.id)) { continue; }
-            if (panel.invited.contains(f.id)) {
-                withGuiState(STATE_DISABLED, true, [&] { GuiLabel(button, "..."); });
-                continue;
+            const auto secondButton = r::Rectangle{button.x - buttonGap - buttonS, button.y, buttonS, buttonS};
+            const auto textX = bounds.x + pad;
+            // a line between the sections
+            const auto isFirstOfFriends = (row.kind == Friend or row.kind == NoFriends)
+                and rowIndex > 0
+                and rows[rowIndex - 1].kind == Incoming;
+            if (i > 0 and (row.kind == IncomingHeading or row.kind == OutgoingHeading or isFirstOfFriends)) {
+                DrawLineEx(
+                    {bounds.x + pad, rowTop},
+                    {bounds.x + rightEdge, rowTop},
+                    1.f,
+                    Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.6f));
             }
-            // `+` invites a solo friend to the party of the player at once, and asks a friend who has a party to let
-            // the player, who is solo, into it
-            const auto canAct = isInParty ? (isSolo and f.partySize < static_cast<int>(NumberOfPlayers)) : canInvite;
-            const auto isClicked = withGuiState(STATE_DISABLED, not canAct, [&] { return GuiButton(button, "+"); });
-            if (isClicked and canAct) {
-                sendPartyInvite(f.id, isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE);
-                panel.invited.insert_or_assign(f.id, ctx().window.GetTime());
-            } else if (canAct and isMouse and mousePos.CheckCollision(button)) {
-                ctx().tooltip = ctx().localizeText(isInParty ? GameText::AskToJoinParty : GameText::InviteToParty);
+            switch (row.kind) {
+            case IncomingHeading: {
+                dimLabel(
+                    {textX, rowTop, rightEdge - pad, rowH},
+                    fmt::format("{} ({})", ctx().localizeText(GameText::FriendRequests), std::size(panel.incoming)));
+                break;
+            }
+            case OutgoingHeading: {
+                dimLabel({textX, rowTop, rightEdge - pad, rowH}, ctx().localizeText(GameText::SentRequests));
+                break;
+            }
+            case NoFriends: {
+                dimLabel({textX, rowTop, panelW - pad * 2.f, rowH}, ctx().localizeText(GameText::NoFriends));
+                break;
+            }
+            case Incoming: {
+                const auto request = panel.incoming[row.index]; // a copy: the button may take it from the list
+                GuiLabel({textX, rowTop, secondButton.x - textX - pad * 0.5f, rowH}, request.name.c_str());
+                if (drawRowButton(secondButton, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
+                    sendFriendRequestReply(request.id, true);
+                } else if (drawRowButton(button, CrossMark, GameText::DeclineFriendRequest, isMouse)) {
+                    sendFriendRequestReply(request.id, false);
+                }
+                break;
+            }
+            case Outgoing: {
+                const auto request = panel.outgoing[row.index];
+                const auto pending = ctx().localizeText(GameText::Pending);
+                const auto pendingW = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).x;
+                const auto pendingX = button.x - pad * 0.5f - pendingW;
+                dimLabel({textX, rowTop, pendingX - textX - pad * 0.5f, rowH}, request.name);
+                const auto pendingH = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).y;
+                ctx().fontS.DrawText(
+                    pending,
+                    {pendingX, centerY - pendingH * 0.5f},
+                    ctx().fontSizeS(),
+                    FontSpacing,
+                    getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                if (drawRowButton(button, CrossMark, GameText::CancelFriendRequest, isMouse)) {
+                    sendCancelFriendRequest(request.id);
+                }
+                break;
+            }
+            case Friend: {
+                const auto f = panel.friends[row.index];
+                const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
+                if (f.isOnline) {
+                    DrawCircleV(dot, dotR, greenColor());
+                } else {
+                    DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                }
+                const auto nameX = dot.x + dotR + pad * 0.5f;
+                // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
+                const auto isInParty = f.partySize > 1
+                    and not ctx().players.contains(f.id)
+                    and (f.partyId == 0 or f.partyId != panel.viewerTableId);
+                const auto name
+                    = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
+                withGuiState(STATE_DISABLED, not f.isOnline, [&] {
+                    GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, name.c_str());
+                });
+                // removed at once, on both sides: the friend isn't asked
+                const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
+                if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
+                    sendRemoveFriend(f.id);
+                    break;
+                }
+                if (not f.isOnline or ctx().players.contains(f.id)) { break; }
+                if (panel.invited.contains(f.id)) {
+                    withGuiState(STATE_DISABLED, true, [&] { GuiLabel(button, "..."); });
+                    break;
+                }
+                // `+` invites a solo friend to the party of the player at once, and asks a friend who has a party to
+                // let the player, who is solo, into it
+                const auto canAct
+                    = isInParty ? (isSolo and f.partySize < static_cast<int>(NumberOfPlayers)) : canInvite;
+                if (drawRowButton(
+                        button, "+", isInParty ? GameText::AskToJoinParty : GameText::InviteToParty, isMouse, canAct)) {
+                    sendPartyInvite(f.id, isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE);
+                    panel.invited.insert_or_assign(f.id, ctx().window.GetTime());
+                }
+                break;
+            }
             }
         }
     });
 }
 
-auto drawPartyPopUp(const std::string& message, const std::string& buttons) -> int
+// The button by a player at the table who isn't a friend: `+` asks them to be friends, `…` tells that the request
+// waits for their answer, ✓ accepts theirs. None for a friend, for the player themselves, nor before the server has
+// told who the friends are.
+auto drawFriendButton(const r::Rectangle& button, const PlayerId& playerId, const PlayerName& name) -> void
+{
+    if (playerId == ctx().myPlayerId or not ctx().friendsPanel.hasSnapshot) { return; }
+    const auto relation = relationTo(playerId);
+    if (relation == UserRelation::RELATION_FRIEND) { return; }
+    // a part of the scene: not through a window over it
+    const auto isReachable = sceneOwnsMouse();
+    withGuiFont(ctx().fontS, [&] {
+        if (relation == UserRelation::RELATION_REQUEST_SENT) {
+            withGuiState(STATE_DISABLED, true, [&] { GuiButton(button, Ellipsis); });
+            if (isReachable and r::Mouse::GetPosition().CheckCollision(button)) {
+                ctx().tooltip = ctx().localizeText(GameText::FriendRequestSent);
+            }
+            return;
+        }
+        const auto isAccept = relation == UserRelation::RELATION_REQUEST_RECEIVED;
+        const auto tooltip = isAccept ? GameText::AcceptFriendRequest : GameText::AddToFriends;
+        if (not drawRowButton(button, isAccept ? CheckMark : "+", tooltip, isReachable) or not isReachable) { return; }
+        if (isAccept) {
+            sendFriendRequestReply(playerId, true);
+        } else {
+            sendFriendRequest(playerId, name);
+        }
+    });
+}
+
+[[nodiscard]] auto composePlayerName(const Player& player) -> std::string;
+
+// Next to the name of a player at the card table who isn't a friend, toward the middle of the table: right of the
+// name of the player on the left, left of the one on the right. Clear of the cards and of the bids, which are under
+// the name.
+auto drawTableFriendButton(const r::Vector2& nameCenter, const Player& player, const bool isRightPlayer) -> void
+{
+    static constexpr auto size = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+    const auto nameW = measureGuiText(composePlayerName(player)).x;
+    const auto gap = size * 0.5f;
+    const auto x = isRightPlayer ? nameCenter.x - nameW * 0.5f - gap - size : nameCenter.x + nameW * 0.5f + gap;
+    drawFriendButton({x, nameCenter.y - size * 0.5f, size, size}, player.id, player.name);
+}
+
+// The player looks for other users by the name or the ID, and asks them to be friends (see `FindFriendsWindow`). The
+// results show the name, the beginning of the ID, and what the user is to the player: `+` asks them, `…` withdraws the
+// request that waits for their answer, ✓ accepts theirs, or "friend".
+auto drawFindFriendsWindow() -> void
+{
+    auto& window = ctx().findFriendsWindow;
+    if (not window.isVisible) { return; }
+    if (not ctx().isLoggedIn or ctx().isGameStarted) {
+        window.hide();
+        return;
+    }
+    // the keys are of the window on top that takes them, the mouse of the one under it; Escape closes it (see
+    // `windowTable`)
+    const auto hasKeys = hasKeyboard(WindowId::FindFriends);
+    const auto isMouse = ownsMouse(WindowId::FindFriends);
+    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
+    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
+    static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+    static constexpr auto IdPrefixLength = 8uz; // as git shows a hash
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto width = std::max(LoginWindowWidth, VirtualW / 4.f);
+    const auto listH = rowH * static_cast<float>(FindFriendsWindow::MaxRows);
+    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f + fieldH + lineH + listH;
+    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
+    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
+                                                 : VirtualH * 0.42f - height * 0.5f;
+    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    window.windowBox = box;
+    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
+    const auto isClosed = withGuiFont(ctx().fontS, [&] {
+        const auto title = ctx().localizeText(GameText::FindFriendsTitle);
+        return GuiWindowBox(box, title.c_str()) != 0;
+    });
+    if (isClosed) {
+        window.hide();
+        return;
+    }
+    const auto now = ctx().window.GetTime();
+    const auto edit = std::invoke([&] {
+        if (not hasKeys) { return TextEdit{}; }
+        // the names and the IDs are of these characters
+        return editTextField(
+            window.query, false, [](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
+                return ch >= U' ' and ch < 0x7F and std::size(text) < MaxSearchQueryLength;
+            });
+    });
+    if (edit.isChanged) {
+        window.typedAt = now;
+        window.isQueryChanged = true;
+    }
+    // a query too short to be sent finds nothing
+    const auto trimmed = std::invoke([&] {
+        auto text = std::string_view{window.query.text};
+        while (not std::empty(text) and text.front() == ' ') { text.remove_prefix(1); }
+        while (not std::empty(text) and text.back() == ' ') { text.remove_suffix(1); }
+        return text;
+    });
+    const auto isEnter = edit.formKey == KeyInput::Kind::Enter;
+    if (isEnter or (window.isQueryChanged and now - window.typedAt >= FindFriendsWindow::SearchDelay)) {
+        window.isQueryChanged = false;
+        window.results.reset();
+        window.firstRow = 0;
+        if (std::size(trimmed) >= MinSearchNameLength) {
+            window.sentQuery = window.query.text;
+            sendSearchUsers(window.query.text);
+        } else {
+            window.sentQuery.clear();
+        }
+    }
+    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
+    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::NameOrId);
+    y += fieldH + pad;
+    // what the list shows, or why it shows nothing
+    const auto hint = std::invoke([&] {
+        if (std::size(trimmed) < MinSearchNameLength) { return GameText::SearchRules; }
+        if (window.isQueryChanged or not window.results) { return GameText::Searching; }
+        if (std::empty(*window.results)) { return GameText::NoPlayersFound; }
+        return GameText::None;
+    });
+    drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{.text = hint, .isError = false});
+    y += lineH + pad;
+    if (not window.results or window.isQueryChanged) { return; }
+    const auto& results = *window.results;
+    const auto list = r::Rectangle{inner.x, y, inner.width, listH};
+    const auto maxFirstRow = std::size(results) - std::min(std::size(results), FindFriendsWindow::MaxRows);
+    const auto mousePos = r::Mouse::GetPosition();
+    if (const auto wheel = r::Mouse::GetWheelMove(); isMouse and wheel != 0.f and mousePos.CheckCollision(list)) {
+        const auto row = static_cast<std::ptrdiff_t>(window.firstRow) - (wheel > 0.f ? 1 : -1);
+        window.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
+    }
+    window.firstRow = std::min(window.firstRow, maxFirstRow);
+    withGuiFont(ctx().fontS, [&] {
+        for (auto i = 0uz; i < std::min(std::size(results), FindFriendsWindow::MaxRows); ++i) {
+            const auto user = results[window.firstRow + i]; // a copy: a button may change what is shown
+            const auto rowTop = list.y + rowH * static_cast<float>(i);
+            const auto centerY = rowTop + rowH * 0.5f;
+            const auto button = r::Rectangle{list.x + list.width - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
+            const auto nameW = ctx().fontS.MeasureText(user.name, fontSize, FontSpacing).x;
+            GuiLabel({list.x, rowTop, nameW + 4.f, rowH}, user.name.c_str());
+            const auto idPrefix = user.id.substr(0, IdPrefixLength);
+            withGuiState(STATE_DISABLED, true, [&] {
+                GuiLabel({list.x + nameW + pad, rowTop, button.x - list.x - nameW - pad * 2.f, rowH}, idPrefix.c_str());
+            });
+            const auto relation = ctx().friendsPanel.hasSnapshot ? relationTo(user.id) : user.relation;
+            const auto drawStatus = [&](const GameText text, const float right) {
+                const auto status = ctx().localizeText(text);
+                const auto statusW = ctx().fontS.MeasureText(status, fontSize, FontSpacing).x;
+                withGuiState(STATE_DISABLED, true, [&] {
+                    GuiLabel({right - statusW - 2.f, rowTop, statusW + 4.f, rowH}, status.c_str());
+                });
+            };
+            if (relation == UserRelation::RELATION_FRIEND) {
+                drawStatus(GameText::FriendMark, list.x + list.width);
+            } else if (relation == UserRelation::RELATION_REQUEST_SENT) {
+                drawStatus(GameText::Pending, button.x - pad * 0.5f);
+                if (drawRowButton(button, Ellipsis, GameText::CancelFriendRequest, isMouse)) {
+                    sendCancelFriendRequest(user.id);
+                }
+            } else if (relation == UserRelation::RELATION_REQUEST_RECEIVED) {
+                if (drawRowButton(button, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
+                    sendFriendRequestReply(user.id, true);
+                }
+            } else if (drawRowButton(button, "+", GameText::AddToFriends, isMouse)) {
+                sendFriendRequest(user.id, user.name);
+            }
+        }
+    });
+}
+
+auto drawPartyPopUp(const std::string& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
+    -> int
 {
     const auto rect = partyPopUpRect();
-    const auto title = ctx().localizeText(GameText::PARTY);
+    const auto title = ctx().localizeText(titleText);
     return withGuiFont(
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
 }
@@ -6963,7 +7499,7 @@ auto drawPartyNotice() -> void
     }
     // an invitation is answered first
     if (not std::empty(ctx().partyInvitePopUp.invitations) and not ctx().isGameStarted) { return; }
-    if (PREF_NO_CLICK == drawPartyPopUp(notice.text, ctx().localizeText(GameText::Ok))) { return; }
+    if (PREF_NO_CLICK == drawPartyPopUp(notice.text, ctx().localizeText(GameText::Ok), notice.title)) { return; }
     notice.clear();
 }
 
@@ -7665,6 +8201,7 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
     drawCards(
         cardFirstLeftTopPos, player, (isRight(drawPosition) ? Negative : Positive) | Vertical, cardCount, cardGapY);
     const auto playerNameCenter = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
+    drawTableFriendButton(playerNameCenter, player, isRight(drawPosition));
     drawWhist(cardLastCenterBottomPos, player, Positive | Vertical) //
         or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
     drawSpeechBubble({playerNameCenter.x, cardFirstLeftTopPos.y - VirtualH / 25.f}, playerId, drawPosition);
@@ -8150,7 +8687,7 @@ auto handleCardClick(
     const auto cyrillic = rv::closed_iota(0x0410, 0x044F); // А..я
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
-        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»",
+        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, PREF_STAR, PREF_HALF,
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
@@ -10196,6 +10733,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .takesKeys = true}, // the password, Enter
+    {.id = WindowId::FindFriends,
+     .isOpen = [] { return ctx().findFriendsWindow.isVisible; },
+     .draw = [](float) { drawFindFriendsWindow(); },
+     .rect = [] { return ctx().findFriendsWindow.windowBox; },
+     .close =
+         [] {
+             ctx().findFriendsWindow.hide();
+             return true;
+         },
+     .takesKeys = true}, // the query, Enter
     {.id = WindowId::TalonDiscard,
      .isOpen = [] { return isTableShown() and ctx().talonDiscardPopUp.isVisible; },
      .draw =

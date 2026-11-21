@@ -87,6 +87,16 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+[[nodiscard]] inline auto makeFriendRequestResponse(
+    const TableId tableId, const PlayerIdView toId, const FriendRequestError error) -> std::string
+{
+    PREF_D("{}, {}, error: {}", PREF_V(tableId), PREF_V(toId), FriendRequestError_Name(error));
+    auto result = FriendRequestResponse{};
+    result.set_to_player_id(std::string{toId});
+    result.set_error(error);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeSignUpResponse(const SignUpError error) -> std::string
 {
     PREF_I("error: {}", SignUpError_Name(error));

@@ -49,6 +49,10 @@ def friends_of(cli, player_id):
     return {row[0] for row in query(cli, 'SELECT friend_id FROM friends WHERE player_id = ?', player_id)}
 
 
+def requests_of(cli, player_id):
+    return {row[0] for row in query(cli, 'SELECT to_id FROM friend_requests WHERE player_id = ?', player_id)}
+
+
 def subscribed(cli):
     return {row[0] for row in query(cli, 'SELECT player_id FROM users WHERE subscription = 1')}
 
@@ -69,6 +73,34 @@ def test_friends(cli, users):
 
     cli('remove', '--friend', a, b, c)
     assert friends_of(cli, a) == set() and friends_of(cli, b) == set()
+
+
+def test_friend_requests(cli, users):
+    """The requests that wait for an answer are made in the game: pref-cli shows and keeps them, and a friendship it
+    makes answers the ones between the two."""
+    a, b, c, d = users
+    with sqlite3.connect(cli.db) as conn:
+        conn.executemany('INSERT INTO friend_requests VALUES (?, ?)', [(a, b), (c, a), (d, a)])
+    out = cli('show', '--friends', a).stdout
+    assert f'{b} | Bob | request sent' in out
+    assert f'{c} | Carol | request received' in out and f'{d} | Dave | request received' in out
+    assert 'Friend requests: 1 sent, 2 received' in cli('show', '--user', a).stdout
+
+    cli('add', '--friend', a, c)
+    assert friends_of(cli, a) == {c} and friends_of(cli, c) == {a}
+    assert requests_of(cli, a) == {b} and requests_of(cli, c) == set() and requests_of(cli, d) == {a}
+    lines = cli('show', '--friends', a).stdout.splitlines()
+    assert f'{c} | Carol' in lines
+    assert f'{d} | Dave | request received' in lines and f'{b} | Bob | request sent' in lines
+
+    # stored again by any command, they stay
+    cli('add', '--subscription', b)
+    assert requests_of(cli, a) == {b} and requests_of(cli, d) == {a}
+
+    # a user who is removed takes the requests with them, sent and received
+    cli('remove', '--user', a)
+    assert query(cli, 'SELECT * FROM friend_requests') == []
+    assert friends_of(cli, c) == set()
 
 
 def test_subscriptions(cli, users):

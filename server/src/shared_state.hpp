@@ -82,6 +82,21 @@ struct FriendData {
     TableId partyId{};
 };
 
+// A friend request that waits for an answer: who has asked the player, or whom the player has asked
+struct FriendRequestData {
+    PlayerId id;
+    PlayerName name;
+
+    [[nodiscard]] auto operator==(const FriendRequestData&) const -> bool = default;
+};
+
+// What the list of the friends of a player shows
+struct FriendsData {
+    std::vector<FriendData> friends;
+    std::vector<FriendRequestData> incoming; // who asks the player to be friends
+    std::vector<FriendRequestData> outgoing; // whom the player has asked
+};
+
 // What a login is checked against
 struct Login {
     PlayerId playerId;
@@ -168,28 +183,24 @@ struct SharedState {
     }
 
     // The player has deleted their account, see `GameStore::removeUser`. They have left their table: a player who
-    // holds a seat still (they have come back on another connection meanwhile) isn't removed. Their friends who look
-    // at the list of friends get it again, without them.
+    // holds a seat still (they have come back on another connection meanwhile) isn't removed. Their friends, and the
+    // players with a friend request from them or to them, who look at the list of friends get it again, without them.
     [[nodiscard]] auto removeUser(const PlayerIdView playerId) -> task<bool>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (sessions.contains(playerId)) { co_return false; }
-        const auto friendIds = userByPlayerId(std::as_const(store), playerId)
-                                   .transform([](const User& user) {
-                                       return std::vector<PlayerId>(
-                                           std::begin(user.friends()), std::end(user.friends()));
-                                   })
-                                   .value_or(std::vector<PlayerId>{});
+        auto related = std::vector<PlayerId>{};
+        userByPlayerId(std::as_const(store), playerId) | OnValue([&](const User& user) {
+            related.assign(std::begin(user.friends()), std::end(user.friends()));
+            related.insert(std::end(related), std::begin(user.friend_requests()), std::end(user.friend_requests()));
+        });
+        const auto& incoming = store.incomingFriendRequests(playerId);
+        related.insert(std::end(related), std::begin(incoming), std::end(incoming));
         dropInvitesOf(playerId);
         friendSubscribers.erase(playerId);
         if (not store.removeUser(playerId)) { co_return false; }
         store.save();
-        const auto message = makeMessage(FriendsRequest{}).SerializeAsString();
-        for (const auto& id : friendIds) {
-            const auto it = friendSubscribers.find(id);
-            if (it == std::end(friendSubscribers)) { continue; }
-            if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
-        }
+        notifyPlayers(related);
         co_return true;
     }
 
@@ -228,7 +239,8 @@ struct SharedState {
 
     // The seat of the player: the one they have, or one at a new table, where they are solo. The caller brings the
     // player to the table with the session ID they got here, and the table tells a new player from one who comes
-    // back: two connections of a player get there in any order.
+    // back: two connections of a player get to it in any order. The friends who look at the list of their friends
+    // are told to get it again when the player comes: they see them online at once.
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
@@ -240,6 +252,7 @@ struct SharedState {
         }
         auto table = openTableFor(playerId);
         if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
+        notifyFriendsOf(playerId);
         co_return Seat{.table = std::move(table), .sessionId = newSession(playerId), .subscription = subscription};
     }
 
@@ -352,12 +365,13 @@ struct SharedState {
         }
     }
 
-    // The friends of the player. The ones who have a seat are online: a friend whose connection is gone is, while
-    // their seat waits for them.
-    [[nodiscard]] auto friends(const PlayerIdView playerId) -> task<std::vector<FriendData>>
+    // The friends of the player, and the friend requests that wait for an answer, the ones the player has got and the
+    // ones they have sent. The friends who have a seat are online: a friend whose connection is gone is, while their
+    // seat waits for them.
+    [[nodiscard]] auto friends(const PlayerIdView playerId) -> task<FriendsData>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        auto result = std::vector<FriendData>{};
+        auto result = FriendsData{};
         const auto user = userByPlayerId(std::as_const(store), playerId);
         if (not user) { co_return result; }
         for (const auto& friendId : user->get().friends()) {
@@ -365,7 +379,7 @@ struct SharedState {
                 const auto tableId = lobbies->findByPlayer(friendId);
                 const auto lobby = tableId ? lobbies->find(*tableId) : std::nullopt;
                 const auto isParty = lobby and lobby->kind == PartyKind::PARTY;
-                result.push_back(
+                result.friends.push_back(
                     FriendData{
                         .id = PlayerId{friendId},
                         .name = PlayerName{friendUser.player_name()},
@@ -375,7 +389,79 @@ struct SharedState {
                         .partyId = isParty ? tableId.value_or(0) : 0});
             });
         }
+        const auto requestsOf = [&](const auto& ids) {
+            auto requests = std::vector<FriendRequestData>{};
+            for (const auto& id : ids) {
+                userByPlayerId(std::as_const(store), id) | OnValue([&](const User& other) {
+                    requests.push_back({.id = PlayerId{id}, .name = PlayerName{other.player_name()}});
+                });
+            }
+            return requests;
+        };
+        result.incoming = requestsOf(store.incomingFriendRequests(playerId));
+        result.outgoing = requestsOf(user->get().friend_requests());
         co_return result;
+    }
+
+    // The users the player looks for, to ask them to be friends: see `pref::searchUsers`
+    [[nodiscard]] auto searchUsers(const PlayerIdView playerId, const std::string query)
+        -> task<std::vector<FoundUserData>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user) { co_return std::vector<FoundUserData>{}; }
+        co_return pref::searchUsers(store.data, *user, query);
+    }
+
+    // The player asks another one to be friends, see `GameStore::requestFriend`. Both are told to get the list of
+    // their friends again, if they look at it, when it changes.
+    [[nodiscard]] auto requestFriend(const PlayerIdView playerId, const PlayerIdView toId) -> task<FriendRequestError>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto error = store.requestFriend(playerId, toId);
+        if (error == FriendRequestError::FRIEND_REQUEST_OK or error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) {
+            store.save();
+            notifyPlayers({playerId, toId});
+        }
+        co_return error;
+    }
+
+    // The player accepts or declines the friend request of another one, see `GameStore::answerFriendRequest`.
+    // Returns whether there was such a request.
+    [[nodiscard]] auto answerFriendRequest(const PlayerIdView playerId, const PlayerIdView fromId, const bool accept)
+        -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.answerFriendRequest(playerId, fromId, accept)) { co_return false; }
+        store.save();
+        notifyPlayers({playerId, fromId});
+        co_return true;
+    }
+
+    // The player withdraws their friend request. Returns whether there was one.
+    [[nodiscard]] auto cancelFriendRequest(const PlayerIdView playerId, const PlayerIdView toId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.cancelFriendRequest(playerId, toId)) { co_return false; }
+        store.save();
+        notifyPlayers({playerId, toId});
+        co_return true;
+    }
+
+    // The player ends a friendship, on both sides at once, without asking the other one. The invitations between the
+    // two, to the party of either of them, are gone with it. Returns whether they were friends.
+    [[nodiscard]] auto removeFriend(const PlayerIdView playerId, const PlayerIdView friendId) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.removeFriendship(playerId, friendId)) { co_return false; }
+        store.save();
+        for (const auto& [invitedId, inviterId] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
+            if (const auto partyId = lobbies->findByPlayer(inviterId)) {
+                std::ignore = takeInvite(invitedId, *partyId);
+            }
+        }
+        notifyPlayers({playerId, friendId});
+        co_return true;
     }
 
     // The player, who sits at the table with that session, invites a friend to their party. Returns the table of the
@@ -570,14 +656,28 @@ private:
                 for (const auto& id : user->get().friends()) { observers.emplace(id); }
             }
         }
+        notifyPlayers(observers);
+    }
+
+    auto notifyFriendsOf(const PlayerIdView playerId) -> void
+    {
+        if (const auto user = userByPlayerId(std::as_const(store), playerId)) { notifyPlayers(user->get().friends()); }
+    }
+
+    // The players who look at the list of their friends get it again
+    auto notifyPlayers(const auto& playerIds) -> void
+    {
         const auto message = makeMessage(FriendsRequest{}).SerializeAsString();
-        for (const auto& id : observers) {
+        for (const auto& id : playerIds) {
             const auto it = friendSubscribers.find(id);
             if (it != std::end(friendSubscribers)) {
                 if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
             }
         }
     }
+
+    auto notifyPlayers(const std::initializer_list<PlayerIdView> playerIds) -> void
+    { notifyPlayers(std::vector<PlayerIdView>(playerIds)); }
     [[nodiscard]] auto tableById(const TableId tableId) const -> TablePtr
     {
         const auto it = tables.find(tableId);

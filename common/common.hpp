@@ -96,6 +96,13 @@ using PlayersIdentsView = std::span<const PlayerIdent>;
 inline constexpr auto MinPlayerNameLength = 3uz;
 inline constexpr auto MaxPlayerNameLength = 10uz;
 inline constexpr auto MinPasswordLength = 8uz;
+// The search for other users (SearchUsers): by a part of a name of 2 characters at least, in any case, or by an ID (see
+// `MinPlayerIdPrefix` of the server). A query longer than the longest one that could match finds nobody.
+inline constexpr auto MinSearchNameLength = 2uz;
+inline constexpr auto MaxSearchQueryLength = 64uz;
+inline constexpr auto MaxFoundUsers = 20uz; // the best matches of a query, the others aren't sent
+// The friend requests of a player that wait for an answer: no more are sent until some are answered or withdrawn
+inline constexpr auto MaxPendingFriendRequests = 50uz;
 inline constexpr auto MaxPasswordLength = 32uz;
 
 // The error of a login (`LoginResponse`, `AuthResponse`) of a user who hasn't accepted the terms of use yet: it comes
@@ -441,6 +448,13 @@ PREF_DEFINE_METHOD_NAME(AudioSignal)
 PREF_DEFINE_METHOD_NAME(FindMatch)
 PREF_DEFINE_METHOD_NAME(Friends)
 PREF_DEFINE_METHOD_NAME(FriendsRequest)
+PREF_DEFINE_METHOD_NAME(SearchUsers)
+PREF_DEFINE_METHOD_NAME(SearchUsersResult)
+PREF_DEFINE_METHOD_NAME(FriendRequest)
+PREF_DEFINE_METHOD_NAME(FriendRequestResponse)
+PREF_DEFINE_METHOD_NAME(FriendRequestReply)
+PREF_DEFINE_METHOD_NAME(CancelFriendRequest)
+PREF_DEFINE_METHOD_NAME(RemoveFriend)
 PREF_DEFINE_METHOD_NAME(LeaveParty)
 PREF_DEFINE_METHOD_NAME(PartyInvite)
 PREF_DEFINE_METHOD_NAME(PartyInviteReply)

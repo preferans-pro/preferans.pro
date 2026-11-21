@@ -54,6 +54,10 @@ inline constexpr auto EyeIcon = "";
 inline constexpr auto EyeSlashIcon = "";
 inline constexpr auto EyeIconHex = 0xf070;
 inline constexpr auto EyeSlashIconHex = 0xf06e;
+// The marks of the friends' buttons, glyphs of the fonts of the text (see `makeCodepoints`)
+inline constexpr auto CheckMark = "✓"; // accept a friend request
+inline constexpr auto CrossMark = "✗"; // decline, withdraw a request, remove a friend
+inline constexpr auto Ellipsis = "…"; // a friend request that waits for an answer
 inline constexpr int LeftArrowIcon = 0xF112;
 inline constexpr int RightArrowIcon = 0xF064;
 inline constexpr int DownArrowIcon = 0xF3BE;
@@ -324,6 +328,30 @@ enum class GameLang : std::size_t {
     PREF_X(OverallScoreboard, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
+    PREF_X(ADDFRIEND, "ADD FRIEND", "ДОДАТИ ДРУГА", "ДОБАВИТЬ ДРУГА")                                                  \
+    PREF_X(FindFriendsTitle, "FIND FRIENDS", "ПОШУК ДРУЗІВ", "ПОИСК ДРУЗЕЙ")                                           \
+    PREF_X(NameOrId, "Name or ID", "Ім'я або ID", "Имя или ID")                                                        \
+    PREF_X(SearchRules, "2+ letters of a name or 4+ of an ID", "2+ літери імені або 4+ символи ID", "2+ буквы имени или 4+ символа ID") \
+    PREF_X(Searching, "Searching...", "Пошук...", "Поиск...")                                                          \
+    PREF_X(NoPlayersFound, "No players found.", "Гравців не знайдено.", "Игроки не найдены.")                          \
+    PREF_X(FriendRequests, "Friend requests", "Запити в друзі", "Заявки в друзья")                                     \
+    PREF_X(SentRequests, "Sent requests", "Надіслані запити", "Отправленные заявки")                                   \
+    PREF_X(Pending, "pending", "очікує", "ожидает")                                                                    \
+    PREF_X(FriendMark, "friend", "друг", "друг")                                                                       \
+    PREF_X(AddToFriends, "Add to friends", "Додати в друзі", "Добавить в друзья")                                      \
+    PREF_X(AcceptFriendRequest, "Accept the friend request", "Прийняти запит у друзі", "Принять заявку в друзья")      \
+    PREF_X(DeclineFriendRequest, "Decline the friend request", "Відхилити запит у друзі", "Отклонить заявку в друзья") \
+    PREF_X(CancelFriendRequest, "Withdraw the friend request", "Скасувати запит у друзі", "Отменить заявку в друзья")  \
+    PREF_X(RemoveFromFriends, "Remove from friends", "Видалити з друзів", "Удалить из друзей")                         \
+    PREF_X(FriendRequestSent, "Friend request sent", "Запит у друзі надіслано", "Заявка в друзья отправлена")          \
+    PREF_X(WantsToBeFriends, "wants to be your friend.", "хоче додати вас у друзі.", "хочет добавить вас в друзья.")   \
+    PREF_X(AcceptedFriendRequest, "accepted your friend request.", "прийняв(ла) ваш запит у друзі.", "принял(а) вашу заявку в друзья.") \
+    PREF_X(NowFriends, "You are friends now.", "Тепер ви друзі.", "Теперь вы друзья.")                                 \
+    PREF_X(PlayerNotFound, "The player isn't found.", "Гравця не знайдено.", "Игрок не найден.")                       \
+    PREF_X(AlreadyFriends, "You are friends already.", "Ви вже друзі.", "Вы уже друзья.")                              \
+    PREF_X(FriendRequestAlreadySent, "The request is sent already.", "Запит уже надіслано.", "Заявка уже отправлена.") \
+    PREF_X(TooManyFriendRequests, "Too many requests wait for an answer.", "Забагато запитів чекають на відповідь.", "Слишком много заявок ждут ответа.") \
+    PREF_X(CantAddYourself, "You can't add yourself.", "Не можна додати себе.", "Нельзя добавить себя.")               \
     PREF_X(HaveAccountLogIn, "Already have an account? Press Log In.", "Вже є акаунт? Натисніть «Логін».", "Уже есть аккаунт? Нажмите «Логин».")\
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
     PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
