@@ -1133,7 +1133,7 @@ struct FoundUserEntry {
 // latest one are shown, with what each user is to the player (see `relationTo`).
 struct FindFriendsWindow {
     static constexpr auto SearchDelay = 0.3; // seconds after the last key
-    static constexpr auto MaxRows = 8uz; // more results than that are scrolled
+    static constexpr auto MaxRows = 1uz; // an ID finds one player; more than that are scrolled
     bool isVisible{};
     TextField query;
     double typedAt{}; // when the query changed last
@@ -5465,44 +5465,66 @@ auto drawPendingTooltip() -> void
     ctx().tooltip.clear();
 }
 
+inline constexpr auto AgreementsPad = 24.f;
+
+// The agreements of the game: the name, the value, what it means
+[[nodiscard]] auto makeAgreements()
+{
+    const auto agreement = [](const GameText name, const GameText value, const GameText tooltip) {
+        return std::tuple{ctx().localizeText(name), ctx().localizeText(value), ctx().localizeText(tooltip)};
+    };
+    return std::array{
+        agreement(GameText::Variant, GameText::Sochi, GameText::TooltipVariant),
+        agreement(GameText::PoolLength, GameText::Ten, GameText::TooltipPoolLength),
+        agreement(GameText::Assistance, GameText::Yes, GameText::TooltipAssistance),
+        agreement(GameText::Stalingrad, GameText::Yes, GameText::TooltipStalingrad),
+        agreement(GameText::TenGame, GameText::Checked, GameText::TooltipTenGame),
+        agreement(GameText::Whist, GameText::ResponsibleGreedy, GameText::TooltipWhist),
+        agreement(GameText::PassHalfWhistWhist, GameText::Yes, GameText::TooltipPassHalfWhistWhist),
+        agreement(GameText::WhistPassHalfWhist, GameText::No, GameText::TooltipWhistPassHalfWhist),
+        agreement(GameText::Consolation, GameText::Yes, GameText::TooltipConsolation),
+        agreement(GameText::DownThree, GameText::Yes, GameText::TooltipDownThree),
+        agreement(GameText::TalonBonus, GameText::No, GameText::TooltipTalonBonus),
+        agreement(GameText::TalonOnPassing, GameText::Reveals, GameText::TooltipTalonOnPassing),
+        agreement(GameText::SlidingPassing, GameText::Yes, GameText::TooltipSlidingPassing),
+        agreement(GameText::PassingProgression, GameText::Arithmetic123, GameText::TooltipPassingProgression),
+        agreement(GameText::EndThePassing, GameText::SevenPlayed, GameText::TooltipEndThePassing),
+        agreement(GameText::GamesWithoutTalon, GameText::Yes, GameText::TooltipGamesWithoutTalon)};
+}
+
+// The widths of the labels of the names and of the values, in the GUI font that is set (the small one)
+[[nodiscard]] auto agreementsColumnWidths(const auto& agreements) -> std::pair<float, float>
+{
+    auto nameTextWidth = 0.f;
+    auto valueTextWidth = 0.f;
+    for (const auto& [name, value, tooltipText] : agreements) {
+        nameTextWidth = std::max(nameTextWidth, static_cast<float>(GetTextWidth(name.c_str())));
+        valueTextWidth = std::max(valueTextWidth, static_cast<float>(GetTextWidth(value.c_str())));
+    }
+    const auto labelHorizontalPadding
+        = 2.f * static_cast<float>(GuiGetStyle(LABEL, BORDER_WIDTH) + GuiGetStyle(LABEL, TEXT_PADDING)) + 2.f;
+    const auto nameLabelWidth = nameTextWidth + labelHorizontalPadding;
+    const auto valueLabelWidth = valueTextWidth + labelHorizontalPadding;
+    return {nameLabelWidth, valueLabelWidth};
+}
+
+// How wide AGREEMENTS is, wherever it is asked (the profile window is as wide)
+[[nodiscard]] auto agreementsWidth() -> float
+{
+    return withGuiFont(ctx().fontS, [] {
+        const auto [nameW, valueW] = agreementsColumnWidths(makeAgreements());
+        return AgreementsPad * 3.f + nameW + valueW;
+    });
+}
+
 auto drawAgreements(const float reservedTop) -> float
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return 0.f; }
     return withGuiFont(ctx().fontS, [&] {
-        const auto agreement = [](const GameText name, const GameText value, const GameText tooltip) {
-            return std::tuple{ctx().localizeText(name), ctx().localizeText(value), ctx().localizeText(tooltip)};
-        };
         const auto agreementsGroupBoxText = ctx().localizeText(GameText::Agreements);
-        const auto agreements = std::array{
-            agreement(GameText::Variant, GameText::Sochi, GameText::TooltipVariant),
-            agreement(GameText::PoolLength, GameText::Ten, GameText::TooltipPoolLength),
-            agreement(GameText::Assistance, GameText::Yes, GameText::TooltipAssistance),
-            agreement(GameText::Stalingrad, GameText::Yes, GameText::TooltipStalingrad),
-            agreement(GameText::TenGame, GameText::Checked, GameText::TooltipTenGame),
-            agreement(GameText::Whist, GameText::ResponsibleGreedy, GameText::TooltipWhist),
-            agreement(GameText::PassHalfWhistWhist, GameText::Yes, GameText::TooltipPassHalfWhistWhist),
-            agreement(GameText::WhistPassHalfWhist, GameText::No, GameText::TooltipWhistPassHalfWhist),
-            agreement(GameText::Consolation, GameText::Yes, GameText::TooltipConsolation),
-            agreement(GameText::DownThree, GameText::Yes, GameText::TooltipDownThree),
-            agreement(GameText::TalonBonus, GameText::No, GameText::TooltipTalonBonus),
-            agreement(GameText::TalonOnPassing, GameText::Reveals, GameText::TooltipTalonOnPassing),
-            agreement(GameText::SlidingPassing, GameText::Yes, GameText::TooltipSlidingPassing),
-            agreement(GameText::PassingProgression, GameText::Arithmetic123, GameText::TooltipPassingProgression),
-            agreement(GameText::EndThePassing, GameText::SevenPlayed, GameText::TooltipEndThePassing),
-            agreement(GameText::GamesWithoutTalon, GameText::Yes, GameText::TooltipGamesWithoutTalon)};
-
-        auto nameTextWidth = 0.f;
-        auto valueTextWidth = 0.f;
-        for (const auto& [name, value, tooltipText] : agreements) {
-            nameTextWidth = std::max(nameTextWidth, static_cast<float>(GetTextWidth(name.c_str())));
-            valueTextWidth = std::max(valueTextWidth, static_cast<float>(GetTextWidth(value.c_str())));
-        }
-
-        const auto labelHorizontalPadding
-            = 2.f * static_cast<float>(GuiGetStyle(LABEL, BORDER_WIDTH) + GuiGetStyle(LABEL, TEXT_PADDING)) + 2.f;
-        static constexpr auto pad = 24.f;
-        const auto nameLabelWidth = nameTextWidth + labelHorizontalPadding;
-        const auto valueLabelWidth = valueTextWidth + labelHorizontalPadding;
+        const auto agreements = makeAgreements();
+        static constexpr auto pad = AgreementsPad;
+        const auto [nameLabelWidth, valueLabelWidth] = agreementsColumnWidths(agreements);
         const auto groupBoxWidth = pad + nameLabelWidth + pad + valueLabelWidth + pad;
         static constexpr auto groupBoxHeight = pad * static_cast<float>(agreements.size() + 2);
         const auto anchor = r::Vector2{BorderMargin, reservedTop + (VirtualH - reservedTop - groupBoxHeight) * 0.5f};
@@ -7171,18 +7193,6 @@ auto drawProfileWindow() -> void
     static constexpr auto maxCurrentPassword = 256uz; // users made with pref-cli aren't held to the rules: only a bound
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
-    const auto sectionH = [&](const float fields) { return lineH + pad + (rowH + pad) * fields + lineH + pad + rowH; };
-    const auto avatarH = lineH + pad + avatarS + pad + lineH; // the line of the title, the picture, the hint
-    const auto height = statusBarH + pad + lineH + pad + avatarH + pad * 2.f + sectionH(1.f)
-        + pad * 2.f + sectionH(3.f) + pad * 2.f + rowH + pad;
-    if (not std::exchange(window.isPlaced, true)) {
-        static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
-        window.windowBoxPos = r::Vector2{BorderMargin * 2.f, std::min(top, VirtualH - height)};
-    }
-    window.windowBoxW = LoginWindowWidth;
-    window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
-    const auto& box = window.box;
-    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
     const auto& me = ctx().myPlayerName;
     const auto myAvatarVersion = ctx().players.contains(ctx().myPlayerId) ? ctx().myPlayer().avatarVersion : 0;
     const auto isGameOn = ctx().isGameStarted;
@@ -7202,6 +7212,42 @@ auto drawProfileWindow() -> void
         and not isPasswordTheName(me, newPassword)
         and window.confirmation.text == newPassword;
     const auto canRemoveAvatar = not window.isAvatarPending and myAvatarVersion != 0;
+    // under each part, what the server said of it or what is wrong with what is typed; a line only when there is one
+    const auto avatarHint = LoginHint{window.avatarNotice.text, window.avatarNotice.isError};
+    const auto nameHint = std::invoke([&] -> LoginHint {
+        const auto& notice = window.nameNotice;
+        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
+        if (isGameOn) { return {GameText::FinishTheGameFirst}; }
+        if (not std::empty(newName) and not isValidPlayerName(newName)) { return {GameText::NameRules, true}; }
+        return {};
+    });
+    const auto passwordHint = std::invoke([&] -> LoginHint {
+        const auto& notice = window.passwordNotice;
+        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
+        if (not std::empty(newPassword) and not isValidPassword(newPassword)) { return {GameText::PasswordRules, true}; }
+        if (isPasswordTheName(me, newPassword)) { return {GameText::PasswordIsName, true}; }
+        if (not std::empty(window.confirmation.text) and window.confirmation.text != newPassword) {
+            return {GameText::PasswordsDiffer, true};
+        }
+        return {};
+    });
+    const auto hintH = [&](const LoginHint& hint) { return hint.text != GameText::None ? lineH + pad : 0.f; };
+    // the title, the fields, the hint if any, the button
+    const auto sectionH = [&](const float fields, const LoginHint& hint) {
+        return lineH + pad + (rowH + pad) * fields + hintH(hint) + rowH + pad;
+    };
+    const auto avatarH = lineH + pad + avatarS + pad + hintH(avatarHint); // the title, the picture, the hint if any
+    const auto height = statusBarH + pad + lineH + pad + avatarH + sectionH(1.f, nameHint)
+        + sectionH(3.f, passwordHint) + rowH + pad;
+    if (not std::exchange(window.isPlaced, true)) {
+        static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
+        // under the first button of the toolbar on the left (the voice, or the ladder), in line with it
+        window.windowBoxPos = r::Vector2{BorderMargin, std::min(top, VirtualH - height)};
+    }
+    window.windowBoxW = agreementsWidth(); // as wide as AGREEMENTS
+    window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
+    const auto& box = window.box;
+    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
 
     // the keyboard: to the field typed in, unless what it is part of is sent and not answered yet
     const auto isNameField = [](const Field field) { return field == Field::NewName; };
@@ -7322,31 +7368,19 @@ auto drawProfileWindow() -> void
         }
     }
     y += avatarS + pad;
-    const auto avatarHint = std::invoke([&] -> LoginHint {
-        const auto& notice = window.avatarNotice;
-        return notice.text != GameText::None ? LoginHint{notice.text, notice.isError} : LoginHint{GameText::AvatarHint};
-    });
     drawHint(y, avatarHint);
-    y += lineH + pad * 2.f;
+    y += hintH(avatarHint);
 
     // the name: the one the player logs in with too
     drawSectionTitle(y, GameText::PlayerName);
     y += lineH + pad;
     drawField({inner.x, y, inner.width, rowH}, Field::NewName, GameText::NewName);
     y += rowH + pad;
-    const auto nameHint = std::invoke([&] -> LoginHint {
-        const auto& notice = window.nameNotice;
-        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
-        if (isGameOn) { return {GameText::FinishTheGameFirst}; }
-        // what is wrong with what is typed
-        if (not std::empty(newName) and not isValidPlayerName(newName)) { return {GameText::NameRules, true}; }
-        return {};
-    });
     drawHint(y, nameHint);
-    y += lineH + pad;
+    y += hintH(nameHint);
     const auto isChangeNameClicked
         = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangeNameButton, canChangeName);
-    y += rowH + pad * 2.f;
+    y += rowH + pad;
 
     // the password: the current one, the new one twice
     drawSectionTitle(y, GameText::Password);
@@ -7361,22 +7395,11 @@ auto drawProfileWindow() -> void
     y += rowH + pad;
     drawField({inner.x, y, inner.width, rowH}, Field::Confirmation, GameText::ConfirmNewPassword);
     y += rowH + pad;
-    const auto passwordHint = std::invoke([&] -> LoginHint {
-        const auto& notice = window.passwordNotice;
-        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
-        if (not std::empty(newPassword) and not isValidPassword(newPassword)) { return {GameText::PasswordRules, true}; }
-        if (isPasswordTheName(me, newPassword)) { return {GameText::PasswordIsName, true}; }
-        if (not std::empty(window.confirmation.text) and window.confirmation.text != newPassword) {
-            return {GameText::PasswordsDiffer, true};
-        }
-        return {};
-    });
     drawHint(y, passwordHint);
-    y += lineH + pad;
+    y += hintH(passwordHint);
     const auto isChangePasswordClicked
         = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangePasswordButton, canChangePassword);
-
-    y += rowH + pad * 2.f;
+    y += rowH + pad;
     if (drawButton({inner.x, y, inner.width, rowH}, GameText::DeleteAccountButton, not isGameOn)) {
         if (ctx().deleteAccountWindow.isVisible) {
             raiseWindow(WindowId::DeleteAccount);
@@ -7935,6 +7958,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 = r::Rectangle{bounds.x + rightEdge - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
             const auto secondButton = r::Rectangle{button.x - buttonGap - buttonS, button.y, buttonS, buttonS};
             const auto textX = bounds.x + pad;
+            // the pictures of all the rows are in one column: after the place of the dot of a friend who is online
+            const auto avatarX = textX + dotR * 2.f + pad * 0.5f;
             // a line between the sections
             const auto isFirstOfFriends = (row.kind == Friend or row.kind == NoFriends)
                 and rowIndex > 0
@@ -7963,7 +7988,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             case Incoming: {
                 const auto request = panel.incoming[row.index]; // a copy: the button may take it from the list
-                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, textX, centerY, false);
+                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, false);
                 GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, request.name.c_str());
                 if (drawRowButton(secondButton, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
                     sendFriendRequestReply(request.id, true);
@@ -7977,7 +8002,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto pending = ctx().localizeText(GameText::Pending);
                 const auto pendingW = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).x;
                 const auto pendingX = button.x - pad * 0.5f - pendingW;
-                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, textX, centerY, true);
+                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, true);
                 dimLabel({nameX, rowTop, pendingX - nameX - pad * 0.5f, rowH}, request.name);
                 const auto pendingH = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).y;
                 ctx().fontS.DrawText(
@@ -7999,7 +8024,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 } else {
                     DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
                 }
-                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, dot.x + dotR + pad * 0.5f, centerY, not f.isOnline);
+                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not f.isOnline);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty = f.partySize > 1
                     and not ctx().players.contains(f.id)
@@ -8127,23 +8152,6 @@ auto drawFindFriendsWindow() -> void
     static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
-    const auto width = std::max(LoginWindowWidth, VirtualW / 4.f);
-    const auto listH = rowH * static_cast<float>(FindFriendsWindow::MaxRows);
-    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f + fieldH + lineH + listH;
-    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
-    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
-                                                 : VirtualH * 0.42f - height * 0.5f;
-    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
-    window.windowBox = box;
-    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
-    const auto isClosed = withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::FindFriendsTitle);
-        return GuiWindowBox(box, title.c_str()) != 0;
-    });
-    if (isClosed) {
-        window.hide();
-        return;
-    }
     const auto now = ctx().window.GetTime();
     const auto edit = std::invoke([&] {
         if (not hasKeys) { return TextEdit{}; }
@@ -8175,19 +8183,52 @@ auto drawFindFriendsWindow() -> void
             window.sentQuery.clear();
         }
     }
-    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
-    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::PlayerIdLabel);
-    y += fieldH + pad;
-    // what the list shows, or why it shows nothing
+    // what the window shows under the field: the hint (what to type, and where a friend finds it: SETTINGS →
+    // PROFILE), why nothing is found, or what is
     const auto hint = std::invoke([&] {
         if (std::size(trimmed) < MinSearchIdLength) { return GameText::SearchRules; }
         if (window.isQueryChanged or not window.results) { return GameText::Searching; }
         if (std::empty(*window.results)) { return GameText::NoPlayersFound; }
         return GameText::None;
     });
-    drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{.text = hint, .isError = false});
-    y += lineH + pad;
-    if (not window.results or window.isQueryChanged) { return; }
+    static constexpr auto hintGap = 8.f;
+    const auto rulesH = lineH * 3.f + hintGap * 2.f;
+    const auto listH = rowH * static_cast<float>(FindFriendsWindow::MaxRows);
+    // the window is as tall whatever it shows: what is shown is in the middle of the space under the field
+    const auto contentH = std::max(rulesH, listH);
+    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad + fieldH + pad + contentH + pad;
+    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
+    const auto width = LoginWindowWidth;
+    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
+                                                 : VirtualH * 0.42f - height * 0.5f;
+    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    window.windowBox = box;
+    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
+    const auto isClosed = withGuiFont(ctx().fontS, [&] {
+        const auto title = ctx().localizeText(GameText::FindFriendsTitle);
+        return GuiWindowBox(box, title.c_str()) != 0;
+    });
+    if (isClosed) {
+        window.hide();
+        return;
+    }
+    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
+    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::FriendIdLabel);
+    y += fieldH + pad;
+    if (hint == GameText::SearchRules) {
+        y += (contentH - rulesH) * 0.5f;
+        drawLoginHint({inner.x, y, inner.width, lineH * 2.f + hintGap}, LoginHint{hint}, GameText::SearchRulesWhere);
+        const auto path = fmt::format(
+            "{} → {}", ctx().localizeText(GameText::Settings), ctx().localizeText(GameText::ProfileButton));
+        const auto pathW = ctx().fontS.MeasureText(path, fontSize, FontSpacing).x;
+        ctx().fontS.DrawText(path, {inner.x + (inner.width - pathW) * 0.5f, y + (lineH + hintGap) * 2.f}, fontSize,
+            FontSpacing, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED));
+    }
+    if (hint != GameText::None) {
+        if (hint != GameText::SearchRules) { drawLoginHint({inner.x, y, inner.width, contentH}, LoginHint{hint}); }
+        return;
+    }
+    y += (contentH - listH) * 0.5f;
     const auto& results = *window.results;
     const auto list = r::Rectangle{inner.x, y, inner.width, listH};
     const auto maxFirstRow = std::size(results) - std::min(std::size(results), FindFriendsWindow::MaxRows);
@@ -8228,7 +8269,7 @@ auto drawFindFriendsWindow() -> void
                 drawStatus(GameText::FriendMark, list.x + list.width);
             } else if (relation == UserRelation::RELATION_REQUEST_SENT) {
                 drawStatus(GameText::Pending, button.x - pad * 0.5f);
-                if (drawRowButton(button, Ellipsis, GameText::CancelFriendRequest, isMouse)) {
+                if (drawRowButton(button, CrossMark, GameText::CancelFriendRequest, isMouse)) {
                     sendCancelFriendRequest(user.id);
                 }
             } else if (relation == UserRelation::RELATION_REQUEST_RECEIVED) {
@@ -9494,7 +9535,7 @@ auto handleCardClick(
     const auto cyrillic = rv::closed_iota(0x0410, 0x044F); // А..я
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
-        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", CheckMark, CrossMark, Ellipsis,
+        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, PREF_STAR, PREF_HALF,
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10

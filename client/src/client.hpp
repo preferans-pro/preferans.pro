@@ -314,8 +314,6 @@ enum class GameLang : std::size_t {
     PREF_X(PasswordChanged, "Your password has been changed.", "Ваш пароль змінено.", "Ваш пароль изменён.")          \
     PREF_X(AvatarChanged, "Your avatar has been changed.", "Ваш аватар змінено.", "Ваш аватар изменён.")              \
     PREF_X(AvatarRemoved, "Your avatar has been removed.", "Ваш аватар видалено.", "Ваш аватар удалён.")              \
-    PREF_X(AvatarHint, "Any image: its center is used.", "Будь-яке зображення: береться його центр.",                 \
-                       "Любое изображение: берётся его центр.")                                                        \
     PREF_X(InvalidImage, "This image can't be used.", "Це зображення не підходить.", "Это изображение не подходит.")  \
     PREF_X(ProfileNotChanged, "Something went wrong. Try again.", "Щось пішло не так. Спробуйте ще раз.",             \
                               "Что-то пошло не так. Попробуйте ещё раз.")                                              \
@@ -350,9 +348,11 @@ enum class GameLang : std::size_t {
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
     PREF_X(ADDFRIEND, "ADD FRIEND", "ДОДАТИ ДРУГА", "ДОБАВИТЬ ДРУГА")                                                  \
     PREF_X(FindFriendsTitle, "FIND FRIENDS", "ПОШУК ДРУЗІВ", "ПОИСК ДРУЗЕЙ")                                           \
-    PREF_X(PlayerIdLabel, "Player ID", "ID гравця", "ID игрока")                                                        \
-    PREF_X(CopyPlayerId, "Copy player ID", "Скопіювати ID гравця", "Скопировать ID игрока")                            \
-    PREF_X(SearchRules, "First 8 characters of a player ID", "Перші 8 символів ID гравця", "Первые 8 символов ID игрока") \
+    PREF_X(PlayerIdLabel, "Your ID", "Ваш ID", "Ваш ID")                                                               \
+    PREF_X(FriendIdLabel, "Friend's ID", "ID друга", "ID друга")                                                       \
+    PREF_X(CopyPlayerId, "Copy your ID", "Скопіювати ваш ID", "Скопировать ваш ID")                                    \
+    PREF_X(SearchRules, "Enter a friend's ID.", "Введіть ID друга.", "Введите ID друга.")                              \
+    PREF_X(SearchRulesWhere, "They can find it in their", "Друг знайде його тут:", "Друг найдёт его здесь:")           \
     PREF_X(Searching, "Searching...", "Пошук...", "Поиск...")                                                          \
     PREF_X(NoPlayersFound, "No players found.", "Гравців не знайдено.", "Игроки не найдены.")                          \
     PREF_X(FriendRequests, "Friend requests", "Запити в друзі", "Заявки в друзья")                                     \
