@@ -284,7 +284,10 @@ struct TestServer {
         const std::uint32_t threads = 1)
         : pool{threads}
         , server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
-    { server.dealPause = 0ms; }
+    {
+        server.dealPause = 0ms;
+        server.shared.standingsRefresh = 0ms; // a deal changes the standings at once
+    }
 
     // Runs pieces of the server to the end and collects what it has sent to the clients.
     // Several pieces run as the messages of different connections do: they take turns where they wait.

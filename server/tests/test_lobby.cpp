@@ -4060,6 +4060,137 @@ auto connectWithToken(TestServer& test, const std::string_view name) -> Client&
 
 // The server on many game threads: a table, a connection and the shared state run on a strand each, so the tables
 // run at once while the steps of one table take turns
+TEST_CASE("the leaderboard")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& store = server.shared.store;
+    auto& data = store.data;
+    // season 1, games 1-10, is finished: p00 won it, p01 was second; season 2, the current one, starts with game 100
+    for (const auto [id, firstGameId] : {std::pair{1, 1}, std::pair{2, 100}}) {
+        auto* season = data.add_seasons();
+        season->set_id(id);
+        season->set_first_game_id(firstGameId);
+    }
+    const auto play = [](User& user, const std::int32_t firstGameId, const std::int32_t count, const std::int32_t mmr) {
+        for (auto gameId = firstGameId; gameId < firstGameId + count; ++gameId) {
+            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            game.set_mmr(gameId == firstGameId ? mmr : 0);
+            *user.add_games() = game;
+        }
+    };
+    // 59 players are ranked in season 2, one by 10 MMR behind the other; p59 has played 7 games only
+    static constexpr auto Players = 60;
+    const auto nameOf = [](const int i) { return fmt::format("p{:02}", i); };
+    auto ids = std::vector<std::string>{};
+    for (auto i = 0; i < Players; ++i) {
+        auto& user = addUser(data, nameOf(i));
+        ids.emplace_back(user.player_id());
+        if (i < 2) { play(user, 1, MinRankedGames, i == 0 ? 5 : -5); }
+        play(user, 100, i == Players - 1 ? 7 : MinRankedGames, 600 - (10 * i));
+    }
+    auto& player = test.auth("p55");
+    const auto idOf = [&](const int i) { return ids.at(static_cast<std::size_t>(i)); };
+    const auto ask = [&](Client& client, const std::vector<std::string>& others) {
+        auto request = makeFrom<LeaderboardRequest>(client.id);
+        for (const auto& other : others) { request.add_player_ids(other); }
+        test.send(client, request);
+        const auto result = received<Leaderboard>(client);
+        REQUIRE_FALSE(std::empty(result));
+        return result.back();
+    };
+
+    SECTION("the top, the rows of the player and of the ones they ask for, and the leagues")
+    {
+        const auto board = ask(player, {idOf(59), "nobody", player.id, idOf(3), idOf(4)});
+        REQUIRE(board.season() == 2);
+        REQUIRE(board.ranked() == Players - 1);
+        REQUIRE(board.min_games() == MinRankedGames);
+        REQUIRE(board.top_size() == MaxLeaderboardTop);
+        for (auto i = 0; i < MaxLeaderboardTop; ++i) {
+            const auto& entry = board.top(i);
+            REQUIRE(entry.player_name() == nameOf(i));
+            REQUIRE(entry.place() == i + 1);
+            REQUIRE(entry.mmr() == 600 - (10 * i));
+            REQUIRE(entry.games() == MinRankedGames);
+        }
+        // the bands of 59 players: the champion, Diamond to the place ceil(2% * 59) = 2, Platinum to 6, Gold to 18,
+        // Silver to 36, Bronze
+        const auto leagueAt = [&](const int place) { return board.top(place - 1).league(); };
+        REQUIRE(leagueAt(1) == LEAGUE_CHAMPION);
+        REQUIRE(leagueAt(2) == LEAGUE_DIAMOND);
+        REQUIRE((leagueAt(3) == LEAGUE_PLATINUM and leagueAt(6) == LEAGUE_PLATINUM));
+        REQUIRE((leagueAt(7) == LEAGUE_GOLD and leagueAt(18) == LEAGUE_GOLD));
+        REQUIRE((leagueAt(19) == LEAGUE_SILVER and leagueAt(36) == LEAGUE_SILVER));
+        REQUIRE(leagueAt(37) == LEAGUE_BRONZE);
+        REQUIRE(board.top(0).awards().awards_size() == 1);
+        REQUIRE(board.top(0).awards().awards(0).league() == LEAGUE_CHAMPION);
+        REQUIRE(board.top(1).awards().awards(0).league() == LEAGUE_SILVER); // the second of two is in the first 60%
+        REQUIRE(board.top(2).awards().awards_size() == 0);
+
+        const auto cutoffs = board.cutoffs()
+            | rv::transform([](const LeagueCutoff& c) { return std::tuple{c.league(), c.place(), c.mmr()}; })
+            | rng::to_vector;
+        REQUIRE(
+            cutoffs
+            == std::vector<std::tuple<League, std::int32_t, std::int32_t>>{
+                {LEAGUE_SILVER, 36, 250},
+                {LEAGUE_GOLD, 18, 430},
+                {LEAGUE_PLATINUM, 6, 550},
+                {LEAGUE_DIAMOND, 2, 590},
+                {LEAGUE_CHAMPION, 1, 600}});
+
+        // the player first, out of the top, then the ones asked for who are users, two at most
+        REQUIRE(board.players_size() == 2);
+        const auto& own = board.players(0);
+        REQUIRE(own.player_id() == player.id);
+        REQUIRE(own.place() == 56);
+        REQUIRE(own.league() == LEAGUE_BRONZE);
+        REQUIRE(own.mmr() == 50);
+        const auto& unranked = board.players(1);
+        REQUIRE(unranked.player_name() == nameOf(59));
+        REQUIRE(unranked.place() == 0);
+        REQUIRE(unranked.league() == LEAGUE_NONE);
+        REQUIRE(unranked.games() == 7);
+        REQUIRE(unranked.mmr() == 10);
+    }
+
+    SECTION("a game played moves the player in the standings")
+    {
+        store.recordUserGame(player.id, makeUserGame(200, 60, 1, 2, 3, 1000));
+        const auto board = ask(player, {});
+        REQUIRE(board.top(0).player_id() == player.id);
+        REQUIRE(board.top(0).league() == LEAGUE_CHAMPION);
+        REQUIRE(board.top(0).mmr() == 1050);
+        REQUIRE(board.top(1).player_name() == nameOf(0));
+        REQUIRE(board.players(0).place() == 1);
+    }
+
+    SECTION("the standings are made again only after a while")
+    {
+        server.shared.standingsRefresh = 1h;
+        REQUIRE(ask(player, {}).players(0).place() == 56);
+        store.recordUserGame(player.id, makeUserGame(200, 60, 1, 2, 3, 1000));
+        REQUIRE(ask(player, {}).players(0).place() == 56);
+        // a new season can't wait
+        store.data.add_seasons()->set_id(3);
+        store.data.mutable_seasons()->rbegin()->set_first_game_id(300);
+        const auto board = ask(player, {});
+        REQUIRE(board.season() == 3);
+        REQUIRE(board.ranked() == 0);
+        REQUIRE(board.top_size() == 0);
+        REQUIRE(board.cutoffs_size() == 0);
+        REQUIRE(board.players(0).place() == 0);
+    }
+
+    SECTION("a request is of the player of the connection only")
+    {
+        auto& other = test.auth("p10");
+        test.send(other, makeFrom<LeaderboardRequest>(player.id));
+        REQUIRE(std::empty(received<Leaderboard>(other)));
+    }
+}
+
 TEST_CASE("the strands")
 {
     static constexpr auto Tables = 64uz;
@@ -4192,6 +4323,10 @@ TEST_CASE("the strands")
                 } else {
                     co_await send(*mover, makePlayCard(playerId, card));
                 }
+                // the standings of everyone, while the deals of the tables change them
+                auto leaderboard = makeFrom<LeaderboardRequest>(mover->id);
+                for (auto i = 0uz; i < NumberOfPlayers; ++i) { leaderboard.add_player_ids(clientAt(i).id); }
+                co_await send(*mover, leaderboard);
             }
         };
         auto work = std::vector<task<>>{};
@@ -4221,6 +4356,12 @@ TEST_CASE("the strands")
             REQUIRE(std::size(received<DealFinished>(*client)) == 1);
             REQUIRE(std::size(received<DealCards>(*client)) == 2);
         }
+        // one game each is not enough to be ranked
+        auto& asking = *clients.front();
+        test.send(asking, makeFrom<LeaderboardRequest>(asking.id));
+        const auto leaderboard = received<Leaderboard>(asking).back();
+        REQUIRE(leaderboard.ranked() == 0);
+        REQUIRE(leaderboard.players(0).games() == 1);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
         const auto stored = loadGameData(server.shared.store.path);
         REQUIRE(std::size(stored.games()) == Tables);

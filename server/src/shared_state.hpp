@@ -1027,6 +1027,46 @@ struct SharedState {
         co_return result;
     }
 
+    // The standings of the current season: the top of them, and the rows of the player and of the ones they ask for
+    // (at most two: the others at their table), whether they are ranked or not
+    [[nodiscard]] auto leaderboard(const PlayerId playerId, const std::vector<PlayerId> others) -> task<Leaderboard>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto& standings = store.currentStandings(standingsRefresh);
+        const auto& awards = store.finishedSeasonAwards();
+        auto result = Leaderboard{};
+        result.set_season(standings.seasonId);
+        result.set_ranked(static_cast<std::int32_t>(std::ssize(standings.ranked)));
+        result.set_min_games(MinRankedGames);
+        const auto fill = [&](LeaderboardEntry& entry, const PlayerId& id) {
+            entry.set_player_id(id);
+            if (const auto it = awards.find(id); it != std::end(awards)) { *entry.mutable_awards() = it->second; }
+            if (const auto user = userByPlayerId(store, id)) {
+                entry.set_player_name(user->get().player_name());
+                entry.set_avatar_version(user->get().avatar_version());
+            }
+            if (const auto it = standings.indexByPlayer.find(id); it != std::end(standings.indexByPlayer)) {
+                const auto& standing = standings.ranked[it->second];
+                entry.set_mmr(standing.mmr);
+                entry.set_games(standing.games);
+                entry.set_place(standing.place);
+                entry.set_league(standings.leagues[it->second]);
+            } else {
+                entry.set_mmr(store.currentSeasonMmr(id));
+                entry.set_games(store.currentSeasonGameCount(id));
+            }
+        };
+        const auto topCount = std::min(std::size(standings.ranked), static_cast<std::size_t>(MaxLeaderboardTop));
+        for (const auto& standing : standings.ranked | rv::take(topCount)) { fill(*result.add_top(), standing.playerId); }
+        fill(*result.add_players(), playerId);
+        for (const auto& other : others | rv::take(NumberOfPlayers - 1)) {
+            if (other == playerId or not userByPlayerId(store, other)) { continue; }
+            fill(*result.add_players(), other);
+        }
+        for (const auto& cutoff : standings.cutoffs) { *result.add_cutoffs() = cutoff; }
+        co_return result;
+    }
+
     // The server stops: no table is open anymore. Returns the ones that were, for the caller to close.
     [[nodiscard]] auto stop() -> task<std::map<TableId, TablePtr>>
     {
@@ -1074,6 +1114,8 @@ struct SharedState {
     std::function<TablePtr(TableId)> makeTable; // the shared state doesn't know what a table is made of
     std::size_t maxTables = DefaultMaxTables;
     std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
+    // how old the standings of the leaderboard may be (`GameStore::currentStandings`): 0 in the tests
+    std::chrono::milliseconds standingsRefresh = 1s;
     SessionId lastSessionId{};
     std::map<PlayerId, SessionId, std::less<>> sessions; // the latest session of every seated player
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;

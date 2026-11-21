@@ -98,6 +98,8 @@ def test_who_may_see_what(prefbuff):
     users = json.loads(body)
     assert [user['player_name'] for user in users] == ['Alice', 'Bob']
     assert users[0]['total_mmr'] == 2 and users[0]['games_count'] == 2
+    # no season is finished: nobody has a league
+    assert users[0]['league'] is None and users[0]['champion_titles'] == 0 and users[0]['awards'] == []
     assert json.loads(prefbuff('api/seasons', as_player=alice)[1])[0]['current']
     assert prefbuff('api/users?season=7', as_player=alice)[0] == 400
 
@@ -107,3 +109,45 @@ def test_who_may_see_what(prefbuff):
     game = json.loads(prefbuff('api/games/1', as_player=alice)[1])
     assert game['deals'][0]['contract'] == '6S'
     assert game['player_names'][alice] == 'Alice'
+
+
+def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_path):
+    """prefdata mirrors the rules of game_data.hpp: the leagues of pref-cli are the ones of the tools."""
+    sys.path.insert(0, str(Path(project_dir) / 'tools'))
+    import prefdata
+
+    db = tmp_path / 'game.db'
+    names = [f'p{i:02}' for i in range(40)]
+    ids = dict(zip(names, make_users(cli_path, db, names)))
+    # season 1: games 1-12, MMR with ties, some players short of the games to be ranked; season 2: all level
+    seasons = {
+        1: {name: ((i * 37) % 23 - 8, 12 if i % 7 else 9) for i, name in enumerate(names)},
+        2: {name: (0, 10) for name in names[:5]},
+    }
+    with sqlite3.connect(db) as conn:
+        conn.execute('INSERT INTO seasons VALUES (1, 1700000000, 1)')
+        conn.execute('INSERT INTO seasons VALUES (2, 1700100000, 13)')
+        conn.execute('INSERT INTO seasons VALUES (3, 1700200000, 30)')
+        for season, rows in seasons.items():
+            first = 1 if season == 1 else 13
+            for name, (mmr, games) in rows.items():
+                for game in range(first, first + games):
+                    conn.execute('INSERT INTO user_games VALUES (?, ?, 1, ?, 600, 0, 0, 0, ?)',
+                                 (ids[name], game, 1_700_000_000 + game, mmr if game == first else 0))
+    out = subprocess.run([str(cli_path), str(db), 'show', '--seasons'], capture_output=True, text=True, check=True)
+    by_cli = {}
+    season = None
+    for line in out.stdout.splitlines():
+        if match := re.match(r'Season (\d+)', line):
+            season = int(match.group(1))
+        elif match := re.match(r'\s*(\d+)\. (\S+)\s*\|.*\|\s*(\w+)$', line):
+            by_cli[(season, match.group(2))] = match.group(3).lower()
+    for season, rows in seasons.items():
+        standings = [{'player_id': ids[name], 'player_name': name, 'mmr': mmr, 'games': games}
+                     for name, (mmr, games) in rows.items()]
+        leagues = prefdata.season_leagues(standings)
+        for name in rows:
+            award = leagues.get(ids[name])
+            assert by_cli[(season, name)] == (award['league'] if award else 'unranked'), (season, name)
+    assert {by_cli[(2, name)] for name in names[:5]} == {'bronze'}
+    assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver', 'unranked']

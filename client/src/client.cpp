@@ -648,6 +648,11 @@ struct OverallScoreboard {
 struct LadderMenu {
     float windowBoxW{};
     bool isVisible{};
+    // The standings of everyone in the current season, asked for when the window opens and after every deal while it
+    // is open. Without them (yet), the window ranks the players at the table.
+    std::optional<Leaderboard> leaderboard;
+    r::Vector2 scroll{};
+    r::Rectangle scrollView{};
     r::Vector2 grabOffset{};
     bool moving{};
     // TODO: make windowBoxPos.x relative
@@ -3754,6 +3759,17 @@ auto sendFriendsRequest() -> void
     sendMessage(ctx().ws, makeMessage(request));
 }
 
+// The standings of the current season, with the rows of the other players at the table
+auto sendLeaderboardRequest() -> void
+{
+    auto request = LeaderboardRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    for (const auto& player : ctx().players | rv::values) {
+        if (player.id != ctx().myPlayerId) { request.add_player_ids(player.id); }
+    }
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
 auto sendSearchUsers(const std::string& query) -> void
 {
     auto request = SearchUsers{};
@@ -5318,6 +5334,15 @@ auto handleLadder(const Message& msg) -> void
         ctx().player(playerId).totalMmr = mmr;
         ctx().player(playerId).awards = awards;
     }
+    // it comes after every deal: the standings have changed
+    if (ctx().ladderMenu.isVisible) { sendLeaderboardRequest(); }
+}
+
+auto handleLeaderboard(const Message& msg) -> void
+{
+    auto leaderboard = makeMethod<Leaderboard>(msg);
+    if (not leaderboard) { return; }
+    ctx().ladderMenu.leaderboard = std::move(*leaderboard);
 }
 
 auto handleOpenTalon(const Message& msg) -> void
@@ -5416,6 +5441,7 @@ auto updateWindowSize() -> void
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
+    PREF_X(Leaderboard) \
     PREF_X(LoginResponse) \
     PREF_X(MakeOffer) \
     PREF_X(MiserCards) \
@@ -7958,37 +7984,35 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
 
 [[nodiscard]] auto leagueIcon(const League league) -> std::string_view
 {
-    switch (league) {
-    case LEAGUE_DIAMOND: return DiamondLeagueIcon;
-    case LEAGUE_CHAMPION: return ChampionIcon;
-    default: return LeagueIcon;
-    }
+    if (league == LEAGUE_DIAMOND) { return DiamondLeagueIcon; }
+    if (league == LEAGUE_CHAMPION) { return ChampionIcon; }
+    return LeagueIcon;
 }
 
 // The color of a league, the same in every scheme but the champion's, which is the yellow of the scheme
 [[nodiscard]] auto leagueColor(const League league) -> r::Color
 {
-    switch (league) {
-    case LEAGUE_BRONZE: return {205, 127, 50, 255};
-    case LEAGUE_SILVER: return {165, 175, 190, 255};
-    case LEAGUE_GOLD: return {240, 190, 20, 255};
-    case LEAGUE_PLATINUM: return {38, 190, 180, 255};
-    case LEAGUE_DIAMOND: return {110, 160, 255, 255};
-    default: return yellowColor();
+    // by the value of the league, from BRONZE to DIAMOND
+    static constexpr auto colors = std::array<::Color, 5>{
+        {{205, 127, 50, 255}, {165, 175, 190, 255}, {240, 190, 20, 255}, {38, 190, 180, 255}, {110, 160, 255, 255}}};
+    if (league >= LEAGUE_BRONZE and league <= LEAGUE_DIAMOND) {
+        return colors[static_cast<std::size_t>(league - LEAGUE_BRONZE)];
     }
+    return yellowColor();
 }
 
 [[nodiscard]] auto leagueText(const League league) -> std::string
 {
-    switch (league) {
-    case LEAGUE_BRONZE: return ctx().localizeText(GameText::LeagueBronze);
-    case LEAGUE_SILVER: return ctx().localizeText(GameText::LeagueSilver);
-    case LEAGUE_GOLD: return ctx().localizeText(GameText::LeagueGold);
-    case LEAGUE_PLATINUM: return ctx().localizeText(GameText::LeaguePlatinum);
-    case LEAGUE_DIAMOND: return ctx().localizeText(GameText::LeagueDiamond);
-    case LEAGUE_CHAMPION: return ctx().localizeText(GameText::LeagueChampion);
-    default: return {};
-    }
+    // by the value of the league, from BRONZE to CHAMPION
+    static constexpr auto texts = std::array{
+        GameText::LeagueBronze,
+        GameText::LeagueSilver,
+        GameText::LeagueGold,
+        GameText::LeaguePlatinum,
+        GameText::LeagueDiamond,
+        GameText::LeagueChampion};
+    if (league < LEAGUE_BRONZE or league > LEAGUE_CHAMPION) { return {}; }
+    return ctx().localizeText(texts[static_cast<std::size_t>(league - LEAGUE_BRONZE)]);
 }
 
 // The emblems are of a font of their own, of the size they are drawn in next to the names of that font
@@ -8003,7 +8027,10 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     if (league == LEAGUE_NONE) { return {}; }
     const auto titles = championTitles(awards);
     const auto& iconFont = leagueIconFont(nameFontSize);
-    auto result = LeagueBadge{.league = league, .icon = leagueIcon(league), .iconFont = &iconFont};
+    auto result = LeagueBadge{};
+    result.league = league;
+    result.icon = leagueIcon(league);
+    result.iconFont = &iconFont;
     if (league != LEAGUE_CHAMPION and titles > 0) { result.crown = ChampionIcon; }
     if (titles > 1) { result.count = fmt::format("×{}", titles); }
     result.fontSize = nameFontSize * 0.8f;
@@ -10108,7 +10135,10 @@ auto handleCardClick(
     static constexpr auto Padding = 4; // as raylib's
     auto dataSize = 0;
     auto* const data = LoadFileData(path.c_str(), &dataSize);
-    auto font = ::Font{.baseSize = size, .glyphCount = static_cast<int>(std::ssize(codepoints)), .glyphPadding = Padding};
+    auto font = ::Font{};
+    font.baseSize = size;
+    font.glyphCount = static_cast<int>(std::ssize(codepoints));
+    font.glyphPadding = Padding;
     font.glyphs = LoadFontData(data, dataSize, size, std::data(codepoints), font.glyphCount, FONT_DEFAULT);
     UnloadFileData(data);
     if (font.glyphs == nullptr) { return GetFontDefault(); }
@@ -10421,7 +10451,10 @@ auto drawLadderButton() -> void
         drawToolbarButton(
             ctx().hasSubscription ? 3 : 1,
             LadderIcon,
-            [&] { ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible; },
+            [&] {
+                ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible;
+                if (ctx().ladderMenu.isVisible) { sendLeaderboardRequest(); }
+            },
             false,
             false);
     });
@@ -11485,9 +11518,160 @@ auto drawOverallScoreboard() -> void
     });
 }
 
+// The line under the standings: the league of the player now and what the next one takes, "Gold — +130 MMR to
+// Platinum", or how many games they have to play to be ranked
+[[nodiscard]] auto leaderboardFooter(const Leaderboard& board, const LeaderboardEntry& own) -> std::string
+{
+    if (own.league() == LEAGUE_NONE) {
+        return fmt::format(
+            fmt::runtime(ctx().localizeText(GameText::Unranked)), own.games(), board.min_games());
+    }
+    const auto next = rng::find_if(board.cutoffs(), [&](const LeagueCutoff& c) { return c.league() > own.league(); });
+    if (next == rng::end(board.cutoffs())) { return leagueText(own.league()); }
+    return fmt::format(
+        fmt::runtime(ctx().localizeText(GameText::LeagueNext)),
+        leagueText(own.league()),
+        std::max(1, next->mmr() - own.mmr()),
+        leagueText(next->league()));
+}
+
+// The standings of everyone: the best of the season (scrolled), then the player and the others at the table, then
+// the footer. Each row: the emblem of the league the player would get if the season ended now, the place and the
+// name, the badge of the finished seasons, the MMR.
+auto drawLeaderboard(const Leaderboard& board) -> void
+{
+    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
+    static constexpr auto pad = rowH * 0.6f;
+    static constexpr auto gap = rowH * 0.8f;
+    static constexpr auto maxVisibleRows = 10;
+    auto& menu = ctx().ladderMenu;
+    withGuiFont(ctx().fontS, [&] {
+        const auto badgeGap = getGuiTextSize() * 0.35f;
+        const auto& emblemFont = ctx().fontLeagueS;
+        const auto emblemSize = static_cast<float>(emblemFont.baseSize);
+        const auto emblemW = emblemSize * 1.3f;
+        struct Row {
+            std::string text;
+            std::string mmr;
+            std::int32_t mmrValue{};
+            League live{};
+            LeagueBadge badge;
+            SeasonAwards awards;
+            bool isOwn{};
+        };
+        const auto makeRow = [&](const LeaderboardEntry& entry) {
+            const auto place = entry.place() > 0 ? fmt::format("{}.", entry.place()) : std::string{"—"};
+            return Row{
+                .text = fmt::format("{} {}", place, entry.player_name()),
+                .mmr = fmt::format("{}{}", entry.mmr() > 0 ? "+" : "", entry.mmr()),
+                .mmrValue = entry.mmr(),
+                .live = entry.league(),
+                .badge = makeLeagueBadge(ctx().fontS, getGuiTextSize(), entry.awards()),
+                .awards = entry.awards(),
+                .isOwn = entry.player_id() == ctx().myPlayerId};
+        };
+        const auto top = board.top() | rv::transform(makeRow) | rng::to_vector;
+        const auto table = board.players() | rv::transform(makeRow) | rng::to_vector;
+        auto title = fmt::format(
+            "{} — {} {}", ctx().localizeText(GameText::Ladder), ctx().localizeText(GameText::Season), board.season());
+        const auto footer = std::empty(board.players()) ? std::string{} : leaderboardFooter(board, board.players(0));
+        const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
+        auto textW = std::max(measureGuiText(footer).x, measureGuiText(empty).x);
+        auto mmrW = 0.f;
+        for (const auto& row : rv::concat(top, table)) {
+            textW = std::max(textW, emblemW + measureGuiText(row.text).x + leagueBadgeRoom(row.badge, badgeGap));
+            mmrW = std::max(mmrW, measureGuiText(row.mmr).x);
+        }
+        const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
+        const auto contentW = textW + gap + mmrW;
+        const auto windowW = std::max(measureGuiText(title).x + rowH * 2.f, contentW + pad * 2.f + rowH);
+        const auto windowH = rowH + pad * 2.f + rowH * static_cast<float>(visibleTop) + rowH * 0.5f
+            + rowH * static_cast<float>(std::ssize(table)) + rowH;
+        menu.windowBoxW = windowW;
+        const auto windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, windowW, windowH};
+        menu.windowBox = windowBox;
+        menu.isVisible = not GuiWindowBox(windowBox, title.c_str());
+        const auto left = windowBox.x + pad;
+        const auto right = windowBox.x + windowBox.width - pad;
+        const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        // the rows end at `rowRight`: the view of the scroll panel is narrower than the window by its scroll bar
+        const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
+            if (row.isOwn) {
+                DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, Fade(textColor, 0.1f));
+            }
+            const auto centerY = y + rowH * 0.5f;
+            if (row.live != LEAGUE_NONE) {
+                ::DrawTextEx(
+                    emblemFont,
+                    std::string{leagueIcon(row.live)}.c_str(),
+                    {std::round(left), std::round(centerY - emblemSize * 0.5f)},
+                    emblemSize,
+                    FontSpacing,
+                    leagueColor(row.live));
+            }
+            const auto textSize = measureGuiText(row.text);
+            const auto textX = left + emblemW;
+            ctx().fontS.DrawText(
+                row.text, {textX, centerY - textSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
+            const auto badgeRect = drawLeagueBadge(ctx().fontS, row.badge, textX + textSize.x + badgeGap, centerY);
+            if (ownsMouse(WindowId::Ladder) and r::Mouse::GetPosition().CheckCollision(clip)) {
+                showAwardsTooltip(badgeRect, row.awards);
+            }
+            const auto mmrSize = measureGuiText(row.mmr);
+            const auto mmrColor
+                = row.mmrValue > 0 ? greenColor() : (row.mmrValue < 0 ? redColor() : textColor);
+            ctx().fontS.DrawText(
+                row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
+        };
+        // the best of the season, scrolled
+        const auto topY = windowBox.y + rowH + pad;
+        const auto panel = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
+        if (std::ssize(top) > maxVisibleRows) {
+            const auto content = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
+            GuiScrollPanel(panel, nullptr, content, &menu.scroll, &menu.scrollView);
+        } else {
+            menu.scroll = r::Vector2{};
+            menu.scrollView = panel;
+        }
+        const auto clip = menu.scrollView;
+        BeginScissorMode(
+            static_cast<int>(clip.x), static_cast<int>(clip.y), static_cast<int>(clip.width), static_cast<int>(clip.height));
+        for (auto&& [i, row] : top | rv::enumerate) {
+            const auto y = topY + menu.scroll.y + rowH * static_cast<float>(i);
+            if (y + rowH < clip.y or y > clip.y + clip.height) { continue; }
+            drawRow(row, y, clip, clip.x + clip.width - pad * 0.5f);
+        }
+        if (std::empty(top)) {
+            ctx().fontS.DrawText(empty, {left, topY + (rowH - measureGuiText(empty).y) * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
+        }
+        EndScissorMode();
+        // the player and the others at the table
+        auto y = topY + rowH * static_cast<float>(visibleTop) + rowH * 0.25f;
+        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+        y += rowH * 0.25f;
+        for (const auto& row : table) {
+            drawRow(row, y, {left - pad, y, right - left + pad * 2.f, rowH}, right);
+            y += rowH;
+        }
+        if (not std::empty(footer)) {
+            const auto own = board.players(0).league();
+            ctx().fontS.DrawText(
+                footer,
+                {left, y + (rowH - measureGuiText(footer).y) * 0.5f},
+                ctx().fontSizeS(),
+                FontSpacing,
+                own == LEAGUE_NONE ? textColor : leagueColor(own));
+        }
+    });
+}
+
 auto drawLadder() -> void
 {
     if (not ctx().ladderMenu.isVisible) { return; }
+    if (ctx().ladderMenu.leaderboard) {
+        drawLeaderboard(*ctx().ladderMenu.leaderboard);
+        return;
+    }
     struct RankedPlayer {
         PlayerName name;
         int mmr{};

@@ -222,9 +222,10 @@ class AdminDatabase(prefdata.DataView):
     def _current_games(self) -> tuple[int, int]:
         return self.seasons()[-1]["games"]
 
-    def _half_stars(self) -> dict[str, int]:
+    def _leagues(self) -> dict[str, tuple[str | None, int]]:
+        """The badge of every player who has one: the league of the latest finished season, the seasons won."""
         awards = prefdata.finished_seasons(self)["awards"]
-        return {pid: sum(a["half_stars"] for a in items) for pid, items in awards.items()}
+        return {pid: (prefdata.latest_league(items), prefdata.champion_titles(items)) for pid, items in awards.items()}
 
     def overview(self, now: int) -> dict[str, Any]:
         users, admins, subscriptions, banned = self.db.execute(
@@ -338,7 +339,7 @@ class AdminDatabase(prefdata.DataView):
                 "SELECT player_id, count(*), coalesce(sum(max(duration, 0)), 0) FROM logins GROUP BY player_id"
             )
         }
-        stars = self._half_stars()
+        leagues = self._leagues()
         result = []
         for row in self.db.execute(
             "SELECT u.player_id, u.player_name, u.created, u.last_seen, u.admin, u.banned, u.banned_until, "
@@ -364,7 +365,8 @@ class AdminDatabase(prefdata.DataView):
                     "games": total,
                     "season_games": season,
                     "season_mmr": mmr,
-                    "half_stars": stars.get(pid, 0),
+                    "league": leagues.get(pid, (None, 0))[0],
+                    "champion_titles": leagues.get(pid, (None, 0))[1],
                     "friends": friends.get(pid, 0),
                     "requests_sent": sent.get(pid, 0),
                     "requests_received": got.get(pid, 0),
@@ -384,6 +386,7 @@ class AdminDatabase(prefdata.DataView):
         current = seasons[-1]
         standings = self.season_standings(current)
         place = next((row["place"] for row in standings if row["player_id"] == player_id), None)
+        live = prefdata.season_leagues(standings).get(player_id)  # the league if the season ended now
         awards = prefdata.finished_seasons(self)["awards"].get(player_id, [])
         server_start = self.last_server_start()
         sessions = []
@@ -469,6 +472,9 @@ class AdminDatabase(prefdata.DataView):
             "season": current["id"],
             "season_place": place,
             "season_players": len(standings),
+            "season_league": live["league"] if live else None,
+            "season_ranked_place": live["place"] if live else None,
+            "season_ranked": live["ranked"] if live else None,
             "awards": awards,
             "sessions": sessions,
             "games": games,
@@ -682,14 +688,12 @@ class AdminDatabase(prefdata.DataView):
 
     def seasons_overview(self) -> list[dict[str, Any]]:
         finished = prefdata.finished_seasons(self)
-        stars_by_season: dict[int, dict[str, int]] = defaultdict(dict)
-        for pid, awards in finished["awards"].items():
-            for award in awards:
-                stars_by_season[award["season"]][pid] = award["half_stars"]
         result = []
         for season in self.seasons():
             started, ended = self.season_dates(season) if season["current"] else finished["dates"][season["id"]]
             standings = self.season_standings(season)
+            # of the current season, the league the player would get if it ended now
+            leagues = prefdata.season_leagues(standings)
             result.append(
                 {
                     "id": season["id"],
@@ -703,7 +707,7 @@ class AdminDatabase(prefdata.DataView):
                         season["games"],
                     ).fetchone()[0],
                     "standings": [
-                        {**row, "half_stars": stars_by_season[season["id"]].get(row["player_id"], 0)}
+                        {**row, "league": leagues.get(row["player_id"], {}).get("league")}
                         for row in standings[:25]
                     ],
                 }

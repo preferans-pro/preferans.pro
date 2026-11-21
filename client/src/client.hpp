@@ -288,6 +288,7 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueChampion, "Champion", "Чемпіон", "Чемпион")                                                           \
     PREF_X(LeagueDiamond, "Diamond", "Діамант", "Алмаз")                                                               \
     PREF_X(LeagueGold, "Gold", "Золото", "Золото")                                                                     \
+    PREF_X(LeagueNext, "{} — +{} MMR to {}", "{} — +{} MMR до {}", "{} — +{} MMR до {}")                               \
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
@@ -362,6 +363,7 @@ enum class GameLang : std::size_t {
     PREF_X(Nine, "9", "9", "9")                                                                                        \
     PREF_X(NineWTAnd10, "9WT and 10", "9БП и 10", "9БП и 10")                                                          \
     PREF_X(No, "No", "Ні", "Нет")                                                                                      \
+    PREF_X(NobodyRanked, "Nobody is ranked yet", "Ще ніхто не в рейтингу", "Пока никто не в рейтинге")                 \
     PREF_X(NoMoreForMe, "No more for me", "Більше не беру", "Моих больше нет")                                         \
     PREF_X(NameIsTaken, "This name is taken.", "Це ім'я вже зайняте.", "Это имя уже занято.")                          \
     PREF_X(NameRules, "Name: 3-10 of a-z, A-Z, 0-9, _-.", "Ім'я: 3-10 з a-z, A-Z, 0-9, _-.", "Имя: 3-10 из a-z, A-Z, 0-9, _-.") \
@@ -446,6 +448,7 @@ enum class GameLang : std::size_t {
     PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
     PREF_X(SeasonLeague, "Season {}: {}, {} of {}", "Сезон {}: {}, {} з {}", "Сезон {}: {}, {} из {}")                \
+    PREF_X(Unranked, "Unranked: {}/{} games", "Поза рейтингом: {}/{} ігор", "Вне рейтинга: {}/{} игр")                 \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\

@@ -114,8 +114,12 @@ def open_database(data_path: Path) -> sqlite3.Connection | None:
 # first_game_id), the last season is the current one, and no seasons at all means that everything belongs to the
 # implicit season #1.
 FIRST_SEASON_ID = 1
-WINNER_HALF_STARS = 2
-RUNNER_UP_HALF_STARS = 1
+# The leagues of a finished season, as `leagueForPlace` in common/common.hpp: a season ranks the players with
+# MIN_RANKED_GAMES games in it at least; place 1 is the champion, then each league goes to the place that is its share
+# of the ranked players (rounded up), the rest are bronze. Their names are the names of `League` in proto/pref.proto.
+MIN_RANKED_GAMES = 10
+LEAGUE_BANDS = (("diamond", 2), ("platinum", 10), ("gold", 30), ("silver", 60))
+LEAGUES = ("bronze", "silver", "gold", "platinum", "diamond", "champion")  # the lowest first
 ALL_SEASONS = "all"
 # The games of a season are the ones with the IDs in [first, last): a season starts with its first game and ends where
 # the next one starts, and the first one has whatever is before it as well. As `seasonGameIds` of the game server.
@@ -140,12 +144,40 @@ def rank_standings(standings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return standings
 
 
-def season_half_stars(standings: list[dict[str, Any]]) -> dict[str, int]:
-    """A star (two halves) for a season won, half a star for a season finished second."""
-    if not standings or standings[0]["mmr"] == standings[-1]["mmr"]:
-        return {}  # all the players are level: nobody is awarded
-    by_place = {1: WINNER_HALF_STARS, 2: RUNNER_UP_HALF_STARS}
-    return {row["player_id"]: by_place[row["place"]] for row in standings if row["place"] in by_place}
+def league_for_place(place: int, ranked: int) -> str | None:
+    if place <= 0 or place > ranked:
+        return None
+    if place == 1:
+        return "champion"
+    for league, percent in LEAGUE_BANDS:
+        if place <= (ranked * percent + 99) // 100:
+            return league
+    return "bronze"
+
+
+def season_leagues(standings: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The award of every ranked player of a finished season: the league, the place and how many were ranked."""
+    ranked = rank_standings([dict(row) for row in standings if row["games"] >= MIN_RANKED_GAMES])
+    if not ranked:
+        return {}
+    is_level = ranked[0]["mmr"] == ranked[-1]["mmr"]  # all the players are level: all are bronze, nobody wins
+    return {
+        row["player_id"]: {
+            "league": "bronze" if is_level else league_for_place(row["place"], len(ranked)),
+            "place": row["place"],
+            "ranked": len(ranked),
+        }
+        for row in ranked
+    }
+
+
+def latest_league(awards: list[dict[str, Any]]) -> str | None:
+    """The league of the latest season the player was ranked in, as `latestLeague`."""
+    return max(awards, key=lambda award: award["season"])["league"] if awards else None
+
+
+def champion_titles(awards: list[dict[str, Any]]) -> int:
+    return sum(award["league"] == "champion" for award in awards)
 
 
 def parse_season(seasons: list[dict[str, Any]], query: str) -> tuple[bool, int | None]:
@@ -230,7 +262,7 @@ class DataView:
         )
 
 
-# What the finished seasons give: who is awarded in them, and when they were played. It takes all the games of all
+# What the finished seasons give: the leagues of their players, and when they were played. It takes all the games of all
 # their players, and a finished season doesn't change while the game server runs, so it is made once for the seasons
 # as they are, and again when a season is added or removed. Whoever changes the games of a finished season with
 # pref-cli starts the tool again.
@@ -239,7 +271,8 @@ _FINISHED_SEASONS_LOCK = threading.Lock()
 
 
 def finished_seasons(view: DataView) -> dict[str, Any]:
-    """`awards`: per player, for all the seasons but the current one; `dates`: (started, ended) per season."""
+    """`awards`: per player, the seasons but the current one they were ranked in ({season, league, place, ranked});
+    `dates`: (started, ended) per season."""
     global _FINISHED_SEASONS
     seasons = view.seasons()
     key = tuple((season["id"], season["first_game_id"]) for season in seasons)
@@ -251,12 +284,8 @@ def finished_seasons(view: DataView) -> dict[str, Any]:
                 if season["current"]:
                     continue
                 dates[season["id"]] = view.season_dates(season)
-                standings = view.season_standings(season)
-                places = {row["player_id"]: row["place"] for row in standings}
-                for player_id, half_stars in season_half_stars(standings).items():
-                    awards.setdefault(player_id, []).append(
-                        {"season": season["id"], "place": places[player_id], "half_stars": half_stars}
-                    )
+                for player_id, award in season_leagues(view.season_standings(season)).items():
+                    awards.setdefault(player_id, []).append({"season": season["id"], **award})
             _FINISHED_SEASONS = (key, {"awards": awards, "dates": dates})
         return _FINISHED_SEASONS[1]
 

@@ -1710,6 +1710,17 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }
 
+// The standings of the current season, of everyone (the LADDER window)
+auto handleLeaderboardRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeSessionMethod<LeaderboardRequest>(session, msg, &LeaderboardRequest::player_id);
+    if (not request) { co_return; }
+    auto others = request->player_ids() | rv::take(NumberOfPlayers - 1) | rng::to<std::vector<PlayerId>>;
+    const auto result = co_await server.shared.leaderboard(session.playerId, std::move(others));
+    co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
 // The users the player looks for, to ask them to be friends
 auto handleSearchUsers(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
 {
@@ -2675,6 +2686,7 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
+    if (method == "LeaderboardRequest") { co_await handleLeaderboardRequest(server, ch, session, *msg); co_return; }
     if (method == "FriendRequest") { co_await handleFriendRequest(server, ch, session, *msg); co_return; }
     if (method == "FriendRequestReply") { co_await handleFriendRequestReply(server, session, *msg); co_return; }
     if (method == "CancelFriendRequest") { co_await handleCancelFriendRequest(server, session, *msg); co_return; }

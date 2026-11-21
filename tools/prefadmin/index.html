@@ -180,7 +180,13 @@
     .badge.game { color: var(--accent); border-color: var(--accent); }
     .badge.away { color: var(--orange); border-color: var(--orange); }
     .badge.plain { color: var(--soft); border-color: var(--table-border); }
-    .stars { color: var(--yellow); font-weight: 700; font-size: 12px; }
+    .league { font-weight: 700; font-size: 12px; white-space: nowrap; }
+    .league-bronze { color: #cd7f32; }
+    .league-silver { color: #a5afbe; }
+    .league-gold { color: #f0be14; }
+    .league-platinum { color: #26beb4; }
+    .league-diamond { color: #6ea0ff; }
+    .league-champion, .league .titles { color: var(--orange); }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
     .dot.on { background: var(--green); box-shadow: 0 0 6px rgba(80, 250, 123, 0.6); }
     .dot.away { background: var(--orange); }
@@ -419,10 +425,16 @@ function ago(t) {
   const text = s < 0 ? `in ${fmtDuration(-s)}` : s < 45 ? "just now" : `${fmtDuration(s).split(" ")[0]} ago`;
   return `<span title="${esc(fmtDateTime(t))}">${text}</span>`;
 }
-function stars(halfStars) {
-  if (!halfStars) return "";
-  const whole = Math.floor(halfStars / 2);
-  return `<span class="stars" title="${halfStars / 2} stars of the finished seasons">★${whole || ""}${halfStars % 2 ? "½" : ""}</span>`;
+// The leagues, the lowest first, as prefdata.LEAGUES: a league of a season is of the players with 10 games in it at
+// least, by their place (see Seasons in AGENTS.md)
+const LEAGUES = ["bronze", "silver", "gold", "platinum", "diamond", "champion"];
+const LEAGUE_NAMES = { bronze: "Bronze", silver: "Silver", gold: "Gold", platinum: "Platinum", diamond: "Diamond", champion: "Champion" };
+const leagueRank = (name) => LEAGUES.indexOf(name);
+// The league of a player, with the crown of the seasons they won ("Gold ♛2"), as the badge of the game
+function league(name, titles = 0, tip = "") {
+  if (!Object.hasOwn(LEAGUE_NAMES, name || "")) return "";
+  const crown = titles > (name === "champion" ? 1 : 0) ? ` <span class="titles">♛${titles > 1 ? titles : ""}</span>` : "";
+  return `<span class="league league-${name}"${tip ? ` title="${esc(tip)}"` : ""}>${LEAGUE_NAMES[name]}${crown}</span>`;
 }
 function avatar(id, name, version, size = "") {
   if (version) return `<img class="avatar ${size}" alt="" loading="lazy" src="api/avatar/${encodeURIComponent(id)}?v=${version}">`;
@@ -1056,7 +1068,7 @@ PAGES.players = {
       { key: "season_games", label: "Season", num: true, render: (p) => fmtNumber(p.season_games) },
       { key: "games", label: "Games", num: true, render: (p) => fmtNumber(p.games) },
       { key: "season_mmr", label: "MMR", num: true, render: (p) => `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>` },
-      { key: "half_stars", label: "★", num: true, render: (p) => stars(p.half_stars) },
+      { key: "league", label: "League", num: true, sort: (p) => leagueRank(p.league) * 100 + (p.champion_titles || 0), render: (p) => league(p.league, p.champion_titles) },
       { key: "seconds_online", label: "Online", num: true, render: (p) => fmtHours(p.seconds_online) },
       { key: "logins", label: "Sessions", num: true, render: (p) => fmtNumber(p.logins) },
       { key: "friends", label: "Friends", num: true, render: (p) => fmtNumber(p.friends) },
@@ -1099,7 +1111,8 @@ PAGES.player = {
       tile("Average session", fmtDuration(avgSession)),
       tile("Games", fmtNumber(p.games), `${fmtNumber(p.season_games)} this season`, "accent"),
       tile("Season MMR", `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>`, data.season_place ? `place ${data.season_place} of ${data.season_players}` : "no games this season"),
-      tile("Stars", stars(p.half_stars) || "—", data.awards.map((a) => `S${a.season} #${a.place}`).join(", ")),
+      tile("League", league(p.league, p.champion_titles) || "—", data.awards.map((a) => `S${a.season}: ${LEAGUE_NAMES[a.league] || ""} ${a.place}/${a.ranked}`).join(", ") || "not ranked in a finished season"),
+      tile("Season league", league(data.season_league) || "unranked", data.season_league ? `if the season ended now: ${data.season_ranked_place} of ${data.season_ranked}` : "10 games in the season at least"),
       tile("Average game", fmtDuration(avgGame)),
       tile("Friends", fmtNumber(p.friends), `${p.requests_received} received · ${p.requests_sent} sent`),
     ].join("");
@@ -1312,7 +1325,7 @@ PAGES.seasons = {
     const anyGame = (live?.tables_game || 0) > 0;
     const canStart = live && live.maintenance.on && !anyGame;
     const steps = `<div class="section"><h2>Start a new season</h2>
-      <p class="soft" style="margin-top:0">The current season ends with its awards (a star for the winner, half a star for the second) and everyone begins from zero. No game may be on meanwhile, which the maintenance takes care of.</p>
+      <p class="soft" style="margin-top:0">The current season ends with its awards (a league for everyone with 10 games in it at least, Champion for the winner) and everyone begins from zero. No game may be on meanwhile, which the maintenance takes care of.</p>
       <div class="row">
         <span class="badge ${live?.maintenance?.on ? "online" : "plain"}">1 · maintenance ${live?.maintenance?.on ? "on" : "off"}</span>
         <span class="badge ${live && !anyGame ? "online" : "plain"}">2 · ${anyGame ? `${plural(live.tables_game, "game")} on` : "no game on"}</span>
@@ -1327,7 +1340,7 @@ PAGES.seasons = {
         { key: "player_name", label: "Player", render: (r) => playerLink(r.player_id, r.player_name) },
         { key: "mmr", label: "MMR", num: true, render: (r) => `<span class="${signClass(r.mmr)}">${signed(r.mmr)}</span>` },
         { key: "games", label: "Games", num: true },
-        { key: "half_stars", label: "★", num: true, render: (r) => stars(r.half_stars) },
+        { key: "league", label: "League", num: true, sort: (r) => leagueRank(r.league), render: (r) => league(r.league) || '<span class="soft">unranked</span>' },
       ], { sort: "place", desc: false }, { short: true, empty: "Nobody has played" })}</div>`;
     return `${steps}<div class="grid two">${seasons.map(card).join("")}</div>`;
   },
@@ -1650,7 +1663,7 @@ const CLICKS = {
   },
   csv() {
     const rows = PAGES.players.rows();
-    const keys = ["player_id", "player_name", "created", "last_seen", "admin", "banned", "banned_until", "subscription", "terms_accepted", "games", "season_games", "season_mmr", "half_stars", "friends", "logins", "seconds_online"];
+    const keys = ["player_id", "player_name", "created", "last_seen", "admin", "banned", "banned_until", "subscription", "terms_accepted", "games", "season_games", "season_mmr", "league", "champion_titles", "friends", "logins", "seconds_online"];
     const quote = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const csv = [keys.join(","), ...rows.map((r) => keys.map((k) => quote(r[k])).join(","))].join("\n");
     const link = document.createElement("a");

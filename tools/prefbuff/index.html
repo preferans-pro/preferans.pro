@@ -687,18 +687,19 @@
       white-space: nowrap;
     }
     .compare-title .season-chip { margin-left: 8px; vertical-align: middle; }
-    /* A badge with the number of stars, e.g., "★ 2½". The colors are the ones of the badge in the game
-       with the Dracula color scheme: yellowish text and rim on the background color. */
-    .stars {
+    /* The league of the latest finished season the player was ranked in, and a crown with the seasons they won,
+       as the badge of the game: the emblem and the rim in the color of the league on the background color. */
+    .league {
+      --league: var(--orange);
       display: inline-flex;
       align-items: center;
       gap: 3px;
       margin-left: 6px;
       padding: 1px 7px 1px 5px;
-      border: 1px solid var(--orange);
+      border: 1px solid var(--league);
       border-radius: 999px;
       background: var(--bg);
-      color: var(--orange);
+      color: var(--league);
       font-size: max(11px, 0.72em);
       font-weight: 700;
       line-height: 1.3;
@@ -707,21 +708,28 @@
       /* The same cursor wherever the badge is, never the text selection one */
       cursor: pointer;
     }
+    .league-bronze { --league: #cd7f32; }
+    .league-silver { --league: #a5afbe; }
+    .league-gold { --league: #f0be14; }
+    .league-platinum { --league: #26beb4; }
+    .league-diamond { --league: #6ea0ff; }
+    .league-champion { --league: var(--orange); }
+    .league .titles { color: var(--orange); display: inline-flex; align-items: center; gap: 2px; }
     /* Next to the title, not inside it: the title has a tooltip and a click action of its own */
-    .user-header .stars {
+    .user-header .league {
       flex: none;
       align-self: center;
       margin-left: 0;
       font-size: 13px;
     }
-    .star {
+    .emblem {
       flex: none;
       width: 1em;
       height: 1em;
       fill: currentColor;
     }
     /* The sidebar is narrow: the badge always goes under the name */
-    .list-item .name .stars {
+    .list-item .name .league {
       display: flex;
       width: fit-content;
       margin: 4px 0 0;
@@ -1335,23 +1343,32 @@
       return Number.isInteger(id) && id > 0 ? id : CURRENT_SEASON;
     }
 
-    const STAR_SVG = `<svg class="star" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg>`;
+    const EMBLEM_PATHS = {
+      shield: "M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z",
+      gem: "M6 3h12l4 6-10 12L2 9z",
+      crown: "M3 7l5 4 4-7 4 7 5-4-2 12H5z",
+    };
+    const emblemSvg = shape => `<svg class="emblem" viewBox="0 0 24 24" aria-hidden="true"><path d="${EMBLEM_PATHS[shape]}"/></svg>`;
+    const LEAGUE_NAMES = {
+      bronze: "Bronze", silver: "Silver", gold: "Gold", platinum: "Platinum", diamond: "Diamond", champion: "Champion",
+    };
 
-    // A badge with the number of stars, like in the game: "★ 2½" is two and a half stars, "★ ½" is half a star.
-    // A star for each season won, half a star for each season finished second.
-    function starsHtml(user) {
-      const halfStars = Number(user?.half_stars || 0);
-      if (!Number.isInteger(halfStars) || halfStars < 0) return "";
-      if (halfStars === 0) {
-        return `<span class="stars" role="img" aria-label="No season wins or runner-up finishes" data-tip="No season wins or runner-up finishes">${STAR_SVG}<span>0</span></span>`;
-      }
+    // The badge of the game: the league of the latest finished season the player was ranked in (a shield, a gem for
+    // Diamond, a crown for Champion) and a crown with the number of the seasons they won. Nothing when the player
+    // hasn't been ranked in a finished season. Hovering it lists every season: "Season 3: Gold, 12 of 340".
+    function leagueHtml(user) {
+      const league = String(user?.league || "");
+      if (!Object.hasOwn(LEAGUE_NAMES, league)) return "";
+      const titles = Math.max(0, Number(user?.champion_titles) || 0);
       const awards = (Array.isArray(user?.awards) ? user.awards : [])
-        .map(a => `Season ${Number(a.season)}: ${Number(a.place) === 1 ? "winner" : "runner-up"}`)
+        .map(a => `Season ${Number(a.season)}: ${LEAGUE_NAMES[a.league] || ""}, ${Number(a.place)} of ${Number(a.ranked)}`)
         .join("\n");
-      const stars = Math.floor(halfStars / 2);
-      const count = `${stars > 0 ? stars : (halfStars === 0 ? "0" : "")}${halfStars % 2 ? "½" : ""}`;
-      const label = `${halfStars / 2} ${halfStars === 2 ? "star" : "stars"}`;
-      return `<span class="stars" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${STAR_SVG}<span>${count}</span></span>`;
+      const emblem = emblemSvg(league === "champion" ? "crown" : league === "diamond" ? "gem" : "shield");
+      const crown = league !== "champion" && titles > 0 ? emblemSvg("crown") : "";
+      const count = titles > 1 ? `<span>×${titles}</span>` : "";
+      const extra = crown || count ? `<span class="titles">${crown}${count}</span>` : "";
+      const label = `${LEAGUE_NAMES[league]}${titles > 0 ? `, champion ×${titles}` : ""}`;
+      return `<span class="league league-${league}" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${emblem}${extra}</span>`;
     }
 
     function normalizeContract(contract) {
@@ -2082,14 +2099,14 @@
         if (state.comparisonMode) {
           return `
           <div class="list-item" data-user-id="${esc(u.player_id)}">
-            <div class="name">${esc(u.player_name)}${starsHtml(u)}</div>
+            <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
             <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
           </div>
           `;
         }
         return `
         <div class="list-item ${u.player_id === state.selectedUserId ? "active" : ""}" data-user-id="${esc(u.player_id)}">
-          <div class="name">${esc(u.player_name)}${starsHtml(u)}</div>
+          <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
           <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
         </div>
         `;
@@ -2945,7 +2962,7 @@
       const rows = comparisonRowDefs();
       const headerCells = orderedIds.map(pid => {
         const user = data.byUser[pid]?.user;
-        return `<th>${esc(user?.player_name || pid)}${starsHtml(user)}</th>`;
+        return `<th>${esc(user?.player_name || pid)}${leagueHtml(user)}</th>`;
       }).join("");
       const bodyRows = rows.map(row => {
         if (row.section) {
@@ -3060,7 +3077,7 @@
       })() : "";
       const gamesTable = `
         <div class="games-block">
-          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="Toggle sidebar" title="Toggle sidebar">☰</button><h2 class="clearable" data-action="clear-main-selection" title="Clear selected game and stat filters">${esc(user.player_name)}</h2>${starsHtml(user)}${seasonChipHtml()}${analysisInline}</div>
+          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="Toggle sidebar" title="Toggle sidebar">☰</button><h2 class="clearable" data-action="clear-main-selection" title="Clear selected game and stat filters">${esc(user.player_name)}</h2>${leagueHtml(user)}${seasonChipHtml()}${analysisInline}</div>
           <div class="summary-cards">
             <div class="summary-card" data-tip="Total number of games.">
               <div class="summary-label">Games</div>

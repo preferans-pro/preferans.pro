@@ -313,6 +313,7 @@ constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::fo
 
 // A season ranks the players who have played this many games in it at least
 inline constexpr auto MinRankedGames = std::int32_t{10};
+inline constexpr auto MaxLeaderboardTop = 50; // the rows of the best players a leaderboard has
 
 // The leagues of a season by the place among its ranked players: the winner is the champion, the others are in the
 // best league whose share of the players their place is in (rounded up, so a small season has a top too)
@@ -355,17 +356,14 @@ inline constexpr auto LeagueBands = std::array{
         rng::count(awards.awards(), LEAGUE_CHAMPION, [](const SeasonAward& award) { return award.league(); }));
 }
 
+// By the value of the league: NONE, BRONZE, ..., CHAMPION (a switch would have to name the sentinels of protobuf)
+inline constexpr auto LeagueNames = std::array<std::string_view, 7>{
+    "", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Champion"};
+
 [[nodiscard]] constexpr auto leagueName(const League league) noexcept -> std::string_view
 {
-    switch (league) {
-    case LEAGUE_BRONZE: return "Bronze";
-    case LEAGUE_SILVER: return "Silver";
-    case LEAGUE_GOLD: return "Gold";
-    case LEAGUE_PLATINUM: return "Platinum";
-    case LEAGUE_DIAMOND: return "Diamond";
-    case LEAGUE_CHAMPION: return "Champion";
-    default: return "";
-    }
+    const auto index = static_cast<std::size_t>(league);
+    return index < std::size(LeagueNames) ? LeagueNames[index] : "";
 }
 
 template<typename T>
@@ -493,6 +491,8 @@ PREF_DEFINE_METHOD_NAME(Forehand)
 PREF_DEFINE_METHOD_NAME(GameState)
 PREF_DEFINE_METHOD_NAME(HowToPlay)
 PREF_DEFINE_METHOD_NAME(Ladder)
+PREF_DEFINE_METHOD_NAME(LeaderboardRequest)
+PREF_DEFINE_METHOD_NAME(Leaderboard)
 PREF_DEFINE_METHOD_NAME(Log)
 PREF_DEFINE_METHOD_NAME(LoginRequest)
 PREF_DEFINE_METHOD_NAME(LoginResponse)

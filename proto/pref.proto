@@ -713,6 +713,40 @@ message Ladder {
   int32 season = 3; // current season number
 }
 
+// The standings of the current season, of everyone: what the LADDER window shows. Asked for by the player of the
+// connection, with the other players whose rows they want too (the ones at their table).
+message LeaderboardRequest {
+  string player_id = 1;
+  repeated string player_ids = 2; // at most two
+}
+
+message LeaderboardEntry {
+  string player_id = 1;
+  string player_name = 2;
+  int32 mmr = 3; // of the current season
+  int32 games = 4; // of the current season
+  int32 place = 5; // among the ranked players, 0 for a player who isn't ranked (fewer games than min_games)
+  League league = 6; // the one they would get if the season ended now, NONE when they aren't ranked
+  SeasonAwards awards = 7; // of the finished seasons, for the badge
+  int64 avatar_version = 8;
+}
+
+// The last place of a league, and the MMR there: what a player below has to reach (and pass when there is a tie)
+message LeagueCutoff {
+  League league = 1;
+  int32 place = 2;
+  int32 mmr = 3;
+}
+
+message Leaderboard {
+  int32 season = 1;
+  int32 ranked = 2; // the players with min_games games in the season at least
+  int32 min_games = 3;
+  repeated LeaderboardEntry top = 4; // the best of the ranked, the first place first
+  repeated LeaderboardEntry players = 5; // the player who asked first, then the ones they asked for
+  repeated LeagueCutoff cutoffs = 6; // the lowest league first; a league no place has is left out
+}
+
 
 message Message {
   string method = 1;

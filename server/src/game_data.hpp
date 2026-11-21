@@ -846,6 +846,17 @@ struct CurrentSeason {
     StringMap<Player> players;
 };
 
+// The ranked standings of the current season (`rankedStandings`), with the league each place would get if the season
+// ended now, and the lowest place and the MMR of each league: what the leaderboard shows. Made of `CurrentSeason`.
+struct CurrentStandings {
+    std::int32_t seasonId{};
+    std::vector<SeasonStanding> ranked; // by place
+    std::vector<League> leagues; // of `ranked`, in its order
+    StringMap<std::size_t> indexByPlayer; // in `ranked`
+    std::vector<LeagueCutoff> cutoffs; // the lowest league first, Bronze left out
+    std::chrono::steady_clock::time_point madeAt;
+};
+
 [[nodiscard]] inline auto makeCurrentSeason(const GameData& data) -> CurrentSeason
 {
     auto result = CurrentSeason{
@@ -1448,6 +1459,55 @@ struct GameStore {
         return player ? player->mmr : 0;
     }
 
+    [[nodiscard]] auto currentSeasonGameCount(const PlayerIdView playerId) -> std::int32_t
+    {
+        const auto* player = currentSeasonPlayer(playerId);
+        return player ? static_cast<std::int32_t>(std::ssize(player->games)) : 0;
+    }
+
+    // The standings of everyone in the current season. Made again when they are older than `refresh` (a ranking of all
+    // the players of the season: the deals of every table change it, and nobody needs it to the deal), or the season,
+    // or the users, have changed.
+    [[nodiscard]] auto currentStandings(const std::chrono::steady_clock::duration refresh) -> const CurrentStandings&
+    {
+        const auto& current = currentSeason();
+        const auto now = std::chrono::steady_clock::now();
+        if (standings and standings->seasonId == current.id and now - standings->madeAt < refresh) {
+            return *standings;
+        }
+        auto all = std::vector<SeasonStanding>{};
+        all.reserve(std::size(current.players));
+        for (const auto& [playerId, player] : current.players) {
+            if (std::ssize(player.games) < MinRankedGames) { continue; }
+            all.push_back(SeasonStanding{
+                 .playerId = playerId,
+                 .playerName = PlayerName{data.users(player.user).player_name()},
+                 .mmr = player.mmr,
+                 .games = static_cast<std::int32_t>(std::ssize(player.games)),
+                 .place = 0});
+        }
+        auto result = CurrentStandings{.seasonId = current.id, .ranked = rankedStandings(std::move(all)), .madeAt = now};
+        const auto count = static_cast<std::int32_t>(std::ssize(result.ranked));
+        const auto isLevel = count > 0 and result.ranked.front().mmr == result.ranked.back().mmr;
+        auto lastPlaces = std::map<League, std::size_t>{}; // the last index of each league
+        for (auto i = 0uz; i < std::size(result.ranked); ++i) {
+            const auto& standing = result.ranked[i];
+            const auto league = isLevel ? LEAGUE_BRONZE : leagueForPlace(standing.place, count);
+            result.leagues.push_back(league);
+            result.indexByPlayer.emplace(standing.playerId, i);
+            lastPlaces.insert_or_assign(league, i);
+        }
+        for (const auto& [league, i] : lastPlaces) {
+            if (league == LEAGUE_BRONZE) { continue; }
+            auto& cutoff = result.cutoffs.emplace_back();
+            cutoff.set_league(league);
+            cutoff.set_place(static_cast<std::int32_t>(i + 1));
+            cutoff.set_mmr(result.ranked[i].mmr);
+        }
+        standings = std::move(result);
+        return *standings;
+    }
+
     [[nodiscard]] auto currentSeasonGames(const PlayerIdView playerId) -> UserGames
     {
         auto result = UserGames{};
@@ -1520,6 +1580,7 @@ struct GameStore {
     std::optional<std::map<PlayerId, SeasonAwards>> seasonAwards;
     SeasonsKey seasonAwardsKey;
     std::optional<CurrentSeason> season;
+    std::optional<CurrentStandings> standings;
     mutable UserIndex userIndex; // a cache: it doesn't change the data
     // Who has asked each user to be friends (see `incomingFriendRequests`), so that the requests a player has got are
     // found without a scan of all the users. Made of the data when it is first needed, made anew when the users are
@@ -1640,6 +1701,7 @@ private:
     {
         if (not season or season->seasons != seasonsKey(data) or season->usersCount != data.users_size()) {
             season = makeCurrentSeason(data);
+            standings.reset();
         }
         return *season;
     }

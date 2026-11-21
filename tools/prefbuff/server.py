@@ -123,13 +123,12 @@ def _load_pref_pb2() -> Any:
 
 
 FIRST_SEASON_ID = prefdata.FIRST_SEASON_ID
-WINNER_HALF_STARS = prefdata.WINNER_HALF_STARS
-RUNNER_UP_HALF_STARS = prefdata.RUNNER_UP_HALF_STARS
+MIN_RANKED_GAMES = prefdata.MIN_RANKED_GAMES
 ALL_SEASONS = prefdata.ALL_SEASONS
 ANY_GAME = prefdata.ANY_GAME
 _season_id_by_game_id = prefdata.season_id_by_game_id
 _rank_standings = prefdata.rank_standings
-_season_half_stars = prefdata.season_half_stars
+_season_leagues = prefdata.season_leagues
 _parse_season = prefdata.parse_season
 
 PLAYER_ID_COOKIE = "preferans_player_id"
@@ -376,7 +375,8 @@ def make_handler(store: DataStore):
                             "player_name": player_name,
                             "games_count": games_count,
                             "total_mmr": total_mmr,
-                            "half_stars": sum(award["half_stars"] for award in player_awards),
+                            "league": prefdata.latest_league(player_awards),
+                            "champion_titles": prefdata.champion_titles(player_awards),
                             "awards": player_awards,
                         }
                     )
