@@ -45,9 +45,10 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 2; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 3; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
-// upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there.
+// upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
+// 2 have no `users.terms_accepted`: nobody has accepted the terms of use there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS users (
     player_name TEXT NOT NULL,
     password TEXT NOT NULL,
     version INTEGER NOT NULL,
-    subscription INTEGER NOT NULL DEFAULT 0
+    subscription INTEGER NOT NULL DEFAULT 0,
+    terms_accepted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS auth_tokens (
     player_id TEXT NOT NULL,
@@ -134,14 +136,20 @@ struct AuthTokenRevoked {
     std::string authToken;
 };
 
-// A user who signed up: added, unless there is a user with this ID already
+// A user who signed up, with the terms of use accepted: added, unless there is a user with this ID already
 struct UserAdded {
     PlayerId playerId;
     PlayerName playerName;
     std::string passwordHash;
 };
 
-using StoreChange = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded>;
+// A user has accepted the terms of use
+struct TermsAccepted {
+    PlayerId playerId;
+};
+
+using StoreChange
+    = std::variant<UserGameChange, DealChange, AuthTokenAdded, AuthTokenRevoked, UserAdded, TermsAccepted>;
 
 namespace detail {
 
@@ -201,12 +209,13 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
             db.exec(DatabaseSchema);
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
-        } else if (version == 1) {
+        } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
             auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
-            db.exec("ALTER TABLE users ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0");
+            if (version < 2) { db.exec("ALTER TABLE users ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0"); }
+            db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0");
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
-            PREF_I("database: {} is upgraded from version 1 to {}", path.string(), DatabaseVersion);
+            PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
         } else if (version != DatabaseVersion) {
             throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
         }
@@ -285,18 +294,20 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
         season.set_first_game_id(query.getColumn(2).getInt());
     }
     auto users = std::unordered_map<std::string, User*>{};
-    // a database of version 1, which is only read, has no subscriptions
-    const auto hasSubscriptions = db.execAndGet("PRAGMA user_version").getInt() >= 2;
-    for (
-        auto query = SQLite::
-            Statement{db, hasSubscriptions ? "SELECT player_id, player_name, password, version, subscription FROM users ORDER BY id" : "SELECT player_id, player_name, password, version, 0 FROM users ORDER BY id"};
-        query.executeStep();) {
+    // an older database, which is only read, has no subscriptions (version 1) and no terms accepted (1 and 2)
+    const auto version = db.execAndGet("PRAGMA user_version").getInt();
+    const auto usersQuery = fmt::format(
+        "SELECT player_id, player_name, password, version, {}, {} FROM users ORDER BY id",
+        version >= 2 ? "subscription" : "0",
+        version >= 3 ? "terms_accepted" : "0");
+    for (auto query = SQLite::Statement{db, usersQuery}; query.executeStep();) {
         auto& user = *result.add_users();
         user.set_player_id(query.getColumn(0).getString());
         user.set_player_name(query.getColumn(1).getString());
         user.set_password(query.getColumn(2).getString());
         user.set_version(query.getColumn(3).getInt());
         user.set_subscription(query.getColumn(4).getInt() != 0);
+        user.set_terms_accepted(query.getColumn(5).getInt() != 0);
         users.try_emplace(std::string{user.player_id()}, &user);
     }
     const auto userOf = [&](const std::string& playerId) -> User* {
@@ -386,7 +397,9 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
         db.exec("DELETE FROM deals");
     }
     auto addUser = SQLite::Statement{
-        db, "INSERT INTO users (player_id, player_name, password, version, subscription) VALUES (?, ?, ?, ?, ?)"};
+        db,
+        "INSERT INTO users (player_id, player_name, password, version, subscription, terms_accepted) "
+        "VALUES (?, ?, ?, ?, ?, ?)"};
     // a token or a friend that is there twice is there once
     auto addToken = SQLite::Statement{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
     auto addFriend = SQLite::Statement{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
@@ -404,7 +417,8 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
             std::string_view{user.player_name()},
             std::string_view{user.password()},
             user.version(),
-            std::int32_t{user.subscription() ? 1 : 0});
+            std::int32_t{user.subscription() ? 1 : 0},
+            std::int32_t{user.terms_accepted() ? 1 : 0});
         for (const auto& token : user.auth_tokens()) { run(addToken, playerId, std::string_view{token}); }
         for (const auto& friendId : user.friends()) { run(addFriend, playerId, std::string_view{friendId}); }
         for (const auto& game : user.games()) {
@@ -576,6 +590,9 @@ private:
                 std::string_view{change.passwordHash});
         }
 
+        auto apply(const TermsAccepted& change) -> void
+        { detail::run(acceptTerms, std::string_view{change.playerId}); }
+
         SQLite::Database db;
         SQLite::Statement upsertUserGame{
             db,
@@ -593,8 +610,9 @@ private:
         SQLite::Statement revokeToken{db, "DELETE FROM auth_tokens WHERE player_id = ? AND token = ?"};
         SQLite::Statement addUser{
             db,
-            "INSERT INTO users (player_id, player_name, password, version) VALUES (?, ?, ?, 0) "
+            "INSERT INTO users (player_id, player_name, password, version, terms_accepted) VALUES (?, ?, ?, 0, 1) "
             "ON CONFLICT (player_id) DO NOTHING"};
+        SQLite::Statement acceptTerms{db, "UPDATE users SET terms_accepted = 1 WHERE player_id = ?"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

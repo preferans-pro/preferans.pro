@@ -86,6 +86,13 @@ struct FriendData {
 struct Login {
     PlayerId playerId;
     std::string passwordHash;
+    bool termsAccepted{};
+};
+
+// The user a token belongs to
+struct Authenticated {
+    PlayerName playerName;
+    bool termsAccepted{};
 };
 
 // The MMR of the current season and the awards of the finished ones
@@ -128,7 +135,10 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         co_return userByPlayerName(store, playerName).transform([](const User& user) {
-            return Login{.playerId = PlayerId{user.player_id()}, .passwordHash = std::string{user.password()}};
+            return Login{
+                .playerId = PlayerId{user.player_id()},
+                .passwordHash = std::string{user.password()},
+                .termsAccepted = user.terms_accepted()};
         });
     }
 
@@ -148,15 +158,23 @@ struct SharedState {
         co_return playerId;
     }
 
-    // The name of the player the token belongs to
+    // The player the token belongs to
     [[nodiscard]] auto authenticate(const PlayerIdView playerId, const std::string_view serverAuthToken)
-        -> task<std::optional<PlayerName>>
+        -> task<std::optional<Authenticated>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (not verifyPlayerIdAndAuthToken(store, playerId, serverAuthToken)) { co_return std::nullopt; }
         co_return userByPlayerId(std::as_const(store), playerId).transform([](const User& user) {
-            return PlayerName{user.player_name()};
+            return Authenticated{.playerName = PlayerName{user.player_name()}, .termsAccepted = user.terms_accepted()};
         });
+    }
+
+    // The player has accepted the terms of use at a login, see `GameStore::acceptTerms`
+    auto acceptTerms(const PlayerIdView playerId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        store.acceptTerms(playerId);
+        store.save();
     }
 
     auto addAuthToken(const PlayerIdView playerId, std::string serverAuthToken) -> task<>

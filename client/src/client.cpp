@@ -716,6 +716,30 @@ struct InitialDealAnimation {
     double startedAt{};
 };
 
+// The window of the terms of use (`drawTermsWindow`), as the player reads them: at the sign-up, and at a login of a
+// user who hasn't accepted them yet
+struct TermsWindow {
+    enum class Drag : std::uint8_t {
+        None,
+        Text, // the text itself, as on a touch screen
+        Thumb, // the thumb of the scroll bar
+    };
+
+    float scroll{}; // how far the text is scrolled down from its top
+    bool isRead{}; // scrolled to the end once: they can be accepted
+    Drag drag = Drag::None;
+    float grabY{}; // where the text or the thumb is held: the mouse moves it from there
+    r::Vector2 pressPos; // where the text was pressed: released close to it, that is a click (on a link maybe)
+};
+
+// The server has asked a user who hasn't accepted the terms of use to accept them before they are logged in, and has
+// closed the connection, as after any login that didn't work out. When the player accepts them, the login, with the
+// password or with the token, is asked for again on a new connection (`acceptTermsOnLogin`).
+struct LoginTerms {
+    bool isVisible{};
+    TermsWindow window;
+};
+
 // The window where a new player signs up, in place of the login one
 struct SignUp {
     enum class Field : std::uint8_t {
@@ -740,6 +764,10 @@ struct SignUp {
     std::string password;
     std::string confirmation;
     GameText error = GameText::None; // what the server didn't accept
+    // The terms of use come first: the player reads them to the end and accepts them, which shows the fields, or
+    // declines them, which stops the sign-up
+    TermsWindow terms;
+    bool areTermsAccepted{};
 };
 
 struct LogoutMessage {
@@ -1105,6 +1133,9 @@ struct Context {
     MiserCardsPanel miserCardsPanel;
     LogoutMessage logoutMessage;
     SignUp signUp;
+    LoginTerms loginTerms;
+    // the player has just accepted the terms of use at a login: the login is asked for again, saying so
+    bool acceptTermsOnLogin{};
     PlayerLeftPopUp playerLeftPopUp;
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
@@ -3011,11 +3042,15 @@ auto failLogin(const GameText error) -> void
     ctx().loginError = error;
 }
 
-auto sendLoginRequest() -> void
+// The password is kept until the answer: a user who hasn't accepted the terms of use yet is asked to, and the login is
+// sent again with it when they do (`answerLoginTerms`)
+auto sendLoginRequest(const bool acceptTerms = false) -> void
 {
-    auto _ = gsl::finally([] { ctx().password.clear(); });
+    auto request = makeLoginRequest(ctx().myPlayerName, ctx().password);
+    request.set_accept_terms(acceptTerms);
     // The password is sent in plain text; that's why SSL (wss://) is required in prod.
-    if (not sendMessage(ctx().ws, makeMessage(makeLoginRequest(ctx().myPlayerName, ctx().password)))) {
+    if (not sendMessage(ctx().ws, makeMessage(request))) {
+        ctx().password.clear();
         ctx().isLoginInProgress = false;
         failLogin(GameText::ServerIsUnavailable);
     }
@@ -3038,11 +3073,11 @@ auto sendSignUpRequest() -> void
     }
 }
 
-auto sendAuthRequest() -> void
+auto sendAuthRequest(const bool acceptTerms = false) -> void
 {
-    if (not sendMessage(ctx().ws, makeMessage(makeAuthRequest(ctx().myPlayerId, ctx().authToken)))) {
-        ctx().isLoginInProgress = false;
-    }
+    auto request = makeAuthRequest(ctx().myPlayerId, ctx().authToken);
+    request.set_accept_terms(acceptTerms);
+    if (not sendMessage(ctx().ws, makeMessage(request))) { ctx().isLoginInProgress = false; }
 }
 
 auto sendLogout() -> void
@@ -3225,6 +3260,13 @@ auto handleLoginResponse(const Message& msg) -> void
 {
     const auto loginResponse = makeMethod<LoginResponse>(msg);
     if (not loginResponse) { return; }
+    // the password is right, the terms of use aren't accepted yet: shown, the login waits for them
+    if (loginResponse->terms_required() and not ctx().signUp.isPending) {
+        PREF_DI(loginResponse->error());
+        ctx().loginTerms = LoginTerms{.isVisible = true, .window = {}};
+        return;
+    }
+    ctx().password.clear();
     if (const auto& error = loginResponse->error(); not std::empty(error)) {
         PREF_DW(error);
         ctx().isLoginInProgress = false;
@@ -3360,6 +3402,12 @@ auto handleAuthResponse(const Message& msg) -> void
 {
     const auto authResponse = makeMethod<AuthResponse>(msg);
     if (not authResponse) { return; }
+    // the token is right, the terms of use aren't accepted yet: as with the password (`handleLoginResponse`)
+    if (authResponse->terms_required()) {
+        PREF_DI(authResponse->error());
+        ctx().loginTerms = LoginTerms{.isVisible = true, .window = {}};
+        return;
+    }
     if (const auto& error = authResponse->error(); not std::empty(error)) {
         PREF_DW(error);
         ctx().isLoginInProgress = false;
@@ -4278,17 +4326,18 @@ auto onWsOpen(
         sendSignUpRequest();
         return EM_TRUE;
     }
+    const auto acceptTerms = std::exchange(ctx().acceptTermsOnLogin, false);
     // a password typed is a login with it: the token may be of another user or no longer valid
     if (std::empty(ctx().password) and not std::empty(ctx().myPlayerId) and not std::empty(ctx().authToken)) {
         // TODO: draw Enter Screen (no password) instead of Login Screen when auth token is in place and
         // replace `ctx().password.clear()` with `assert(std::empty(ctx().password))`
         ctx().password.clear();
-        sendAuthRequest();
+        sendAuthRequest(acceptTerms);
         return EM_TRUE;
     }
     assert(not std::empty(ctx().myPlayerName));
     assert(not std::empty(ctx().password));
-    sendLoginRequest();
+    sendLoginRequest(acceptTerms);
     return EM_TRUE;
 }
 
@@ -4318,7 +4367,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     ctx().ws = 0;
     // no answer will come: the server is down or can't be reached
     if (ctx().signUp.isPending) { failSignUp(GameText::ServerIsUnavailable); }
-    if (not ctx().isLoggedIn and (ctx().isLoginPending or ctx().isLoginInProgress)) {
+    // a login that waits for the terms of use: the server closes the connection after asking for them
+    if (not ctx().isLoggedIn and not ctx().loginTerms.isVisible and (ctx().isLoginPending or ctx().isLoginInProgress)) {
         ctx().isLoginInProgress = false; // the login window is shown again
         failLogin(GameText::ServerIsUnavailable);
     }
@@ -4883,7 +4933,7 @@ auto drawLoginScreen() -> void
         isCredentialRequested = false;
         ctx().rememberedCredential.reset();
     }
-    if (ctx().isLoggedIn or ctx().isLoginInProgress or ctx().signUp.isVisible) { return; }
+    if (ctx().isLoggedIn or ctx().isLoginInProgress or ctx().signUp.isVisible or ctx().loginTerms.isVisible) { return; }
     if (not std::exchange(isCredentialRequested, true)) { requestPasswordCredential(); }
 
     enum class LoginInputField {
@@ -5121,14 +5171,417 @@ auto drawLoginScreen() -> void
     return {GameText::PressCreateToSignUp};
 }
 
-// A new player signs up: the window of the login, with the name and the password twice. Only what a name or a
-// password may have can be typed (see `isValidPlayerName`, `isValidPassword`).
-auto drawSignUpScreen() -> void
+// The window of the terms of use: as wide as a comfortable line of the text, from under the title of the game down to
+// the margin of the screen. The text is inside a frame, with the scroll bar at its right edge.
+inline constexpr auto TermsWindowW = VirtualW / 2.f;
+inline constexpr auto TermsTextInsetX = 40.f; // from the left edge of the frame
+inline constexpr auto TermsTextInsetY = 28.f; // above the text, and under it when it is scrolled to the end
+inline constexpr auto TermsBarInset = 8.f; // between the scroll bar and the frame
+inline constexpr auto TermsBarGap = 16.f; // between the text and the scroll bar
+inline constexpr auto TermsTextW = TermsWindowW
+    - RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f
+    - TermsTextInsetX
+    - (TermsBarGap + static_cast<float>(ScrollBarWidth) + TermsBarInset);
+
+// A part of a line of the terms of use: a link (a word that starts with `https://`), or the text around the links
+struct TermsSpan {
+    std::string text;
+    float x{}; // from the start of the line
+    float width{}; // of a link
+    std::string url; // of a link
+};
+
+// A line of the terms of use as it is drawn: the blocks of `termsOfUse` are wrapped to `TermsTextW`
+struct TermsLine {
+    enum class Kind : std::uint8_t {
+        Title,
+        Note,
+        Heading,
+        Text,
+        Item,
+    };
+
+    std::vector<TermsSpan> spans;
+    Kind kind = Kind::Text;
+    r::Vector2 pos; // of its top left corner, from the top left corner of the text
+    bool isItemStart{}; // the first line of an item of a list, which has the bullet
+};
+
+// The terms of use in a language, laid out: all the lines, and how high they are together
+struct TermsLayout {
+    std::vector<TermsLine> lines;
+    float height{};
+};
+
+// How the lines of a kind of block are drawn: the font, its size and the height of a line
+struct TermsStyle {
+    const r::Font& font;
+    float fontSize{};
+    float lineH{};
+};
+
+[[nodiscard]] auto termsStyle(const TermsLine::Kind kind) -> TermsStyle
+{
+    // the text is in the font of its size; the title and the headings are larger, of the larger font made smaller
+    const auto textSize = ctx().fontSizeS();
+    switch (kind) {
+    case TermsLine::Kind::Title: return {ctx().fontM, textSize * 1.6f, textSize * 2.1f};
+    case TermsLine::Kind::Heading: return {ctx().fontM, textSize * 1.25f, textSize * 1.7f};
+    case TermsLine::Kind::Note:
+    case TermsLine::Kind::Text:
+    case TermsLine::Kind::Item: break;
+    }
+    return {ctx().fontS, textSize, textSize * 1.45f};
+}
+
+[[nodiscard]] auto termsColor(const TermsLine::Kind kind) -> r::Color
+{
+    switch (kind) {
+    case TermsLine::Kind::Heading: return yellowColor();
+    case TermsLine::Kind::Note: return getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED);
+    case TermsLine::Kind::Title:
+    case TermsLine::Kind::Text:
+    case TermsLine::Kind::Item: break;
+    }
+    return getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+}
+
+// The words of a text in lines no wider than `width`, as the font draws them; a word that is wider than that alone is
+// broken between its characters
+[[nodiscard]] auto wrapText(const r::Font& font, const float fontSize, const std::string_view text, const float width)
+    -> std::vector<std::string>
+{
+    const auto measure = [&](const std::string& part) { return font.MeasureText(part, fontSize, FontSpacing).x; };
+    // what a space adds between two words: its own width, and the spacing on both sides of it
+    const auto spaceW = measure(" ") + FontSpacing * 2.f;
+    auto lines = std::vector<std::string>{};
+    auto line = std::string{};
+    auto lineW = 0.f;
+    for (auto&& part : text | rv::split(' ')) {
+        auto word = part | ToString;
+        while (measure(word) > width) {
+            // as many of its characters as fit, on a line of their own (one at least)
+            auto end = 0uz;
+            for (auto next = 0uz; next < std::size(word);) {
+                auto size = 0;
+                GetCodepointNext(word.c_str() + next, &size);
+                next += static_cast<std::size_t>(std::max(size, 1));
+                if (end != 0 and measure(word.substr(0, next)) > width) { break; }
+                end = next;
+            }
+            if (not std::empty(line)) { lines.push_back(std::exchange(line, {})); }
+            lines.push_back(word.substr(0, end));
+            word.erase(0, end);
+        }
+        if (std::empty(word)) { continue; }
+        const auto wordW = measure(word);
+        if (not std::empty(line) and lineW + spaceW + wordW > width) { lines.push_back(std::exchange(line, {})); }
+        if (std::empty(line)) {
+            line = std::move(word);
+            lineW = wordW;
+        } else {
+            line.append(" ").append(word);
+            lineW += spaceW + wordW;
+        }
+    }
+    if (not std::empty(line)) { lines.push_back(std::move(line)); }
+    return lines;
+}
+
+// A line of the terms in the parts that are drawn one after another: the links in it (the words that start with
+// `https://`, without the punctuation that may end a sentence after them) and the text around them
+[[nodiscard]] auto termsSpans(const r::Font& font, const float fontSize, const std::string& line)
+    -> std::vector<TermsSpan>
+{
+    static constexpr auto scheme = "https://"sv;
+    const auto measure = [&](const std::string& part) { return font.MeasureText(part, fontSize, FontSpacing).x; };
+    // a part is drawn after the text before it and the spacing that follows that text
+    const auto span = [&](const std::size_t begin, const std::size_t end, const bool isLink) {
+        auto text = line.substr(begin, end - begin);
+        const auto x = begin == 0 ? 0.f : measure(line.substr(0, begin)) + FontSpacing;
+        const auto width = isLink ? measure(text) : 0.f;
+        auto url = isLink ? text : std::string{};
+        return TermsSpan{std::move(text), x, width, std::move(url)};
+    };
+    auto spans = std::vector<TermsSpan>{};
+    auto done = 0uz;
+    for (auto begin = line.find(scheme); begin != std::string::npos; begin = line.find(scheme, done)) {
+        auto end = std::min(line.find(' ', begin), std::size(line));
+        while (end > begin + std::size(scheme) and ".,;:!?)"sv.contains(line[end - 1])) { --end; }
+        if (begin > done) { spans.push_back(span(done, begin, false)); }
+        spans.push_back(span(begin, end, true));
+        done = end;
+    }
+    if (done < std::size(line)) { spans.push_back(span(done, std::size(line), false)); }
+    return spans;
+}
+
+// A page of the web, in a new tab of the browser (as the statistics are opened), which can't reach back to the game
+auto openUrl(const std::string& url) -> void
+{
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM({ window.open(UTF8ToString($0), "_blank", "noopener"); }, url.c_str());
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+[[nodiscard]] auto layOutTerms(const std::string_view text) -> TermsLayout
+{
+    using Kind = TermsLine::Kind;
+    static constexpr auto prefixes = std::array{
+        std::pair{"## "sv, Kind::Heading},
+        std::pair{"# "sv, Kind::Title},
+        std::pair{"> "sv, Kind::Note},
+        std::pair{"- "sv, Kind::Item}};
+    // the space between two blocks, in lines of the text
+    const auto gap = [](const Kind previous, const Kind kind) {
+        if (kind == Kind::Heading) { return 1.1f; }
+        if (previous == Kind::Heading) { return 0.25f; }
+        if (previous == Kind::Title) { return 0.f; } // the note under the title
+        if (previous == Kind::Note or kind == Kind::Note) { return 1.f; }
+        if (previous == Kind::Item and kind == Kind::Item) { return 0.3f; }
+        return 0.55f;
+    };
+    const auto textLineH = termsStyle(Kind::Text).lineH;
+    auto layout = TermsLayout{};
+    auto previous = std::optional<Kind>{};
+    for (auto&& part : text | rv::split('\n')) {
+        auto block = part | ToString;
+        if (not std::empty(block) and block.back() == '\r') { block.pop_back(); }
+        if (std::empty(block)) { continue; }
+        auto kind = Kind::Text;
+        if (const auto it = rng::find_if(prefixes, [&](auto&& prefix) { return block.starts_with(prefix.first); });
+            it != std::end(prefixes)) {
+            kind = it->second;
+            block.erase(0, std::size(it->first));
+        }
+        if (previous) { layout.height += gap(*previous, kind) * textLineH; }
+        const auto [font, fontSize, lineH] = termsStyle(kind);
+        // the bullet is in the indent of an item; the title and the notes are in the middle
+        const auto indent = kind == Kind::Item ? fontSize * 1.5f : 0.f;
+        const auto isCentered = kind == Kind::Title or kind == Kind::Note;
+        auto lines = wrapText(font, fontSize, block, TermsTextW - indent);
+        for (auto&& [i, line] : lines | rv::enumerate) {
+            const auto x = isCentered ? (TermsTextW - font.MeasureText(line, fontSize, FontSpacing).x) * 0.5f : indent;
+            layout.lines.push_back(
+                {termsSpans(font, fontSize, line), kind, {x, layout.height}, kind == Kind::Item and i == 0});
+            layout.height += lineH;
+        }
+        previous = kind;
+    }
+    return layout;
+}
+
+// The terms in the language of the player, laid out once for every language
+[[nodiscard]] auto termsLayout() -> const TermsLayout&
+{
+    static auto layouts = std::array<std::optional<TermsLayout>, std::to_underlying(GameLang::Count)>{};
+    auto& layout = layouts[std::to_underlying(ctx().lang)];
+    if (not layout) { layout = layOutTerms(termsOfUse(ctx().lang)); }
+    return *layout;
+}
+
+[[nodiscard]] auto isMouseOverBlockingOverlay(r::Vector2 mousePos) -> bool;
+
+// What the player has done in the window of the terms of use, in this frame
+enum class TermsAnswer : std::uint8_t {
+    None,
+    Accepted,
+    Declined,
+};
+
+// The terms of use, in a window of their own, titled `title`: at the sign-up, before the fields, and at a login of a
+// user who hasn't accepted them yet. The player reads them to the end and accepts them (the button or Enter), or
+// declines them (the button, the cross of the window or Escape). The text is scrolled with the wheel, the keys (the
+// arrows, Page Up, Page Down, Home, End), the scroll bar, or by dragging the text itself, as on a touch screen; a click
+// on a link in it opens the link in a new tab.
+[[nodiscard]] auto drawTermsWindow(const float reservedTop, TermsWindow& terms, const GameText title) -> TermsAnswer
+{
+    using Drag = TermsWindow::Drag;
+    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto buttonH = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
+    static constexpr auto buttonW = 280.f;
+    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
+    static constexpr auto barW = static_cast<float>(ScrollBarWidth);
+    const auto windowY = reservedTop + BorderMargin * 0.75f;
+    const auto window
+        = r::Rectangle{(VirtualW - TermsWindowW) * 0.5f, windowY, TermsWindowW, VirtualH - BorderMargin - windowY};
+    // the frame of the text, and the buttons under it
+    const auto frame = r::Rectangle{
+        window.x + pad,
+        window.y + statusBarH + pad,
+        window.width - pad * 2.f,
+        window.height - statusBarH - pad * 3.f - buttonH};
+    const auto& layout = termsLayout();
+    const auto textLineH = termsStyle(TermsLine::Kind::Text).lineH;
+    const auto maxScroll = std::max(0.f, layout.height + TermsTextInsetY * 2.f - frame.height);
+    const auto track = r::Rectangle{
+        frame.x + frame.width - TermsBarInset - barW,
+        frame.y + TermsBarInset,
+        barW,
+        frame.height - TermsBarInset * 2.f};
+    // the thumb is as long as the part of the text that is seen, as long as two widths of the bar at least
+    const auto thumbH = std::clamp(track.height * frame.height / (frame.height + maxScroll), barW * 2.f, track.height);
+    const auto thumbAt = [&](const float scroll) {
+        return r::Rectangle{
+            track.x, track.y + (maxScroll > 0.f ? (track.height - thumbH) * scroll / maxScroll : 0.f), barW, thumbH};
+    };
+    // the bar is grabbed a little beside it as well, up to the frame
+    const auto barArea = r::Rectangle{
+        track.x - TermsBarGap * 0.5f, frame.y, frame.x + frame.width - track.x + TermsBarGap * 0.5f, frame.height};
+
+    // The scroll, before anything is drawn: what is shown is where it is in this frame. A window over this one (the
+    // settings) takes the mouse.
+    const auto mousePos = r::Mouse::GetPosition();
+    const auto isMouseFree = not isMouseOverBlockingOverlay(mousePos);
+    const auto wasDragged = terms.drag != Drag::None;
+    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and isMouseFree) {
+        if (const auto thumb = thumbAt(terms.scroll); maxScroll > 0.f and mousePos.CheckCollision(barArea)) {
+            terms.drag = Drag::Thumb;
+            // the thumb is held where it is grabbed; clicked elsewhere on the bar, its middle comes to the mouse
+            const auto isOnThumb = mousePos.y >= thumb.y and mousePos.y <= thumb.y + thumb.height;
+            terms.grabY = isOnThumb ? mousePos.y - thumb.y : thumbH * 0.5f;
+        } else if (mousePos.CheckCollision(frame)) {
+            terms.drag = Drag::Text;
+            terms.grabY = mousePos.y + terms.scroll;
+            terms.pressPos = mousePos;
+        }
+    }
+    // the text pressed and released at about the same place: a click, not a drag, which opens a link under the mouse
+    static constexpr auto clickSlop = 12.f;
+    const auto isTextClicked = terms.drag == Drag::Text
+        and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)
+        and mousePos.Distance(terms.pressPos) <= clickSlop;
+    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { terms.drag = Drag::None; }
+    switch (terms.drag) {
+    case Drag::None: break;
+    case Drag::Text: terms.scroll = terms.grabY - mousePos.y; break;
+    case Drag::Thumb:
+        if (track.height > thumbH) {
+            terms.scroll = (mousePos.y - terms.grabY - track.y) / (track.height - thumbH) * maxScroll;
+        }
+        break;
+    }
+    if (const auto wheel = r::Mouse::GetWheelMove(); wheel != 0.f and isMouseFree and mousePos.CheckCollision(window)) {
+        terms.scroll -= wheel * textLineH * 3.f;
+    }
+    // a page down leaves the last line of the previous one in sight
+    const auto pageH = frame.height - TermsTextInsetY * 2.f - textLineH;
+    const auto isKeyPressed
+        = [](const KeyboardKey key) { return r::Keyboard::IsKeyPressed(key) or IsKeyPressedRepeat(key); };
+    if (isKeyPressed(KEY_DOWN)) { terms.scroll += textLineH; }
+    if (isKeyPressed(KEY_UP)) { terms.scroll -= textLineH; }
+    if (isKeyPressed(KEY_PAGE_DOWN)) { terms.scroll += pageH; }
+    if (isKeyPressed(KEY_PAGE_UP)) { terms.scroll -= pageH; }
+    if (r::Keyboard::IsKeyPressed(KEY_HOME)) { terms.scroll = 0.f; }
+    if (r::Keyboard::IsKeyPressed(KEY_END)) { terms.scroll = maxScroll; }
+    terms.scroll = std::clamp(terms.scroll, 0.f, maxScroll);
+    // they can be accepted once they have been seen to the end
+    terms.isRead = terms.isRead or terms.scroll >= maxScroll - 1.f;
+
+    const auto isClosed = withGuiFont(ctx().fontS, [&] {
+        const auto titleText = ctx().localizeText(title);
+        return GuiWindowBox(window, titleText.c_str()) != 0;
+    });
+    DrawRectangleLinesEx(frame, 1.f, getGuiColor(LINE_COLOR));
+    // the text, cut at the frame, which fades at an edge where there is more of it
+    const auto textX = frame.x + TermsTextInsetX;
+    const auto textY = frame.y + TermsTextInsetY - terms.scroll;
+    BeginScissorMode(
+        static_cast<int>(frame.x),
+        static_cast<int>(frame.y),
+        static_cast<int>(frame.width),
+        static_cast<int>(frame.height));
+    for (const auto& line : layout.lines) {
+        const auto [font, fontSize, lineH] = termsStyle(line.kind);
+        const auto top = textY + line.pos.y;
+        if (top + lineH < frame.y or top > frame.y + frame.height) { continue; }
+        const auto glyphsTop = top + (lineH - fontSize) * 0.5f;
+        for (const auto& span : line.spans) {
+            const auto pos = r::Vector2{textX + line.pos.x + span.x, glyphsTop};
+            if (std::empty(span.url)) {
+                font.DrawText(span.text, pos, fontSize, FontSpacing, termsColor(line.kind));
+                continue;
+            }
+            // a link is underlined and lighter under the mouse; a click on it opens it in a new tab
+            const auto linkRect = r::Rectangle{pos.x, top, span.width, lineH};
+            const auto isUnderMouse
+                = isMouseFree and mousePos.CheckCollision(frame) and mousePos.CheckCollision(linkRect);
+            const auto color
+                = getGuiColor(isUnderMouse and terms.drag == Drag::None ? TEXT_COLOR_FOCUSED : BORDER_COLOR_FOCUSED);
+            font.DrawText(span.text, pos, fontSize, FontSpacing, color);
+            const auto underlineY = glyphsTop + fontSize * 0.92f;
+            DrawLineEx({pos.x, underlineY}, {pos.x + span.width, underlineY}, 1.5f, color);
+            if (isTextClicked and isUnderMouse) { openUrl(span.url); }
+        }
+        if (line.isItemStart) { // in the middle of the indent, at the height of the middle of a small letter
+            DrawCircleV({textX + fontSize * 0.6f, glyphsTop + fontSize * 0.56f}, fontSize * 0.14f, yellowColor());
+        }
+    }
+    const auto background = getGuiColor(BACKGROUND_COLOR);
+    const auto fadeX = static_cast<int>(frame.x + 1.f);
+    const auto fadeW = static_cast<int>(barArea.x - frame.x - 1.f);
+    const auto fadeH = static_cast<int>(textLineH);
+    if (terms.scroll > 0.f) {
+        DrawRectangleGradientV(fadeX, static_cast<int>(frame.y + 1.f), fadeW, fadeH, background, Fade(background, 0.f));
+    }
+    if (terms.scroll < maxScroll) {
+        const auto fadeY = static_cast<int>(frame.y + frame.height - 1.f) - fadeH;
+        DrawRectangleGradientV(fadeX, fadeY, fadeW, fadeH, Fade(background, 0.f), background);
+    }
+    EndScissorMode();
+    if (maxScroll > 0.f) {
+        DrawRectangleRec(track, Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.35f));
+        const auto isThumbActive = terms.drag == Drag::Thumb or (isMouseFree and mousePos.CheckCollision(barArea));
+        DrawRectangleRec(
+            thumbAt(terms.scroll), getGuiColor(isThumbActive ? BORDER_COLOR_FOCUSED : BORDER_COLOR_NORMAL));
+    }
+
+    // the buttons at the right, and what to do next in the middle of the room to their left
+    const auto buttonY = window.y + window.height - pad - buttonH;
+    const auto declineButton = r::Rectangle{window.x + window.width - pad - buttonW, buttonY, buttonW, buttonH};
+    const auto acceptButton = r::Rectangle{declineButton.x - pad - buttonW, buttonY, buttonW, buttonH};
+    drawLoginHint(
+        {window.x + pad, buttonY, acceptButton.x - window.x - pad * 2.f, buttonH},
+        {terms.isRead ? GameText::PressAcceptToContinue : GameText::ReadTermsToAccept});
+    const auto [isAcceptClicked, isDeclineClicked] = withGuiFont(ctx().fontS, [&] {
+        const auto acceptText = ctx().localizeText(GameText::ACCEPT);
+        const auto declineText = ctx().localizeText(GameText::DECLINE);
+        const auto isAccepted = withGuiState(
+            STATE_DISABLED, not terms.isRead, [&] { return GuiButton(acceptButton, acceptText.c_str()) != 0; });
+        const auto isDeclined = GuiButton(declineButton, declineText.c_str()) != 0;
+        // a drag of the text that ends over a button doesn't press it
+        return std::pair{isAccepted and not wasDragged, isDeclined and not wasDragged};
+    });
+    // Escape closes the settings first, when they are open over the window
+    const auto isEscaped = r::Keyboard::IsKeyPressed(KEY_ESCAPE) and not ctx().settingsMenu.isVisible;
+    if (isDeclineClicked or isClosed or isEscaped) { return TermsAnswer::Declined; }
+    if (terms.isRead
+        and (isAcceptClicked or r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER))) {
+        return TermsAnswer::Accepted;
+    }
+    return TermsAnswer::None;
+}
+
+// A new player signs up: the terms of use first (`drawTermsWindow`), then the window of the login, with the name and
+// the password twice. Only what a name or a password may have can be typed (see `isValidPlayerName`,
+// `isValidPassword`).
+auto drawSignUpScreen(const float reservedTop) -> void
 {
     auto& signUp = ctx().signUp;
     if (ctx().isLoggedIn or ctx().isLoginInProgress or not signUp.isVisible) { return; }
-    // the button that leads back is where the one that led here is: the click is not for it
+    // the click that has shown it is not for it
     if (std::exchange(signUp.isJustShown, false)) { return; }
+    if (not signUp.areTermsAccepted) {
+        switch (drawTermsWindow(reservedTop, signUp.terms, GameText::SignUp)) {
+        case TermsAnswer::None: break;
+        case TermsAnswer::Accepted: signUp.areTermsAccepted = true; break;
+        case TermsAnswer::Declined: signUp = {}; break; // the login is shown again
+        }
+        return;
+    }
     using Field = SignUp::Field;
     static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
     static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
@@ -5270,6 +5723,27 @@ auto drawSignUpScreen() -> void
         saveToLocalStoragePlayerName();
         setupWebsocket();
     }
+}
+
+// A user who hasn't accepted the terms of use yet, at a login with the password or the token: the server has asked
+// them to accept the terms first. Accepted, the login is sent again, with them accepted; declined, the player isn't
+// logged in, and is told why at the window of the login (the token stays: the next login with it asks again).
+auto drawLoginTerms(const float reservedTop) -> void
+{
+    auto& loginTerms = ctx().loginTerms;
+    if (ctx().isLoggedIn or not loginTerms.isVisible) { return; }
+    const auto answer = drawTermsWindow(reservedTop, loginTerms.window, GameText::Login);
+    if (answer == TermsAnswer::None) { return; }
+    loginTerms = {};
+    if (answer == TermsAnswer::Accepted) {
+        // on a new connection: the password, kept until now, or the token
+        ctx().acceptTermsOnLogin = true;
+        setupWebsocket();
+        return;
+    }
+    ctx().password.clear();
+    ctx().isLoginInProgress = false; // the window of the login is shown again
+    failLogin(GameText::AcceptTermsToLogIn);
 }
 
 [[nodiscard]] auto isVisible(auto& widget) -> bool
@@ -9018,7 +9492,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
     const auto reservedTop = drawWelcomeScreen();
     drawLoginScreen();
-    drawSignUpScreen();
+    drawSignUpScreen(reservedTop);
+    drawLoginTerms(reservedTop);
     drawLogoutButton();
     if (ctx().isLoggedIn and ctx().isGameStarted and ctx().areAllPlayersJoined()) {
         drawWhistingOrMiserMenu();

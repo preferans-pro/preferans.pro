@@ -219,7 +219,7 @@ def _hash_auth_token(token: str) -> str | None:
 # of a player or the totals of them in a season (a range of game IDs, see `user_games_by_game` there), the deals of
 # one game. All the requests of a page see the changes as they are made. The one thing kept is what the finished
 # seasons give, see `_finished_seasons`.
-DATABASE_VERSIONS = (1, 2)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
+DATABASE_VERSIONS = (1, 2, 3)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
 def _wal_path(data_path: Path) -> Path:

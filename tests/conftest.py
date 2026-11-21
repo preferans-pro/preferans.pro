@@ -112,6 +112,7 @@ async def send_join(websocket, name):
     jr = pref_pb2.LoginRequest()
     jr.player_name = name
     jr.password = PASSWORD
+    jr.accept_terms = True  # the users made with pref-cli haven't accepted the terms of use yet
     await send_message(websocket, 'LoginRequest', jr)
 
 

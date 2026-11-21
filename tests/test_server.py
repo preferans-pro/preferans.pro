@@ -167,6 +167,52 @@ async def test_sign_up(server_proc, tmp_path):
     assert rows[3][0] == signed_up.player_id
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_terms_of_use(server_proc, tmp_path):
+    """A user made with pref-cli is logged in only once they accept the terms of use, and is asked once."""
+    port = server_proc
+    is_answer = lambda m: m.method == 'LoginResponse'
+
+    async def log_in(accept_terms):
+        ws = await connect(f'ws://127.0.0.1:{port}')
+        request = pref_pb2.LoginRequest()
+        request.player_name = 'Player0'
+        request.password = PASSWORD
+        request.accept_terms = accept_terms
+        await send_message(ws, 'LoginRequest', request)
+        answer = pref_pb2.LoginResponse.FromString((await recv_until(ws, is_answer, timeout=5)).payload)
+        return ws, answer
+
+    def accepted():
+        db = sqlite3.connect(f'file:{tmp_path / "game.db"}?mode=ro', uri=True)
+        try:
+            return db.execute("SELECT terms_accepted FROM users WHERE player_name = 'Player0'").fetchone()[0] == 1
+        finally:
+            db.close()
+
+    # not accepted: asked to, and not logged in
+    ws, answer = await log_in(accept_terms=False)
+    assert answer.terms_required
+    assert answer.error != '' and answer.auth_token == '' and not answer.players
+    await ws.close()
+    assert not accepted()
+
+    # accepted: logged in, and written to the database in the background
+    ws, answer = await log_in(accept_terms=True)
+    assert answer.error == '' and not answer.terms_required and answer.auth_token != ''
+    await ws.close()
+    deadline = asyncio.get_event_loop().time() + 10
+    while not accepted():
+        assert asyncio.get_event_loop().time() < deadline
+        await asyncio.sleep(0.2)
+
+    # and not asked again
+    ws, answer = await log_in(accept_terms=False)
+    assert answer.error == '' and not answer.terms_required
+    await ws.close()
+
+
 def test_cli_player_id_prefix(cli_path, tmp_path):
     """pref-cli takes a unique prefix of a player ID, as git takes a short hash."""
     db = tmp_path / 'game.db'

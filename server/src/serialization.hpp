@@ -69,6 +69,16 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// The user hasn't accepted the terms of use: not logged in, until they accept them (`LoginRequest.accept_terms`)
+[[nodiscard]] inline auto makeLoginTermsRequired() -> std::string
+{
+    auto result = LoginResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{TermsNotAccepted});
+    result.set_terms_required(true);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeSignUpResponse(const SignUpError error) -> std::string
 {
     PREF_I("error: {}", SignUpError_Name(error));
@@ -104,6 +114,16 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     auto result = AuthResponse{};
     result.set_stage(GameStage::UNKNOWN);
     result.set_error(std::move(error));
+    return makeMessage(result).SerializeAsString();
+}
+
+// As `makeLoginTermsRequired`, for a login with a token (`AuthRequest.accept_terms`)
+[[nodiscard]] inline auto makeAuthTermsRequired() -> std::string
+{
+    auto result = AuthResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_error(std::string{TermsNotAccepted});
+    result.set_terms_required(true);
     return makeMessage(result).SerializeAsString();
 }
 

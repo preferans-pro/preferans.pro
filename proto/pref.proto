@@ -18,6 +18,8 @@ message PPlayer {
 message LoginRequest {
   string player_name = 1 [features.(pb.cpp).string_type=STRING];
   string password = 2;
+  // The player has read and accepted the terms of use: asked for when the user hasn't accepted them yet
+  bool accept_terms = 3;
 }
 
 message LoginResponse {
@@ -27,11 +29,15 @@ message LoginResponse {
    repeated PPlayer players = 4;
    GameStage stage = 5;
    PartyKind kind = 6;
+   // The password is right, but the user hasn't accepted the terms of use: the client shows them and, when the player
+   // accepts them, asks again with `accept_terms` (the error is set then too, nobody is logged in)
+   bool terms_required = 7;
 }
 
 message AuthRequest {
   string player_id = 1;
   string auth_token = 2;
+  bool accept_terms = 3; // as in LoginRequest
 }
 
 message AuthResponse {
@@ -40,6 +46,7 @@ message AuthResponse {
   repeated PPlayer players = 3;
   GameStage stage = 4;
   PartyKind kind = 5;
+  bool terms_required = 6; // as in LoginResponse
 }
 
 // A new user: the name is 3 to 10 letters and single spaces between them, the password 10 to 26 letters. Answered
@@ -384,6 +391,9 @@ message User {
   repeated string /*player_id*/ friends = 6;
   // Given and taken with pref-cli only. Voice chat is between the players who have one.
   bool subscription = 7;
+  // Has read and accepted the terms of use: at the sign-up, or at a login (the users made before the terms and with
+  // pref-cli are asked then)
+  bool terms_accepted = 8;
   int32 version = 100;
 }
 

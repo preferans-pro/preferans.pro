@@ -98,6 +98,10 @@ inline constexpr auto MaxPlayerNameLength = 10uz;
 inline constexpr auto MinPasswordLength = 8uz;
 inline constexpr auto MaxPasswordLength = 32uz;
 
+// The error of a login (`LoginResponse`, `AuthResponse`) of a user who hasn't accepted the terms of use yet: it comes
+// with `terms_required`, and the client asks again with `accept_terms` once the player accepts them
+inline constexpr auto TermsNotAccepted = std::string_view{"terms of use not accepted"};
+
 [[nodiscard]] constexpr auto isAsciiLetter(const char c) noexcept -> bool
 { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'); }
 

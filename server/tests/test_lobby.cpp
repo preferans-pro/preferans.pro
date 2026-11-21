@@ -61,11 +61,13 @@ namespace {
 [[nodiscard]] auto idOf(const std::string_view name) -> PlayerId
 { return fmt::format("id-{}", name); }
 
+// A user who has accepted the terms of use, as the players of the tests have, unless a test says otherwise
 auto addUser(GameData& data, const std::string_view name) -> User&
 {
     auto& user = *data.add_users();
     user.set_player_id(idOf(name));
     user.set_player_name(std::string{name});
+    user.set_terms_accepted(true);
     return user;
 }
 
@@ -711,6 +713,63 @@ TEST_CASE("lobbies")
         REQUIRE(boris.session.tableId == test.tableOf("boris")->id);
         REQUIRE(test.tableOf("boris") != test.tableOf("anna"));
         REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna"}));
+    }
+
+    SECTION("a user who hasn't accepted the terms of use is logged in only when they accept them")
+    {
+        auto& user = userByPlayerId(data, idOf("boris"))->get();
+        user.set_password(hashPassword("secret"));
+        user.set_terms_accepted(false);
+        const auto termsRequired = [&](const auto& response) {
+            REQUIRE(response.terms_required());
+            REQUIRE(response.error() == TermsNotAccepted);
+            REQUIRE(std::empty(response.players()));
+            REQUIRE_FALSE(server.shared.lobbies->findByPlayer(idOf("boris")));
+            REQUIRE_FALSE(user.terms_accepted());
+        };
+
+        // a wrong password is told as it is, before the terms
+        auto& boris = test.connect("boris");
+        test.send(boris, makeLoginRequest(boris, "wrong"));
+        REQUIRE_FALSE(received<LoginResponse>(boris).back().terms_required());
+
+        // the password: asked to accept them, not logged in
+        test.send(boris, makeLoginRequest(boris, "secret"));
+        REQUIRE(boris.session.id == 0);
+        termsRequired(received<LoginResponse>(boris).back());
+
+        // a token: the same
+        auto& withToken = test.auth("boris");
+        REQUIRE(withToken.session.id == 0);
+        termsRequired(received<AuthResponse>(withToken).back());
+
+        // accepted, with the token: logged in, and not asked again
+        auto request = makeAuthRequest(withToken);
+        request.set_accept_terms(true);
+        test.send(withToken, request);
+        REQUIRE(std::empty(received<AuthResponse>(withToken).back().error()));
+        REQUIRE(withToken.session.id != 0);
+        REQUIRE(user.terms_accepted());
+        test.send(withToken, makeFrom<Logout>(withToken.id));
+        test.send(boris, makeLoginRequest(boris, "secret"));
+        REQUIRE(std::empty(received<LoginResponse>(boris).back().error()));
+        REQUIRE(boris.session.id != 0);
+    }
+
+    SECTION("a user accepts the terms of use with the password")
+    {
+        auto& user = userByPlayerId(data, idOf("boris"))->get();
+        user.set_password(hashPassword("secret"));
+        user.set_terms_accepted(false);
+        auto& boris = test.connect("boris");
+        auto request = makeLoginRequest(boris, "secret");
+        request.set_accept_terms(true);
+        test.send(boris, request);
+        const auto response = received<LoginResponse>(boris).back();
+        REQUIRE(std::empty(response.error()));
+        REQUIRE_FALSE(response.terms_required());
+        REQUIRE(boris.session.id != 0);
+        REQUIRE(user.terms_accepted());
     }
 
     SECTION("the friends of a player, with who is online")
@@ -2113,6 +2172,7 @@ TEST_CASE("the database")
             user.set_password(std::string{user.password()});
             user.set_version(user.version());
             user.set_subscription(user.subscription());
+            user.set_terms_accepted(user.terms_accepted());
             for (auto& game : *user.mutable_games()) {
                 game.set_id(game.id());
                 game.set_game_type(game.game_type());
@@ -2198,14 +2258,18 @@ TEST_CASE("the database")
         REQUIRE(userByPlayerId(GameStore{path}, idOf("boris"))->get().subscription());
         REQUIRE_FALSE(userByPlayerId(GameStore{path}, idOf("anna"))->get().subscription());
 
-        // version 1, as it was made: no column of the subscriptions
+        // version 1, as it was made: no column of the subscriptions, nor of the terms of use
         {
             auto db = openDatabase(path);
             db.exec("ALTER TABLE users DROP COLUMN subscription");
+            db.exec("ALTER TABLE users DROP COLUMN terms_accepted");
             db.exec("PRAGMA user_version = 1");
         }
         auto withoutSubscriptions = data;
-        for (auto& user : *withoutSubscriptions.mutable_users()) { user.set_subscription(false); }
+        for (auto& user : *withoutSubscriptions.mutable_users()) {
+            user.set_subscription(false);
+            user.set_terms_accepted(false);
+        }
         // read as it is
         REQUIRE(bytesOf(loadGameData(path)) == bytesOf(withoutSubscriptions));
         REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == 1);
@@ -2214,6 +2278,44 @@ TEST_CASE("the database")
         REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
         REQUIRE(storeGameData(path, data));
         REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+    }
+
+    SECTION("the terms of use accepted are stored, and nobody has accepted them in a database of version 2")
+    {
+        userByPlayerId(data, idOf("boris"))->get().set_terms_accepted(false);
+        REQUIRE(storeGameData(path, data));
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+
+        // accepted at a login: a change of the store, written as the others are
+        {
+            auto store = GameStore{path};
+            REQUIRE_FALSE(userByPlayerId(store, idOf("boris"))->get().terms_accepted());
+            store.acceptTerms(idOf("boris"));
+            REQUIRE(userByPlayerId(store, idOf("boris"))->get().terms_accepted());
+            REQUIRE(store.flush());
+        }
+        REQUIRE(userByPlayerId(GameStore{path}, idOf("boris"))->get().terms_accepted());
+        // accepted again, nothing changes
+        {
+            auto store = GameStore{path};
+            store.acceptTerms(idOf("boris"));
+            REQUIRE(std::empty(store.pendingChanges));
+        }
+
+        // version 2, as it was made: no column of the terms of use
+        {
+            auto db = openDatabase(path);
+            db.exec("ALTER TABLE users DROP COLUMN terms_accepted");
+            db.exec("PRAGMA user_version = 2");
+        }
+        auto withoutTerms = data;
+        for (auto& user : *withoutTerms.mutable_users()) { user.set_terms_accepted(false); }
+        // read as it is
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(withoutTerms));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == 2);
+        // and upgraded by whoever writes: everybody is asked to accept them
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(withoutTerms));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
     }
 
     SECTION("the games are read and written only when asked for")
@@ -2687,6 +2789,8 @@ TEST_CASE("sign-up")
             REQUIRE(user.player_name() == "Max K");
             REQUIRE(verifyPassword(password, user.password()));
             REQUIRE(std::size(user.auth_tokens()) == 1);
+            // the sign-up has shown the terms of use first
+            REQUIRE(user.terms_accepted());
             // the current season knows the user without being made again
             REQUIRE(server.shared.store.season);
             REQUIRE(server.shared.store.season->players.contains(id));

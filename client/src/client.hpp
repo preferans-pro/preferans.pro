@@ -225,6 +225,7 @@ enum class GameLang : std::size_t {
 // clang-format off
 #define PREF_GAME_TEXT                                                                                                 \
     PREF_X(ACCEPT, "ACCEPT", "ПРИЙНЯТИ", "ПРИНЯТЬ")                                                                    \
+    PREF_X(AcceptTermsToLogIn, "Accept the terms to log in.", "Прийміть умови, щоб увійти.", "Примите условия, чтобы войти.")\
     PREF_X(Agreements, "AGREEMENTS", "ДОМОВЛЕНОСТІ", "СОГЛАШЕНИЯ")                                                     \
     PREF_X(Alternative, "Alternative", "Альтернативна", "Альтернативный")                                              \
     PREF_X(Amber, "Amber", "Бурштин", "Янтарь")                                                                        \
@@ -329,6 +330,7 @@ enum class GameLang : std::size_t {
     PREF_X(PasswordIsName, "The name and password must be different.", "Ім'я та пароль не повинні збігатися.", "Имя и пароль не должны совпадать.")\
     PREF_X(PasswordRules, "Password: 8-32 characters", "Пароль: 8-32 символи", "Пароль: 8-32 символа")                 \
     PREF_X(PasswordsDiffer, "The passwords don't match.", "Паролі не збігаються.", "Пароли не совпадают.")             \
+    PREF_X(PressAcceptToContinue, "Press ACCEPT to continue.", "Натисніть «ПРИЙНЯТИ», щоб продовжити.", "Нажмите «ПРИНЯТЬ», чтобы продолжить.")\
     PREF_X(PressCreateToSignUp, "Press Create to sign up.", "Натисніть «Створити».", "Нажмите «Создать».")             \
     PREF_X(PressEnterToLogIn, "Press Enter to log in.", "Натисніть «Увійти».", "Нажмите «Войти».")                     \
     PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
@@ -339,6 +341,7 @@ enum class GameLang : std::size_t {
     PREF_X(PoolLength, "Pool length", "Довжина пульки", "Длина пульки")                                                \
     PREF_X(Preferans, "PREFERANS", "ПРЕФЕРАНС", "ПРЕФЕРАНС")                                                           \
     PREF_X(Ranked, "Ranked", "Рейтингова", "Рейтинговая")                                                              \
+    PREF_X(ReadTermsToAccept, "Read to the end to accept.", "Дочитайте до кінця, щоб прийняти.", "Дочитайте до конца, чтобы принять.")\
     PREF_X(ResponsibleGreedy, "Responsible/Greedy", "Відповідальний/Жлобський", "Ответственный/Жлобский")              \
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
@@ -737,6 +740,30 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
 #pragma GCC diagnostic pop
     return defaultPhrases(lang);
 #endif
+}
+
+// The terms of use, which a new player reads to the end and accepts before signing up: one file per language, as the
+// phrases (`terms-en.txt`, `terms-ua.txt`, `terms.txt`). Every line is a block of its own, which the game wraps: `# `
+// the title, `> ` a note (centered and dimmer), `## ` a heading, `- ` an item of a list, anything else a paragraph.
+// A word that starts with `https://` is a link, which a click opens in a new tab. Empty lines are only for reading the
+// file.
+[[nodiscard]] constexpr auto termsOfUse(const GameLang lang) noexcept -> std::string_view
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wc23-extensions"
+    static constexpr char en[] = {
+#embed "../client/resources/text/terms-en.txt"
+    };
+    static constexpr char ua[] = {
+#embed "../client/resources/text/terms-ua.txt"
+    };
+    static constexpr char alt[] = {
+#embed "../client/resources/text/terms.txt"
+    };
+#pragma GCC diagnostic pop
+    const auto langs = std::array{
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+    return langs[std::to_underlying(lang)];
 }
 
 [[nodiscard]] constexpr auto getCloseReason(const std::uint16_t code) noexcept -> std::string_view

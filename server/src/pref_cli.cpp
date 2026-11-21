@@ -155,6 +155,7 @@ auto showUser(const GameData& data, const PlayerIdView playerId) -> void
         std::println("Games:    {}", user.games_size());
         std::println("Friends:  {}", user.friends_size());
         std::println("Subscription: {}", user.subscription() ? "yes" : "no");
+        std::println("Terms of use: {}", user.terms_accepted() ? "accepted" : "not accepted");
     });
 }
 

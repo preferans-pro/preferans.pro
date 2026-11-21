@@ -738,7 +738,7 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 //
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
 // functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
-// `addUser`):
+// `addUser`, `acceptTerms`):
 // what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
 // as everything ever played.
 struct GameStore {
@@ -834,8 +834,9 @@ struct GameStore {
         recordChange(AuthTokenRevoked{.playerId = PlayerId{playerId}, .authToken = std::string{serverAuthToken}});
     }
 
-    // A player has signed up: a new user, as `pref-cli add --user` makes one, with a name nobody has in any case.
-    // Returns the ID of the user, nothing when the name is taken (`isNameTaken`).
+    // A player has signed up: a new user, as `pref-cli add --user` makes one, with a name nobody has in any case, and
+    // with the terms of use accepted (the sign-up shows them first). Returns the ID of the user, nothing when the name
+    // is taken (`isNameTaken`).
     [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash) -> std::optional<PlayerId>
     {
         if (isNameTaken(playerName)) { return std::nullopt; }
@@ -845,6 +846,7 @@ struct GameStore {
         user.set_player_id(generateUuid());
         user.set_player_name(std::string{playerName});
         user.set_password(passwordHash);
+        user.set_terms_accepted(true);
         auto playerId = PlayerId{user.player_id()};
         if (current != nullptr) {
             current->players.try_emplace(
@@ -855,6 +857,15 @@ struct GameStore {
             UserAdded{
                 .playerId = playerId, .playerName = PlayerName{playerName}, .passwordHash = std::move(passwordHash)});
         return playerId;
+    }
+
+    // The user has read and accepted the terms of use, at a login: they aren't asked again
+    auto acceptTerms(const PlayerIdView playerId) -> void
+    {
+        const auto user = findUser(playerId);
+        if (not user or data.users(*user).terms_accepted()) { return; }
+        data.mutable_users(*user)->set_terms_accepted(true);
+        recordChange(TermsAccepted{.playerId = PlayerId{playerId}});
     }
 
     // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals

@@ -1,0 +1,68 @@
+# Terms of Use, Code of Conduct and Disclaimer
+> Version 1 of 18 November 2026
+
+Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
+
+In these terms, “we” are the people who run this Preferans server, “the game” is the game together with everything around it (the lobby, the phrases and messages that players send, and the ladder), and “you” are the person who creates the account.
+
+## 1. Your account
+- You must be at least 13 years old, or older if the law of your country requires that for using an online service on your own. If you are not yet an adult where you live, a parent or guardian must agree to these terms on your behalf.
+- One person, one account. Do not create accounts to get around a restriction, to manipulate the ladder or to pass yourself off as somebody else.
+- You are responsible for everything done with your account. Keep your password to yourself.
+- Your name must be decent: nothing offensive, hateful or sexual, and nothing that imitates another player or the administrators.
+
+## 2. Code of conduct
+Preferans is a game of memory, calculation and good company. Behave the way you would at a real table with people you respect.
+- Be respectful to every player, a friend or a stranger. Insults, harassment, threats, hate speech and discrimination of any kind are not allowed, whether in your messages or anywhere else in the game.
+- Banter about the cards is part of the game; making somebody feel unwelcome is not.
+- Leave politics, religion and similar topics out of the game: no propaganda, provocations or arguments about them, whether in your name or in your messages.
+- Do not flood the table with phrases or messages, and do not use them to advertise or to post links that have nothing to do with the game.
+- Respect the privacy of others: do not share personal information about other players, and do not publish their messages without their consent.
+- Finish the games you start. Leaving on purpose, or stalling to make the others give up, spoils the game for the other two players.
+- If somebody breaks these rules, do not answer in kind: report it privately (see section 9).
+
+## 3. Fair play
+- During a game, do not tell anybody, by any means, which cards you hold or how to play, beyond what the rules of Preferans allow.
+- Do not team up with another player against the third one, whether by phone, through another app, with hints in your messages or by sitting in the same room.
+- Do not use bots, scripts or any program that plays for you or advises you during a game.
+- Do not exploit bugs. If you find one, report it instead (see section 9).
+- Do not manipulate the ladder: no arranged results, no losing on purpose, no playing against your own accounts.
+
+## 4. Points, not money
+The game is played for points only. Points, ratings, stars and places on the ladder have no monetary value: they cannot be bought, sold or exchanged for money or for anything else of value. Playing for money, betting on games, or arranging either through the game is forbidden. If gambling has become a problem for you or for somebody close to you, please seek help.
+
+## 5. Your data
+To run the game, we store:
+- your name and your password, the password only as a one-way hash, never the password itself;
+- the tokens that keep you logged in, also only as hashes;
+- your games: the deals, the bids, the cards played and the scores, together with your rating, stars and seasons;
+- your list of friends, and whether you have a subscription.
+Other players see your name, rating and stars in the lobby and on the ladder. Your phrases and messages are seen only by the other players at your table; the server passes them on and does not keep them.
+Your browser keeps your player ID, your login token and your settings (in its local storage and in cookies), so that you stay logged in. Logging out removes the token from the browser.
+We use your data to run the game, and we do not sell it. You can ask the administrators privately (see section 9) to delete your account together with your games.
+
+## 6. Subscriptions
+Some features are available only to players with a subscription; a subscription comes with terms of its own.
+
+## 7. What we may do
+When these terms are broken, or to protect the game and its players, we may warn a player, limit or close an account, and remove games and results that were not played fairly. We decide in good faith, and we may not always explain every decision in detail.
+We may change the game, reset the ratings at the start of a new season, and suspend or end the service at any time.
+
+## 8. Disclaimer
+The game is provided “as is” and “as available”, without warranties of any kind. We do our best to keep it running, fair and free of errors, but we cannot guarantee that it will always be available, that it has no bugs, that the scoring is always right, or that no data is ever lost. The results recorded by the server are what counts; we may correct them when an error is found.
+We are not responsible for what other players write or do, or for anything that happens between players outside the game. Other players may use strong language in their phrases and messages.
+To the extent permitted by law, we are not liable for any indirect or consequential loss, for loss of data, or for any damage that results from using the game or from being unable to use it. Nothing in these terms limits any right that you have, or any liability that cannot be limited, under the law that applies to you.
+
+## 9. Open source and reports
+The source code of the game is open, under version 3 of the GNU Affero General Public License: anybody can read it, report a bug or suggest an improvement. These terms govern the use of this server; they do not limit any right that the license gives you.
+Bug reports and suggestions are public. Send security problems, complaints about other players and requests about your data privately, with “Report a vulnerability” on the page of private reports: only the administrators see them. Both kinds of reports need a GitHub account.
+- Bugs and suggestions: https://github.com/preferans-pro/preferans.pro/issues
+- Private reports: https://github.com/preferans-pro/preferans.pro/security
+
+## 10. Changes to these terms
+We may change these terms from time to time. The current version is always the one shown at sign-up, and we will try to let players know about important changes. If you keep playing after a change, you accept the new version; if you do not accept it, stop playing and ask us to delete your account.
+
+## 11. Agreement
+By pressing ACCEPT, you confirm that you have read and understood these terms, that you meet the age requirement, and that you agree to follow the code of conduct and the rules of fair play. If you do not agree, press DECLINE: the sign-up stops, and no account is created.
+
+> Have a good game, and may the talon be kind to you!

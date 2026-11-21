@@ -1054,8 +1054,19 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
         co_return PlayerSession{};
     }
     assert(login);
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    // NOLINTBEGIN(bugprone-unchecked-optional-access)
+    // a user who hasn't accepted the terms of use isn't logged in until they do: the client shows them and asks again
+    if (not login->termsAccepted) {
+        if (not loginRequest->accept_terms()) {
+            PREF_DI(login->playerId, TermsNotAccepted);
+            co_await sendToOne(ch, makeLoginTermsRequired());
+            co_return PlayerSession{};
+        }
+        co_await shared.acceptTerms(login->playerId);
+        PREF_I("terms of use accepted: {}, {}", PREF_V(playerName), PREF_V(login->playerId));
+    }
     co_return co_await logIn(server, ch, login->playerId, std::move(playerName));
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // A new user, made as `pref-cli add --user` makes one, and logged in at once. The answer is the one of a login when
@@ -1104,12 +1115,22 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
     if (not authRequest) { co_return PlayerSession{}; }
     const auto& playerId = authRequest->player_id();
     auto& shared = server.shared;
-    auto playerName = co_await shared.authenticate(playerId, toServerAuthToken(authRequest->auth_token()));
-    if (not playerName) {
+    auto user = co_await shared.authenticate(playerId, toServerAuthToken(authRequest->auth_token()));
+    if (not user) {
         auto error = fmt::format("unknown {} or wrong auth token", PREF_V(playerId));
         PREF_DW(error);
         co_await sendAuthError(ch, std::move(error));
         co_return PlayerSession{};
+    }
+    // as with the password (see `handleLoginRequest`)
+    if (not user->termsAccepted) {
+        if (not authRequest->accept_terms()) {
+            PREF_DI(playerId, TermsNotAccepted);
+            co_await sendToOne(ch, makeAuthTermsRequired());
+            co_return PlayerSession{};
+        }
+        co_await shared.acceptTerms(playerId);
+        PREF_I("terms of use accepted: {}, {}", PREF_V(user->playerName), PREF_V(playerId));
     }
     auto seat = co_await shared.seat(playerId);
     if (not seat) {
@@ -1124,7 +1145,7 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
             std::move(seat->table),
             ch,
             Player::Id{playerId},
-            std::move(*playerName),
+            std::move(user->playerName),
             seat->subscription,
             seat->sessionId,
             Authenticated{}));
