@@ -1682,8 +1682,14 @@ TEST_CASE("lobbies")
             REQUIRE_FALSE(mentionsAny(message, tableId == first.id ? secondIds : firstIds));
             ++linesOf[*tableId];
         }
+#ifdef NDEBUG
+        // Optimized builds omit the debug logs, but both tables still produce info logs.
+        REQUIRE(linesOf[first.id] > 0);
+        REQUIRE(linesOf[second.id] > 0);
+#else
         REQUIRE(linesOf[first.id] > 150);
         REQUIRE(linesOf[second.id] > 50);
+#endif
     }
 
     SECTION("a player who comes back to the lobby gets the ladder, which has the leagues of the players")

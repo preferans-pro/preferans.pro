@@ -44,7 +44,7 @@ docker run --privileged -ti -e DISPLAY=host.docker.internal:0 \
 ### Build
 
 ```
-./build.sh [<host>] [(ws | wss)] [<ws-port>] [(Debug | Release)]
+./build.sh [(Release | Debug | Bench | ASan | TSan)] [<host>] [(ws | wss)] [<ws-port>]
 ```
 Example:
 ```
@@ -52,45 +52,19 @@ Example:
 ```
 Equivalent to:
 ```
-./build.sh 0.0.0.0 ws 8080 Debug
+./build.sh Debug 0.0.0.0 ws 8080
 ```
 For Release:
 ```
-./build.sh preferans.pro wss 8080 Release
+./build.sh Release preferans.pro wss 8080
 ```
 
 ### Add User
 
-```
-cmake --build <build> --target pref-cli
-./<build>/bin/pref-cli ./server/data/game.db add --user <name> <password>
-```
-
-### Add Friends
-
-A player invites friends to their party (up to 3 players, who then play
-together), and players see each other's stats in Prefbuff only if they are
-friends. Friendship is mutual and can only be managed with `pref-cli`. A
-player without a party finds a game with FIND MATCH, which seats solo players
-together whoever they are.
+Requires a Debug build.
 
 ```
-./<build>/bin/pref-cli ./server/data/game.db add --friend <id> <friend-id>
-./<build>/bin/pref-cli ./server/data/game.db show --friends <id>
-./<build>/bin/pref-cli ./server/data/game.db remove --friend <id> <friend-id>
-```
-
-### Seasons
-
-The rating (MMR) is counted per season. Starting a new season finishes the current one and everyone begins
-from zero MMR again. Every player who has played in a finished season is in a league by their place: the
-winner is Champion, then Diamond (the top 2%), Platinum (10%), Gold (30%), Silver (60%) and Bronze. The badge next
-to the name is the league of the latest season the player was ranked in, with a crown for each season won.
-
-```
-./<build>/bin/pref-cli ./server/data/game.db add --season     # finish the current season, start a new one
-./<build>/bin/pref-cli ./server/data/game.db show --seasons   # seasons with their standings and leagues
-./<build>/bin/pref-cli ./server/data/game.db remove --season  # undo: merge the latest season into the previous one
+./build-dbg-server/bin/pref-cli server/data/game.db add --user <name> <password>
 ```
 
 ### Run
@@ -115,7 +89,8 @@ nginx
 ```
 * Start the WebSocket and HTTP server:
 ```
-nohup ./<build>/bin/server <ip-address> 8080 ./server/data/game.db \
+nohup ./build-server/bin/server <ip-address> 8080 ./server/data/game.db \
+    --threads=1 \
     --admin-port=9090 \
     --cert=/path/to/fullchain.pem \
     --key=/path/to/privkey.pem \
@@ -132,11 +107,6 @@ python3 ./tools/prefadmin/server.py ./server/data/game.db \
     --host 127.0.0.1 --port 9091 --game-server 127.0.0.1:9090 > prefadmin.log 2>&1 &
 ```
 
-### Data
-
-The data is an SQLite database (`./server/data/game.db`), created when it is missing. Back it up with
-`sqlite3 ./server/data/game.db ".backup <copy>"`.
-
 ### Test
 
 Requires a Debug build.
@@ -144,14 +114,12 @@ Requires a Debug build.
 #### Catch2
 
 ```
-cmake --build <build> --target test_server
-./<build>/bin/test_server
+./build-dbg-server/bin/test_server
 ```
 
 #### Pytest
 
 ```
-cmake --build <build> --target server pref-cli
 ./tests/run-tests.sh
 ```
 
@@ -160,16 +128,14 @@ cmake --build <build> --target server pref-cli
 Also runs UBSan and LeakSan.
 
 ```
-cmake -S server -B build-asan-server -GNinja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
-cmake --build build-asan-server --target test_server server
+./build.sh ASan
 ./build-asan-server/bin/test_server
 ```
 
 #### Thread Sanitizer
 
 ```
-cmake -S server -B build-tsan-server -GNinja -DCMAKE_BUILD_TYPE=Debug -DENABLE_THREAD_SANITIZER=ON
-cmake --build build-tsan-server --target test_server server
+./build.sh TSan
 ./build-tsan-server/bin/test_server
 ```
 
@@ -177,11 +143,19 @@ cmake --build build-tsan-server --target test_server server
 
 Hidden from the normal runs, so build it optimized. `many tables` seats the tables and plays a deal each;
 `many full games` plays whole games.
+
+Build the benchmark executable:
 ```
-cmake -S server -B build-bench-server -GNinja -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_FLAGS_DEBUG=-O2 -g -DNDEBUG"
-cmake --build build-bench-server --target test_server
-./build-bench-server/bin/test_server "[.benchmark]"      # both
-./build-bench-server/bin/test_server "many full games"   # one
+./build.sh Bench
+```
+Run both benchmarks:
+```
+./build-bench-server/bin/test_server "[.benchmark]"
+```
+Or run either benchmark separately:
+```
+./build-bench-server/bin/test_server "many full games"
+./build-bench-server/bin/test_server "many tables"
 ```
 The size is set by the environment: `PREF_BENCH_TABLES` (1024), `PREF_BENCH_GAMES` (games per table in
 `many full games`, 2), `PREF_BENCH_HISTORY_GAMES` (1000), `PREF_BENCH_THREADS` (as many as the machine has).
