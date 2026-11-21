@@ -14,6 +14,22 @@
 #include <emscripten/val.h>
 #include <emscripten/websocket.h>
 #include <range/v3/all.hpp>
+#include <raylib.h>
+
+#include <limits>
+
+namespace {
+
+bool guiOwnsMouse = true;
+
+// Raygui's lock also blocks text editing. Hide the pointer from windows that do not own it even when unlocked.
+[[nodiscard]] auto guiMousePosition() -> Vector2
+{
+    constexpr auto outside = -std::numeric_limits<float>::infinity();
+    return guiOwnsMouse ? GetMousePosition() : Vector2{outside, outside};
+}
+
+} // namespace
 
 #define RAYGUI_TEXTSPLIT_MAX_ITEMS 128
 #define RAYGUI_TEXTSPLIT_MAX_TEXT_SIZE 8192
@@ -25,7 +41,9 @@
 #define RAYGUI_MESSAGEBOX_BUTTON_HEIGHT 80
 #define RAYGUI_MESSAGEBOX_BUTTON_PADDING 40
 #define RAYGUI_IMPLEMENTATION
+#define GetMousePosition guiMousePosition
 #include <raygui.h>
+#undef GetMousePosition
 #include <raylib-cpp.hpp>
 #include <spdlog/spdlog.h>
 
@@ -5532,7 +5550,7 @@ auto drawAgreements(const float reservedTop) -> void
 
 auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
 {
-    const auto state = r::Mouse::GetPosition().CheckCollision(rec)
+    const auto state = guiOwnsMouse and r::Mouse::GetPosition().CheckCollision(rec)
         ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
         : GuiState{STATE_NORMAL};
     rec.Draw(getGuiColor(BUTTON, BASE + state * 3));
@@ -5981,7 +5999,7 @@ auto drawInputField(
     const auto fontSize = ctx().fontSizeS();
     const auto textPad = getStyle(TEXTBOX, TEXT_PADDING) + getStyle(TEXTBOX, BORDER_WIDTH);
     const auto mousePos = r::Mouse::GetPosition();
-    const auto isHovered = not GuiIsLocked() and mousePos.CheckCollision(rect);
+    const auto isHovered = guiOwnsMouse and mousePos.CheckCollision(rect);
     const auto state = isActive ? STATE_PRESSED : (isHovered ? STATE_FOCUSED : STATE_NORMAL);
     if (isActive) { rect.Draw(getGuiColor(TEXTBOX, BASE_COLOR_PRESSED)); }
     rect.DrawLines(getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
@@ -11388,8 +11406,8 @@ struct WindowEntry {
     // top of the others.
     bool (*isOpen)() = nullptr;
     // Draws it if it is open: called every frame, in the order of the stack, so that a window that does something while
-    // closed too (the login keeps its fields) goes on doing it. For mouse input, raygui is locked outside the
-    // receiving window (`isWindowLocked`). Custom controls ask `ownsMouse` and keyboard controls ask `hasKeyboard`.
+    // closed too (the login keeps its fields) goes on doing it. Raygui gets the pointer only for the window that owns
+    // it. Custom controls ask `ownsMouse` and keyboard controls ask `hasKeyboard`.
     void (*draw)(float reservedTop) = nullptr;
     // Where it is, after `draw`. Empty for a window that `draw` places itself (`addWindowRect`): one of several pieces
     // (the login with the virtual keyboard under it) or whose place is known only there.
@@ -11720,17 +11738,11 @@ auto beginWindowFrame() -> void
     }
 }
 
-// During mouse input, only the surface under the pointer can handle it. Idle frames stay unlocked
-// so raygui text boxes can receive keyboard input.
-[[nodiscard]] auto isWindowLocked(const WindowId id) -> bool
-{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and not ownsMouse(id)); }
-
-[[nodiscard]] auto isSceneLocked() -> bool
-{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and not sceneOwnsMouse()); }
-
-auto setGuiLocked(const bool isLocked) -> void
+// Block button and wheel input outside the owning surface. Raygui can still process keys on mouse-idle frames.
+auto setGuiMouseTarget(const bool ownsPointer) -> void
 {
-    if (isLocked) {
+    guiOwnsMouse = ownsPointer;
+    if (ctx().windows.isDragging or (ctx().windows.isMouseActive and not guiOwnsMouse)) {
         GuiLock();
     } else {
         GuiUnlock();
@@ -11745,10 +11757,11 @@ auto drawWindows(const float reservedTop) -> void
     for (const auto id : order) {
         const auto& window = windowEntry(id);
         ctx().windows.rects[windowIndex(id)].clear();
-        setGuiLocked(isWindowLocked(id));
+        setGuiMouseTarget(ownsMouse(id));
         window.draw(reservedTop);
         if (window.rect and window.isOpen()) { addWindowRect(id, window.rect()); }
     }
+    guiOwnsMouse = true;
     GuiUnlock();
 }
 
@@ -11764,7 +11777,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().target.BeginMode();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
     // The scene: the table or the lobby, and the toolbar, under the windows
-    setGuiLocked(isSceneLocked());
+    setGuiMouseTarget(sceneOwnsMouse());
     const auto reservedTop = drawWelcomeScreen();
     drawLogoutButton();
     if (isTableShown()) {
