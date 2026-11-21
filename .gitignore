@@ -10,7 +10,7 @@ client/resources/sounds/ready_check_requested.mp3
 client/resources/sounds/ready_check_succeeded.mp3
 client/resources/sounds/sound_track.mp3
 client/resources/text/phrases-extra.txt
-client/resources/text/phrases.txt
+client/resources/text/phrases-ru.txt
 client/resources/text/phrases-en.txt
 client/resources/text/phrases-ua.txt
 compile_commands.json

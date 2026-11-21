@@ -315,6 +315,13 @@ class Database:
         ).fetchone()
         return player_id if is_known else None
 
+    def has_subscription(self, player_id: str) -> bool:
+        """Whether the user has a subscription, which Prefbuff is for; nobody has one in a database of version 1."""
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            return False
+        row = self.db.execute("SELECT subscription FROM users WHERE player_id = ?", (player_id,)).fetchone()
+        return bool(row and row[0])
+
     def visible_player_ids(self, viewer_id: str) -> frozenset[str]:
         """The viewer and their friends: the ones whose stats the viewer is shown."""
         friends = self.db.execute("SELECT friend_id FROM friends WHERE player_id = ?", (viewer_id,))
@@ -535,7 +542,8 @@ def make_handler(store: DataStore):
             return
 
         def _authorize(self, database: Database | None) -> frozenset[str] | None:
-            """Returns the player IDs visible to the viewer, or sends 401 and returns None."""
+            """Returns the player IDs visible to the viewer, or sends 401 (not logged in) or 403 with
+            `subscription_required` (no subscription, which Prefbuff is for) and returns None."""
             cookies = self.headers.get("Cookie", "")
             viewer_id = (
                 database.authenticate(_cookie(cookies, PLAYER_ID_COOKIE), _cookie(cookies, AUTH_TOKEN_COOKIE))
@@ -544,6 +552,11 @@ def make_handler(store: DataStore):
             )
             if viewer_id is None or database is None:
                 _json_response(self, {"error": "Log in to Preferans to view stats"}, status=401)
+                return None
+            if not database.has_subscription(viewer_id):
+                _json_response(
+                    self, {"error": "Stats need a subscription", "subscription_required": True}, status=403
+                )
                 return None
             return database.visible_player_ids(viewer_id)
 

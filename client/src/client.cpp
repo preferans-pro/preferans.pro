@@ -527,7 +527,7 @@ auto withGuiState(const int newState, const bool condition, Draw&& draw)
 
 [[nodiscard]] constexpr auto localizeText(const GameText text, const GameLang lang) noexcept -> std::string_view
 {
-    static constexpr auto langs = std::array{&Localication::en, &Localication::ua, &Localication::alt};
+    static constexpr auto langs = std::array{&Localication::en, &Localication::ua, &Localication::ru};
     return localization[std::to_underlying(text)].*langs[std::to_underlying(lang)];
 }
 
@@ -1228,7 +1228,7 @@ struct Context {
 
     [[nodiscard]] constexpr auto localizeBid(const std::string_view bid) const noexcept -> std::string_view
     {
-        if (lang == GameLang::Alternative) {
+        if (lang == GameLang::Russian) {
             if (bid == PREF_NINE_WT) { return PREF_NINE " БП"; }
             if (bid == PREF_MISER) { return pref::localizeText(GameText::Miser, lang); }
             if (bid == PREF_MISER_WT) { return "Миз.БП"; }
@@ -7682,7 +7682,7 @@ auto loadDeck(const std::string_view deck) -> void
         const auto eng = localizeText(key, GameLang::English);
         if (text == eng
             or text == localizeText(key, GameLang::Ukrainian)
-            or text == localizeText(key, GameLang::Alternative)) {
+            or text == localizeText(key, GameLang::Russian)) {
             return eng;
         }
     }
@@ -7691,11 +7691,15 @@ auto loadDeck(const std::string_view deck) -> void
 
 auto loadLang(const std::string_view lang) -> void
 {
-    const auto name = lang | ToLower | ToString;
-    static constexpr auto langs = std::array{"english", "ukrainian", "alternative"};
+    // "alternative" is what the Russian language was called before, which a browser may still have saved.
+    const auto name = std::invoke([&] {
+        auto result = lang | ToLower | ToString;
+        return result == "alternative" ? std::string{"russian"} : result;
+    });
+    static constexpr auto langs = std::array{"english", "ukrainian", "russian"};
     ctx().lang = std::invoke([&] {
         if (name == "ukrainian") { return pref::GameLang::Ukrainian; }
-        if (name == "alternative") { return pref::GameLang::Alternative; }
+        if (name == "russian") { return pref::GameLang::Russian; }
         return pref::GameLang::English;
     });
     ctx().settingsMenu.loadedLang = name;
@@ -8052,7 +8056,7 @@ auto drawSettingsMenu() -> void
     const auto lang = std::vector{
         ctx().localizeText(GameText::English),
         ctx().localizeText(GameText::Ukrainian),
-        ctx().localizeText(GameText::Alternative),
+        ctx().localizeText(GameText::Russian),
     };
     const auto colorScheme = std::vector{
         ctx().localizeText(GameText::Dracula),
@@ -9527,7 +9531,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawVoiceButton();
         }
         drawLadderButton();
-        drawStatButton();
+        if (ctx().hasSubscription) { drawStatButton(); } // Prefbuff is for the players with a subscription
     }
     drawSettingsButton();
     drawVirtualKeyboardButton();
@@ -9564,7 +9568,7 @@ Usage:
 Options:
     -h --help               Show this screen.
     --url=<url>             WebSocket URL [default: ws://0.0.0.0:8080]
-    --language=<name>       Language to use [default: english]. Options: english, ukrainian, alternative
+    --language=<name>       Language to use [default: english]. Options: english, ukrainian, russian
     --color-scheme=<name>   Color scheme to use [default: dracula]
                             Options: dracula, genesis, amber, dark, cyber, jungle, lavanda, bluish)";
 } // namespace

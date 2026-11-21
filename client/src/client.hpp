@@ -218,7 +218,7 @@ inline constexpr auto BidOriginY = (VirtualH - BidMenuH) / 2.f - VirtualH / 10.8
 enum class GameLang : std::size_t {
     English,
     Ukrainian,
-    Alternative,
+    Russian,
     Count,
 };
 
@@ -227,7 +227,6 @@ enum class GameLang : std::size_t {
     PREF_X(ACCEPT, "ACCEPT", "ПРИЙНЯТИ", "ПРИНЯТЬ")                                                                    \
     PREF_X(AcceptTermsToLogIn, "Accept the terms to log in.", "Прийміть умови, щоб увійти.", "Примите условия, чтобы войти.")\
     PREF_X(Agreements, "AGREEMENTS", "ДОМОВЛЕНОСТІ", "СОГЛАШЕНИЯ")                                                     \
-    PREF_X(Alternative, "Alternative", "Альтернативна", "Альтернативный")                                              \
     PREF_X(Amber, "Amber", "Бурштин", "Янтарь")                                                                        \
     PREF_X(Arithmetic123, "Arithmetic (1, 2, 3)", "Арифметична (1, 2, 3)", "Арифметическая (1, 2, 3)")                 \
     PREF_X(AskToJoinParty, "Ask to join the party", "Попроситися до групи", "Попроситься в группу")                    \
@@ -344,6 +343,7 @@ enum class GameLang : std::size_t {
     PREF_X(ReadTermsToAccept, "Read to the end to accept.", "Дочитайте до кінця, щоб прийняти.", "Дочитайте до конца, чтобы принять.")\
     PREF_X(ResponsibleGreedy, "Responsible/Greedy", "Відповідальний/Жлобський", "Ответственный/Жлобский")              \
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
+    PREF_X(Russian, "Russian", "Російська", "Русский")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
     PREF_X(Reveals, "Reveals", "Відкривається", "Открывается")                                                         \
     PREF_X(RepeatPassword, "Type the password again.", "Введіть пароль ще раз.", "Введите пароль ещё раз.")            \
@@ -655,7 +655,7 @@ enum class GameLang : std::size_t {
 // clang-format on
 
 enum class GameText : std::size_t {
-#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_ALT) PREF_TEXT_ID,
+#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU) PREF_TEXT_ID,
     PREF_GAME_TEXT
 #undef PREF_X
         Count
@@ -665,12 +665,12 @@ struct Localication {
     GameText id = GameText::None;
     std::string_view en;
     std::string_view ua;
-    std::string_view alt;
+    std::string_view ru;
 };
 
 inline constexpr auto localization = std::array{
-#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_ALT)                                                \
-    Localication{GameText::PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_ALT},
+#define PREF_X(PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU)                                                \
+    Localication{GameText::PREF_TEXT_ID, PREF_LANG_EN, PREF_LANG_UA, PREF_LANG_RU},
     PREF_GAME_TEXT
 #undef PREF_X
 };
@@ -682,9 +682,9 @@ inline constexpr auto TenGameButtons = std::array{GameText::Check, GameText::Tru
 inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::Closed};
 
 // The phrases come in sets of files, one file per language (`GameLang`): `<set>-en.txt`, `<set>-ua.txt` and
-// `<set>.txt` (Alternative). Line N of every file of a set is the same phrase, which is how a phrase sent in one
+// `<set>-ru.txt`. Line N of every file of a set is the same phrase, which is how a phrase sent in one
 // language is shown in another (`localizePhrase` in client.cpp). The default set is in the repository; the private
-// one (`phrases*.txt`) is not, and a missing translation of it falls back to `phrases.txt`.
+// one (`phrases*.txt`) is not, and a missing translation of it falls back to `phrases-ru.txt`.
 [[nodiscard]] constexpr auto defaultPhrases(const GameLang lang) noexcept -> std::string_view
 {
 #pragma GCC diagnostic push
@@ -695,17 +695,17 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
     static constexpr char ua[] = {
 #embed "../client/resources/text/default-phrases-ua.txt"
     };
-    static constexpr char alt[] = {
-#embed "../client/resources/text/default-phrases.txt"
+    static constexpr char ru[] = {
+#embed "../client/resources/text/default-phrases-ru.txt"
     };
 #pragma GCC diagnostic pop
     const auto langs = std::array{
-        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{ru, sizeof(ru)}};
     return langs[std::to_underlying(lang)];
 }
 
 #if defined(__has_embed)
-#if __has_embed("../client/resources/text/phrases.txt")
+#if __has_embed("../client/resources/text/phrases-ru.txt")
 #define PREF_HAS_PRIVATE_PHRASES 1
 #endif
 #endif
@@ -715,26 +715,26 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wc23-extensions"
 #if defined(PREF_HAS_PRIVATE_PHRASES)
-    static constexpr char alt[] = {
-#embed "../client/resources/text/phrases.txt"
+    static constexpr char ru[] = {
+#embed "../client/resources/text/phrases-ru.txt"
     };
     static constexpr char en[] = {
 #if __has_embed("../client/resources/text/phrases-en.txt")
 #embed "../client/resources/text/phrases-en.txt"
 #else
-#embed "../client/resources/text/phrases.txt"
+#embed "../client/resources/text/phrases-ru.txt"
 #endif
     };
     static constexpr char ua[] = {
 #if __has_embed("../client/resources/text/phrases-ua.txt")
 #embed "../client/resources/text/phrases-ua.txt"
 #else
-#embed "../client/resources/text/phrases.txt"
+#embed "../client/resources/text/phrases-ru.txt"
 #endif
     };
 #pragma GCC diagnostic pop
     const auto langs = std::array{
-        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{ru, sizeof(ru)}};
     return langs[std::to_underlying(lang)];
 #else
 #pragma GCC diagnostic pop
@@ -743,7 +743,7 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
 }
 
 // The terms of use, which a new player reads to the end and accepts before signing up: one file per language, as the
-// phrases (`terms-en.txt`, `terms-ua.txt`, `terms.txt`). Every line is a block of its own, which the game wraps: `# `
+// phrases (`terms-en.txt`, `terms-ua.txt`, `terms-ru.txt`). Every line is a block of its own, which the game wraps: `# `
 // the title, `> ` a note (centered and dimmer), `## ` a heading, `- ` an item of a list, anything else a paragraph.
 // A word that starts with `https://` is a link, which a click opens in a new tab. Empty lines are only for reading the
 // file.
@@ -757,12 +757,12 @@ inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::
     static constexpr char ua[] = {
 #embed "../client/resources/text/terms-ua.txt"
     };
-    static constexpr char alt[] = {
-#embed "../client/resources/text/terms.txt"
+    static constexpr char ru[] = {
+#embed "../client/resources/text/terms-ru.txt"
     };
 #pragma GCC diagnostic pop
     const auto langs = std::array{
-        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{ru, sizeof(ru)}};
     return langs[std::to_underlying(lang)];
 }
 

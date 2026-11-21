@@ -930,6 +930,7 @@
       comparisonError: "",
       comparisonCacheKey: "",
       signedOut: false,
+      subscriptionRequired: false,
       playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
@@ -1392,8 +1393,9 @@
         .replaceAll("♦", `<span class="suit-red">♦</span>`);
     }
 
+    // Not logged in to the game (401), or logged in without a subscription, which the stats are for (403).
     function isUnauthorized(err) {
-      return err?.status === 401;
+      return err?.status === 401 || Boolean(err?.subscriptionRequired);
     }
 
     async function api(path) {
@@ -1401,6 +1403,8 @@
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}: ${path}`);
         err.status = res.status;
+        const body = await res.json().catch(() => null);
+        err.subscriptionRequired = Boolean(body?.subscription_required);
         throw err;
       }
       const body = await res.json();
@@ -1408,8 +1412,9 @@
       return body;
     }
 
-    function showSignedOut() {
+    function showSignedOut(err) {
       state.signedOut = true;
+      state.subscriptionRequired = Boolean(err?.subscriptionRequired);
       state.users = [];
       state.games = [];
       state.gameDetails = null;
@@ -2053,7 +2058,7 @@
         }
       } catch (err) {
         if (isUnauthorized(err)) {
-          showSignedOut();
+          showSignedOut(err);
           return;
         }
         throw err;
@@ -3003,7 +3008,9 @@
       const prevGamesScrollTop = content.querySelector(".games-table-wrap")?.scrollTop ?? 0;
       const prevFilteredScrollTop = content.querySelector(".filtered-table-wrap")?.scrollTop ?? 0;
       if (state.signedOut) {
-        content.innerHTML = `<div class="empty">Log in to to the game to view stats.</div>`;
+        content.innerHTML = state.subscriptionRequired
+          ? `<div class="empty">The stats are for the players with a subscription.</div>`
+          : `<div class="empty">Log in to the game to view stats.</div>`;
         return;
       }
       if (state.comparisonMode) {
@@ -3534,7 +3541,7 @@
           await loadUsers();
         } catch (err) {
           if (!isUnauthorized(err)) throw err;
-          showSignedOut();
+          showSignedOut(err);
           return;
         }
         state.signedOut = false;
@@ -3691,7 +3698,7 @@
         startAutoRefresh();
       } catch (err) {
         if (isUnauthorized(err)) {
-          showSignedOut();
+          showSignedOut(err);
           startAutoRefresh();
           return;
         }
