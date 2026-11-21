@@ -38,6 +38,7 @@ Usage:
   pref-cli <path> add --friend <id> <friend>...
   pref-cli <path> add --season
   pref-cli <path> add --subscription <id>...
+  pref-cli <path> add --terms <id>...
   pref-cli <path> show --users
   pref-cli <path> show --user <id>...
   pref-cli <path> show --games <id>...
@@ -53,6 +54,7 @@ Usage:
   pref-cli <path> remove --friend <id> <friend>...
   pref-cli <path> remove --season
   pref-cli <path> remove --subscription <id>...
+  pref-cli <path> remove --terms <id>...
   pref-cli (-h | --help)
 
 A player ID (<id>, <friend>) can be abbreviated, as git abbreviates hashes: a unique prefix of 4 characters at least,
@@ -395,8 +397,8 @@ auto removeFriend(GameData& data, const PlayerIdView playerId, const PlayerIdVie
 }
 
 // The server reads the database only at startup and keeps writing the changes of what it has in its memory
-auto printServerNote() -> void
-{ std::println("Note: the server must be stopped while seasons are changed, otherwise it doesn't see the change"); }
+auto printServerNote(const std::string_view what) -> void
+{ std::println("Note: the server must be stopped while {} changed, otherwise it doesn't see the change", what); }
 
 auto addSeason(GameData& data) -> void
 {
@@ -410,7 +412,7 @@ auto addSeason(GameData& data) -> void
     std::println("Season {} is finished:", finishedId);
     printStandings(standings, true);
     std::println("Season {} is started: everyone begins from zero MMR", season.id());
-    printServerNote();
+    printServerNote("seasons are");
 }
 
 auto removeSeason(GameData& data) -> void
@@ -421,7 +423,7 @@ auto removeSeason(GameData& data) -> void
         return;
     }
     std::println("Season {} is removed: season {} is current again", removedId, currentSeasonId(data));
-    printServerNote();
+    printServerNote("seasons are");
 }
 
 auto removeUser(GameData& data, const PlayerNameView playerId) -> void
@@ -472,10 +474,18 @@ auto setSubscription(GameData& data, const PlayerIdView playerId, const bool sub
     });
 }
 
-auto printSubscriptionNote() -> void
+// A user who hasn't accepted the terms of use is asked to accept them at the next login, with the password or with a
+// token, and isn't logged in until they do
+auto setTermsAccepted(GameData& data, const PlayerIdView playerId, const bool accepted) -> void
 {
-    std::println(
-        "Note: the server must be stopped while subscriptions are changed, otherwise it doesn't see the change");
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([playerId, accepted](User& user) {
+        if (user.terms_accepted() == accepted) {
+            PREF_W("{} {} the terms of use already", PREF_V(playerId), accepted ? "has accepted" : "hasn't accepted");
+            return;
+        }
+        user.set_terms_accepted(accepted);
+        PREF_I("{} the terms of use: {}", accepted ? "Accepted" : "Revoked the acceptance of", PREF_V(playerId));
+    });
 }
 
 using Errors = std::vector<std::string>;
@@ -638,7 +648,10 @@ auto run(const std::map<std::string, docopt::value>& args) -> int
                 for (const auto& playerId : playerIds) { removeGames(data, playerId); }
             } else if (isSet("--subscription")) {
                 for (const auto& playerId : playerIds) { setSubscription(data, playerId, false); }
-                printSubscriptionNote();
+                printServerNote("subscriptions are");
+            } else if (isSet("--terms")) {
+                for (const auto& playerId : playerIds) { setTermsAccepted(data, playerId, false); }
+                printServerNote("the terms of use are");
             }
         }
         storeGameData(path, data, Games::None);
@@ -659,11 +672,16 @@ auto run(const std::map<std::string, docopt::value>& args) -> int
             }
             if (not std::empty(errors)) { return failWith(errors); }
             for (const auto& friendId : friendIds) { addFriend(data, playerIds.front(), friendId); }
-        } else if (isSet("--subscription")) {
+        } else if (isSet("--subscription") or isSet("--terms")) {
             const auto playerIds = playerIdsOf("<id>");
             if (not std::empty(errors)) { return failWith(errors); }
-            for (const auto& playerId : playerIds) { setSubscription(data, playerId, true); }
-            printSubscriptionNote();
+            if (isSet("--subscription")) {
+                for (const auto& playerId : playerIds) { setSubscription(data, playerId, true); }
+                printServerNote("subscriptions are");
+            } else {
+                for (const auto& playerId : playerIds) { setTermsAccepted(data, playerId, true); }
+                printServerNote("the terms of use are");
+            }
         }
         storeGameData(path, data, Games::None);
     }

@@ -113,6 +113,28 @@ def test_subscriptions(cli, users):
     assert subscribed(cli) == {b}
 
 
+def accepted_terms(cli):
+    return {row[0] for row in query(cli, 'SELECT player_id FROM users WHERE terms_accepted = 1')}
+
+
+def test_terms(cli, users):
+    """A user made with pref-cli hasn't accepted the terms of use; pref-cli marks them accepted or not."""
+    a, b, c, d = users
+    assert accepted_terms(cli) == set()
+    assert 'Terms of use: not accepted' in cli('show', '--user', a).stdout
+    assert cli('add', '--terms', a, MISSING, check=False).returncode == 1
+    assert accepted_terms(cli) == set()
+    cli('add', '--terms', a, b, c)
+    assert accepted_terms(cli) == {a, b, c}
+    assert 'Terms of use: accepted' in cli('show', '--user', a).stdout
+    # accepted already: a warning, not an error
+    cli('add', '--terms', a)
+    assert cli('remove', '--terms', a, MISSING, check=False).returncode == 1
+    assert accepted_terms(cli) == {a, b, c}
+    cli('remove', '--terms', a, c, d)
+    assert accepted_terms(cli) == {b}
+
+
 def test_users(cli, users):
     a, b, c, d = users
     cli('add', '--friend', d, a, b, c)
