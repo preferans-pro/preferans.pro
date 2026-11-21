@@ -13,13 +13,15 @@ BUILD_TYPE=${4:-Release}
 if [[ "$BUILD_TYPE" == "Debug" ]]; then
     SERVER_DIR="build-dbg-server"
     CLIENT_DIR="build-dbg-client"
+    SERVER_TARGETS="server pref-cli test_server"
 else
     SERVER_DIR="build-server"
     CLIENT_DIR="build-client"
+    SERVER_TARGETS="server pref-cli"
 fi
 
 cmake -S server -B $SERVER_DIR -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE $( [[ "$WS_PROTOCOL" == "wss" ]] && echo "-DPREF_SSL=ON" )
-cmake --build $SERVER_DIR --target server pref-cli
+cmake --build $SERVER_DIR --target $SERVER_TARGETS
 mkdir -p ./server/data
 
 source /etc/profile.d/emscripten.sh

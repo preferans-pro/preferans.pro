@@ -426,7 +426,7 @@ function ago(t) {
   return `<span title="${esc(fmtDateTime(t))}">${text}</span>`;
 }
 // The leagues, the lowest first, as prefdata.LEAGUES: a league of a season is of the players who have played in it,
-// by their place (see Seasons in AGENTS.md)
+// by their place (prefdata.league_for_place)
 const LEAGUES = ["bronze", "silver", "gold", "platinum", "diamond", "champion"];
 const LEAGUE_NAMES = { bronze: "Bronze", silver: "Silver", gold: "Gold", platinum: "Platinum", diamond: "Diamond", champion: "Champion" };
 const leagueRank = (name) => LEAGUES.indexOf(name);
