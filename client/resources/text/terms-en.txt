@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 3 of 19 November 2026
+> Version 4 of 20 November 2026
 
 Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
 
@@ -39,18 +39,24 @@ To run the game, we store:
 - your avatar, if you have uploaded one;
 - the tokens that keep you logged in, also only as hashes;
 - your games: the deals, the bids, the cards played and the scores, together with your rating, stars and seasons;
-- your list of friends, the friend requests you have sent and received, and whether you have a subscription.
+- your list of friends, the friend requests you have sent and received, and whether you have a subscription;
+- when you created your account, and when and for how long you were logged in: the start and the length of each session, with the kind of app you used (the browser or the desktop app) and its version. We don’t store your IP address;
+- the history of your account: your previous names, and when you changed your name, your password (never the password itself) or your avatar, and when you accepted these terms;
+- the decisions of the administrators about your account: warnings, suspensions with their reason and end, and the other measures of section 7.
+The administrators see this data, to run the game and to keep it fair.
 Other players see your name, rating and stars in the lobby and on the ladder, and your avatar in the lobby and at the table. Your phrases and messages are seen only by the other players at your table; the server passes them on and does not keep them.
 A player who knows your ID (your profile shows it, for you to give to your friends) can find you by it and see your name and avatar; nobody can search for you by your name. Whoever finds you can send you a friend request, and it is up to you whether to accept it. Your friends see your name and avatar in their list, and whether you are online and in a party.
 When you upload an avatar, the game sends the server only a small square copy of the middle of your picture, 128 by 128 pixels, and nothing else of the file (such as where and when a photo was taken).
 Your browser keeps your player ID, your login token and your settings (in its local storage and in cookies), so that you stay logged in. Logging out removes the token from the browser.
-We use your data to run the game, and we do not sell it. You can delete your account yourself at any time outside a game: DELETE ACCOUNT in your profile (SETTINGS → PROFILE), with your password. Your account, your avatar, your login tokens, your friends list, your friend requests and your results are removed for good; games you played with others stay in their history, without your account.
+We use your data to run the game, and we do not sell it. You can delete your account yourself at any time outside a game: DELETE ACCOUNT in your profile (SETTINGS → PROFILE), with your password. Your account, your avatar, your login tokens, your friends list, your friend requests, your results, your sessions and the history of your account are removed for good; games you played with others stay in their history, without your account. The record of the administrators’ decisions about your account (such as a suspension) is kept, so that a suspension can’t be got around with a new account.
 
 ## 6. Subscriptions
 Some features are available only to players with a subscription; a subscription comes with terms of its own.
 
 ## 7. What we may do
 When these terms are broken, or to protect the game and its players, we may warn a player, change a name or remove an avatar that breaks these terms, limit or close an account, and remove games and results that were not played fairly. We decide in good faith, and we may not always explain every decision in detail.
+A suspended account can’t log in until the suspension ends, or ever if it is permanent; when you try, you are told why and until when. A player may also be disconnected from the game, which ends a game in progress for the others, as leaving does, and an administrator may reset a password or log an account out on every device. We keep a record of these decisions.
+From time to time we may show an announcement to everyone who is online, for example before maintenance. During maintenance, new logins and new games may be refused for a while, while the games in progress are allowed to finish.
 We may change the game, reset the ratings at the start of a new season, and suspend or end the service at any time.
 
 ## 8. Disclaimer

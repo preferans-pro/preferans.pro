@@ -16,11 +16,25 @@ message PPlayer {
   int32 avatar_version = 4; // of the picture of the player (see `Avatar`), 0 when they have none
 }
 
+// What the client of a player is: the browser (the WebAssembly build) or the desktop app
+enum ClientKind {
+  CLIENT_UNKNOWN = 0; // a client older than this
+  CLIENT_WEB = 1;
+  CLIENT_NATIVE = 2;
+}
+
+// Told with a login, kept with the session of the player (the `logins` of the database)
+message ClientInfo {
+  ClientKind kind = 1;
+  string version = 2; // of the client: printable ASCII, at most `MaxClientVersionLength` characters are kept
+}
+
 message LoginRequest {
   string player_name = 1 [features.(pb.cpp).string_type=STRING];
   string password = 2;
   // The player has read and accepted the terms of use: asked for when the user hasn't accepted them yet
   bool accept_terms = 3;
+  ClientInfo client = 4;
 }
 
 message LoginResponse {
@@ -39,6 +53,7 @@ message AuthRequest {
   string player_id = 1;
   string auth_token = 2;
   bool accept_terms = 3; // as in LoginRequest
+  ClientInfo client = 4;
 }
 
 message AuthResponse {
@@ -55,6 +70,7 @@ message AuthResponse {
 message SignUpRequest {
   string player_name = 1 [features.(pb.cpp).string_type=STRING];
   string password = 2;
+  ClientInfo client = 3;
 }
 
 enum SignUpError {
@@ -589,6 +605,18 @@ message User {
   // The friend requests of the user not answered yet: whom they have asked to be friends. A friendship (`friends`,
   // on both sides) exists only once the other one accepts.
   repeated string /*player_id*/ friend_requests = 10;
+  // An administrator: logs in to Prefadmin, which acts on the running server. Given and taken with pref-cli, or by
+  // another administrator.
+  bool admin = 11;
+  // When the user signed up, and when their latest session ended: the clock of UserGame.timestamp, 0 when it isn't
+  // known (the users made before these were kept, a user who has never logged in)
+  int64 created = 12;
+  int64 last_seen = 13;
+  // Suspended by an administrator: not logged in until `banned_until` (the clock of UserGame.timestamp), or ever when
+  // it is 0. A ban that has ended is no ban.
+  bool banned = 14;
+  int64 banned_until = 15;
+  string ban_reason = 16;
   int32 version = 100;
 }
 

@@ -77,6 +77,12 @@ constexpr auto MaxDefaultThreads = 4U;
 [[nodiscard]] auto defaultThreads() -> std::uint32_t
 { return std::clamp(std::thread::hardware_concurrency(), 1U, MaxDefaultThreads); }
 
+#ifdef NDEBUG
+constexpr auto BuildType = std::string_view{"release"};
+#else // NDEBUG
+constexpr auto BuildType = std::string_view{"debug (with assertions)"};
+#endif // NDEBUG
+
 // Argon2 takes ~70 ms and 64 MiB per check. Two threads keep a burst of logins (e.g. after a restart) moving, and cap
 // what wrong passwords can cost at 128 MiB and two cores, which the game threads share with them meanwhile. Most
 // reconnects use the auth token and need no check at all.
@@ -185,6 +191,8 @@ auto runServer(const int argc, const char* const argv[]) -> int
         }};
         server.emplace(ex, std::move(store), passwordCheckers.get_executor(), writer.get_executor());
         server->shared.maxTables = maxTables;
+        // the start of every run is in the data: a session still open from the run before ended by it at the latest
+        server->shared.store.recordEvent(makeEvent(event_kind::ServerStart, {}, {}, {}, std::string{BuildType}));
         // What this run of the server works with: decided here, at startup, on the machine it runs on, not where it
         // was built
         PREF_I(
@@ -196,11 +204,7 @@ auto runServer(const int argc, const char* const argv[]) -> int
 #else // PREF_SSL
             "off",
 #endif // PREF_SSL
-#ifdef NDEBUG
-            "release");
-#else // NDEBUG
-            "debug (with assertions)");
-#endif // NDEBUG
+            BuildType);
         PREF_I(
             "configuration: data: {}",
             std::empty(server->shared.store.path) ? "none, nothing is stored" : server->shared.store.path.string());

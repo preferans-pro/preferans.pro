@@ -12,6 +12,7 @@
 #include <range/v3/all.hpp>
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <expected>
@@ -39,6 +40,8 @@ Usage:
   pref-cli <path> add --season
   pref-cli <path> add --subscription <id>...
   pref-cli <path> add --terms <id>...
+  pref-cli <path> add --admin <id>...
+  pref-cli <path> add --ban <id>... [--until=<date>] [--reason=<text>]
   pref-cli <path> show --users
   pref-cli <path> show --user <id>...
   pref-cli <path> show --games <id>...
@@ -55,10 +58,15 @@ Usage:
   pref-cli <path> remove --season
   pref-cli <path> remove --subscription <id>...
   pref-cli <path> remove --terms <id>...
+  pref-cli <path> remove --admin <id>...
+  pref-cli <path> remove --ban <id>...
   pref-cli (-h | --help)
 
 A player ID (<id>, <friend>) can be abbreviated, as git abbreviates hashes: a unique prefix of 4 characters at least,
 in any case (ea2e9ef0 for ea2e9ef0-27aa-47d1-94ca-a7914952d1b5).
+
+An administrator (--admin) logs in to Prefadmin (tools/prefadmin). A banned player (--ban) isn't logged in until the
+date (YYYY-MM-DD, the start of that day), or ever without one.
 )";
 
 // Where a command takes several values (`<id>...`), it does the same for each of them, and the changes of all go in
@@ -90,7 +98,11 @@ auto listUsers(const GameData& data) -> void
             nameWidth,
             seasonMmr(data, user, season),
             formatStars(halfStarsOf(halfStars, user.player_id())),
-            user.subscription() ? " | subscription" : "");
+            fmt::format(
+                "{}{}{}",
+                user.subscription() ? " | subscription" : "",
+                user.admin() ? " | admin" : "",
+                isBanned(user, localTimeSinceEpochInSec()) ? " | banned" : ""));
     });
 }
 
@@ -147,6 +159,18 @@ auto showSeasons(const GameData& data) -> void
     }
 }
 
+// Whether the user is banned: until when, with the reason; a ban that has ended is no ban
+[[nodiscard]] auto formatBan(const User& user) -> std::string
+{
+    if (not user.banned()) { return "no"; }
+    const auto reason = std::empty(user.ban_reason()) ? std::string{} : fmt::format(", {}", user.ban_reason());
+    if (user.banned_until() == 0) { return fmt::format("for good{}", reason); }
+    if (not isBanned(user, localTimeSinceEpochInSec())) {
+        return fmt::format("no (the ban ended {}{})", formatDate(user.banned_until()), reason);
+    }
+    return fmt::format("until {}{}", formatDate(user.banned_until()), reason);
+}
+
 auto showUser(const GameData& data, const PlayerIdView playerId) -> void
 {
     userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&data](const User& user) {
@@ -164,6 +188,13 @@ auto showUser(const GameData& data, const PlayerIdView playerId) -> void
         std::println("Terms of use: {}", user.terms_accepted() ? "accepted" : "not accepted");
         const auto version = user.avatar_version();
         std::println("Avatar:   {}", version != 0 ? fmt::format("yes, version {}", version) : std::string{"no"});
+        std::println("Admin:    {}", user.admin() ? "yes" : "no");
+        std::println("Banned:   {}", formatBan(user));
+        const auto formatWhen = [](const std::int64_t time) {
+            return time != 0 ? fmt::format("{} {}", formatDate(time), formatTime(time)) : std::string{"unknown"};
+        };
+        std::println("Signed up: {}", formatWhen(user.created()));
+        std::println("Last seen: {}", formatWhen(user.last_seen()));
     });
 }
 
@@ -362,6 +393,7 @@ auto addUser(GameData& data, const PlayerName& name, const std::string& password
     newUser.set_player_name(name);
     newUser.set_password(hashPassword(password));
     newUser.set_version(1);
+    newUser.set_created(localTimeSinceEpochInSec());
     PREF_I("Added profileId: {}", newUser.player_id());
 }
 
@@ -488,7 +520,67 @@ auto setTermsAccepted(GameData& data, const PlayerIdView playerId, const bool ac
     });
 }
 
+// An administrator logs in to Prefadmin
+auto setAdmin(GameData& data, const PlayerIdView playerId, const bool admin) -> void
+{
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([playerId, admin](User& user) {
+        if (user.admin() == admin) {
+            PREF_W("{} {} already", PREF_V(playerId), admin ? "is an administrator" : "isn't an administrator");
+            return;
+        }
+        user.set_admin(admin);
+        PREF_I("{} an administrator: {}", admin ? "Made" : "Removed", PREF_V(playerId));
+    });
+}
+
+// A banned user isn't logged in until the time (0: ever); unbanned, the time and the reason go
+auto setBan(GameData& data, const PlayerIdView playerId, const bool banned, const std::int64_t until, std::string reason)
+    -> void
+{
+    userByPlayerId(data, playerId) | LogOnNone(playerId) | OnValue([&](User& user) {
+        if (not banned and not user.banned()) {
+            PREF_W("{} isn't banned already", PREF_V(playerId));
+            return;
+        }
+        user.set_banned(banned);
+        user.set_banned_until(banned ? until : 0);
+        user.set_ban_reason(banned ? reason : std::string{});
+        if (banned) {
+            PREF_I("Banned {}: {}", PREF_V(playerId), until != 0 ? fmt::format("until {}", formatDate(until)) : "for good");
+        } else {
+            PREF_I("Unbanned {}", PREF_V(playerId));
+        }
+    });
+}
+
 using Errors = std::vector<std::string>;
+
+// A date, YYYY-MM-DD: the start of that day, on the clock of the data (`localTimeSinceEpochInSec`), which is to come
+[[nodiscard]] auto parseFutureDate(const std::string_view arg) -> std::expected<std::int64_t, std::string>
+{
+    const auto invalid = std::unexpected{fmt::format("invalid date {}, not YYYY-MM-DD", arg)};
+    if (std::size(arg) != 10 or arg[4] != '-' or arg[7] != '-') { return invalid; }
+    const auto number = [&](const std::size_t from, const std::size_t count) -> std::optional<int> {
+        auto value = 0;
+        const auto* const first = std::next(std::data(arg), static_cast<std::ptrdiff_t>(from));
+        const auto* const last = std::next(first, static_cast<std::ptrdiff_t>(count));
+        const auto [end, ec] = std::from_chars(first, last, value);
+        return ec == std::errc{} and end == last ? std::optional{value} : std::nullopt;
+    };
+    const auto year = number(0, 4);
+    const auto month = number(5, 2);
+    const auto day = number(8, 2);
+    if (not year or not month or not day) { return invalid; }
+    const auto date = std::chrono::year_month_day{
+        std::chrono::year{*year}, std::chrono::month{static_cast<unsigned>(*month)},
+        std::chrono::day{static_cast<unsigned>(*day)}};
+    if (not date.ok()) { return invalid; }
+    const auto time = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::sys_days{date}.time_since_epoch())
+                          .count();
+    if (time <= localTimeSinceEpochInSec()) { return std::unexpected{fmt::format("date {} is not to come", arg)}; }
+    return time;
+}
 
 // The one place where an argument becomes a player ID: the full ID of a user or a unique prefix of it
 [[nodiscard]] auto parsePlayerId(const GameData& data, const std::string_view arg)
@@ -652,6 +744,12 @@ auto run(const std::map<std::string, docopt::value>& args) -> int
             } else if (isSet("--terms")) {
                 for (const auto& playerId : playerIds) { setTermsAccepted(data, playerId, false); }
                 printServerNote("the terms of use are");
+            } else if (isSet("--admin")) {
+                for (const auto& playerId : playerIds) { setAdmin(data, playerId, false); }
+                printServerNote("administrators are");
+            } else if (isSet("--ban")) {
+                for (const auto& playerId : playerIds) { setBan(data, playerId, false, 0, {}); }
+                printServerNote("bans are");
             }
         }
         storeGameData(path, data, Games::None);
@@ -672,16 +770,35 @@ auto run(const std::map<std::string, docopt::value>& args) -> int
             }
             if (not std::empty(errors)) { return failWith(errors); }
             for (const auto& friendId : friendIds) { addFriend(data, playerIds.front(), friendId); }
-        } else if (isSet("--subscription") or isSet("--terms")) {
+        } else if (isSet("--subscription") or isSet("--terms") or isSet("--admin")) {
             const auto playerIds = playerIdsOf("<id>");
             if (not std::empty(errors)) { return failWith(errors); }
             if (isSet("--subscription")) {
                 for (const auto& playerId : playerIds) { setSubscription(data, playerId, true); }
                 printServerNote("subscriptions are");
+            } else if (isSet("--admin")) {
+                for (const auto& playerId : playerIds) { setAdmin(data, playerId, true); }
+                printServerNote("administrators are");
             } else {
                 for (const auto& playerId : playerIds) { setTermsAccepted(data, playerId, true); }
                 printServerNote("the terms of use are");
             }
+        } else if (isSet("--ban")) {
+            const auto playerIds = playerIdsOf("<id>");
+            auto until = std::int64_t{};
+            if (const auto& date = args.at("--until"); date.isString()) {
+                if (const auto parsed = parseFutureDate(date.asString())) {
+                    until = *parsed;
+                } else {
+                    errors.push_back(parsed.error());
+                }
+            }
+            if (not std::empty(errors)) { return failWith(errors); }
+            const auto& reason = args.at("--reason");
+            for (const auto& playerId : playerIds) {
+                setBan(data, playerId, true, until, reason.isString() ? reason.asString() : std::string{});
+            }
+            printServerNote("bans are");
         }
         storeGameData(path, data, Games::None);
     }

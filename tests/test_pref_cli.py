@@ -202,3 +202,66 @@ def test_avatars(cli, users):
     assert {row[0] for row in query(cli, 'SELECT player_id FROM avatars')} == {a, b}
     cli('remove', '--user', b)
     assert query(cli, 'SELECT player_id, version, image FROM avatars') == [(a, 7, b'\x89PNG')]
+
+
+def admins(cli):
+    return {row[0] for row in query(cli, 'SELECT player_id FROM users WHERE admin = 1')}
+
+
+def bans(cli):
+    rows = query(cli, 'SELECT player_id, banned_until, ban_reason FROM users WHERE banned = 1')
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+def test_admins(cli, users):
+    """An administrator logs in to Prefadmin: the first one is made with pref-cli."""
+    a, b, c, d = users
+    assert 'Admin:    no' in cli('show', '--user', a).stdout
+    assert cli('add', '--admin', a, MISSING, check=False).returncode == 1
+    assert admins(cli) == set()
+    cli('add', '--admin', a, b)
+    assert admins(cli) == {a, b}
+    assert 'Admin:    yes' in cli('show', '--user', a).stdout
+    assert f'{a} | Alice' in cli('show', '--users').stdout and '| admin' in cli('show', '--users').stdout
+    # kept when pref-cli stores the data for another command
+    cli('add', '--subscription', c)
+    assert admins(cli) == {a, b}
+    cli('remove', '--admin', a)
+    assert admins(cli) == {b}
+
+
+def test_bans(cli, users):
+    """A banned player isn't logged in until the date, or ever; a ban that has ended is no ban."""
+    a, b, c, d = users
+    assert cli('add', '--ban', a, '--until=2020-01-01', check=False).returncode == 1  # not to come
+    assert cli('add', '--ban', a, '--until=2099-13-01', check=False).returncode == 1  # not a date
+    assert cli('add', '--ban', a, MISSING, check=False).returncode == 1
+    assert bans(cli) == {}
+
+    cli('add', '--ban', a, b, '--until=2099-01-31', '--reason=cheating')
+    until = bans(cli)[a][0]
+    assert until > 0 and bans(cli) == {a: (until, 'cheating'), b: (until, 'cheating')}
+    assert 'Banned:   until 01/31/2099, cheating' in cli('show', '--user', a).stdout
+    cli('add', '--ban', c)
+    assert bans(cli)[c] == (0, '')
+    assert 'Banned:   for good' in cli('show', '--user', c).stdout
+    assert '| banned' in cli('show', '--users').stdout
+
+    # a ban that has ended shows so, and counts as none
+    with sqlite3.connect(cli.db) as conn:
+        conn.execute('UPDATE users SET banned_until = 1000 WHERE player_id = ?', (b,))
+    assert 'Banned:   no (the ban ended' in cli('show', '--user', b).stdout
+
+    cli('remove', '--ban', a, c, d)  # d isn't banned: a warning, not an error
+    assert set(bans(cli)) == {b}
+    assert query(cli, 'SELECT banned_until, ban_reason FROM users WHERE player_id = ?', a) == [(0, '')]
+
+
+def test_dates(cli, users):
+    """A user made with pref-cli has the time it was made; when they were last seen isn't known yet."""
+    a, b, c, d = users
+    out = cli('show', '--user', a).stdout
+    assert 'Signed up: ' in out and 'Signed up: unknown' not in out
+    assert 'Last seen: unknown' in out
+    created = query(cli, 'SELECT created FROM users WHERE player_id = ?', a)[0][0]
+    assert created > 1_700_000_000

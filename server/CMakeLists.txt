@@ -110,6 +110,6 @@ add_executable(pref-cli src/pref_cli.cpp)
 target_link_libraries(pref-cli serverlib)
 
 if(CMAKE_BUILD_TYPE STREQUAL Debug)
-    add_executable(test_server tests/test_lobby.cpp tests/test_server.cpp)
+    add_executable(test_server tests/test_admin.cpp tests/test_lobby.cpp tests/test_server.cpp)
     target_link_libraries(test_server PRIVATE Catch2::Catch2WithMain serverlib)
 endif()

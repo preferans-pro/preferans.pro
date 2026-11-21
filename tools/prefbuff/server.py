@@ -221,8 +221,10 @@ def _hash_auth_token(token: str) -> str | None:
 # seasons give, see `_finished_seasons`.
 # Version 4 has the friend requests that wait for an answer (`friend_requests`), which Prefbuff doesn't read: only the
 # accepted friendships (`friends`) decide whose stats a viewer sees. Version 5 has the pictures of the users
-# (`avatars`), which Prefbuff doesn't read either.
-DATABASE_VERSIONS = (1, 2, 3, 4, 5)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
+# (`avatars`), which Prefbuff doesn't read either. Version 6 has the administrators, the bans and the dates of the users
+# (`users.admin`, `banned`, `created`, ...), the sessions (`logins`) and the history of the accounts (`events`), which
+# Prefadmin reads and Prefbuff doesn't.
+DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
 def _wal_path(data_path: Path) -> Path:

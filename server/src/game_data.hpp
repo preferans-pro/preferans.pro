@@ -152,6 +152,65 @@ template<Users Data>
         .value_or(false);
 }
 
+// What the events of the accounts and of the server are (`events.kind`), with what their values are
+namespace event_kind {
+inline constexpr auto SignUp = std::string_view{"sign-up"}; // new_value: the name
+inline constexpr auto Rename = std::string_view{"rename"}; // old_value, new_value: the names
+inline constexpr auto PasswordChanged = std::string_view{"password-changed"};
+inline constexpr auto AvatarChanged = std::string_view{"avatar-changed"}; // number: the version, 0 when removed
+inline constexpr auto TermsAccepted = std::string_view{"terms-accepted"};
+inline constexpr auto AccountDeleted = std::string_view{"account-deleted"}; // old_value: the name
+// by an administrator, the actor
+inline constexpr auto UserCreated = std::string_view{"user-created"}; // new_value: the name
+inline constexpr auto Admin = std::string_view{"admin"}; // number: 1 made one, 0 not anymore
+inline constexpr auto Subscription = std::string_view{"subscription"}; // number: 1 given, 0 taken
+inline constexpr auto TermsReset = std::string_view{"terms-reset"};
+inline constexpr auto Ban = std::string_view{"ban"}; // new_value: the reason, number: until (0 for good)
+inline constexpr auto Unban = std::string_view{"unban"};
+inline constexpr auto Kick = std::string_view{"kick"}; // new_value: the reason
+inline constexpr auto TokensRevoked = std::string_view{"tokens-revoked"};
+inline constexpr auto PasswordReset = std::string_view{"password-reset"};
+inline constexpr auto AvatarRemoved = std::string_view{"avatar-removed"};
+inline constexpr auto Friendship = std::string_view{"friendship"}; // new_value: the friend, number: 1 made, 0 ended
+inline constexpr auto FriendRequestDropped = std::string_view{"friend-request-dropped"}; // new_value: whom it asked
+inline constexpr auto Message = std::string_view{"message"}; // new_value: the text, number: 1 a warning
+inline constexpr auto GameVoided = std::string_view{"game-voided"}; // number: the game
+inline constexpr auto TableClosed = std::string_view{"table-closed"}; // number: the table
+inline constexpr auto SeasonStarted = std::string_view{"season-started"}; // number: the season
+inline constexpr auto Announcement = std::string_view{"announcement"}; // new_value: the text, number: until
+inline constexpr auto Maintenance = std::string_view{"maintenance"}; // new_value: the message, number: 1 on, 0 off
+inline constexpr auto Stop = std::string_view{"stop"}; // number: 1 when idle
+inline constexpr auto AdminLogin = std::string_view{"admin-login"};
+// by the server
+inline constexpr auto ServerStart = std::string_view{"server-start"}; // new_value: the version of the build
+inline constexpr auto ServerStop = std::string_view{"server-stop"};
+} // namespace event_kind
+
+// An event of a kind of `event_kind`, about a player (none for the server), by an actor (the player themselves, an
+// administrator, or none for the server), with its values: given its ID and time by `GameStore::recordEvent`
+[[nodiscard]] inline auto makeEvent(
+    const std::string_view kind,
+    const PlayerIdView playerId = {},
+    const PlayerIdView actorId = {},
+    std::string oldValue = {},
+    std::string newValue = {},
+    const std::int64_t number = 0) -> EventAdded
+{
+    return EventAdded{
+        .id = 0,
+        .time = 0,
+        .kind = std::string{kind},
+        .playerId = PlayerId{playerId},
+        .actorId = PlayerId{actorId},
+        .oldValue = std::move(oldValue),
+        .newValue = std::move(newValue),
+        .number = number};
+}
+
+// Whether the user is banned now: until a time that hasn't come yet, or for good (`banned_until` 0)
+[[nodiscard]] inline auto isBanned(const User& user, const std::int64_t now) -> bool
+{ return user.banned() and (user.banned_until() == 0 or user.banned_until() > now); }
+
 template<Users Data>
 [[nodiscard]] auto areFriends(const Data& data, const PlayerIdView playerId, const PlayerIdView friendId) -> bool
 {
@@ -830,7 +889,9 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
 // functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
 // `addUser`, `acceptTerms`, `removeUser`, `requestFriend`, `answerFriendRequest`, `cancelFriendRequest`,
-// `removeFriendship`, `renameUser`, `changePassword`, `setAvatar`):
+// `removeFriendship`, `renameUser`, `changePassword`, `setAvatar`, and the ones of the administrators: `setAdmin`,
+// `setSubscription`, `setTermsAccepted`, `setBan`, `revokeAuthTokens`, `setPassword`, `makeFriends`, `voidGame`,
+// `startSeason`; and `startLogin`, `endLogin`, `setLastSeen`, `recordEvent`):
 // what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
 // as everything ever played.
 struct GameStore {
@@ -846,6 +907,8 @@ struct GameStore {
         data = std::move(stored.data);
         // the games are not in the data: the latest one may be known to the database only
         gameId = std::max(lastGameId(data), stored.lastGameId);
+        loginId = stored.lastLoginId;
+        eventId = stored.lastEventId;
         // the finished seasons are not in the data either: their awards are made of what the players made in them
         auto awards = std::map<PlayerId, SeasonAwards>{};
         for (const auto& [seasonId, totals] : stored.finishedSeasons) {
@@ -932,18 +995,21 @@ struct GameStore {
     }
 
     // A player has signed up: a new user, as `pref-cli add --user` makes one, with a name nobody has in any case, and
-    // with the terms of use accepted (the sign-up shows them first). Returns the ID of the user, nothing when the name
-    // is taken (`isNameTaken`).
-    [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash) -> std::optional<PlayerId>
+    // with the terms of use accepted (the sign-up shows them first); or an administrator has made one, who is asked to
+    // accept them at the first login. Returns the ID of the user, nothing when the name is taken (`isNameTaken`).
+    [[nodiscard]] auto addUser(const PlayerNameView playerName, std::string passwordHash, const bool termsAccepted = true)
+        -> std::optional<PlayerId>
     {
         if (isNameTaken(playerName)) { return std::nullopt; }
+        const auto created = localTimeSinceEpochInSec();
         // the season as it is, before the user: it is kept up to date rather than made again of all the users
         auto* current = season ? &currentSeason() : nullptr;
         auto& user = *data.add_users();
         user.set_player_id(generateUuid());
         user.set_player_name(std::string{playerName});
         user.set_password(passwordHash);
-        user.set_terms_accepted(true);
+        user.set_terms_accepted(termsAccepted);
+        user.set_created(created);
         auto playerId = PlayerId{user.player_id()};
         if (current != nullptr) {
             current->players.try_emplace(
@@ -952,17 +1018,215 @@ struct GameStore {
         }
         recordChange(
             UserAdded{
-                .playerId = playerId, .playerName = PlayerName{playerName}, .passwordHash = std::move(passwordHash)});
+                .playerId = playerId,
+                .playerName = PlayerName{playerName},
+                .passwordHash = std::move(passwordHash),
+                .created = created,
+                .termsAccepted = termsAccepted});
         return playerId;
     }
 
     // The user has read and accepted the terms of use, at a login: they aren't asked again
     auto acceptTerms(const PlayerIdView playerId) -> void
+    { std::ignore = setTermsAccepted(playerId, true); }
+
+    // Whether the user has accepted the terms of use: not, and they are asked at the next login. Returns whether there
+    // is such a user.
+    [[nodiscard]] auto setTermsAccepted(const PlayerIdView playerId, const bool accepted) -> bool
     {
-        const auto user = findUser(playerId);
-        if (not user or data.users(*user).terms_accepted()) { return; }
-        data.mutable_users(*user)->set_terms_accepted(true);
-        recordChange(TermsAccepted{.playerId = PlayerId{playerId}});
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        if (user->terms_accepted() == accepted) { return true; }
+        user->set_terms_accepted(accepted);
+        recordChange(TermsChanged{.playerId = PlayerId{playerId}, .accepted = accepted});
+        return true;
+    }
+
+    // The user is an administrator, or isn't. Returns whether there is such a user.
+    [[nodiscard]] auto setAdmin(const PlayerIdView playerId, const bool admin) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        if (user->admin() == admin) { return true; }
+        user->set_admin(admin);
+        recordChange(AdminChanged{.playerId = PlayerId{playerId}, .admin = admin});
+        return true;
+    }
+
+    // The user has a subscription, or hasn't. Returns whether there is such a user.
+    [[nodiscard]] auto setSubscription(const PlayerIdView playerId, const bool subscription) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        if (user->subscription() == subscription) { return true; }
+        user->set_subscription(subscription);
+        recordChange(SubscriptionChanged{.playerId = PlayerId{playerId}, .subscription = subscription});
+        return true;
+    }
+
+    // The user is banned until a time (0: for good), with the reason, or isn't (`banned` false: the time and the reason
+    // go). Returns whether there is such a user.
+    [[nodiscard]] auto setBan(
+        const PlayerIdView playerId, const bool banned, const std::int64_t until = 0, std::string reason = {}) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        const auto bannedUntil = banned ? until : std::int64_t{};
+        if (not banned) { reason.clear(); }
+        if (user->banned() == banned and user->banned_until() == bannedUntil and user->ban_reason() == reason) {
+            return true;
+        }
+        user->set_banned(banned);
+        user->set_banned_until(bannedUntil);
+        user->set_ban_reason(reason);
+        recordChange(
+            BanChanged{
+                .playerId = PlayerId{playerId}, .banned = banned, .until = bannedUntil, .reason = std::move(reason)});
+        return true;
+    }
+
+    // The latest session of the user has ended
+    auto setLastSeen(const PlayerIdView playerId, const std::int64_t time) -> void
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr or user->last_seen() == time) { return; }
+        user->set_last_seen(time);
+        recordChange(LastSeenChanged{.playerId = PlayerId{playerId}, .time = time});
+    }
+
+    // Every token of the user goes: they log in with the password everywhere. Returns whether there is such a user.
+    [[nodiscard]] auto revokeAuthTokens(const PlayerIdView playerId) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        if (std::empty(user->auth_tokens())) { return true; }
+        user->clear_auth_tokens();
+        recordChange(AuthTokensRevoked{.playerId = PlayerId{playerId}});
+        return true;
+    }
+
+    // An administrator gives the user a new password (its hash): every token of theirs goes. Returns whether there is
+    // such a user.
+    [[nodiscard]] auto setPassword(const PlayerIdView playerId, std::string passwordHash) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        user->set_password(passwordHash);
+        user->clear_auth_tokens();
+        recordChange(PasswordSet{.playerId = PlayerId{playerId}, .passwordHash = std::move(passwordHash)});
+        return true;
+    }
+
+    // Friends on both sides at once, as `pref-cli add --friend` makes them: the requests between them, either way, are
+    // answered. Returns whether both users are there and aren't the same one.
+    [[nodiscard]] auto makeFriends(const PlayerIdView playerId, const PlayerIdView friendId) -> bool
+    {
+        if (playerId == friendId or not findUser(playerId) or not findUser(friendId)) { return false; }
+        addFriendship(playerId, friendId);
+        return true;
+    }
+
+    // The game doesn't count anymore for whoever played it (the deals stay): only a game of the current season, which
+    // is all the server has of the games. Returns the players who had it.
+    [[nodiscard]] auto voidGame(const std::int32_t id) -> std::vector<PlayerId>
+    {
+        auto result = std::vector<PlayerId>{};
+        if (seasonIdByGameId(data, id) != currentSeason().id) { return result; }
+        for (auto& user : *data.mutable_users()) {
+            auto& games = *user.mutable_games();
+            const auto it = rng::find(games, id, &UserGame::id);
+            if (it == rng::end(games)) { continue; }
+            games.erase(it);
+            result.emplace_back(user.player_id());
+            recordChange(UserGameRemoved{.playerId = PlayerId{user.player_id()}, .gameId = id});
+        }
+        if (not std::empty(result)) { season.reset(); } // the positions of the games have changed
+        return result;
+    }
+
+    // The current season is finished and the next one starts with the next game: everyone begins from zero MMR. The
+    // awards of the finished season are added to the others, of what the memory has of it: the server has nothing of
+    // the seasons before, it can't make them again. Its games go from the memory, as after a start of the server,
+    // which reads the current season only. No game may be on meanwhile: one that has started would be of the finished
+    // season. Returns the new season, nothing when the current one has no games (as `pref-cli add --season`).
+    auto startSeason(const std::int64_t now) -> std::optional<Season>
+    {
+        std::ignore = finishedSeasonAwards(); // the awards as they are, before the season is added
+        const auto finishedId = currentSeason().id;
+        auto standings = std::vector<SeasonStanding>{};
+        for (const auto& [playerId, player] : currentSeason().players) {
+            if (std::empty(player.games)) { continue; }
+            standings.push_back(
+                {.playerId = playerId,
+                 .playerName = PlayerName{data.users(player.user).player_name()},
+                 .mmr = player.mmr,
+                 .games = static_cast<std::int32_t>(std::size(player.games)),
+                 .place = 0});
+        }
+        if (std::empty(standings)) { return std::nullopt; }
+        if (std::empty(data.seasons())) {
+            // everything played so far is the season #1, as with `startNewSeason`
+            auto& first = *data.add_seasons();
+            first.set_id(FirstSeasonId);
+            first.set_started(firstGameTimestamp(data).value_or(now));
+            first.set_first_game_id(1);
+            recordChange(
+                SeasonAdded{.id = first.id(), .started = first.started(), .firstGameId = first.first_game_id()});
+        }
+        auto& added = *data.add_seasons();
+        added.set_id(finishedId + 1);
+        added.set_started(now);
+        added.set_first_game_id(gameId + 1);
+        recordChange(SeasonAdded{.id = added.id(), .started = added.started(), .firstGameId = added.first_game_id()});
+        auto result = added;
+        addSeasonAwards(*seasonAwards, finishedId, rankSeasonStandings(std::move(standings)));
+        seasonAwardsKey = seasonsKey(data);
+        for (auto& user : *data.mutable_users()) {
+            auto& games = *user.mutable_games();
+            games.erase(
+                std::remove_if(
+                    std::begin(games),
+                    std::end(games),
+                    [&](const UserGame& game) { return seasonIdByGameId(data, game.id()) != result.id(); }),
+                std::end(games));
+        }
+        season.reset();
+        return result;
+    }
+
+    // A session of a player has started (a connection that has logged in): written, not kept. Returns its ID, for
+    // its end.
+    [[nodiscard]] auto startLogin(
+        const PlayerIdView playerId, std::string kind, std::string client, std::string clientVersion) -> std::int64_t
+    {
+        const auto id = ++loginId;
+        recordChange(
+            LoginStarted{
+                .id = id,
+                .playerId = PlayerId{playerId},
+                .started = localTimeSinceEpochInSec(),
+                .kind = std::move(kind),
+                .client = std::move(client),
+                .clientVersion = std::move(clientVersion)});
+        return id;
+    }
+
+    // The session has ended, after that many seconds: the user was last seen now
+    auto endLogin(const std::int64_t id, const PlayerIdView playerId, const std::int64_t duration) -> void
+    {
+        recordChange(LoginEnded{.id = id, .duration = duration});
+        setLastSeen(playerId, localTimeSinceEpochInSec());
+    }
+
+    // Something has happened to an account or to the server: written, not kept. It is given its ID, and the time
+    // when it has none. Returns the ID.
+    auto recordEvent(EventAdded event) -> std::int64_t
+    {
+        event.id = ++eventId;
+        if (event.time == 0) { event.time = localTimeSinceEpochInSec(); }
+        const auto id = event.id;
+        recordChange(std::move(event));
+        return id;
     }
 
     // The user has deleted their account: they, their tokens, both sides of their friendships, their friend requests
@@ -1248,6 +1512,8 @@ struct GameStore {
     std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>();
     GameData data;
     std::int32_t gameId{}; // the last one given out
+    std::int64_t loginId{}; // the last ID of a session given out
+    std::int64_t eventId{}; // the last ID of an event given out
     bool isDirty{}; // there are changes to write
     std::vector<StoreChange> pendingChanges; // the changes not written yet, in their order
     StoreWritePtr writing; // the write on its way
@@ -1265,6 +1531,12 @@ struct GameStore {
     StringMap<std::string> avatarImages; // the pictures of the users, when there is no database to keep them
 
 private:
+    [[nodiscard]] auto mutableUser(const PlayerIdView playerId) -> User*
+    {
+        const auto user = findUser(playerId);
+        return user ? data.mutable_users(*user) : nullptr;
+    }
+
     // A version of a picture is never given twice, not even after a restart of the server or a picture removed: it is
     // the time (in seconds since 2026), unless that isn't more than the last one given out
     [[nodiscard]] auto nextAvatarVersion() -> AvatarVersion

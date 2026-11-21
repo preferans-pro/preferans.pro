@@ -10,6 +10,7 @@
 #include <common/logger.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -40,21 +41,26 @@
 //
 // The tables follow GameData, except that a Deal is stored whole, serialized, in one row. The rows are read in the
 // order they were added (`ORDER BY rowid`), which is the order of the repeated fields in GameData: a row that is
-// updated keeps its place, as an element that is replaced does. Prefbuff reads the same tables (`_load_game_data` in
-// tools/prefbuff/server.py): keep them in sync.
+// updated keeps its place, as an element that is replaced does. Prefbuff and Prefadmin read the same tables (`Database`
+// in tools/prefbuff/server.py, `AdminDatabase` in tools/prefadmin/server.py): keep them in sync.
 //
 // The pictures of the players (`avatars`) are not in GameData, as the deals are not: the users have the version of
 // theirs (User.avatar_version, read of that table), and the server reads a picture when a player asks for it
 // (`StoreDatabase::readAvatars`), on the writer thread.
+//
+// What the players do (`logins`: their sessions) and what happens to their accounts (`events`: by the players
+// themselves or by an administrator) is not in GameData either: it is written as it happens, as the deals are, and the
+// server never reads it. Prefadmin does.
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 5; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 6; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
 // `friend_requests`: no friend request waits for an answer there.
-// Versions 1 to 4 have no `avatars`: nobody has a picture there.
+// Versions 1 to 4 have no `avatars`: nobody has a picture there. Versions 1 to 5 have no administrators, bans, dates of
+// the users (`users.admin`, `banned`, `created`, ...), `logins` and `events`: nobody is an administrator or banned there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -74,7 +80,13 @@ CREATE TABLE IF NOT EXISTS users (
     password TEXT NOT NULL,
     version INTEGER NOT NULL,
     subscription INTEGER NOT NULL DEFAULT 0,
-    terms_accepted INTEGER NOT NULL DEFAULT 0
+    terms_accepted INTEGER NOT NULL DEFAULT 0,
+    admin INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER NOT NULL DEFAULT 0,
+    banned INTEGER NOT NULL DEFAULT 0,
+    banned_until INTEGER NOT NULL DEFAULT 0,
+    ban_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS auth_tokens (
     player_id TEXT NOT NULL,
@@ -134,6 +146,46 @@ CREATE TABLE IF NOT EXISTS avatars (
     image BLOB NOT NULL
 );
 )sql";
+
+// Since version 6: the sessions of the players, a connection each, from the login to its end, and the history of the
+// accounts and of the server: by the players themselves (a sign-up, a new name), by an administrator (a ban), which
+// stays when the account is deleted, or by the server (its start and stop). The IDs are given by the server, in the
+// order of the time; the sessions are looked up by the player and by the time, the events by whom and what they are.
+inline constexpr auto ActivitySchema = R"sql(
+CREATE TABLE IF NOT EXISTS logins (
+    id INTEGER PRIMARY KEY,
+    player_id TEXT NOT NULL,
+    started INTEGER NOT NULL, -- the clock of user_games.timestamp
+    duration INTEGER NOT NULL DEFAULT -1, -- seconds; -1 while the session goes on, or when the server has stopped first
+    kind TEXT NOT NULL, -- password, token, sign-up
+    client TEXT NOT NULL, -- web, native, unknown
+    client_version TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS logins_by_player ON logins (player_id, started);
+CREATE INDEX IF NOT EXISTS logins_by_started ON logins (started);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    time INTEGER NOT NULL, -- the clock of user_games.timestamp
+    kind TEXT NOT NULL, -- sign-up, rename, ban, kick, server-start, ... (see `EventKind`)
+    player_id TEXT NOT NULL, -- whom it is about, empty for the server
+    actor_id TEXT NOT NULL, -- who did it: the player, an administrator, empty for the server
+    old_value TEXT NOT NULL DEFAULT '',
+    new_value TEXT NOT NULL DEFAULT '',
+    number INTEGER NOT NULL DEFAULT 0 -- a time, a game, a season, on or off: as the kind has it
+);
+CREATE INDEX IF NOT EXISTS events_by_player ON events (player_id, id);
+CREATE INDEX IF NOT EXISTS events_by_kind ON events (kind, id);
+)sql";
+
+// The columns of the users since version 6, added to an older database by its upgrade
+inline constexpr auto UserColumnsOfVersion6 = std::array{
+    std::pair{"admin", "INTEGER NOT NULL DEFAULT 0"},
+    std::pair{"created", "INTEGER NOT NULL DEFAULT 0"},
+    std::pair{"last_seen", "INTEGER NOT NULL DEFAULT 0"},
+    std::pair{"banned", "INTEGER NOT NULL DEFAULT 0"},
+    std::pair{"banned_until", "INTEGER NOT NULL DEFAULT 0"},
+    std::pair{"ban_reason", "TEXT NOT NULL DEFAULT ''"},
+};
 // clang-format on
 
 // What is looked up by the game: the games of a season are a range of game IDs, so the server at its start and
@@ -163,20 +215,103 @@ struct AuthTokenRevoked {
     std::string authToken;
 };
 
-// A user who signed up, with the terms of use accepted: added, unless there is a user with this ID already
+// A user who signed up (with the terms of use accepted) or was made by an administrator (without): added, unless there
+// is a user with this ID already
 struct UserAdded {
     PlayerId playerId;
     PlayerName playerName;
     std::string passwordHash;
+    std::int64_t created{};
+    bool termsAccepted = true;
 };
 
-// A user has accepted the terms of use
-struct TermsAccepted {
+// A user has accepted the terms of use, or is to accept them again at the next login
+struct TermsChanged {
+    PlayerId playerId;
+    bool accepted{};
+};
+
+// A user is an administrator, or isn't anymore
+struct AdminChanged {
+    PlayerId playerId;
+    bool admin{};
+};
+
+// A user has a subscription, or hasn't anymore
+struct SubscriptionChanged {
+    PlayerId playerId;
+    bool subscription{};
+};
+
+// A user is banned, until a time (0: for good), with the reason, or isn't anymore
+struct BanChanged {
+    PlayerId playerId;
+    bool banned{};
+    std::int64_t until{};
+    std::string reason;
+};
+
+// The latest session of a user has ended
+struct LastSeenChanged {
+    PlayerId playerId;
+    std::int64_t time{};
+};
+
+// Every token of a user is revoked: they log in with the password again, everywhere
+struct AuthTokensRevoked {
     PlayerId playerId;
 };
 
+// An administrator has given a user a new password: every token of theirs is revoked
+struct PasswordSet {
+    PlayerId playerId;
+    std::string passwordHash;
+};
+
+// A game a user has played doesn't count anymore (an administrator has voided it): the deals stay
+struct UserGameRemoved {
+    PlayerId playerId;
+    std::int32_t gameId{};
+};
+
+// A season has started: added, or replaces the season with this ID
+struct SeasonAdded {
+    std::int32_t id{};
+    std::int64_t started{};
+    std::int32_t firstGameId{};
+};
+
+// A session of a player has started (a connection that has logged in): added, unless there is one with this ID
+struct LoginStarted {
+    std::int64_t id{};
+    PlayerId playerId;
+    std::int64_t started{};
+    std::string kind; // password, token, sign-up
+    std::string client; // web, native, unknown
+    std::string clientVersion;
+};
+
+// The session has ended, after that many seconds
+struct LoginEnded {
+    std::int64_t id{};
+    std::int64_t duration{};
+};
+
+// Something has happened to an account, or to the server: added, unless there is one with this ID
+struct EventAdded {
+    std::int64_t id{};
+    std::int64_t time{};
+    std::string kind;
+    PlayerId playerId; // whom it is about, empty for the server
+    PlayerId actorId; // who did it: the player, an administrator, empty for the server
+    std::string oldValue;
+    std::string newValue;
+    std::int64_t number{};
+};
+
 // A user has deleted their account: the user, their tokens, both sides of their friendships, their friend requests
-// (the ones they have sent and the ones they have got), their games and their picture go
+// (the ones they have sent and the ones they have got), their games, their picture, their sessions and what they did
+// to their account go. What the administrators did to it (`events` by another actor) stays.
 struct UserRemoved {
     PlayerId playerId;
 };
@@ -231,7 +366,7 @@ using StoreChange = std::variant<
     AuthTokenAdded,
     AuthTokenRevoked,
     UserAdded,
-    TermsAccepted,
+    TermsChanged,
     UserRemoved,
     FriendRequestAdded,
     FriendRequestRemoved,
@@ -239,7 +374,18 @@ using StoreChange = std::variant<
     FriendshipRemoved,
     UserRenamed,
     PasswordChanged,
-    AvatarChanged>;
+    AvatarChanged,
+    AdminChanged,
+    SubscriptionChanged,
+    BanChanged,
+    LastSeenChanged,
+    AuthTokensRevoked,
+    PasswordSet,
+    UserGameRemoved,
+    SeasonAdded,
+    LoginStarted,
+    LoginEnded,
+    EventAdded>;
 
 namespace detail {
 
@@ -279,6 +425,25 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
 [[nodiscard]] inline auto databaseError(const fs::path& path, const std::string_view what) -> std::runtime_error
 { return std::runtime_error{fmt::format("{} is not a database of the game: {}", path.string(), what)}; }
 
+[[nodiscard]] inline auto hasColumn(SQLite::Database& db, const std::string_view table, const std::string_view column)
+    -> bool
+{
+    auto query = SQLite::Statement{db, fmt::format("SELECT 1 FROM pragma_table_info('{}') WHERE name = ?", table)};
+    query.bind(1, std::string{column});
+    return query.executeStep();
+}
+
+// Version 6: what an older database lacks of it is added, whatever of it is there already
+inline auto upgradeToVersion6(SQLite::Database& db) -> void
+{
+    for (const auto& [column, declaration] : UserColumnsOfVersion6) {
+        if (not hasColumn(db, "users", column)) {
+            db.exec(fmt::format("ALTER TABLE users ADD COLUMN {} {}", column, declaration));
+        }
+    }
+    db.exec(ActivitySchema);
+}
+
 } // namespace detail
 
 // Opens the database for reading and writing, as the server and whoever stores the data do. A missing or an empty file
@@ -299,6 +464,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
             db.exec(DatabaseSchema);
             db.exec(FriendRequestsSchema);
             db.exec(AvatarsSchema);
+            db.exec(ActivitySchema);
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
         } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
@@ -307,6 +473,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
             if (version < 3) { db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0"); }
             if (version < 4) { db.exec(FriendRequestsSchema); }
             if (version < 5) { db.exec(AvatarsSchema); }
+            if (version < 6) { detail::upgradeToVersion6(db); }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
@@ -388,12 +555,14 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
         season.set_first_game_id(query.getColumn(2).getInt());
     }
     auto users = std::unordered_map<std::string, User*>{};
-    // an older database, which is only read, has no subscriptions (version 1) and no terms accepted (1 and 2)
+    // an older database, which is only read, has no subscriptions (version 1), no terms accepted (1 and 2), and no
+    // administrators, dates and bans (1 to 5)
     const auto version = db.execAndGet("PRAGMA user_version").getInt();
     const auto usersQuery = fmt::format(
-        "SELECT player_id, player_name, password, version, {}, {} FROM users ORDER BY id",
+        "SELECT player_id, player_name, password, version, {}, {}, {} FROM users ORDER BY id",
         version >= 2 ? "subscription" : "0",
-        version >= 3 ? "terms_accepted" : "0");
+        version >= 3 ? "terms_accepted" : "0",
+        version >= 6 ? "admin, created, last_seen, banned, banned_until, ban_reason" : "0, 0, 0, 0, 0, ''");
     for (auto query = SQLite::Statement{db, usersQuery}; query.executeStep();) {
         auto& user = *result.add_users();
         user.set_player_id(query.getColumn(0).getString());
@@ -402,6 +571,12 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
         user.set_version(query.getColumn(3).getInt());
         user.set_subscription(query.getColumn(4).getInt() != 0);
         user.set_terms_accepted(query.getColumn(5).getInt() != 0);
+        user.set_admin(query.getColumn(6).getInt() != 0);
+        user.set_created(query.getColumn(7).getInt64());
+        user.set_last_seen(query.getColumn(8).getInt64());
+        user.set_banned(query.getColumn(9).getInt() != 0);
+        user.set_banned_until(query.getColumn(10).getInt64());
+        user.set_ban_reason(query.getColumn(11).getString());
         users.try_emplace(std::string{user.player_id()}, &user);
     }
     const auto userOf = [&](const std::string& playerId) -> User* {
@@ -496,8 +671,9 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
 }
 
 // Replaces whatever the database has with the data, in one transaction. Without the games (`Games::None`: the data
-// was read without them), the games and the deals of the database stay as they are. The pictures of the players aren't
-// in the data: the ones of the users who are there stay as they are, the others go.
+// was read without them), the games and the deals of the database stay as they are. The pictures of the players, their
+// sessions and the events of their accounts aren't in the data: the ones of the users who are there stay as they are,
+// the others go, as with `UserRemoved` (what administrators did to an account stays).
 inline auto writeGameData(SQLite::Database& db, const GameData& data, const Games which = Games::All) -> void
 {
     using detail::run;
@@ -511,8 +687,9 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     }
     auto addUser = SQLite::Statement{
         db,
-        "INSERT INTO users (player_id, player_name, password, version, subscription, terms_accepted) "
-        "VALUES (?, ?, ?, ?, ?, ?)"};
+        "INSERT INTO users (player_id, player_name, password, version, subscription, terms_accepted, admin, created, "
+        "last_seen, banned, banned_until, ban_reason) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"};
     // a token or a friend that is there twice is there once
     auto addToken = SQLite::Statement{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
     auto addFriend = SQLite::Statement{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
@@ -533,7 +710,13 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
             std::string_view{user.password()},
             user.version(),
             std::int32_t{user.subscription() ? 1 : 0},
-            std::int32_t{user.terms_accepted() ? 1 : 0});
+            std::int32_t{user.terms_accepted() ? 1 : 0},
+            std::int32_t{user.admin() ? 1 : 0},
+            user.created(),
+            user.last_seen(),
+            std::int32_t{user.banned() ? 1 : 0},
+            user.banned_until(),
+            std::string_view{user.ban_reason()});
         for (const auto& token : user.auth_tokens()) { run(addToken, playerId, std::string_view{token}); }
         for (const auto& friendId : user.friends()) { run(addFriend, playerId, std::string_view{friendId}); }
         for (const auto& toId : user.friend_requests()) { run(addFriendRequest, playerId, std::string_view{toId}); }
@@ -552,6 +735,10 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     }
     for (const auto& season : data.seasons()) { run(addSeason, season.id(), season.started(), season.first_game_id()); }
     db.exec("DELETE FROM avatars WHERE player_id NOT IN (SELECT player_id FROM users)");
+    db.exec("DELETE FROM logins WHERE player_id NOT IN (SELECT player_id FROM users)");
+    db.exec(
+        "DELETE FROM events WHERE actor_id = player_id AND player_id <> '' "
+        "AND player_id NOT IN (SELECT player_id FROM users)");
     if (which == Games::None) {
         transaction.commit();
         return;
@@ -579,6 +766,8 @@ struct SeasonTotal {
 struct StoredData {
     GameData data;
     std::int32_t lastGameId{};
+    std::int64_t lastLoginId{}; // of the sessions and the events, which the server gives the next IDs after
+    std::int64_t lastEventId{};
     std::vector<std::pair<std::int32_t /*season ID*/, std::vector<SeasonTotal>>> finishedSeasons;
 };
 
@@ -589,6 +778,8 @@ struct StoredData {
     auto result = StoredData{
         .data = detail::readGameData(db, Games::None, &finished),
         .lastGameId = lastStoredGameId(db),
+        .lastLoginId = db.execAndGet("SELECT coalesce(max(id), 0) FROM logins").getInt64(),
+        .lastEventId = db.execAndGet("SELECT coalesce(max(id), 0) FROM events").getInt64(),
         .finishedSeasons = {}};
     for (auto index = 0uz; index < std::size(finished); ++index) {
         auto& totals = result.finishedSeasons
@@ -733,11 +924,80 @@ private:
                 addUser,
                 std::string_view{change.playerId},
                 std::string_view{change.playerName},
-                std::string_view{change.passwordHash});
+                std::string_view{change.passwordHash},
+                std::int32_t{change.termsAccepted ? 1 : 0},
+                change.created);
         }
 
-        auto apply(const TermsAccepted& change) -> void
-        { detail::run(acceptTerms, std::string_view{change.playerId}); }
+        auto apply(const TermsChanged& change) -> void
+        { detail::run(setTerms, std::int32_t{change.accepted ? 1 : 0}, std::string_view{change.playerId}); }
+
+        auto apply(const AdminChanged& change) -> void
+        { detail::run(setAdmin, std::int32_t{change.admin ? 1 : 0}, std::string_view{change.playerId}); }
+
+        auto apply(const SubscriptionChanged& change) -> void
+        {
+            detail::run(
+                setSubscription, std::int32_t{change.subscription ? 1 : 0}, std::string_view{change.playerId});
+        }
+
+        auto apply(const BanChanged& change) -> void
+        {
+            detail::run(
+                setBan,
+                std::int32_t{change.banned ? 1 : 0},
+                change.until,
+                std::string_view{change.reason},
+                std::string_view{change.playerId});
+        }
+
+        auto apply(const LastSeenChanged& change) -> void
+        { detail::run(setLastSeen, change.time, std::string_view{change.playerId}); }
+
+        auto apply(const AuthTokensRevoked& change) -> void
+        { detail::run(removeUserTokens, std::string_view{change.playerId}); }
+
+        auto apply(const PasswordSet& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            detail::run(changePassword, std::string_view{change.passwordHash}, playerId);
+            detail::run(removeUserTokens, playerId);
+        }
+
+        auto apply(const UserGameRemoved& change) -> void
+        { detail::run(removeUserGame, std::string_view{change.playerId}, change.gameId); }
+
+        auto apply(const SeasonAdded& change) -> void
+        { detail::run(upsertSeason, change.id, change.started, change.firstGameId); }
+
+        auto apply(const LoginStarted& change) -> void
+        {
+            detail::run(
+                addLogin,
+                change.id,
+                std::string_view{change.playerId},
+                change.started,
+                std::string_view{change.kind},
+                std::string_view{change.client},
+                std::string_view{change.clientVersion});
+        }
+
+        auto apply(const LoginEnded& change) -> void
+        { detail::run(endLogin, change.duration, change.id); }
+
+        auto apply(const EventAdded& change) -> void
+        {
+            detail::run(
+                addEvent,
+                change.id,
+                change.time,
+                std::string_view{change.kind},
+                std::string_view{change.playerId},
+                std::string_view{change.actorId},
+                std::string_view{change.oldValue},
+                std::string_view{change.newValue},
+                change.number);
+        }
 
         auto apply(const UserRemoved& change) -> void
         {
@@ -748,6 +1008,8 @@ private:
             detail::run(removeUserFriendRequests, playerId, playerId);
             detail::run(removeUserGames, playerId);
             detail::run(removeAvatar, playerId);
+            detail::run(removeUserLogins, playerId);
+            detail::run(removeOwnEvents, playerId);
         }
 
         auto apply(const UserRenamed& change) -> void
@@ -812,9 +1074,31 @@ private:
         SQLite::Statement revokeToken{db, "DELETE FROM auth_tokens WHERE player_id = ? AND token = ?"};
         SQLite::Statement addUser{
             db,
-            "INSERT INTO users (player_id, player_name, password, version, terms_accepted) VALUES (?, ?, ?, 0, 1) "
-            "ON CONFLICT (player_id) DO NOTHING"};
-        SQLite::Statement acceptTerms{db, "UPDATE users SET terms_accepted = 1 WHERE player_id = ?"};
+            "INSERT INTO users (player_id, player_name, password, version, terms_accepted, created) "
+            "VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT (player_id) DO NOTHING"};
+        SQLite::Statement setTerms{db, "UPDATE users SET terms_accepted = ? WHERE player_id = ?"};
+        SQLite::Statement setAdmin{db, "UPDATE users SET admin = ? WHERE player_id = ?"};
+        SQLite::Statement setSubscription{db, "UPDATE users SET subscription = ? WHERE player_id = ?"};
+        SQLite::Statement setBan{
+            db, "UPDATE users SET banned = ?, banned_until = ?, ban_reason = ? WHERE player_id = ?"};
+        SQLite::Statement setLastSeen{db, "UPDATE users SET last_seen = ? WHERE player_id = ?"};
+        SQLite::Statement removeUserGame{db, "DELETE FROM user_games WHERE player_id = ? AND game_id = ?"};
+        SQLite::Statement upsertSeason{
+            db,
+            "INSERT INTO seasons (id, started, first_game_id) VALUES (?, ?, ?) "
+            "ON CONFLICT (id) DO UPDATE SET started = excluded.started, first_game_id = excluded.first_game_id"};
+        SQLite::Statement addLogin{
+            db,
+            "INSERT INTO logins (id, player_id, started, kind, client, client_version) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (id) DO NOTHING"};
+        SQLite::Statement endLogin{db, "UPDATE logins SET duration = ? WHERE id = ?"};
+        SQLite::Statement addEvent{
+            db,
+            "INSERT INTO events (id, time, kind, player_id, actor_id, old_value, new_value, number) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING"};
+        SQLite::Statement removeUserLogins{db, "DELETE FROM logins WHERE player_id = ?"};
+        // what the player did to their account goes with it, what the administrators did stays
+        SQLite::Statement removeOwnEvents{db, "DELETE FROM events WHERE player_id = ?1 AND actor_id = ?1"};
         SQLite::Statement removeUser{db, "DELETE FROM users WHERE player_id = ?"};
         SQLite::Statement removeUserTokens{db, "DELETE FROM auth_tokens WHERE player_id = ?"};
         SQLite::Statement removeUserFriends{db, "DELETE FROM friends WHERE player_id = ? OR friend_id = ?"};

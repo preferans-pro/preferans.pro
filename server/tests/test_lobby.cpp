@@ -4,6 +4,7 @@
 #include "auth.hpp"
 #include "common/common.hpp"
 #include "game_data.hpp"
+#include "harness.hpp"
 #include "lobby.hpp"
 #include "proto/pref.pb.h"
 #include "server.hpp"
@@ -57,165 +58,6 @@
 namespace pref {
 namespace {
 
-// A user is known by the name: "anna" has the ID "id-anna"
-[[nodiscard]] auto idOf(const std::string_view name) -> PlayerId
-{ return fmt::format("id-{}", name); }
-
-// A user who has accepted the terms of use, as the players of the tests have, unless a test says otherwise
-auto addUser(GameData& data, const std::string_view name) -> User&
-{
-    auto& user = *data.add_users();
-    user.set_player_id(idOf(name));
-    user.set_player_name(std::string{name});
-    user.set_terms_accepted(true);
-    return user;
-}
-
-// The users get a subscription (voice chat)
-auto subscribe(GameData& data, const std::initializer_list<std::string_view> names) -> void
-{
-    for (const auto name : names) {
-        auto user = userByPlayerId(data, idOf(name));
-        REQUIRE(user);
-        user->get().set_subscription(true);
-    }
-}
-
-// Everyone with everyone
-auto befriend(GameData& data, const std::initializer_list<std::string_view> names) -> void
-{
-    for (const auto lhs : names) {
-        for (const auto rhs : names) {
-            if (lhs < rhs) { REQUIRE(addFriends(data, idOf(lhs), idOf(rhs))); }
-        }
-    }
-}
-
-[[nodiscard]] auto idsOf(const std::initializer_list<std::string_view> names) -> std::set<PlayerId>
-{ return names | rv::transform(idOf) | rng::to<std::set<PlayerId>>; }
-
-template<typename Range>
-[[nodiscard]] auto toSet(const Range& ids) -> std::set<PlayerId>
-{
-    return ids | rv::transform([](const auto& id) { return PlayerId{id}; }) | rng::to<std::set<PlayerId>>;
-}
-
-// A connection as the server sees it: the channel it writes to and the session of the connection
-struct Client {
-    PlayerName name;
-    PlayerId id;
-    std::string authToken;
-    ChannelPtr ch;
-    PlayerSession session;
-    std::vector<Message> inbox; // everything the server has sent
-    std::string closeReason; // set when the server has closed the connection
-};
-
-template<typename Method>
-[[nodiscard]] auto received(const Client& client) -> std::vector<Method>
-{
-    auto result = std::vector<Method>{};
-    for (const auto& msg : client.inbox) {
-        if (msg.method() != methodName<Method>()) { continue; }
-        auto method = makeMethod<Method>(msg);
-        REQUIRE(method);
-        result.push_back(std::move(*method));
-    }
-    return result;
-}
-
-// Whether anything sent to the client mentions the player
-[[nodiscard]] auto mentions(const Client& client, const Client& player) -> bool
-{
-    return rng::any_of(client.inbox, [&](const Message& msg) {
-        return std::string_view{msg.payload()}.contains(std::string_view{player.name});
-    });
-}
-
-[[nodiscard]] auto makeAuthRequest(const Client& client) -> AuthRequest
-{
-    auto result = AuthRequest{};
-    result.set_player_id(client.id);
-    result.set_auth_token(client.authToken);
-    return result;
-}
-
-[[nodiscard]] auto makeLoginRequest(const Client& client, const std::string_view password) -> LoginRequest
-{
-    auto result = LoginRequest{};
-    result.set_player_name(client.name);
-    result.set_password(std::string{password});
-    return result;
-}
-
-[[nodiscard]] auto makeSignUpRequest(const std::string_view name, const std::string_view password) -> SignUpRequest
-{
-    auto result = SignUpRequest{};
-    result.set_player_name(std::string{name});
-    result.set_password(std::string{password});
-    return result;
-}
-
-template<typename Method>
-[[nodiscard]] auto makeFrom(const Player::IdView playerId) -> Method
-{
-    auto result = Method{};
-    result.set_player_id(std::string{playerId});
-    return result;
-}
-
-[[nodiscard]] auto makeReadyCheck(const Player::IdView playerId, const ReadyCheckState state) -> ReadyCheck
-{
-    auto result = makeFrom<ReadyCheck>(playerId);
-    result.set_state(state);
-    return result;
-}
-
-[[nodiscard]] auto makePartyInvite(
-    const Player::IdView fromId, const Player::IdView toId, const PartyInviteKind kind = PartyInviteKind::INVITE)
-    -> PartyInvite
-{
-    auto result = PartyInvite{};
-    result.set_from_player_id(std::string{fromId});
-    result.set_to_player_id(std::string{toId});
-    result.set_kind(kind);
-    return result;
-}
-
-// The answer of the invited player
-[[nodiscard]] auto makePartyInviteReply(
-    const Player::IdView fromId, const Player::IdView toId, const PartyInviteState state) -> PartyInviteReply
-{
-    auto result = PartyInviteReply{};
-    result.set_from_player_id(std::string{fromId});
-    result.set_to_player_id(std::string{toId});
-    result.set_state(state);
-    return result;
-}
-
-[[nodiscard]] auto makeBidding(const Player::IdView playerId, const std::string_view bid) -> Bidding
-{
-    auto result = makeFrom<Bidding>(playerId);
-    result.set_bid(std::string{bid});
-    return result;
-}
-
-[[nodiscard]] auto makePlayCard(const Player::IdView playerId, const CardNameView card) -> PlayCard
-{
-    auto result = makeFrom<PlayCard>(playerId);
-    result.set_card(std::string{card});
-    return result;
-}
-
-[[nodiscard]] auto makeAudioSignal(const Player::IdView fromPlayerId, const Player::IdView toPlayerId) -> AudioSignal
-{
-    auto result = AudioSignal{};
-    result.set_from_player_id(std::string{fromPlayerId});
-    result.set_to_player_id(std::string{toPlayerId});
-    result.set_kind("offer");
-    return result;
-}
-
 // The log of the tests has the pattern of the server (with the function), not the default one of spdlog
 struct LogPattern : Catch::EventListenerBase {
     using EventListenerBase::EventListenerBase;
@@ -223,258 +65,6 @@ struct LogPattern : Catch::EventListenerBase {
     { spdlog::set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t][%!] %v"); }
 };
 CATCH_REGISTER_LISTENER(LogPattern)
-
-// Collects the log while it is alive: the file and the message of every line
-class LogCapture {
-public:
-    LogCapture()
-    {
-        auto logger = std::make_shared<spdlog::logger>("test", std::make_shared<spdlog::sinks::ostream_sink_mt>(m_out));
-        logger->set_pattern("%s|%v");
-        logger->set_level(spdlog::level::debug);
-        spdlog::set_default_logger(std::move(logger));
-    }
-    LogCapture(const LogCapture&) = delete;
-    LogCapture(LogCapture&&) = delete;
-    auto operator=(const LogCapture&) -> LogCapture& = delete;
-    auto operator=(LogCapture&&) -> LogCapture& = delete;
-    ~LogCapture()
-    { spdlog::set_default_logger(m_previous); }
-
-    struct Line {
-        std::string file;
-        std::string message;
-    };
-
-    [[nodiscard]] auto lines() const -> std::vector<Line>
-    {
-        auto result = std::vector<Line>{};
-        auto in = std::istringstream{m_out.str()};
-        for (auto line = std::string{}; std::getline(in, line);) {
-            const auto separator = line.find('|');
-            REQUIRE(separator != std::string::npos);
-            result.push_back({.file = line.substr(0, separator), .message = line.substr(separator + 1)});
-        }
-        return result;
-    }
-
-private:
-    std::shared_ptr<spdlog::logger> m_previous = spdlog::default_logger();
-    std::ostringstream m_out;
-};
-
-// The table a line of the log is about. Such a line starts with the ID of the table, labelled the way the code
-// spells it: `tableId`, `table.id` or `session.tableId`.
-[[nodiscard]] auto loggedTableId(std::string_view message) -> std::optional<TableId>
-{
-    static constexpr auto labels = std::array<std::string_view, 3>{"tableId: ", "table.id: ", "session.tableId: "};
-    const auto label = rng::find_if(labels, [&](const std::string_view prefix) { return message.starts_with(prefix); });
-    if (label == std::end(labels)) { return {}; }
-    message.remove_prefix(std::size(*label));
-    auto id = TableId{};
-    const auto* const last = std::data(message) + std::size(message);
-    const auto [end, error] = std::from_chars(std::data(message), last, id);
-    if (error != std::errc{}) { return {}; }
-    const auto rest = std::string_view{end, last};
-    return std::empty(rest) or rest.starts_with(", ") ? std::optional{id} : std::nullopt;
-}
-
-// The tables as the shared state has them: read directly, while the server idles
-[[nodiscard]] auto tableById(const Server& server, const TableId tableId) -> TablePtr
-{
-    const auto it = server.shared.tables.find(tableId);
-    return it != std::end(server.shared.tables) ? it->second : nullptr;
-}
-
-[[nodiscard]] auto tableByPlayer(const Server& server, const PlayerIdView playerId) -> TablePtr
-{
-    const auto tableId = server.shared.lobbies->findByPlayer(playerId);
-    return tableId ? tableById(server, *tableId) : nullptr;
-}
-
-// The server without the sockets: the messages go straight to the dispatcher, on the game threads of the server
-struct TestServer {
-    // Without the password checker and the writer executors their work runs on the game threads. With one game
-    // thread the pieces of the server take turns in the same order every time.
-    explicit TestServer(
-        net::any_io_executor passwordCheckerEx = {},
-        net::any_io_executor writerEx = {},
-        const std::uint32_t threads = 1)
-        : pool{threads}
-        , server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
-    { server.dealPause = 0ms; }
-
-    // Runs pieces of the server to the end and collects what it has sent to the clients.
-    // Several pieces run as the messages of different connections do: they take turns where they wait.
-    template<typename... Tasks>
-    auto run(Tasks... work) -> void
-    {
-        stdx::sync_wait(stdx::when_all(stdx::starts_on(pool.get_scheduler(), std::move(work))...));
-        for (auto& client : clients) { drain(client); }
-    }
-
-    // Runs the pieces of the server at once, on all the game threads there are, to the end
-    auto runAll(std::vector<task<>> work) -> void
-    {
-        auto scope = ex::async_scope{};
-        for (auto& piece : work) { scope.spawn(stdx::starts_on(pool.get_scheduler(), std::move(piece))); }
-        stdx::sync_wait(scope.on_empty());
-    }
-
-    // Collects what the server has sent to the client
-    static auto drain(Client& client) -> void
-    {
-        const auto onPayload = [&](const sys::error_code&, std::string payload) {
-            if (payload.starts_with('\0')) {
-                client.closeReason = payload.substr(1);
-                return;
-            }
-            auto msg = Message{};
-            REQUIRE(msg.ParseFromString(payload));
-            client.inbox.push_back(std::move(msg));
-        };
-        while (client.ch->try_receive(onPayload)) { }
-    }
-
-    template<typename Method>
-    [[nodiscard]] auto dispatch(Client& client, const Method& method) -> task<>
-    { return dispatchMessage(server, client.ch, client.session, makeMessage(method)); }
-
-    template<typename Method>
-    auto send(Client& client, const Method& method) -> void
-    { run(dispatch(client, method)); }
-
-    [[nodiscard]] auto connect(const std::string_view name) -> Client&
-    {
-        auto& client = clients.emplace_back();
-        client.name = name;
-        client.id = idOf(name);
-        client.ch = std::make_shared<Channel>(server.ex, 128);
-        return client;
-    }
-
-    // A new connection of the user that presents a valid auth token
-    auto auth(const std::string_view name) -> Client&
-    {
-        auto& client = connect(name);
-        client.authToken = bytes2hex(generateToken());
-        server.shared.store.addAuthToken(client.id, hashToken(hex2bytes(client.authToken)));
-        send(client, makeAuthRequest(client));
-        return client;
-    }
-
-    auto authAll(const std::initializer_list<std::string_view> names) -> std::vector<Client*>
-    {
-        auto result = std::vector<Client*>{};
-        for (const auto name : names) { result.push_back(&auth(name)); }
-        return result;
-    }
-
-    auto invite(Client& from, const Client& to) -> void
-    { send(from, makePartyInvite(from.id, to.id)); }
-
-    auto answer(const Client& from, Client& to, const PartyInviteState state) -> void
-    { send(to, makePartyInviteReply(from.id, to.id, state)); }
-
-    // The player invites a friend, who accepts
-    auto join(Client& from, Client& to) -> void
-    {
-        invite(from, to);
-        answer(from, to, PartyInviteState::INVITE_ACCEPTED);
-    }
-
-    // The players, friends of the first one, come and make a party: the first one invites the others
-    auto party(const std::initializer_list<std::string_view> names) -> std::vector<Client*>
-    {
-        auto result = authAll(names);
-        for (auto* client : result | rv::drop(1)) { join(*result.front(), *client); }
-        return result;
-    }
-
-    auto findMatch(Client& client) -> void
-    { send(client, makeFrom<FindMatch>(client.id)); }
-
-    // What the client does when the server tells it that a seat is free in another match
-    auto retryFindMatch(Client& client) -> void
-    {
-        auto request = makeFrom<FindMatch>(client.id);
-        request.set_retry(true);
-        send(client, request);
-    }
-
-    auto leaveParty(Client& client) -> void
-    { send(client, makeFrom<LeaveParty>(client.id)); }
-
-    // The players come and look for a match, each one alone: they get to one table
-    auto match(const std::initializer_list<std::string_view> names) -> std::vector<Client*>
-    {
-        auto result = authAll(names);
-        for (auto* client : result) { findMatch(*client); }
-        return result;
-    }
-
-    [[nodiscard]] auto clientOf(const Player::IdView playerId) -> Client&
-    {
-        // the latest connection of the player
-        const auto it = std::find_if(
-            std::rbegin(clients), std::rend(clients), [&](const Client& client) { return client.id == playerId; });
-        REQUIRE(it != std::rend(clients));
-        return *it;
-    }
-
-    [[nodiscard]] auto tableOf(const std::string_view name) const -> TablePtr
-    { return tableByPlayer(server, idOf(name)); }
-
-    // All the players are in: one requests the ready check, the others accept it
-    auto readyCheck(const std::vector<Client*>& players, const std::size_t from = 0) -> void
-    {
-        for (auto i = from; i < std::size(players); ++i) {
-            using enum ReadyCheckState;
-            send(*players[i], makeReadyCheck(players[i]->id, i == 0 ? REQUESTED : ACCEPTED));
-        }
-    }
-
-    auto bid(Table& table, const std::string_view bid) -> void
-    {
-        auto& client = clientOf(table.whoseTurnId());
-        send(client, makeBidding(client.id, bid));
-    }
-
-    // The table is bidding: the player to move takes the contract of six of spades, which is played at once
-    auto playSixOfSpades(Table& table) -> PlayerId
-    {
-        const auto declarerId = PlayerId{table.whoseTurnId()};
-        bid(table, PREF_SIX PREF_SPADE);
-        while (table.stage == GameStage::BIDDING) { bid(table, PREF_PASS); }
-        REQUIRE(table.stage == GameStage::TALON_PICKING);
-        REQUIRE(table.whoseTurnId() == declarerId);
-        const auto& hand = table.player(declarerId).hand;
-        REQUIRE(std::size(hand) == 12);
-        auto discardTalon = makeFrom<DiscardTalon>(declarerId);
-        discardTalon.set_bid(PREF_SIX PREF_SPADE);
-        discardTalon.add_cards(*std::begin(hand));
-        discardTalon.add_cards(*std::next(std::begin(hand)));
-        send(clientOf(declarerId), discardTalon);
-        REQUIRE(table.stage == GameStage::PLAYING);
-        return declarerId;
-    }
-
-    // The player to move plays a card, the server doesn't check the rules of the trick
-    auto playCard(Table& table) -> void
-    {
-        auto& client = clientOf(table.whoseTurnId());
-        const auto& hand = table.player(client.id).hand;
-        REQUIRE_FALSE(std::empty(hand));
-        send(client, makePlayCard(client.id, *std::begin(hand)));
-    }
-
-    execpools::asio_thread_pool pool;
-    Server server;
-    std::deque<Client> clients;
-};
-
-[[nodiscard]] auto seatedIds(const Table& table) -> std::set<PlayerId>
-{ return toSet(table.players | rv::keys); }
 
 } // namespace
 
@@ -2174,6 +1764,12 @@ TEST_CASE("the database")
             user.set_subscription(user.subscription());
             user.set_terms_accepted(user.terms_accepted());
             user.set_avatar_version(user.avatar_version());
+            user.set_admin(user.admin());
+            user.set_created(user.created());
+            user.set_last_seen(user.last_seen());
+            user.set_banned(user.banned());
+            user.set_banned_until(user.banned_until());
+            user.set_ban_reason(std::string{user.ban_reason()});
             for (auto& game : *user.mutable_games()) {
                 game.set_id(game.id());
                 game.set_game_type(game.game_type());
@@ -2733,6 +2329,274 @@ TEST_CASE("the database")
 }
 
 constexpr auto SignUpPassword = "secretsecret"sv;
+
+// The administrators, the bans, the dates of the users, their sessions and the events of the accounts (version 6)
+TEST_CASE("the administrators and the activity in the database")
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-admin-data-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto path = dir / "game.db";
+    auto data = GameData{};
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    REQUIRE(storeGameData(path, data));
+    const auto query = [&](const std::string& sql) {
+        auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY};
+        return db.execAndGet(sql).getInt64();
+    };
+    const auto userOf = [](const GameData& gameData, const std::string_view name) -> const User& {
+        const auto user = userByPlayerId(gameData, idOf(name));
+        REQUIRE(user);
+        return user->get();
+    };
+    const auto version = [&] { return query("PRAGMA user_version"); };
+
+    SECTION("the flags of the users are changes of the store, and pref-cli keeps them")
+    {
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setAdmin(idOf("anna"), true));
+            REQUIRE(store.setSubscription(idOf("boris"), true));
+            REQUIRE(store.setTermsAccepted(idOf("clara"), false));
+            REQUIRE(store.setBan(idOf("boris"), true, 4'000'000'000, "spam"));
+            REQUIRE_FALSE(store.setAdmin(idOf("nobody"), true));
+            store.setLastSeen(idOf("anna"), 1234);
+            REQUIRE(store.flush());
+        }
+        const auto check = [&](const GameData& stored) {
+            REQUIRE(userOf(stored, "anna").admin());
+            REQUIRE(userOf(stored, "anna").last_seen() == 1234);
+            REQUIRE_FALSE(userOf(stored, "boris").admin());
+            REQUIRE(userOf(stored, "boris").subscription());
+            REQUIRE(userOf(stored, "boris").banned());
+            REQUIRE(userOf(stored, "boris").banned_until() == 4'000'000'000);
+            REQUIRE(userOf(stored, "boris").ban_reason() == "spam");
+            REQUIRE(isBanned(userOf(stored, "boris"), localTimeSinceEpochInSec()));
+            REQUIRE_FALSE(isBanned(userOf(stored, "boris"), 4'000'000'000)); // it has ended then
+            REQUIRE_FALSE(userOf(stored, "clara").terms_accepted());
+        };
+        auto stored = loadGameData(path, Games::None);
+        check(stored);
+        // the same again: nothing changes
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setAdmin(idOf("anna"), true));
+            REQUIRE(store.setBan(idOf("boris"), true, 4'000'000'000, "spam"));
+            store.setLastSeen(idOf("anna"), 1234);
+            REQUIRE(std::empty(store.pendingChanges));
+        }
+        // pref-cli writes all the users anew: the flags stay
+        REQUIRE(storeGameData(path, stored, Games::None));
+        check(loadGameData(path, Games::None));
+        // unbanned: the time and the reason go with the ban
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setBan(idOf("boris"), false, 5, "whatever"));
+            REQUIRE(store.flush());
+        }
+        stored = loadGameData(path, Games::None);
+        REQUIRE_FALSE(userOf(stored, "boris").banned());
+        REQUIRE(userOf(stored, "boris").banned_until() == 0);
+        REQUIRE(std::empty(userOf(stored, "boris").ban_reason()));
+        // a ban for good
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setBan(idOf("clara"), true));
+            REQUIRE(store.flush());
+        }
+        REQUIRE(isBanned(userOf(loadGameData(path, Games::None), "clara"), std::numeric_limits<std::int64_t>::max()));
+    }
+
+    SECTION("a password set by an administrator, the tokens revoked")
+    {
+        {
+            auto store = GameStore{path};
+            store.addAuthToken(idOf("anna"), "first");
+            store.addAuthToken(idOf("anna"), "second");
+            store.addAuthToken(idOf("boris"), "third");
+            REQUIRE(store.flush());
+            REQUIRE(query("SELECT count(*) FROM auth_tokens") == 3);
+            REQUIRE(store.revokeAuthTokens(idOf("anna")));
+            REQUIRE(store.setPassword(idOf("boris"), "new-hash"));
+            REQUIRE(std::empty(userByPlayerId(store, idOf("boris"))->get().auth_tokens()));
+            REQUIRE(store.flush());
+        }
+        REQUIRE(query("SELECT count(*) FROM auth_tokens") == 0);
+        REQUIRE(query("SELECT count(*) FROM users WHERE password = 'new-hash'") == 1);
+    }
+
+    SECTION("a user made by an administrator has the time it was made, and is asked to accept the terms")
+    {
+        auto store = GameStore{path};
+        const auto before = localTimeSinceEpochInSec();
+        const auto id = store.addUser("dmitri", "hash", false);
+        REQUIRE(id);
+        REQUIRE(store.makeFriends(*id, idOf("anna")));
+        REQUIRE_FALSE(store.makeFriends(*id, *id));
+        REQUIRE_FALSE(store.makeFriends(*id, idOf("nobody")));
+        REQUIRE(store.flush());
+        const auto stored = loadGameData(path, Games::None);
+        const auto& user = userByPlayerId(stored, *id)->get();
+        REQUIRE_FALSE(user.terms_accepted());
+        REQUIRE(user.created() >= before);
+        REQUIRE(areFriends(stored, *id, idOf("anna")));
+        REQUIRE(areFriends(stored, idOf("anna"), *id));
+        // one who signs up has accepted them
+        const auto signedUp = store.addUser("elena", "hash");
+        REQUIRE(signedUp);
+        REQUIRE(store.flush());
+        REQUIRE(userByPlayerId(loadGameData(path, Games::None), *signedUp)->get().terms_accepted());
+    }
+
+    SECTION("the sessions and the events are written, and go with the account, but for what administrators did")
+    {
+        auto store = GameStore{path};
+        const auto first = store.startLogin(idOf("anna"), "password", "web", "1.0");
+        const auto second = store.startLogin(idOf("boris"), "token", "native", "1.1");
+        REQUIRE(second == first + 1);
+        store.endLogin(first, idOf("anna"), 42);
+        REQUIRE(store.recordEvent(makeEvent(event_kind::Rename, idOf("anna"), idOf("anna"), "ann", "anna")) == 1);
+        REQUIRE(store.recordEvent(makeEvent(event_kind::Ban, idOf("anna"), idOf("boris"), {}, "spam")) == 2);
+        REQUIRE(store.recordEvent(makeEvent(event_kind::ServerStart)) == 3);
+        REQUIRE(store.flush());
+        REQUIRE(query(fmt::format("SELECT duration FROM logins WHERE id = {}", first)) == 42);
+        REQUIRE(query(fmt::format("SELECT duration FROM logins WHERE id = {}", second)) == -1);
+        REQUIRE(query("SELECT client = 'native' AND client_version = '1.1' AND kind = 'token' FROM logins WHERE id = 2"));
+        REQUIRE(query("SELECT last_seen FROM users WHERE player_id = 'id-anna'") > 0);
+        REQUIRE(query("SELECT count(*) FROM events") == 3);
+        REQUIRE(query("SELECT time FROM events WHERE id = 3") > 0);
+        // written again, nothing changes
+        {
+            auto db = StoreDatabase{};
+            auto event = makeEvent("x");
+            event.id = 3;
+            event.time = 1;
+            const auto again = std::vector<StoreChange>{
+                LoginStarted{
+                    .id = first, .playerId = idOf("anna"), .started = 1, .kind = "x", .client = "x", .clientVersion = "x"},
+                LoginEnded{.id = first, .duration = 42},
+                std::move(event)};
+            REQUIRE(db.write(path, again));
+        }
+        REQUIRE(query("SELECT count(*) FROM logins") == 2);
+        REQUIRE(query("SELECT count(*) FROM events") == 3);
+        REQUIRE(query("SELECT kind = 'server-start' FROM events WHERE id = 3"));
+        // the IDs go on after a restart
+        auto restarted = GameStore{path};
+        REQUIRE(restarted.startLogin(idOf("clara"), "sign-up", "web", "1.0") == second + 1);
+        REQUIRE(restarted.recordEvent(makeEvent(event_kind::ServerStop)) == 4);
+        // the account deleted: its sessions and what anna did go, what boris did to it stays
+        REQUIRE(restarted.removeUser(idOf("anna")));
+        REQUIRE(restarted.flush());
+        REQUIRE(query("SELECT count(*) FROM logins WHERE player_id = 'id-anna'") == 0);
+        REQUIRE(query("SELECT count(*) FROM events WHERE player_id = 'id-anna'") == 1);
+        REQUIRE(query("SELECT count(*) FROM events WHERE kind = 'ban'") == 1);
+        // the same when pref-cli removes a user
+        auto stored = loadGameData(path, Games::None);
+        auto& users = *stored.mutable_users();
+        users.erase(rng::find(users, idOf("boris"), &User::player_id));
+        REQUIRE(storeGameData(path, stored, Games::None));
+        REQUIRE(query("SELECT count(*) FROM logins WHERE player_id = 'id-boris'") == 0);
+        REQUIRE(query("SELECT count(*) FROM logins") == 1);
+        REQUIRE(query("SELECT count(*) FROM events") == 3);
+    }
+
+    SECTION("a database of version 5 has none of it, and is upgraded")
+    {
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setAdmin(idOf("anna"), true));
+            REQUIRE(store.setBan(idOf("boris"), true));
+            std::ignore = store.startLogin(idOf("anna"), "password", "web", "1.0");
+            REQUIRE(store.flush());
+        }
+        // version 5, as it was made
+        {
+            auto db = openDatabase(path);
+            for (const auto& [column, _] : UserColumnsOfVersion6) {
+                db.exec(fmt::format("ALTER TABLE users DROP COLUMN {}", column));
+            }
+            db.exec("DROP TABLE logins");
+            db.exec("DROP TABLE events");
+            db.exec("PRAGMA user_version = 5");
+        }
+        // read as it is: nobody is an administrator or banned there
+        const auto stored = loadGameData(path, Games::None);
+        REQUIRE(version() == 5);
+        REQUIRE_FALSE(userOf(stored, "anna").admin());
+        REQUIRE_FALSE(userOf(stored, "boris").banned());
+        // and upgraded by whoever writes
+        auto store = GameStore{path};
+        REQUIRE(version() == DatabaseVersion);
+        REQUIRE_FALSE(userOf(store.data, "anna").admin());
+        REQUIRE(store.startLogin(idOf("anna"), "password", "web", "1.0") == 1);
+        REQUIRE(store.flush());
+        REQUIRE(query("SELECT count(*) FROM logins") == 1);
+    }
+
+    SECTION("a game voided and a season started live are as a restart has them")
+    {
+        auto store = GameStore{path};
+        const auto mmrOf = std::map<std::string_view, std::int32_t>{{"anna", 10}, {"boris", -5}, {"clara", -5}};
+        for (auto game = 1; game <= 3; ++game) {
+            const auto gameId = store.nextGameId();
+            REQUIRE(gameId == game);
+            for (const auto& [name, mmr] : mmrOf) {
+                store.recordUserGame(idOf(name), makeUserGame(gameId, GameType::RANKED, 1000 + gameId));
+                store.recordUserGame(idOf(name), makeUserGame(gameId, 60, 1, 0, 0, mmr));
+            }
+        }
+        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 30);
+        REQUIRE(toSet(store.voidGame(2)) == idsOf({"anna", "boris", "clara"}));
+        REQUIRE(std::empty(store.voidGame(2)));
+        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 20);
+        REQUIRE(store.currentSeasonGames(idOf("boris")).games_size() == 2);
+        REQUIRE(store.flush());
+        REQUIRE(query("SELECT count(*) FROM user_games WHERE game_id = 2") == 0);
+        REQUIRE(query("SELECT count(*) FROM user_games") == 6);
+        REQUIRE(GameStore{path}.currentSeasonMmr(idOf("anna")) == 20);
+
+        // anna wins the season, boris and clara share the second place
+        const auto season = store.startSeason(5000);
+        REQUIRE(season);
+        REQUIRE(season->id() == 2);
+        REQUIRE(season->first_game_id() == 4);
+        REQUIRE(store.currentSeasonMmr(idOf("anna")) == 0);
+        REQUIRE(std::empty(userOf(store.data, "anna").games())); // the games of the finished season go
+        REQUIRE_FALSE(store.startSeason(6000)); // the new one has no games yet
+        const auto awardsOf = [](GameStore& gameStore) {
+            auto result = std::map<PlayerId, std::string>{};
+            for (const auto& [playerId, awards] : gameStore.finishedSeasonAwards()) {
+                result.emplace(playerId, awards.SerializeAsString());
+            }
+            return result;
+        };
+        const auto awards = awardsOf(store);
+        REQUIRE(std::size(awards) == 3);
+        const auto& annaAwards = store.finishedSeasonAwards().at(idOf("anna"));
+        REQUIRE(annaAwards.awards_size() == 1);
+        REQUIRE(annaAwards.awards(0).season() == 1);
+        REQUIRE(annaAwards.awards(0).place() == 1);
+        REQUIRE(store.finishedSeasonAwards().at(idOf("clara")).awards(0).place() == 2);
+        REQUIRE(store.flush());
+        REQUIRE(query("SELECT count(*) FROM seasons") == 2);
+        REQUIRE(query("SELECT first_game_id FROM seasons WHERE id = 2") == 4);
+
+        // as a restart has it
+        auto restarted = GameStore{path};
+        REQUIRE(awardsOf(restarted) == awards);
+        REQUIRE(restarted.data.seasons_size() == 2);
+        REQUIRE(restarted.currentSeasonMmr(idOf("anna")) == 0);
+        REQUIRE(std::empty(userOf(restarted.data, "anna").games()));
+        REQUIRE(restarted.nextGameId() == 4);
+        REQUIRE(seasonIdByGameId(restarted.data, 4) == 2);
+        // a game of a finished season isn't voided live: the server doesn't have it
+        REQUIRE(std::empty(restarted.voidGame(1)));
+    }
+}
 
 TEST_CASE("sign-up")
 {

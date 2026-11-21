@@ -3420,11 +3420,25 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     return {};
 }
 
+// What this client is, told with every login: the server keeps it with the session of the player
+[[nodiscard]] auto makeClientInfo() -> ClientInfo
+{
+    auto result = ClientInfo{};
+#ifdef __EMSCRIPTEN__
+    result.set_kind(ClientKind::CLIENT_WEB);
+#else // __EMSCRIPTEN__
+    result.set_kind(ClientKind::CLIENT_NATIVE);
+#endif // __EMSCRIPTEN__
+    result.set_version(std::string{ClientVersion});
+    return result;
+}
+
 [[nodiscard]] auto makeLoginRequest(const PlayerName& playerName, const std::string& password) -> LoginRequest
 {
     auto result = LoginRequest{};
     result.set_player_name(playerName);
     result.set_password(password);
+    *result.mutable_client() = makeClientInfo();
     return result;
 }
 
@@ -3433,6 +3447,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     auto result = SignUpRequest{};
     result.set_player_name(playerName);
     result.set_password(password);
+    *result.mutable_client() = makeClientInfo();
     return result;
 }
 
@@ -3441,6 +3456,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     auto result = AuthRequest{};
     result.set_player_id(playerId);
     result.set_auth_token(authToken);
+    *result.mutable_client() = makeClientInfo();
     return result;
 }
 

@@ -172,8 +172,39 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         auto playerId = store.addUser(playerName, std::move(passwordHash));
-        if (playerId) { store.save(); }
+        if (playerId) {
+            recordOwnEvent(event_kind::SignUp, *playerId, {}, PlayerName{playerName});
+            store.save();
+        }
         co_return playerId;
+    }
+
+    // A session of a player has started: a connection has logged in. Returns its ID, see `GameStore::startLogin`.
+    [[nodiscard]] auto startLogin(
+        const PlayerIdView playerId, std::string kind, std::string client, std::string clientVersion)
+        -> task<std::int64_t>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto id = store.startLogin(playerId, std::move(kind), std::move(client), std::move(clientVersion));
+        store.save();
+        co_return id;
+    }
+
+    // The session has ended, after that many seconds: the player was last seen now
+    auto endLogin(const std::int64_t id, const PlayerIdView playerId, const std::int64_t duration) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        store.endLogin(id, playerId, duration);
+        store.save();
+    }
+
+    // Something has happened to an account or to the server, see `GameStore::recordEvent`. Returns its ID.
+    auto recordEvent(EventAdded event) -> task<std::int64_t>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto id = store.recordEvent(std::move(event));
+        store.save();
+        co_return id;
     }
 
     // The hash of the password of the player, to check it again (see `removeUser`)
@@ -202,6 +233,8 @@ struct SharedState {
         dropInvitesOf(playerId);
         friendSubscribers.erase(playerId);
         if (not store.removeUser(playerId)) { co_return false; }
+        // of nobody: what the player did to their account went with it, this stays (without the name)
+        store.recordEvent(makeEvent(event_kind::AccountDeleted, playerId));
         store.save();
         notifyPlayers(related);
         co_return true;
@@ -213,8 +246,11 @@ struct SharedState {
     [[nodiscard]] auto renameUser(const PlayerIdView playerId, const PlayerNameView playerName) -> task<ChangeNameError>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (not store.findUser(playerId)) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
+        const auto user = store.findUser(playerId);
+        if (not user) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
+        auto oldName = PlayerName{store.data.users(*user).player_name()};
         if (not store.renameUser(playerId, playerName)) { co_return ChangeNameError::CHANGE_NAME_NAME_TAKEN; }
+        if (oldName != playerName) { recordOwnEvent(event_kind::Rename, playerId, std::move(oldName), PlayerName{playerName}); }
         store.save();
         notifyFriendsOf(playerId);
         co_return ChangeNameError::CHANGE_NAME_OK;
@@ -231,7 +267,10 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         const auto isChanged
             = store.changePassword(playerId, checkedHash, std::move(passwordHash), std::move(serverAuthToken));
-        if (isChanged) { store.save(); }
+        if (isChanged) {
+            recordOwnEvent(event_kind::PasswordChanged, playerId);
+            store.save();
+        }
         co_return isChanged;
     }
 
@@ -240,8 +279,12 @@ struct SharedState {
     [[nodiscard]] auto setAvatar(const PlayerIdView playerId, std::string image) -> task<std::optional<AvatarVersion>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        const auto previous = userByPlayerId(std::as_const(store), playerId)
+                                  .transform([](const User& user) { return user.avatar_version(); })
+                                  .value_or(AvatarVersion{});
         const auto version = store.setAvatar(playerId, std::move(image));
         if (version) {
+            if (*version != previous) { recordOwnEvent(event_kind::AvatarChanged, playerId, {}, {}, *version); }
             store.save();
             notifyFriendsOf(playerId);
         }
@@ -296,7 +339,11 @@ struct SharedState {
     auto acceptTerms(const PlayerIdView playerId) -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        const auto wasAccepted = userByPlayerId(std::as_const(store), playerId)
+                                     .transform([](const User& user) { return user.terms_accepted(); })
+                                     .value_or(true);
         store.acceptTerms(playerId);
+        if (not wasAccepted) { recordOwnEvent(event_kind::TermsAccepted, playerId); }
         store.save();
     }
 
@@ -730,6 +777,17 @@ struct SharedState {
     exec::async_scope saves;
 
 private:
+    // What a player did to their own account: they are its actor
+    auto recordOwnEvent(
+        const std::string_view kind,
+        const PlayerIdView playerId,
+        std::string oldValue = {},
+        std::string newValue = {},
+        const std::int64_t number = 0) -> void
+    {
+        store.recordEvent(makeEvent(kind, playerId, playerId, std::move(oldValue), std::move(newValue), number));
+    }
+
     // Ask observers to fetch a fresh snapshot. The channel is bounded; polling remains a fallback if it is full.
     auto notifyFriends(const LobbyInfo& lobby) -> void
     {

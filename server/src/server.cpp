@@ -2132,7 +2132,7 @@ auto launchSession(Server& server, Stream ws) -> task<>
                   assert(chn->is_open());
                   scp.request_stop();
               }
-              return unstoppable(waitForReconnect(server, ssn));
+              return unstoppable(connectionClosed(server, ssn));
           })
         | stdx::upon_error([](const std::exception_ptr& error) { PrintError("launchSession", error); }));
     co_await unstoppable(scp.on_empty());
@@ -2239,6 +2239,7 @@ auto Server::shutdown() -> task<>
     co_await sessions.on_empty();
     const auto closing = co_await shared.stop();
     for (const auto& [_, table] : closing) { co_await stdx::starts_on(table->sch, closeTable(table)); }
+    std::ignore = co_await shared.recordEvent(makeEvent(event_kind::ServerStop));
     co_await shared.flush();
 }
 
@@ -2378,9 +2379,106 @@ auto Server::shutdown() -> task<>
     return result;
 }
 
+namespace {
+
+// How a connection has logged in, with what client: kept with its session in the data (`logins`)
+struct LoginKind {
+    std::string kind; // password, token, sign-up
+    std::string client; // web, native, unknown
+    std::string clientVersion;
+};
+
+[[nodiscard]] auto clientVersionOf(const ClientInfo& client) -> std::string
+{
+    const auto& version = client.version();
+    const auto isPrintable = rng::all_of(version, [](const char c) { return c >= ' ' and c <= '~'; });
+    if (std::empty(version) or std::size(version) > MaxClientVersionLength or not isPrintable) { return "unknown"; }
+    return std::string{version};
+}
+
+[[nodiscard]] auto clientKindName(const ClientKind kind) -> std::string
+{
+    if (kind == ClientKind::CLIENT_WEB) { return "web"; }
+    if (kind == ClientKind::CLIENT_NATIVE) { return "native"; }
+    return "unknown";
+}
+
+// The message is a login, a token or a sign-up that has logged the connection in
+[[nodiscard]] auto loginKindOf(const Message& msg) -> LoginKind
+{
+    const auto make = [](std::string kind, const ClientInfo& client) {
+        return LoginKind{.kind = std::move(kind), .client = clientKindName(client.kind()), .clientVersion = clientVersionOf(client)};
+    };
+    const auto& method = msg.method();
+    if (method == "LoginRequest") {
+        if (const auto request = makeMethod<LoginRequest>(msg)) { return make("password", request->client()); }
+    } else if (method == "AuthRequest") {
+        if (const auto request = makeMethod<AuthRequest>(msg)) { return make("token", request->client()); }
+    } else if (method == "SignUpRequest") {
+        if (const auto request = makeMethod<SignUpRequest>(msg)) { return make("sign-up", request->client()); }
+    }
+    return {.kind = "unknown", .client = "unknown", .clientVersion = "unknown"};
+}
+
+[[nodiscard]] auto isLoginMethod(const std::string_view method) -> bool
+{ return method == "LoginRequest" or method == "AuthRequest" or method == "SignUpRequest"; }
+
+// The message logs the player of the session out (a player who names another one doesn't log out)
+[[nodiscard]] auto isOwnLogout(const Message& msg, const PlayerSession& session) -> bool
+{
+    if (msg.method() != "Logout" or session.id == 0) { return false; }
+    const auto logout = makeMethod<Logout>(msg);
+    return logout and logout->player_id() == session.playerId;
+}
+
+// The session of the player in the data is over: it lasted from its login until now
+auto endLogin(Server& server, const PlayerSession& session) -> task<>
+{
+    const auto duration
+        = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - session.login.started);
+    co_await server.shared.endLogin(session.login.id, session.playerId, duration.count());
+}
+
+auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>;
+
+} // namespace
+
+// The session of the player in the data (`PlayerSession::login`) isn't the handlers' to keep: it goes on while the
+// connection holds the session it has, also at another table, and the handlers that replace the session (a table
+// change) don't carry it. It ends with the session (a logout of the player, a deletion of the account, a login that
+// fails or that logs the connection in anew), and a new one starts with a login, a token or a sign-up that seats the
+// connection.
 auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg) -> task<>
-{ // clang-format off
+{
     if (not msg) { co_return; }
+    const auto before = session;
+    co_await routeMessage(server, ch, session, *msg);
+    const auto isLogin = isLoginMethod(msg->method()) and session.id != 0;
+    const auto isOver = session.id != before.id or isOwnLogout(*msg, before);
+    if (not isLogin and not isOver) {
+        session.login = before.login;
+        co_return;
+    }
+    if (before.login.id != 0) { co_await endLogin(server, before); }
+    session.login = {};
+    if (not isLogin) { co_return; }
+    auto [kind, client, clientVersion] = loginKindOf(*msg);
+    const auto id
+        = co_await server.shared.startLogin(session.playerId, std::move(kind), std::move(client), std::move(clientVersion));
+    session.login = {.id = id, .started = std::chrono::steady_clock::now()};
+}
+
+auto connectionClosed(Server& server, PlayerSession session) -> task<>
+{
+    if (session.login.id != 0) { co_await endLogin(server, session); }
+    co_await waitForReconnect(server, session);
+}
+
+namespace {
+
+auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& message) -> task<>
+{ // clang-format off
+    const auto* const msg = &message;
     const auto method = msg->method();
     if (method == "LoginRequest") { session = co_await handleLoginRequest(server, *msg, ch); co_return; }
     if (method == "AuthRequest") { session = co_await handleAuthRequest(server, *msg, ch); co_return; }
@@ -2420,6 +2518,8 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     const auto isLeaving = co_await stdx::starts_on(sch, handleTableMessage(std::move(table), session, *msg));
     if (isLeaving) { co_await changeTable(server, ch, session, ToSolo{}); }
 } // clang-format on
+
+} // namespace
 
 auto createAcceptor(
     Server& server,

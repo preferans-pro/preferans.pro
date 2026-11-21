@@ -43,6 +43,14 @@ struct PlayerSession {
     bool subscription{}; // talks to the other players who have one (voice chat)
     AvatarVersion avatarVersion{}; // of the picture of the player, which the connection keeps up to date
     TableId tableId{};
+    // The session of the player in the data (`logins`), from the login of the connection to its end: kept when the
+    // connection changes the table, ended by the logout, another login, the deletion of the account or the end of the
+    // connection (see `dispatchMessage`, `connectionClosed`)
+    struct Login {
+        std::int64_t id{}; // zero: none
+        std::chrono::steady_clock::time_point started;
+    };
+    Login login;
 };
 
 struct Player {
@@ -348,6 +356,12 @@ struct Beat {
 // the connection, and goes to the shared state and to the table of the connection by itself.
 auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg)
     -> task<>;
+
+// The connection of the session is over: its session in the data ends, and its player gets the time to come back
+auto connectionClosed(Server& server, PlayerSession session) -> task<>;
+
+// The longest version of a client kept with a session; a longer one, or one that isn't printable ASCII, is "unknown"
+inline constexpr auto MaxClientVersionLength = 64uz;
 
 auto createAcceptor(
     Server& server,
