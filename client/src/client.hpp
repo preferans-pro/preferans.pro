@@ -678,23 +678,65 @@ inline constexpr auto MiserButtons = std::array{GameText::Catch, GameText::Trust
 inline constexpr auto TenGameButtons = std::array{GameText::Check, GameText::Trust};
 inline constexpr auto HowToPlayButtons = std::array{GameText::Openly, GameText::Closed};
 
-[[nodiscard]] constexpr auto phrases() noexcept -> std::string_view
+// The phrases come in sets of files, one file per language (`GameLang`): `<set>-en.txt`, `<set>-ua.txt` and
+// `<set>.txt` (Alternative). Line N of every file of a set is the same phrase, which is how a phrase sent in one
+// language is shown in another (`localizePhrase` in client.cpp). The default set is in the repository; the private
+// one (`phrases*.txt`) is not, and a missing translation of it falls back to `phrases.txt`.
+[[nodiscard]] constexpr auto defaultPhrases(const GameLang lang) noexcept -> std::string_view
 {
-    static constexpr char result[] = {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wc23-extensions"
+    static constexpr char en[] = {
+#embed "../client/resources/text/default-phrases-en.txt"
+    };
+    static constexpr char ua[] = {
+#embed "../client/resources/text/default-phrases-ua.txt"
+    };
+    static constexpr char alt[] = {
+#embed "../client/resources/text/default-phrases.txt"
+    };
+#pragma GCC diagnostic pop
+    const auto langs = std::array{
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+    return langs[std::to_underlying(lang)];
+}
+
 #if defined(__has_embed)
 #if __has_embed("../client/resources/text/phrases.txt")
+#define PREF_HAS_PRIVATE_PHRASES 1
+#endif
+#endif
+
+[[nodiscard]] constexpr auto phrases(const GameLang lang) noexcept -> std::string_view
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wc23-extensions"
+#if defined(PREF_HAS_PRIVATE_PHRASES)
+    static constexpr char alt[] = {
 #embed "../client/resources/text/phrases.txt"
-#else
-#embed "../client/resources/text/default-phrases.txt"
-#endif
-#else
-#embed "../client/resources/text/default-phrases.txt"
-#endif
-#pragma GCC diagnostic pop
     };
-    return {result, sizeof(result)};
+    static constexpr char en[] = {
+#if __has_embed("../client/resources/text/phrases-en.txt")
+#embed "../client/resources/text/phrases-en.txt"
+#else
+#embed "../client/resources/text/phrases.txt"
+#endif
+    };
+    static constexpr char ua[] = {
+#if __has_embed("../client/resources/text/phrases-ua.txt")
+#embed "../client/resources/text/phrases-ua.txt"
+#else
+#embed "../client/resources/text/phrases.txt"
+#endif
+    };
+#pragma GCC diagnostic pop
+    const auto langs = std::array{
+        std::string_view{en, sizeof(en)}, std::string_view{ua, sizeof(ua)}, std::string_view{alt, sizeof(alt)}};
+    return langs[std::to_underlying(lang)];
+#else
+#pragma GCC diagnostic pop
+    return defaultPhrases(lang);
+#endif
 }
 
 [[nodiscard]] constexpr auto getCloseReason(const std::uint16_t code) noexcept -> std::string_view

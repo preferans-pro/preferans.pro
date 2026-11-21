@@ -6485,12 +6485,69 @@ auto drawBid(const r::Vector2& pos, const Player& player, const Shift shift) -> 
     });
 }
 
+// The lines of the files of a set of phrases, by language: line N is the same phrase in each.
+using PhraseSet = std::array<std::vector<std::string>, std::to_underlying(GameLang::Count)>;
+
+[[nodiscard]] auto isPhraseLine(const std::string_view line) noexcept -> bool
+{
+    return not std::empty(line) and not line.starts_with('#');
+}
+
+[[nodiscard]] auto phraseSets() -> const std::array<PhraseSet, 2>&
+{
+    static const auto sets = std::invoke([] {
+        const auto lines = [](const std::string_view text) {
+            return text | rv::split('\n') | rv::transform([](auto&& rng) { return rng | ToString; }) | rng::to_vector;
+        };
+        auto result = std::array<PhraseSet, 2>{};
+        for (auto i = 0uz; i < std::to_underlying(GameLang::Count); ++i) {
+            result[0][i] = lines(pref::phrases(static_cast<GameLang>(i)));
+            result[1][i] = lines(pref::defaultPhrases(static_cast<GameLang>(i)));
+        }
+        return result;
+    });
+    return sets;
+}
+
+// The phrases of the menu in a language: subscribers get the private set (`phrases*.txt`), everyone else the default
+// one. The subscription is known only after the login and may differ from one login to the next.
+[[nodiscard]] auto menuPhrases(const GameLang lang, const bool hasSubscription) -> const std::vector<std::string>&
+{
+    using PhrasesByLang = std::array<std::vector<std::string>, std::to_underlying(GameLang::Count)>;
+    static const auto phrasesBySet = std::invoke([] {
+        auto result = std::array<PhrasesByLang, 2>{};
+        for (auto set = 0uz; set < std::size(result); ++set) {
+            for (auto i = 0uz; i < std::size(result[set]); ++i) {
+                result[set][i] = phraseSets()[set][i] | rv::filter(isPhraseLine) | rng::to_vector;
+            }
+        }
+        return result;
+    });
+    return phrasesBySet[hasSubscription ? 0 : 1][std::to_underlying(lang)];
+}
+
+// A phrase, sent in any language, in the language of this player; any other text as it is.
+[[nodiscard]] auto localizePhrase(const std::string& text) -> const std::string&
+{
+    if (not isPhraseLine(text)) { return text; }
+    for (const auto& set : phraseSets()) {
+        for (const auto& lines : set) {
+            const auto it = rng::find(lines, text);
+            if (it == std::end(lines)) { continue; }
+            const auto& mine = set[std::to_underlying(ctx().lang)];
+            const auto index = static_cast<std::size_t>(it - std::begin(lines));
+            return index < std::size(mine) and isPhraseLine(mine[index]) ? mine[index] : text;
+        }
+    }
+    return text;
+}
+
 auto drawSpeechBubble(const r::Vector2& pos, const PlayerId& playerId, const DrawPosition drawPosition) -> void
 {
     if (not ctx().speechBubbleMenu.text.contains(playerId) or std::empty(ctx().speechBubbleMenu.text[playerId])) {
         return;
     }
-    drawSpeechBubbleText(pos, ctx().speechBubbleMenu.text[playerId], drawPosition);
+    drawSpeechBubbleText(pos, localizePhrase(ctx().speechBubbleMenu.text[playerId]), drawPosition);
     waitFor(
         5s,
         [](void* ud) {
@@ -7455,11 +7512,7 @@ auto drawSpeechBubbleMenu() -> void
         ctx().speechBubbleMenu.windowBoxPos.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + SpeechBubbleMenu::Margin};
     const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + sendButtonOrInputH + SpeechBubbleMenu::Margin};
     static auto input = std::string(32, '\0');
-    static const auto origPhrases = pref::phrases()
-        | rv::split('\n')
-        | rv::transform([](auto&& rng) { return rng | ToString; })
-        | rv::filter([](auto&& str) { return not std::empty(str) and not str.starts_with('#'); })
-        | rng::to_vector;
+    const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
     const auto phrases = fuzzySearch(origPhrases, std::string_view{input.c_str()});
     const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
     static auto scrollIndex = -1;
