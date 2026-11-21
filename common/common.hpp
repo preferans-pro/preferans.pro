@@ -14,6 +14,7 @@
 #include <range/v3/all.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -45,8 +46,6 @@ inline constexpr std::string_view DiamondSign = PREF_DIAMOND;
 
 #define PREF_ARROW_RIGHT "▶"
 #define PREF_FOREHAND_SIGN "\xF0\x9F\x83\x8F"
-#define PREF_STAR "★"
-#define PREF_HALF "½"
 
 #define PREF_SIX "6"
 #define PREF_SEVEN "7"
@@ -312,29 +311,61 @@ template<typename Value>
 
 constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::forward<Rng>(rng), 0, std::plus{}); };
 
-inline constexpr auto WinnerPlace = std::int32_t{1};
-inline constexpr auto RunnerUpPlace = std::int32_t{2};
-inline constexpr auto WinnerHalfStars = std::int32_t{2};
-inline constexpr auto RunnerUpHalfStars = std::int32_t{1};
+// A season ranks the players who have played this many games in it at least
+inline constexpr auto MinRankedGames = std::int32_t{10};
 
-// A star is two half-stars: the winner of a season gets a star, the runner-up gets half a star
-[[nodiscard]] constexpr auto halfStarsForPlace(const std::int32_t place) noexcept -> std::int32_t
-{ return place == WinnerPlace ? WinnerHalfStars : (place == RunnerUpPlace ? RunnerUpHalfStars : 0); }
+// The leagues of a season by the place among its ranked players: the winner is the champion, the others are in the
+// best league whose share of the players their place is in (rounded up, so a small season has a top too)
+struct LeagueBand {
+    League league;
+    std::int32_t percent;
+};
 
-[[nodiscard]] inline auto totalHalfStars(const SeasonAwards& awards) -> std::int32_t
+inline constexpr auto LeagueBands = std::array{
+    LeagueBand{.league = LEAGUE_DIAMOND, .percent = 2},
+    LeagueBand{.league = LEAGUE_PLATINUM, .percent = 10},
+    LeagueBand{.league = LEAGUE_GOLD, .percent = 30},
+    LeagueBand{.league = LEAGUE_SILVER, .percent = 60}};
+
+// The last place of a league among `ranked` players (the champion's is 1)
+[[nodiscard]] constexpr auto leagueLastPlace(const std::int32_t percent, const std::int32_t ranked) noexcept
+    -> std::int32_t
+{ return ((ranked * percent) + 99) / 100; }
+
+[[nodiscard]] constexpr auto leagueForPlace(const std::int32_t place, const std::int32_t ranked) noexcept -> League
 {
-    return rng::accumulate(
-        awards.awards(), 0, std::plus{}, [](const SeasonAward& award) { return halfStarsForPlace(award.place()); });
+    if (place <= 0 or place > ranked) { return LEAGUE_NONE; }
+    if (place == 1) { return LEAGUE_CHAMPION; }
+    for (const auto& band : LeagueBands) {
+        if (place <= leagueLastPlace(band.percent, ranked)) { return band.league; }
+    }
+    return LEAGUE_BRONZE;
 }
 
-// A badge with the number of stars: "★2½" is two and a half stars, "★½" is half a star, nothing without stars.
-[[nodiscard]] inline auto formatStars(const std::int32_t halfStars) -> std::string
+// The league of the latest finished season the player was ranked in
+[[nodiscard]] inline auto latestLeague(const SeasonAwards& awards) -> League
 {
-    if (halfStars <= 0) { return {}; }
-    auto result = std::string{PREF_STAR};
-    if (const auto stars = halfStars / 2; stars > 0) { result += fmt::to_string(stars); }
-    if (halfStars % 2 != 0) { result += PREF_HALF; }
-    return result;
+    const auto it = rng::max_element(awards.awards(), std::less{}, &SeasonAward::season);
+    return it == rng::end(awards.awards()) ? LEAGUE_NONE : it->league();
+}
+
+[[nodiscard]] inline auto championTitles(const SeasonAwards& awards) -> std::int32_t
+{
+    return static_cast<std::int32_t>(
+        rng::count(awards.awards(), LEAGUE_CHAMPION, [](const SeasonAward& award) { return award.league(); }));
+}
+
+[[nodiscard]] constexpr auto leagueName(const League league) noexcept -> std::string_view
+{
+    switch (league) {
+    case LEAGUE_BRONZE: return "Bronze";
+    case LEAGUE_SILVER: return "Silver";
+    case LEAGUE_GOLD: return "Gold";
+    case LEAGUE_PLATINUM: return "Platinum";
+    case LEAGUE_DIAMOND: return "Diamond";
+    case LEAGUE_CHAMPION: return "Champion";
+    default: return "";
+    }
 }
 
 template<typename T>

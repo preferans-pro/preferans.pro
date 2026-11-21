@@ -76,28 +76,36 @@ date (YYYY-MM-DD, the start of that day), or ever without one.
 constexpr auto LogOnNone
     = [](const PlayerIdView playerId) { return OnNone([playerId] { PREF_W("{} not found", PREF_V(playerId)); }); };
 
-[[nodiscard]] auto halfStarsOf(const std::map<PlayerId, std::int32_t>& halfStars, const PlayerIdView playerId)
-    -> std::int32_t
+// The league of the latest finished season the user was ranked in, with the seasons they won: "Gold, champion x2",
+// "Champion x2"
+[[nodiscard]] auto formatAwards(const std::map<PlayerId, SeasonAwards>& awards, const PlayerIdView playerId)
+    -> std::string
 {
-    const auto it = halfStars.find(PlayerId{playerId});
-    return it != std::end(halfStars) ? it->second : 0;
+    const auto it = awards.find(PlayerId{playerId});
+    if (it == std::end(awards)) { return {}; }
+    const auto titles = championTitles(it->second);
+    const auto latest = latestLeague(it->second);
+    if (titles == 0 or (titles == 1 and latest == LEAGUE_CHAMPION)) { return std::string{leagueName(latest)}; }
+    if (latest == LEAGUE_CHAMPION) { return fmt::format("{} x{}", leagueName(latest), titles); }
+    return fmt::format("{}, champion x{}", leagueName(latest), titles);
 }
 
-// The MMR is of the current season, the stars are of the finished ones
+// The MMR is of the current season, the leagues are of the finished ones
 auto listUsers(const GameData& data) -> void
 {
     auto nameWidth = std::size_t{};
     for (const auto& user : data.users()) { nameWidth = std::max(nameWidth, user.player_name().size()); }
     const auto season = currentSeasonId(data);
-    const auto halfStars = halfStarsByPlayerId(data);
+    const auto awards = seasonAwardsByPlayerId(data);
     rng::for_each(data.users(), [&](const auto& user) {
+        const auto league = formatAwards(awards, user.player_id());
         std::println(
-            "{} | {:<{}} | {:+d} | {}{}",
+            "{} | {:<{}} | {:+d}{}{}",
             user.player_id(),
             user.player_name(),
             nameWidth,
             seasonMmr(data, user, season),
-            formatStars(halfStarsOf(halfStars, user.player_id())),
+            std::empty(league) ? "" : fmt::format(" | {}", league),
             fmt::format(
                 "{}{}{}",
                 user.subscription() ? " | subscription" : "",
@@ -106,22 +114,23 @@ auto listUsers(const GameData& data) -> void
     });
 }
 
-// The stars are awarded only when the season is finished
-auto printStandings(const std::vector<SeasonStanding>& standings, const bool isFinished) -> void
+// Everyone who played in the season, the best MMR first, with the league of the ranked ones (of the current season,
+// as it stands now) and "unranked" for the ones with too few games
+auto printStandings(const std::vector<SeasonStanding>& standings) -> void
 {
     auto nameWidth = std::size_t{};
     for (const auto& standing : standings) { nameWidth = std::max(nameWidth, std::size(standing.playerName)); }
-    const auto halfStars = isFinished ? seasonHalfStars(standings) : std::map<PlayerId, std::int32_t>{};
+    const auto leagues = seasonLeagues(rankedStandings(standings));
     for (const auto& standing : standings) {
-        const auto stars = formatStars(halfStarsOf(halfStars, standing.playerId));
+        const auto it = leagues.find(standing.playerId);
         std::println(
-            "  {}. {:<{}} | {:>+5} | {:>3} games{}",
+            "  {}. {:<{}} | {:>+5} | {:>3} games | {}",
             standing.place,
             standing.playerName,
             nameWidth,
             standing.mmr,
             standing.games,
-            std::empty(stars) ? "" : fmt::format(" | {}", stars));
+            it == std::end(leagues) ? std::string_view{"unranked"} : leagueName(it->second));
     }
 }
 
@@ -155,7 +164,7 @@ auto showSeasons(const GameData& data) -> void
             season.id(),
             std::empty(dates) ? "" : fmt::format(" | {}", dates),
             isCurrent ? "current" : "finished");
-        printStandings(seasonStandings(data, season.id()), not isCurrent);
+        printStandings(seasonStandings(data, season.id()));
     }
 }
 
@@ -442,7 +451,7 @@ auto addSeason(GameData& data) -> void
     }
     const auto& season = startNewSeason(data, localTimeSinceEpochInSec());
     std::println("Season {} is finished:", finishedId);
-    printStandings(standings, true);
+    printStandings(standings);
     std::println("Season {} is started: everyone begins from zero MMR", season.id());
     printServerNote("seasons are");
 }

@@ -50,6 +50,9 @@ inline constexpr auto MicOffIcon = "";
 inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
 inline constexpr auto KeyboardIcon = "";
+inline constexpr auto LeagueIcon = "\uf3ed"; // shield-halved
+inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
+inline constexpr auto ChampionIcon = "\uf521"; // crown
 inline constexpr auto EyeIcon = "";
 inline constexpr auto EyeSlashIcon = "";
 inline constexpr auto EyeIconHex = 0xf070;
@@ -281,6 +284,12 @@ enum class GameLang : std::size_t {
     PREF_X(Ladder, "LADDER", "ЛІДЕРИ", "ЛИДЕРЫ")                                                                       \
     PREF_X(Language, "Language", "Мова", "Язык")                                                                       \
     PREF_X(Lavanda, "Lavanda", "Лаванда", "Лаванда")                                                                   \
+    PREF_X(LeagueBronze, "Bronze", "Бронза", "Бронза")                                                                 \
+    PREF_X(LeagueChampion, "Champion", "Чемпіон", "Чемпион")                                                           \
+    PREF_X(LeagueDiamond, "Diamond", "Діамант", "Алмаз")                                                               \
+    PREF_X(LeagueGold, "Gold", "Золото", "Золото")                                                                     \
+    PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
+    PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
     PREF_X(LogOutOfTheAccount, "Leave the game and log out?","Покинути гру та вийти?", "Покинуть игру и выйти?")       \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
@@ -354,7 +363,6 @@ enum class GameLang : std::size_t {
     PREF_X(NineWTAnd10, "9WT and 10", "9БП и 10", "9БП и 10")                                                          \
     PREF_X(No, "No", "Ні", "Нет")                                                                                      \
     PREF_X(NoMoreForMe, "No more for me", "Більше не беру", "Моих больше нет")                                         \
-    PREF_X(NoSeasonAwards, "No season wins or runner-up finishes", "Немає перемог чи других місць у сезоні", "Нет побед и вторых мест в сезоне") \
     PREF_X(NameIsTaken, "This name is taken.", "Це ім'я вже зайняте.", "Это имя уже занято.")                          \
     PREF_X(NameRules, "Name: 3-10 of a-z, A-Z, 0-9, _-.", "Ім'я: 3-10 з a-z, A-Z, 0-9, _-.", "Имя: 3-10 из a-z, A-Z, 0-9, _-.") \
     PREF_X(None, "", "", "")                                                                                           \
@@ -437,8 +445,7 @@ enum class GameLang : std::size_t {
     PREF_X(RepeatPassword, "Type the password again.", "Введіть пароль ще раз.", "Введите пароль ещё раз.")            \
     PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
-    PREF_X(SeasonRunnerUp, "Season {}: runner-up", "Сезон {}: друге місце", "Сезон {}: второе место")                  \
-    PREF_X(SeasonWinner, "Season {}: winner", "Сезон {}: переможець", "Сезон {}: победитель")                          \
+    PREF_X(SeasonLeague, "Season {}: {}, {} of {}", "Сезон {}: {}, {} з {}", "Сезон {}: {}, {} из {}")                \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\

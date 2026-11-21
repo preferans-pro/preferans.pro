@@ -629,16 +629,34 @@ TEST_CASE("seasons")
             | rng::to_vector;
     };
     using Places = std::vector<std::tuple<std::string, std::int32_t, std::int32_t, std::int32_t>>;
-    using HalfStars = std::map<PlayerId, std::int32_t>;
-    // {season, place} of every award of the player
+    // {season, place, league, ranked} of every award of the player
+    using Award = std::tuple<std::int32_t, std::int32_t, League, std::int32_t>;
+    using Awards = std::vector<Award>;
     const auto awardsOf = [&](const PlayerId& playerId) {
         const auto awards = seasonAwardsByPlayerId(data);
-        auto result = std::vector<std::pair<std::int32_t, std::int32_t>>{};
+        auto result = Awards{};
         if (not awards.contains(playerId)) { return result; }
-        for (const auto& award : awards.at(playerId).awards()) { result.emplace_back(award.season(), award.place()); }
+        for (const auto& award : awards.at(playerId).awards()) {
+            result.emplace_back(award.season(), award.place(), award.league(), award.ranked());
+        }
         return result;
     };
-    using Awards = std::vector<std::pair<std::int32_t, std::int32_t>>;
+    // The league of every player in their latest ranked season
+    using Leagues = std::map<PlayerId, League>;
+    const auto latestLeagues = [&] {
+        auto result = Leagues{};
+        for (const auto& [playerId, awards] : seasonAwardsByPlayerId(data)) {
+            result.emplace(playerId, latestLeague(awards));
+        }
+        return result;
+    };
+    // A game of the given MMR and as many at zero as a season needs for the three to be ranked, the IDs after the
+    // latest game
+    const auto playRanked = [&](const std::array<std::int32_t, 3> mmr) {
+        const auto first = lastGameId(data) + 1;
+        play(first, mmr);
+        for (auto i = 1; i < MinRankedGames; ++i) { play(first + i, {0, 0, 0}); }
+    };
     const auto userGameIds = [&](const PlayerId& playerId) {
         auto msg = Message{};
         REQUIRE(msg.ParseFromString(makeUserGames(data, playerId)));
@@ -647,7 +665,7 @@ TEST_CASE("seasons")
         return games->games() | rv::transform(&UserGame::id) | rng::to_vector;
     };
 
-    SECTION("without seasons everything is the season #1 and nobody has stars")
+    SECTION("without seasons everything is the season #1 and nobody has a league")
     {
         play(1, {100, -30, -70});
         play(2, {-10, 50, -40});
@@ -656,7 +674,7 @@ TEST_CASE("seasons")
         REQUIRE(seasonIdByGameId(data, 2) == FirstSeasonId);
         REQUIRE(seasonMmr(data, "alice", FirstSeasonId) == 90);
         REQUIRE(places(FirstSeasonId) == Places{{"alice", 90, 2, 1}, {"bob", 20, 2, 2}, {"carol", -110, 2, 3}});
-        REQUIRE(halfStarsByPlayerId(data).empty());
+        REQUIRE(seasonAwardsByPlayerId(data).empty());
         REQUIRE(userGameIds("alice") == std::vector{1, 2});
         REQUIRE(lastGameId(data) == 2);
     }
@@ -678,7 +696,7 @@ TEST_CASE("seasons")
         REQUIRE(places(2).empty());
         REQUIRE(userGameIds("alice").empty());
         REQUIRE(seasonMmr(data, "alice", 1) == 90); // the finished season is kept
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+        REQUIRE(seasonAwardsByPlayerId(data).empty()); // two games are too few to be ranked
 
         play(3, {-20, -40, 60});
         REQUIRE(seasonIdByGameId(data, 2) == 1);
@@ -687,8 +705,7 @@ TEST_CASE("seasons")
         REQUIRE(seasonMmr(data, "carol", 1) == -110);
         REQUIRE(userGameIds("carol") == std::vector{3});
         REQUIRE(places(2) == Places{{"carol", 60, 1, 1}, {"alice", -20, 1, 2}, {"bob", -40, 1, 3}});
-        // the current season awards nothing until it is finished
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+        REQUIRE(seasonAwardsByPlayerId(data).empty());
     }
 
     SECTION("a season is dated by its first and last games")
@@ -705,48 +722,66 @@ TEST_CASE("seasons")
         REQUIRE(seasonGamesTimeSpan(data, 2) == TimeSpan{{1003, 1003}});
     }
 
-    SECTION("stars add up over the seasons")
+    SECTION("every ranked player of a finished season is in a league")
     {
-        play(1, {100, -30, -70});
+        playRanked({100, -30, -70});
+        REQUIRE(seasonAwardsByPlayerId(data).empty()); // the current season awards nothing until it is finished
         startNewSeason(data, 5000);
-        play(2, {-10, 50, -40}); // bob, alice, carol
+        playRanked({-10, 50, -40}); // bob, alice, carol
         startNewSeason(data, 6000);
-        play(3, {30, 20, -50}); // alice, bob, carol
+        playRanked({30, 20, -50}); // alice, bob, carol
         startNewSeason(data, 7000);
         REQUIRE(currentSeasonId(data) == 4);
-        // alice: 1st, 2nd, 1st; bob: 2nd, 1st, 2nd
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", 5}, {"bob", 4}});
-        REQUIRE(awardsOf("alice") == Awards{{1, WinnerPlace}, {2, RunnerUpPlace}, {3, WinnerPlace}});
-        REQUIRE(awardsOf("bob") == Awards{{1, RunnerUpPlace}, {2, WinnerPlace}, {3, RunnerUpPlace}});
-        REQUIRE(awardsOf("carol").empty());
-        REQUIRE(totalHalfStars(seasonAwardsByPlayerId(data).at("alice")) == 5);
+        // of three: the champion, then the top 60% (rounded up: 2 places), then the rest
+        REQUIRE(
+            awardsOf("alice")
+            == Awards{{1, 1, LEAGUE_CHAMPION, 3}, {2, 2, LEAGUE_SILVER, 3}, {3, 1, LEAGUE_CHAMPION, 3}});
+        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}, {2, 1, LEAGUE_CHAMPION, 3}, {3, 2, LEAGUE_SILVER, 3}});
+        REQUIRE(awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}, {2, 3, LEAGUE_BRONZE, 3}, {3, 3, LEAGUE_BRONZE, 3}});
+        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_BRONZE}});
+        REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("alice")) == 2);
+        REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("carol")) == 0);
+    }
+
+    SECTION("a season ranks the players with enough games only")
+    {
+        play(1, {100, -30, -70}); // alice leads, with one game fewer than it takes
+        for (auto i = 2; i <= MinRankedGames; ++i) {
+            for (const auto* id : {"bob", "carol"}) {
+                addOrUpdateUserGame(data, id, makeUserGame(i, GameType::RANKED, 1000 + i));
+            }
+            if (i < MinRankedGames) { addOrUpdateUserGame(data, "alice", makeUserGame(i, GameType::RANKED, 1000 + i)); }
+        }
+        startNewSeason(data, 5000);
+        REQUIRE(awardsOf("alice").empty());
+        // bob and carol are ranked among themselves: bob is the champion
+        REQUIRE(awardsOf("bob") == Awards{{1, 1, LEAGUE_CHAMPION, 2}});
+        REQUIRE(awardsOf("carol") == Awards{{1, 2, LEAGUE_SILVER, 2}});
     }
 
     SECTION("those who did not play in a season are not ranked")
     {
-        play(1, {-100, -30, 130});
+        playRanked({-100, -30, 130});
         REQUIRE(rng::none_of(seasonStandings(data, 1), equalTo(std::string{"dave"}), &SeasonStanding::playerId));
         startNewSeason(data, 5000);
-        REQUIRE_FALSE(halfStarsByPlayerId(data).contains("dave"));
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"carol", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_CHAMPION}});
     }
 
-    SECTION("players with equal MMR share a place")
+    SECTION("players with equal MMR share a place and a league")
     {
         play(1, {50, 50, -100});
         REQUIRE(places(1) == Places{{"alice", 50, 1, 1}, {"bob", 50, 1, 1}, {"carol", -100, 1, 3}});
+        for (auto i = 2; i <= MinRankedGames; ++i) { play(i, {0, 0, 0}); }
         startNewSeason(data, 5000);
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", WinnerHalfStars}});
-        play(2, {80, -40, -40});
-        startNewSeason(data, 6000);
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", 4}, {"bob", 3}, {"carol", RunnerUpHalfStars}});
+        REQUIRE(
+            latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_CHAMPION}, {"carol", LEAGUE_BRONZE}});
     }
 
-    SECTION("nobody is awarded when all are level")
+    SECTION("all are in Bronze when all are level")
     {
-        play(1, {0, 0, 0});
+        playRanked({0, 0, 0});
         startNewSeason(data, 5000);
-        REQUIRE(halfStarsByPlayerId(data).empty());
+        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_BRONZE}, {"carol", LEAGUE_BRONZE}});
     }
 
     SECTION("an empty season keeps the game IDs of the next one apart")
@@ -759,7 +794,7 @@ TEST_CASE("seasons")
         play(2, {10, 20, -30});
         REQUIRE(seasonIdByGameId(data, 2) == 3);
         REQUIRE(places(2).empty());
-        REQUIRE(halfStarsByPlayerId(data) == HalfStars{{"alice", WinnerHalfStars}, {"bob", RunnerUpHalfStars}});
+        REQUIRE(seasonAwardsByPlayerId(data).empty());
     }
 
     SECTION("a new game never gets an ID of a finished season")
@@ -781,7 +816,7 @@ TEST_CASE("seasons")
         REQUIRE(removeLastSeason(data));
         REQUIRE(currentSeasonId(data) == FirstSeasonId);
         REQUIRE(seasonMmr(data, "alice", FirstSeasonId) == 90);
-        REQUIRE(halfStarsByPlayerId(data).empty());
+        REQUIRE(seasonAwardsByPlayerId(data).empty());
         REQUIRE(userGameIds("alice") == std::vector{1, 2});
         REQUIRE_FALSE(removeLastSeason(data)); // the season #1 always stays
     }
@@ -955,15 +990,71 @@ TEST_CASE("formatSeasonDuration")
     REQUIRE(formatSeasonDuration(start, start - day) == "1 day"); // never negative
 }
 
-TEST_CASE("formatStars")
+TEST_CASE("leagues by the place")
 {
-    REQUIRE(formatStars(-1).empty());
-    REQUIRE(formatStars(0).empty());
-    REQUIRE(formatStars(1) == "★½");
-    REQUIRE(formatStars(2) == "★1");
-    REQUIRE(formatStars(3) == "★1½");
-    REQUIRE(formatStars(4) == "★2");
-    REQUIRE(formatStars(21) == "★10½");
+    // the leagues of the places 1..n of n ranked players
+    const auto leagues = [](const std::int32_t ranked) {
+        return rv::iota(1, ranked + 1) | rv::transform([&](const std::int32_t place) {
+                   return leagueForPlace(place, ranked);
+               })
+            | rng::to_vector;
+    };
+    using Leagues = std::vector<League>;
+    REQUIRE(leagues(1) == Leagues{LEAGUE_CHAMPION});
+    REQUIRE(leagues(2) == Leagues{LEAGUE_CHAMPION, LEAGUE_SILVER});
+    REQUIRE(leagues(3) == Leagues{LEAGUE_CHAMPION, LEAGUE_SILVER, LEAGUE_BRONZE});
+    REQUIRE(
+        leagues(10)
+        == Leagues{
+            LEAGUE_CHAMPION,
+            LEAGUE_GOLD,
+            LEAGUE_GOLD,
+            LEAGUE_SILVER,
+            LEAGUE_SILVER,
+            LEAGUE_SILVER,
+            LEAGUE_BRONZE,
+            LEAGUE_BRONZE,
+            LEAGUE_BRONZE,
+            LEAGUE_BRONZE});
+    const auto count = [&](const std::int32_t ranked, const League league) { return rng::count(leagues(ranked), league); };
+    // of 50: 1 champion, 1 in Diamond (2%), 5 to the 10%, 15 to the 30%, 30 to the 60%
+    REQUIRE(count(50, LEAGUE_CHAMPION) == 1);
+    REQUIRE(count(50, LEAGUE_DIAMOND) == 0);
+    REQUIRE(count(50, LEAGUE_PLATINUM) == 4);
+    REQUIRE(count(50, LEAGUE_GOLD) == 10);
+    REQUIRE(count(50, LEAGUE_SILVER) == 15);
+    REQUIRE(count(50, LEAGUE_BRONZE) == 20);
+    // of 3000: places 2-60 Diamond, to 300 Platinum, to 900 Gold, to 1800 Silver
+    REQUIRE(count(3000, LEAGUE_CHAMPION) == 1);
+    REQUIRE(count(3000, LEAGUE_DIAMOND) == 59);
+    REQUIRE(count(3000, LEAGUE_PLATINUM) == 240);
+    REQUIRE(count(3000, LEAGUE_GOLD) == 600);
+    REQUIRE(count(3000, LEAGUE_SILVER) == 900);
+    REQUIRE(count(3000, LEAGUE_BRONZE) == 1200);
+    REQUIRE(leagueForPlace(0, 3) == LEAGUE_NONE);
+    REQUIRE(leagueForPlace(4, 3) == LEAGUE_NONE);
+
+    SECTION("players who share a place across the edge of a league share the better one")
+    {
+        // of ten at 100, 90, ..., 10: the champion, Gold to the place 3, Silver to the place 6
+        auto standings = std::vector<SeasonStanding>{};
+        for (auto i = 0; i < 10; ++i) {
+            standings.push_back(
+                {.playerId = fmt::format("p{}", i),
+                 .playerName = fmt::format("p{}", i),
+                 .mmr = 100 - (i * 10),
+                 .games = MinRankedGames,
+                 .place = 0});
+        }
+        REQUIRE(seasonLeagues(rankedStandings(standings)).at("p3") == LEAGUE_SILVER);
+        // the places 3 and 4 level: both are the place 3, in Gold
+        standings[2].mmr = 75;
+        standings[3].mmr = 75;
+        const auto result = seasonLeagues(rankedStandings(standings));
+        REQUIRE(result.at("p2") == LEAGUE_GOLD);
+        REQUIRE(result.at("p3") == LEAGUE_GOLD);
+        REQUIRE(result.at("p4") == LEAGUE_SILVER);
+    }
 }
 
 TEST_CASE("progression")

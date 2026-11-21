@@ -1406,7 +1406,10 @@ struct Context {
     r::Font fontAwesomeXL;
     // the eyes of the passwords, of the size they are drawn in: a glyph drawn much smaller isn't smooth
     r::Font fontEye;
-    std::map<std::tuple<int, int, int, int>, r::Texture> starsBadgeTextures; // by size and colors
+    // the emblems of the leagues, of the sizes they are drawn in next to the names of fontS and fontM
+    r::Font fontLeagueS;
+    r::Font fontLeagueM;
+    std::map<std::tuple<int, int, int, int>, r::Texture> badgeTextures; // by size and colors
     // The pictures of the players, by their versions (`avatarOf`): the ones drawn that the client doesn't have are
     // asked for in one AvatarRequest a frame, and asked for again only after a while (`AvatarRetryPeriod`)
     std::map<PlayerId, AvatarTexture> avatars;
@@ -7934,39 +7937,104 @@ auto drawTalonDiscardPopUp() -> void
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
 }
 
-// A pill with the number of stars, e.g., "★2½", next to a name.
-// The stars are shown in the lobby and in the ladder, but not at the table during the play.
-struct StarsBadge {
-    std::string text; // empty without stars
+// A pill with the league of the latest finished season the player was ranked in, next to a name: its emblem, and a
+// crown with the number of the seasons they won (the crown alone for a champion of the latest one).
+// The badges are shown in the lobby and in the ladder, but not at the table during the play.
+struct LeagueBadge {
+    League league = LEAGUE_NONE; // none: no badge
+    std::string_view icon; // of the league
+    std::string_view crown; // of the titles of the other seasons
+    std::string count; // "×2"
+    const ::Font* iconFont{};
     float fontSize{};
-    r::Vector2 textSize{};
+    float iconW{};
+    float crownW{};
+    float countW{};
+    float gap{};
     r::Vector2 size{}; // whole pixels
 };
 
-inline constexpr auto StarsBadgeMargin = 1; // transparent pixels around the pill in its texture
+inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pill in its texture
 
-// NOTE: the font is the C struct on purpose: a temporary `r::Font` made of `GuiGetFont()` would unload the font
-[[nodiscard]] auto makeStarsBadge(const ::Font& font, const float nameFontSize, const int halfStars) -> StarsBadge
+[[nodiscard]] auto leagueIcon(const League league) -> std::string_view
 {
-    auto text = halfStars == 0 ? std::string{"★0"} : formatStars(halfStars);
-    if (std::empty(text)) { return {}; }
-    const auto fontSize = nameFontSize * 0.8f;
-    const auto textSize = r::Vector2{MeasureTextEx(font, text.c_str(), fontSize, FontSpacing)};
-    const auto height = std::round(fontSize * 1.3f);
-    const auto width = std::max(height, std::round(textSize.x + fontSize * 0.8f));
-    return {.text = std::move(text), .fontSize = fontSize, .textSize = textSize, .size = {width, height}};
+    switch (league) {
+    case LEAGUE_DIAMOND: return DiamondLeagueIcon;
+    case LEAGUE_CHAMPION: return ChampionIcon;
+    default: return LeagueIcon;
+    }
 }
 
-// The room a badge takes after a name, nothing without stars
-[[nodiscard]] auto starsBadgeRoom(const StarsBadge& badge, const float gap) -> float
-{ return std::empty(badge.text) ? 0.f : gap + badge.size.x; }
+// The color of a league, the same in every scheme but the champion's, which is the yellow of the scheme
+[[nodiscard]] auto leagueColor(const League league) -> r::Color
+{
+    switch (league) {
+    case LEAGUE_BRONZE: return {205, 127, 50, 255};
+    case LEAGUE_SILVER: return {165, 175, 190, 255};
+    case LEAGUE_GOLD: return {240, 190, 20, 255};
+    case LEAGUE_PLATINUM: return {38, 190, 180, 255};
+    case LEAGUE_DIAMOND: return {110, 160, 255, 255};
+    default: return yellowColor();
+    }
+}
+
+[[nodiscard]] auto leagueText(const League league) -> std::string
+{
+    switch (league) {
+    case LEAGUE_BRONZE: return ctx().localizeText(GameText::LeagueBronze);
+    case LEAGUE_SILVER: return ctx().localizeText(GameText::LeagueSilver);
+    case LEAGUE_GOLD: return ctx().localizeText(GameText::LeagueGold);
+    case LEAGUE_PLATINUM: return ctx().localizeText(GameText::LeaguePlatinum);
+    case LEAGUE_DIAMOND: return ctx().localizeText(GameText::LeagueDiamond);
+    case LEAGUE_CHAMPION: return ctx().localizeText(GameText::LeagueChampion);
+    default: return {};
+    }
+}
+
+// The emblems are of a font of their own, of the size they are drawn in next to the names of that font
+[[nodiscard]] auto leagueIconFont(const float nameFontSize) -> const ::Font&
+{ return nameFontSize <= ctx().fontSizeS() + 0.5f ? ctx().fontLeagueS : ctx().fontLeagueM; }
+
+// NOTE: the font is the C struct on purpose: a temporary `r::Font` made of `GuiGetFont()` would unload the font
+[[nodiscard]] auto makeLeagueBadge(const ::Font& font, const float nameFontSize, const SeasonAwards& awards)
+    -> LeagueBadge
+{
+    const auto league = latestLeague(awards);
+    if (league == LEAGUE_NONE) { return {}; }
+    const auto titles = championTitles(awards);
+    const auto& iconFont = leagueIconFont(nameFontSize);
+    auto result = LeagueBadge{.league = league, .icon = leagueIcon(league), .iconFont = &iconFont};
+    if (league != LEAGUE_CHAMPION and titles > 0) { result.crown = ChampionIcon; }
+    if (titles > 1) { result.count = fmt::format("×{}", titles); }
+    result.fontSize = nameFontSize * 0.8f;
+    const auto iconSize = static_cast<float>(iconFont.baseSize);
+    const auto measureIcon = [&](const std::string_view icon) {
+        return std::empty(icon) ? 0.f
+                                : MeasureTextEx(iconFont, std::string{icon}.c_str(), iconSize, FontSpacing).x;
+    };
+    result.iconW = measureIcon(result.icon);
+    result.crownW = measureIcon(result.crown);
+    result.countW = std::empty(result.count)
+        ? 0.f
+        : MeasureTextEx(font, result.count.c_str(), result.fontSize, FontSpacing).x;
+    result.gap = result.fontSize * 0.2f;
+    const auto contentW = result.iconW + (std::empty(result.crown) ? 0.f : result.gap + result.crownW)
+        + (std::empty(result.count) ? 0.f : result.gap * 0.5f + result.countW);
+    const auto height = std::round(result.fontSize * 1.3f);
+    result.size = r::Vector2{std::max(height, std::round(contentW + result.fontSize * 0.8f)), height};
+    return result;
+}
+
+// The room a badge takes after a name, nothing without a league
+[[nodiscard]] auto leagueBadgeRoom(const LeagueBadge& badge, const float gap) -> float
+{ return badge.league == LEAGUE_NONE ? 0.f : gap + badge.size.x; }
 
 // A smooth pill of the given size and colors. The shapes are drawn without anti-aliasing, which shows on a shape
 // this small, so the pill is rasterized here, with the coverage of its edge computed per pixel, once per look.
-[[nodiscard]] auto starsBadgeTexture(
+[[nodiscard]] auto leagueBadgeTexture(
     const int width, const int height, const r::Color rimColor, const r::Color fillColor) -> const r::Texture&
 {
-    auto& textures = ctx().starsBadgeTextures;
+    auto& textures = ctx().badgeTextures;
     const auto key = std::tuple{width, height, ColorToInt(rimColor), ColorToInt(fillColor)};
     if (const auto it = textures.find(key); it != std::end(textures)) { return it->second; }
     const auto mix = [](const unsigned char from, const unsigned char to, const float amount) {
@@ -7974,12 +8042,12 @@ inline constexpr auto StarsBadgeMargin = 1; // transparent pixels around the pil
     };
     const auto radius = static_cast<float>(height) * 0.5f;
     const auto rimWidth = std::max(1.5f, static_cast<float>(height) / 20.f);
-    auto image = r::Image{width + StarsBadgeMargin * 2, height + StarsBadgeMargin * 2, BLANK};
+    auto image = r::Image{width + LeagueBadgeMargin * 2, height + LeagueBadgeMargin * 2, BLANK};
     for (auto y = 0; y < image.height; ++y) {
         for (auto x = 0; x < image.width; ++x) {
             // The distance from the center of the pixel to the edge of the pill, negative inside the pill
-            const auto px = static_cast<float>(x - StarsBadgeMargin) + 0.5f;
-            const auto py = static_cast<float>(y - StarsBadgeMargin) + 0.5f;
+            const auto px = static_cast<float>(x - LeagueBadgeMargin) + 0.5f;
+            const auto py = static_cast<float>(y - LeagueBadgeMargin) + 0.5f;
             const auto axisX = std::clamp(px, radius, static_cast<float>(width) - radius);
             const auto distance = std::hypot(px - axisX, py - radius) - radius;
             const auto coverage = std::clamp(0.5f - distance, 0.f, 1.f);
@@ -7998,39 +8066,59 @@ inline constexpr auto StarsBadgeMargin = 1; // transparent pixels around the pil
     return textures.emplace(key, std::move(texture)).first->second;
 }
 
-// The badge follows the color scheme: yellowish on the background color.
-// Returns the rectangle of the pill, which is empty without stars.
-auto drawStarsBadge(const ::Font& font, const StarsBadge& badge, const float left, const float centerY) -> r::Rectangle
+// The rim and the emblem are of the color of the league, the crown and the number of the titles of the champion's,
+// on the background color. Returns the rectangle of the pill, which is empty without a league.
+auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float left, const float centerY)
+    -> r::Rectangle
 {
-    if (std::empty(badge.text)) { return {}; }
-    const auto color = yellowColor();
+    if (badge.league == LEAGUE_NONE) { return {}; }
+    const auto color = leagueColor(badge.league);
+    const auto titleColor = leagueColor(LEAGUE_CHAMPION);
     const auto fillColor = getGuiColor(BACKGROUND_COLOR);
     // Whole pixels: the texture is drawn one to one, its edge is smooth already
     const auto pos = r::Vector2{std::round(left), std::round(centerY - badge.size.y * 0.5f)};
-    starsBadgeTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
-        .Draw(pos - static_cast<float>(StarsBadgeMargin));
-    const auto textPos
-        = pos + r::Vector2{(badge.size.x - badge.textSize.x) * 0.5f, (badge.size.y - badge.textSize.y) * 0.5f};
-    ::DrawTextEx(font, badge.text.c_str(), textPos, badge.fontSize, FontSpacing, color);
+    leagueBadgeTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
+        .Draw(pos - static_cast<float>(LeagueBadgeMargin));
+    const auto contentW = badge.iconW + (std::empty(badge.crown) ? 0.f : badge.gap + badge.crownW)
+        + (std::empty(badge.count) ? 0.f : badge.gap * 0.5f + badge.countW);
+    auto x = std::round(pos.x + (badge.size.x - contentW) * 0.5f);
+    const auto iconSize = static_cast<float>(badge.iconFont->baseSize);
+    const auto drawIcon = [&](const std::string_view icon, const float width, const r::Color iconColor) {
+        const auto y = std::round(centerY - iconSize * 0.5f);
+        ::DrawTextEx(*badge.iconFont, std::string{icon}.c_str(), {x, y}, iconSize, FontSpacing, iconColor);
+        x += width;
+    };
+    drawIcon(badge.icon, badge.iconW, color);
+    if (not std::empty(badge.crown)) {
+        x += badge.gap;
+        drawIcon(badge.crown, badge.crownW, titleColor);
+    }
+    if (not std::empty(badge.count)) {
+        x += badge.gap * 0.5f;
+        const auto textH = MeasureTextEx(font, badge.count.c_str(), badge.fontSize, FontSpacing).y;
+        ::DrawTextEx(
+            font, badge.count.c_str(), {x, centerY - textH * 0.5f}, badge.fontSize, FontSpacing, titleColor);
+    }
     return {pos, badge.size};
 }
 
-// The seasons the stars were earned in, a line for each
+// The seasons the player was ranked in, a line for each: "Season 3: Gold, 12 of 340"
 [[nodiscard]] auto formatAwards(const SeasonAwards& awards) -> std::string
 {
-    if (std::empty(awards.awards())) { return ctx().localizeText(GameText::NoSeasonAwards); }
     const auto lines = awards.awards()
         | rv::transform([](const SeasonAward& award) {
-                           const auto isWinner = award.place() == WinnerPlace;
-                           const auto text
-                               = ctx().localizeText(isWinner ? GameText::SeasonWinner : GameText::SeasonRunnerUp);
-                           return fmt::format(fmt::runtime(text), award.season());
+                           return fmt::format(
+                               fmt::runtime(ctx().localizeText(GameText::SeasonLeague)),
+                               award.season(),
+                               leagueText(award.league()),
+                               award.place(),
+                               award.ranked());
                        })
         | rng::to_vector;
     return fmt::format("{}", fmt::join(lines, "\n"));
 }
 
-// Hovering a badge tells in which seasons its stars were earned
+// Hovering a badge tells the leagues of every season
 auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards) -> void
 {
     if (not hasArea(badgeRect) or not r::Mouse::GetPosition().CheckCollision(badgeRect)) { return; }
@@ -8074,16 +8162,16 @@ auto drawConnectedPlayers() -> void
         return nameH + avatarH + pad * 1.5f + pad * 2.0f;
     });
     struct LobbyName {
-        StarsBadge badge;
+        LeagueBadge badge;
         r::Vector2 textSize;
         float width{}; // with the stars beside the name
     };
     auto names = std::vector<LobbyName>{};
     for (const auto& [player, _] : players) {
         const auto& [id, name] = player;
-        auto badge = makeStarsBadge(fontName, fontNameSize, totalHalfStars(ctx().player(id).awards));
+        auto badge = makeLeagueBadge(fontName, fontNameSize, ctx().player(id).awards);
         const auto textSize = r::Vector2{fontName.MeasureText(name, fontNameSize, FontSpacing)};
-        const auto width = textSize.x + starsBadgeRoom(badge, fontNameSize * 0.25f);
+        const auto width = textSize.x + leagueBadgeRoom(badge, fontNameSize * 0.25f);
         names.push_back({std::move(badge), textSize, width});
     }
     const auto roomLeft = BorderMargin + agreementsWidth() + fontSpacingX * 0.5f;
@@ -8162,9 +8250,9 @@ auto drawConnectedPlayers() -> void
         }
         // the stars beside the name, or on the circle at its lower right
         const auto badgeRect = areStarsBeside
-            ? drawStarsBadge(
+            ? drawLeagueBadge(
                   fontName, badge, namePos.x + nameSize.x + fontNameSize * 0.25f, namePos.y + nameSize.y * 0.5f)
-            : drawStarsBadge(
+            : drawLeagueBadge(
                   fontName,
                   badge,
                   center.x + radius * std::numbers::sqrt2_v<float> * 0.5f - badge.size.x * 0.5f,
@@ -9974,7 +10062,7 @@ auto handleCardClick(
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
         "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", CheckMark, CrossMark, Ellipsis,
-        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, PREF_STAR, PREF_HALF,
+        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
     ); // clang-format on
@@ -10012,6 +10100,50 @@ auto handleCardClick(
 [[nodiscard]] auto makeAwesomeLargeCodepoints()
 { return std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon}; }
 
+// A font of a few icons, its glyphs in one row of the atlas. raylib guesses the size of an atlas by the area of the
+// glyphs, and an icon is wider than a letter: of the shield, the gem and the crown in the size of a badge, the crown
+// didn't fit and was dropped ("Failed to package character").
+[[nodiscard]] auto loadIconFont(const std::string& path, const int size, std::span<int> codepoints) -> ::Font
+{
+    static constexpr auto Padding = 4; // as raylib's
+    auto dataSize = 0;
+    auto* const data = LoadFileData(path.c_str(), &dataSize);
+    auto font = ::Font{.baseSize = size, .glyphCount = static_cast<int>(std::ssize(codepoints)), .glyphPadding = Padding};
+    font.glyphs = LoadFontData(data, dataSize, size, std::data(codepoints), font.glyphCount, FONT_DEFAULT);
+    UnloadFileData(data);
+    if (font.glyphs == nullptr) { return GetFontDefault(); }
+    const auto glyphs = std::span{font.glyphs, static_cast<std::size_t>(font.glyphCount)};
+    auto width = 0;
+    auto height = 0;
+    for (const auto& glyph : glyphs) {
+        width += glyph.image.width + 2 * Padding;
+        height = std::max(height, glyph.image.height + 2 * Padding);
+    }
+    // gray and alpha: white, the coverage of the glyph as the alpha, as raylib makes it
+    auto atlas = r::Image{std::max(width, 1), std::max(height, 1), BLANK};
+    atlas.Format(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA);
+    auto* const pixels = static_cast<unsigned char*>(atlas.data);
+    font.recs = static_cast<::Rectangle*>(MemAlloc(static_cast<unsigned>(font.glyphCount) * sizeof(::Rectangle)));
+    auto x = Padding;
+    for (auto i = 0; const auto& glyph : glyphs) {
+        const auto* const coverage = static_cast<const unsigned char*>(glyph.image.data);
+        for (auto gy = 0; gy < glyph.image.height; ++gy) {
+            for (auto gx = 0; gx < glyph.image.width; ++gx) {
+                auto* const pixel = pixels + ((gy + Padding) * atlas.width + x + gx) * 2;
+                pixel[0] = 255;
+                pixel[1] = coverage[gy * glyph.image.width + gx];
+            }
+        }
+        font.recs[i++] = {static_cast<float>(x),
+                          static_cast<float>(Padding),
+                          static_cast<float>(glyph.image.width),
+                          static_cast<float>(glyph.image.height)};
+        x += glyph.image.width + 2 * Padding;
+    }
+    font.texture = LoadTextureFromImage(atlas);
+    return font;
+}
+
 auto loadFonts() -> void
 {
     static constexpr auto FontSizeS = static_cast<int>(VirtualH / 54.f);
@@ -10026,6 +10158,7 @@ auto loadFonts() -> void
     auto awesomeCodepoints = makeAwesomeCodepoints();
     auto awesomeLargeCodepoints = makeAwesomeLargeCodepoints();
     auto eyeCodepoints = std::array{EyeIconHex, EyeSlashIconHex};
+    auto leagueCodepoints = makeCodepoints(LeagueIcon, DiamondLeagueIcon, ChampionIcon);
     ctx().fontS = LoadFontEx(fontPath.c_str(), FontSizeS, std::data(codepoints), std::ssize(codepoints));
     ctx().fontM = LoadFontEx(fontPath.c_str(), FontSizeM, std::data(codepoints), std::ssize(codepoints));
     ctx().fontL = LoadFontEx(fontPath.c_str(), FontSizeL, std::data(codepointsLarge), std::ssize(codepointsLarge));
@@ -10041,6 +10174,12 @@ auto loadFonts() -> void
         fontAwesomePath.c_str(), FontSizeEye, std::data(eyeCodepoints), std::ssize(eyeCodepoints));
     SetTextureFilter(ctx().fontAwesomeXL.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontEye.texture, TEXTURE_FILTER_BILINEAR);
+    // the badges are 0.8 of the names they follow
+    for (auto&& [font, size] : {std::pair{&ctx().fontLeagueS, FontSizeS}, std::pair{&ctx().fontLeagueM, FontSizeM}}) {
+        const auto badgeSize = static_cast<int>(std::lround(static_cast<float>(size) * 0.8f));
+        *font = loadIconFont(fontAwesomePath, badgeSize, leagueCodepoints);
+        SetTextureFilter(font->texture, TEXTURE_FILTER_BILINEAR);
+    }
     setDefaultFont();
 }
 
@@ -11375,7 +11514,7 @@ auto drawLadder() -> void
             std::string left;
             std::string mmr;
             int mmrValue{};
-            StarsBadge badge;
+            LeagueBadge badge;
             SeasonAwards awards;
         };
         auto rows = std::vector<Row>{};
@@ -11385,13 +11524,13 @@ auto drawLadder() -> void
                 {.left = fmt::format("{}. {}", i + 1, player.name),
                  .mmr = fmt::format("{}{}", player.mmr > 0 ? " " : "", player.mmr),
                  .mmrValue = player.mmr,
-                 .badge = makeStarsBadge(ctx().fontS, getGuiTextSize(), totalHalfStars(player.awards)),
+                 .badge = makeLeagueBadge(ctx().fontS, getGuiTextSize(), player.awards),
                  .awards = player.awards});
         }
         auto leftColW = 0.f;
         auto mmrColW = 0.f;
         for (const auto& [left, mmr, _, badge, awards] : rows) {
-            leftColW = std::max(leftColW, measureGuiText(left).x + starsBadgeRoom(badge, badgeGap));
+            leftColW = std::max(leftColW, measureGuiText(left).x + leagueBadgeRoom(badge, badgeGap));
             mmrColW = std::max(mmrColW, measureGuiText(mmr).x);
         }
         const auto titleW = measureGuiText(title).x + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 2.f;
@@ -11421,7 +11560,7 @@ auto drawLadder() -> void
                     + getStyle(LABEL, TEXT_PADDING)
                     + static_cast<float>(GetTextWidth(left.c_str()));
                 const auto badgeRect
-                    = drawStarsBadge(ctx().fontS, badge, leftTextEndX + badgeGap, rowTop + rowH * 0.5f);
+                    = drawLeagueBadge(ctx().fontS, badge, leftTextEndX + badgeGap, rowTop + rowH * 0.5f);
                 if (ownsMouse(WindowId::Ladder)) { showAwardsTooltip(badgeRect, awards); }
                 const auto color
                     = mmrValue > 0 ? greenColor() : (mmrValue < 0 ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL));

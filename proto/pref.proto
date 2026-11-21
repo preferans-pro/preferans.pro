@@ -683,10 +683,24 @@ message Announcement {
   int32 seconds_left = 5; // 0: until the player closes it
 }
 
-// A finished season awards its winner (place 1) with a star and its runner-up (place 2) with half a star.
+// The leagues of a season: the qualified players (with MinRankedGames games in it at least) by their places, the
+// winner is the champion (`leagueForPlace` in common.hpp)
+enum League {
+  LEAGUE_NONE = 0; // not ranked
+  LEAGUE_BRONZE = 1;
+  LEAGUE_SILVER = 2;
+  LEAGUE_GOLD = 3;
+  LEAGUE_PLATINUM = 4;
+  LEAGUE_DIAMOND = 5;
+  LEAGUE_CHAMPION = 6;
+}
+
+// What a player made in a finished season they were ranked in
 message SeasonAward {
   int32 season = 1;
-  int32 place = 2;
+  int32 place = 2; // among the ranked players
+  League league = 3;
+  int32 ranked = 4; // how many players were ranked
 }
 
 message SeasonAwards {

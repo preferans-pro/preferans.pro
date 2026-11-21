@@ -411,36 +411,44 @@ struct SeasonStanding {
     return rankSeasonStandings(std::move(result));
 }
 
-// A star for a season won, half a star for a season finished second.
-// Nobody is awarded when all the players are level, e.g., the only game of a season was abandoned at zero.
-[[nodiscard]] inline auto seasonHalfStars(const std::vector<SeasonStanding>& standings)
-    -> std::map<PlayerId, std::int32_t>
+// The players a season ranks: the ones with MinRankedGames games in it at least, in their places among themselves
+[[nodiscard]] inline auto rankedStandings(std::vector<SeasonStanding> standings) -> std::vector<SeasonStanding>
 {
-    auto result = std::map<PlayerId, std::int32_t>{};
-    if (std::empty(standings) or standings.front().mmr == standings.back().mmr) { return result; }
-    for (const auto& standing : standings) {
-        if (const auto halfStars = halfStarsForPlace(standing.place); halfStars > 0) {
-            result.emplace(standing.playerId, halfStars);
-        }
+    std::erase_if(standings, [](const SeasonStanding& standing) { return standing.games < MinRankedGames; });
+    return rankSeasonStandings(std::move(standings));
+}
+
+// The league of every ranked player of a season, given its ranked standings (`rankedStandings`). When all of them
+// are level, e.g., all the games of the season were abandoned at zero, nobody is ahead: all are in Bronze.
+[[nodiscard]] inline auto seasonLeagues(const std::vector<SeasonStanding>& ranked) -> std::map<PlayerId, League>
+{
+    auto result = std::map<PlayerId, League>{};
+    const auto isLevel = not std::empty(ranked) and ranked.front().mmr == ranked.back().mmr;
+    const auto count = static_cast<std::int32_t>(std::size(ranked));
+    for (const auto& standing : ranked) {
+        result.emplace(standing.playerId, isLevel ? LEAGUE_BRONZE : leagueForPlace(standing.place, count));
     }
     return result;
 }
 
-// Adds the awards of a finished season, given its table
+// Adds the awards of a finished season, given its table (of everyone who played in it, in any order): every ranked
+// player gets one
 inline auto addSeasonAwards(
-    std::map<PlayerId, SeasonAwards>& awards, const std::int32_t seasonId, const std::vector<SeasonStanding>& standings)
+    std::map<PlayerId, SeasonAwards>& awards, const std::int32_t seasonId, std::vector<SeasonStanding> standings)
     -> void
 {
-    const auto awarded = seasonHalfStars(standings);
-    for (const auto& standing : standings) {
-        if (not awarded.contains(standing.playerId)) { continue; }
+    const auto ranked = rankedStandings(std::move(standings));
+    const auto leagues = seasonLeagues(ranked);
+    for (const auto& standing : ranked) {
         auto& award = *awards[standing.playerId].add_awards();
         award.set_season(seasonId);
         award.set_place(standing.place);
+        award.set_league(leagues.at(standing.playerId));
+        award.set_ranked(static_cast<std::int32_t>(std::size(ranked)));
     }
 }
 
-// Who won and who finished second in every finished season, i.e., in all but the current one.
+// What every player made in every finished season, i.e., in all but the current one
 [[nodiscard]] inline auto seasonAwardsByPlayerId(const GameData& data) -> std::map<PlayerId, SeasonAwards>
 {
     auto result = std::map<PlayerId, SeasonAwards>{};
@@ -448,15 +456,6 @@ inline auto addSeasonAwards(
     for (const auto& season : data.seasons()) {
         if (season.id() == currentId) { continue; }
         addSeasonAwards(result, season.id(), seasonStandings(data, season.id()));
-    }
-    return result;
-}
-
-[[nodiscard]] inline auto halfStarsByPlayerId(const GameData& data) -> std::map<PlayerId, std::int32_t>
-{
-    auto result = std::map<PlayerId, std::int32_t>{};
-    for (const auto& [playerId, awards] : seasonAwardsByPlayerId(data)) {
-        result.emplace(playerId, totalHalfStars(awards));
     }
     return result;
 }
@@ -923,7 +922,7 @@ struct GameStore {
                      .games = total.games,
                      .place = 0});
             }
-            addSeasonAwards(awards, seasonId, rankSeasonStandings(std::move(standings)));
+            addSeasonAwards(awards, seasonId, std::move(standings));
         }
         seasonAwards = std::move(awards);
         seasonAwardsKey = seasonsKey(data);
@@ -1179,7 +1178,7 @@ struct GameStore {
         added.set_first_game_id(gameId + 1);
         recordChange(SeasonAdded{.id = added.id(), .started = added.started(), .firstGameId = added.first_game_id()});
         auto result = added;
-        addSeasonAwards(*seasonAwards, finishedId, rankSeasonStandings(std::move(standings)));
+        addSeasonAwards(*seasonAwards, finishedId, std::move(standings));
         seasonAwardsKey = seasonsKey(data);
         for (auto& user : *data.mutable_users()) {
             auto& games = *user.mutable_games();

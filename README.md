@@ -83,11 +83,13 @@ together whoever they are.
 ### Seasons
 
 The rating (MMR) is counted per season. Starting a new season finishes the current one and everyone begins
-from zero MMR again. The winner of a finished season gets a star next to the name, the runner-up gets half a star.
+from zero MMR again. Every player with 10 games in a finished season at least is in a league by their place: the
+winner is Champion, then Diamond (the top 2%), Platinum (10%), Gold (30%), Silver (60%) and Bronze. The badge next
+to the name is the league of the latest season the player was ranked in, with a crown for each season won.
 
 ```
 ./<build>/bin/pref-cli ./server/data/game.db add --season     # finish the current season, start a new one
-./<build>/bin/pref-cli ./server/data/game.db show --seasons   # seasons with their standings and stars
+./<build>/bin/pref-cli ./server/data/game.db show --seasons   # seasons with their standings and leagues
 ./<build>/bin/pref-cli ./server/data/game.db remove --season  # undo: merge the latest season into the previous one
 ```
 

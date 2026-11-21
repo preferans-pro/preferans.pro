@@ -379,6 +379,8 @@ auto reconnectPlayer(
             co_await sendReadyCheckToOne(table, ch, {}, ReadyCheckState::REQUESTED);
         }
         for (auto&& [id, check] : readyChecks) { co_await sendReadyCheckToOne(table, ch, id, check); }
+        // the leagues of the players, for their badges
+        co_await sendLadderToOne(table, ch);
         co_return;
     }
     // TODO: combine all the messages in a batch

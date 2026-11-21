@@ -65,6 +65,15 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
 DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
+def announce_serving(name: str, host: str, port: int, *details: str) -> None:
+    """The startup line of the web tools, in the form of `python3 -m http.server`:
+    `Serving <Name> on <host> port <port> (<url>) with <detail> and <detail> ...`."""
+    line = f"Serving {name:<9} on {host} port {port} (http://{host}:{port}/)"
+    if details:
+        line += " with " + " and ".join(details)
+    print(line + " ...", flush=True)
+
+
 def wal_path(data_path: Path) -> Path:
     return data_path.with_name(data_path.name + "-wal")
 

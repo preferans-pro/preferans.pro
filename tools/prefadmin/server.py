@@ -1157,7 +1157,8 @@ def main() -> int:
         secure_cookies=args.secure_cookies,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(config))
-    print(f"Prefadmin: {data_path} at http://{args.host}:{args.port}, the game server: {args.game_server or 'none'}")
+    details = [str(data_path)] + ([f"server {args.game_server}"] if args.game_server else [])
+    prefdata.announce_serving("Prefadmin", args.host, args.port, *details)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
