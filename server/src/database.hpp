@@ -42,14 +42,19 @@
 // order they were added (`ORDER BY rowid`), which is the order of the repeated fields in GameData: a row that is
 // updated keeps its place, as an element that is replaced does. Prefbuff reads the same tables (`_load_game_data` in
 // tools/prefbuff/server.py): keep them in sync.
+//
+// The pictures of the players (`avatars`) are not in GameData, as the deals are not: the users have the version of
+// theirs (User.avatar_version, read of that table), and the server reads a picture when a player asks for it
+// (`StoreDatabase::readAvatars`), on the writer thread.
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 4; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 5; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
 // `friend_requests`: no friend request waits for an answer there.
+// Versions 1 to 4 have no `avatars`: nobody has a picture there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -120,6 +125,15 @@ CREATE TABLE IF NOT EXISTS friend_requests (
 );
 CREATE INDEX IF NOT EXISTS friend_requests_by_to ON friend_requests (to_id);
 )sql";
+
+// The pictures of the players (since version 5): a PNG each, see `isValidAvatarPng`
+inline constexpr auto AvatarsSchema = R"sql(
+CREATE TABLE IF NOT EXISTS avatars (
+    player_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    image BLOB NOT NULL
+);
+)sql";
 // clang-format on
 
 // What is looked up by the game: the games of a season are a range of game IDs, so the server at its start and
@@ -162,7 +176,7 @@ struct TermsAccepted {
 };
 
 // A user has deleted their account: the user, their tokens, both sides of their friendships, their friend requests
-// (the ones they have sent and the ones they have got) and their games go
+// (the ones they have sent and the ones they have got), their games and their picture go
 struct UserRemoved {
     PlayerId playerId;
 };
@@ -191,6 +205,26 @@ struct FriendshipRemoved {
     PlayerId friendId;
 };
 
+// A user has a new name, which they log in with
+struct UserRenamed {
+    PlayerId playerId;
+    PlayerName playerName;
+};
+
+// A user has a new password: the token is the only one they have from now on, the others are revoked
+struct PasswordChanged {
+    PlayerId playerId;
+    std::string passwordHash;
+    std::string authToken;
+};
+
+// A user has a new picture, or none (version 0, the image empty): it replaces the one they had
+struct AvatarChanged {
+    PlayerId playerId;
+    std::int32_t version{};
+    std::string image; // a PNG
+};
+
 using StoreChange = std::variant<
     UserGameChange,
     DealChange,
@@ -202,7 +236,10 @@ using StoreChange = std::variant<
     FriendRequestAdded,
     FriendRequestRemoved,
     FriendshipAdded,
-    FriendshipRemoved>;
+    FriendshipRemoved,
+    UserRenamed,
+    PasswordChanged,
+    AvatarChanged>;
 
 namespace detail {
 
@@ -261,6 +298,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
             auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
             db.exec(DatabaseSchema);
             db.exec(FriendRequestsSchema);
+            db.exec(AvatarsSchema);
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
         } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
@@ -268,6 +306,7 @@ auto run(SQLite::Database& db, const char* const query, const Args&... args) -> 
             if (version < 2) { db.exec("ALTER TABLE users ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0"); }
             if (version < 3) { db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0"); }
             if (version < 4) { db.exec(FriendRequestsSchema); }
+            if (version < 5) { db.exec(AvatarsSchema); }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
@@ -389,6 +428,15 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
             }
         }
     }
+    // the versions of the pictures, not the pictures: a database older than version 5 has none
+    if (version >= 5) {
+        for (auto query = SQLite::Statement{db, "SELECT player_id, version FROM avatars ORDER BY rowid"};
+             query.executeStep();) {
+            if (auto* user = userOf(query.getColumn(0).getString())) {
+                user->set_avatar_version(query.getColumn(1).getInt());
+            }
+        }
+    }
     const auto finishedCount = std::max(0, result.seasons_size() - 1);
     if (finished) { finished->assign(static_cast<std::size_t>(finishedCount), {}); }
     for (auto query = SQLite::Statement{
@@ -448,7 +496,8 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
 }
 
 // Replaces whatever the database has with the data, in one transaction. Without the games (`Games::None`: the data
-// was read without them), the games and the deals of the database stay as they are.
+// was read without them), the games and the deals of the database stay as they are. The pictures of the players aren't
+// in the data: the ones of the users who are there stay as they are, the others go.
 inline auto writeGameData(SQLite::Database& db, const GameData& data, const Games which = Games::All) -> void
 {
     using detail::run;
@@ -502,6 +551,7 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
         }
     }
     for (const auto& season : data.seasons()) { run(addSeason, season.id(), season.started(), season.first_game_id()); }
+    db.exec("DELETE FROM avatars WHERE player_id NOT IN (SELECT player_id FROM users)");
     if (which == Games::None) {
         transaction.commit();
         return;
@@ -599,6 +649,35 @@ public:
         return false;
     }
 
+    // The pictures the players have in the database, with their versions: none of a player who has none there, nor
+    // when the database can't be read. On the writer thread, as the writes: a picture is read when a player asks for
+    // it, the server doesn't keep them.
+    [[nodiscard]] auto readAvatars(const fs::path& path, const std::span<const PlayerId> playerIds)
+        -> std::vector<Avatar>
+    {
+        auto result = std::vector<Avatar>{};
+        if (std::empty(playerIds)) { return result; }
+        const auto lock = std::scoped_lock{m_mutex};
+        try {
+            auto& query = open(path).readAvatar;
+            for (const auto& playerId : playerIds) {
+                query.tryReset();
+                query.bind(1, playerId);
+                if (not query.executeStep()) { continue; }
+                auto& avatar = result.emplace_back();
+                avatar.set_player_id(playerId);
+                avatar.set_version(query.getColumn(0).getInt());
+                avatar.set_image(query.getColumn(1).getString());
+            }
+            query.tryReset(); // a statement left at a row would hold its view of the database
+            return result;
+        } catch (const std::exception& error) {
+            PREF_E("error: {}, {}", error.what(), PREF_V(path));
+        }
+        m_connection.reset(); // the next one starts with a connection of its own
+        return {};
+    }
+
     // Moves what the write-ahead log has into the database file and empties the log
     auto checkpoint(const fs::path& path) -> bool
     {
@@ -668,6 +747,28 @@ private:
             detail::run(removeUserFriends, playerId, playerId);
             detail::run(removeUserFriendRequests, playerId, playerId);
             detail::run(removeUserGames, playerId);
+            detail::run(removeAvatar, playerId);
+        }
+
+        auto apply(const UserRenamed& change) -> void
+        { detail::run(renameUser, std::string_view{change.playerName}, std::string_view{change.playerId}); }
+
+        auto apply(const PasswordChanged& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            detail::run(changePassword, std::string_view{change.passwordHash}, playerId);
+            detail::run(removeUserTokens, playerId);
+            detail::run(addToken, playerId, std::string_view{change.authToken});
+        }
+
+        auto apply(const AvatarChanged& change) -> void
+        {
+            const auto playerId = std::string_view{change.playerId};
+            if (change.version == 0) {
+                detail::run(removeAvatar, playerId);
+                return;
+            }
+            detail::run(upsertAvatar, playerId, change.version, detail::Blob{change.image});
         }
 
         auto apply(const FriendRequestAdded& change) -> void
@@ -724,6 +825,14 @@ private:
         SQLite::Statement removeFriendRequest{db, "DELETE FROM friend_requests WHERE player_id = ? AND to_id = ?"};
         SQLite::Statement addFriend{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
         SQLite::Statement removeFriend{db, "DELETE FROM friends WHERE player_id = ? AND friend_id = ?"};
+        SQLite::Statement renameUser{db, "UPDATE users SET player_name = ? WHERE player_id = ?"};
+        SQLite::Statement changePassword{db, "UPDATE users SET password = ? WHERE player_id = ?"};
+        SQLite::Statement upsertAvatar{
+            db,
+            "INSERT INTO avatars (player_id, version, image) VALUES (?, ?, ?) "
+            "ON CONFLICT (player_id) DO UPDATE SET version = excluded.version, image = excluded.image"};
+        SQLite::Statement removeAvatar{db, "DELETE FROM avatars WHERE player_id = ?"};
+        SQLite::Statement readAvatar{db, "SELECT version, image FROM avatars WHERE player_id = ?"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

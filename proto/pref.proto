@@ -13,6 +13,7 @@ message PPlayer {
   string player_id = 1;
   string player_name = 2;
   bool subscription = 3; // talks to the other players who have one (voice chat)
+  int32 avatar_version = 4; // of the picture of the player (see `Avatar`), 0 when they have none
 }
 
 message LoginRequest {
@@ -92,10 +93,98 @@ message DeleteAccountResponse {
   DeleteAccountError error = 1;
 }
 
+// The player changes their name, which is the one they log in with and the one the others see. The player is logged
+// in: no password is asked for. The name follows the rules of a sign-up (not the password either) and is nobody
+// else's in any case; not during a game. Answered with ChangeNameResponse; the players at the table get PlayerUpdated.
+message ChangeName {
+  reserved 2; // the password, once asked for
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  string new_name = 3 [features.(pb.cpp).string_type=STRING];
+}
+
+enum ChangeNameError {
+  reserved 1; // CHANGE_NAME_WRONG_PASSWORD
+  CHANGE_NAME_OK = 0;
+  CHANGE_NAME_INVALID_NAME = 2;
+  CHANGE_NAME_NAME_TAKEN = 3;
+  CHANGE_NAME_PASSWORD_IS_NAME = 4; // the password is the new name, as it is written (see `isPasswordTheName`)
+  CHANGE_NAME_IN_GAME = 5;
+  CHANGE_NAME_FAILED = 6;
+}
+
+message ChangeNameResponse {
+  ChangeNameError error = 1;
+  string player_name = 2; // the name the player has now
+}
+
+// The player changes their password, typing the current one. With CHANGE_PASSWORD_OK every token of the user is
+// revoked (the other devices and Prefbuff log in again) and the connection gets a new one.
+message ChangePassword {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  string password = 2;
+  string new_password = 3;
+}
+
+enum ChangePasswordError {
+  CHANGE_PASSWORD_OK = 0;
+  CHANGE_PASSWORD_WRONG_PASSWORD = 1;
+  CHANGE_PASSWORD_INVALID_PASSWORD = 2;
+  CHANGE_PASSWORD_PASSWORD_IS_NAME = 3;
+  CHANGE_PASSWORD_FAILED = 4;
+}
+
+message ChangePasswordResponse {
+  ChangePasswordError error = 1;
+  string auth_token = 2; // the new token of the connection, with CHANGE_PASSWORD_OK
+}
+
+// The picture of the player: a PNG of 128x128 pixels, of 80 KiB at most (`isValidAvatarPng`); empty removes it.
+// Answered with SetAvatarResponse; the players at the table get PlayerUpdated.
+message SetAvatar {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  bytes image = 2;
+}
+
+enum SetAvatarError {
+  SET_AVATAR_OK = 0;
+  SET_AVATAR_INVALID_IMAGE = 1;
+  SET_AVATAR_FAILED = 2;
+}
+
+message SetAvatarResponse {
+  SetAvatarError error = 1;
+  int32 avatar_version = 2; // the version the picture has now, 0 when it is removed
+}
+
+// The pictures of the players, which the client keeps by their version: asked for the ones it doesn't have, at most
+// `MaxAvatarsPerRequest` at once. Answered with Avatars.
+message AvatarRequest {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  repeated string player_ids = 2;
+}
+
+message Avatar {
+  string player_id = 1;
+  int32 version = 2; // 0: the player has no picture (anymore)
+  bytes image = 3; // a PNG, empty with version 0
+}
+
+message Avatars {
+  repeated Avatar avatars = 1;
+}
+
+// A player at the table has changed their name or their picture: sent to everyone at the table
+message PlayerUpdated {
+  string player_id = 1;
+  string player_name = 2;
+  int32 avatar_version = 3;
+}
+
 message PlayerJoined {
   string player_id = 1;
   string player_name = 2;
   bool subscription = 3;
+  int32 avatar_version = 4; // as in PPlayer
 }
 
 message PlayerLeft {
@@ -143,6 +232,7 @@ message Friend {
   int32 party_size = 4;
   // Shared by friends at the same party; zero when offline or looking for a match.
   uint64 party_id = 5;
+  int32 avatar_version = 6; // as in PPlayer
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
@@ -155,6 +245,7 @@ message FriendsRequest {
 message FriendRequestEntry {
   string player_id = 1;
   string player_name = 2;
+  int32 avatar_version = 3; // as in PPlayer
 }
 
 message Friends {
@@ -165,8 +256,8 @@ message Friends {
   repeated FriendRequestEntry outgoing = 4; // the players whom the viewer has asked
 }
 
-// A player looks for other users, to ask them to be friends: by the name, a part of it in any case (2 characters at
-// least), or by the ID, a full one or its first 4 characters at least in any case. Answered with SearchUsersResult.
+// A player looks for other users, to ask them to be friends: by the ID only, a full one or its first 8 characters at
+// least in any case (the profile shows a player their ID); never by the name. Answered with SearchUsersResult.
 message SearchUsers {
   string player_id = 1;
   string query = 2 [features.(pb.cpp).string_type=STRING];
@@ -184,10 +275,10 @@ message FoundUser {
   string player_id = 1;
   string player_name = 2;
   UserRelation relation = 3;
+  int32 avatar_version = 4; // as in PPlayer
 }
 
-// The users found, the viewer not among them, 20 at most: the best matches first (the ID, then the name as it is, a
-// name that starts with the query, one that has it)
+// The users found, the viewer not among them, 20 at most: the full ID first, then by the ID
 message SearchUsersResult {
   string query = 1; // as it was asked: the client shows the results of the latest query only
   repeated FoundUser users = 2;
@@ -492,6 +583,9 @@ message User {
   // Has read and accepted the terms of use: at the sign-up, or at a login (the users made before the terms and with
   // pref-cli are asked then)
   bool terms_accepted = 8;
+  // The version of the picture of the user, 0 when they have none: the picture itself is in the database only (the
+  // table `avatars`), read when it is asked for
+  int32 avatar_version = 9;
   // The friend requests of the user not answered yet: whom they have asked to be friends. A friendship (`friends`,
   // on both sides) exists only once the other one accepts.
   repeated string /*player_id*/ friend_requests = 10;

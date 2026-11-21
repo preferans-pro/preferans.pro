@@ -46,6 +46,7 @@ struct Seat {
     TablePtr table;
     SessionId sessionId{}; // of the connection that asked: the latest one of a player holds the seat
     bool subscription{}; // of the player
+    AvatarVersion avatarVersion{}; // of the picture of the player
 };
 
 enum class Unseated {
@@ -80,12 +81,14 @@ struct FriendData {
     bool isOnline{};
     std::int32_t partySize{}; // the players of their party, them included; zero when offline or looking for a match
     TableId partyId{};
+    AvatarVersion avatarVersion{};
 };
 
 // A friend request that waits for an answer: who has asked the player, or whom the player has asked
 struct FriendRequestData {
     PlayerId id;
     PlayerName name;
+    AvatarVersion avatarVersion{};
 
     [[nodiscard]] auto operator==(const FriendRequestData&) const -> bool = default;
 };
@@ -204,6 +207,80 @@ struct SharedState {
         co_return true;
     }
 
+    // The player has a new name, see `GameStore::renameUser`: nothing changes when another user has it, in any case
+    // (it may have been taken since the client was told otherwise). The friends who look at the list of friends get it
+    // again, with the name.
+    [[nodiscard]] auto renameUser(const PlayerIdView playerId, const PlayerNameView playerName) -> task<ChangeNameError>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not store.findUser(playerId)) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
+        if (not store.renameUser(playerId, playerName)) { co_return ChangeNameError::CHANGE_NAME_NAME_TAKEN; }
+        store.save();
+        notifyFriendsOf(playerId);
+        co_return ChangeNameError::CHANGE_NAME_OK;
+    }
+
+    // The player has a new password, see `GameStore::changePassword`: every other token of theirs is revoked. Returns
+    // whether it is changed: not when it has been changed meanwhile, `checkedHash` isn't the hash of the user anymore.
+    [[nodiscard]] auto changePassword(
+        const PlayerIdView playerId,
+        const std::string checkedHash,
+        std::string passwordHash,
+        std::string serverAuthToken) -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto isChanged
+            = store.changePassword(playerId, checkedHash, std::move(passwordHash), std::move(serverAuthToken));
+        if (isChanged) { store.save(); }
+        co_return isChanged;
+    }
+
+    // The player has a new picture, or none when it is empty, see `GameStore::setAvatar`: returns its version, nothing
+    // when there is no such user. The friends who look at the list of friends get it again, with the version.
+    [[nodiscard]] auto setAvatar(const PlayerIdView playerId, std::string image) -> task<std::optional<AvatarVersion>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto version = store.setAvatar(playerId, std::move(image));
+        if (version) {
+            store.save();
+            notifyFriendsOf(playerId);
+        }
+        co_return version;
+    }
+
+    // The pictures of the players, in their order, as they are now, with their versions: version 0 and no image of a
+    // player who has none (or isn't a user). The server doesn't keep the pictures: what isn't written yet is taken from
+    // the changes in the memory (`GameStore::pendingAvatar`), the rest is read from the database on the writer thread,
+    // which sees every write done. A picture changed meanwhile comes with the version it has then.
+    [[nodiscard]] auto avatars(const std::vector<PlayerId> playerIds) -> task<std::vector<Avatar>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        auto result = std::vector<Avatar>(std::size(playerIds));
+        auto toRead = std::vector<PlayerId>{};
+        for (auto i = 0uz; i < std::size(playerIds); ++i) {
+            const auto& playerId = playerIds[i];
+            result[i].set_player_id(playerId);
+            const auto version = userByPlayerId(std::as_const(store), playerId)
+                                     .transform([](const User& user) { return user.avatar_version(); })
+                                     .value_or(AvatarVersion{});
+            if (auto pending = store.pendingAvatar(playerId)) {
+                result[i] = std::move(*pending);
+            } else if (version != 0) {
+                toRead.push_back(playerId);
+            }
+        }
+        if (std::empty(toRead)) { co_return result; }
+        auto read = co_await runOn(writerEx, ex, [path = store.path, db = store.db, ids = std::move(toRead)] {
+            return db->readAvatars(path, ids);
+        });
+        // a player whose picture isn't read has none: removed meanwhile, or the database couldn't be read
+        for (auto& avatar : read) {
+            const auto it = rng::find(result, avatar.player_id(), &Avatar::player_id);
+            if (it != rng::end(result)) { *it = std::move(avatar); }
+        }
+        co_return result;
+    }
+
     // The player the token belongs to
     [[nodiscard]] auto authenticate(const PlayerIdView playerId, const std::string_view serverAuthToken)
         -> task<std::optional<Authenticated>>
@@ -244,16 +321,18 @@ struct SharedState {
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        const auto subscription = userByPlayerId(std::as_const(store), playerId)
-                                      .transform([](const User& user) { return user.subscription(); })
-                                      .value_or(false);
-        if (auto table = tableByPlayer(playerId)) {
-            co_return Seat{.table = std::move(table), .sessionId = newSession(playerId), .subscription = subscription};
-        }
-        auto table = openTableFor(playerId);
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        const auto subscription = user and user->get().subscription();
+        const auto avatarVersion = user ? user->get().avatar_version() : AvatarVersion{};
+        auto table = tableByPlayer(playerId);
+        if (not table) { table = openTableFor(playerId); }
         if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
         notifyFriendsOf(playerId);
-        co_return Seat{.table = std::move(table), .sessionId = newSession(playerId), .subscription = subscription};
+        co_return Seat{
+            .table = std::move(table),
+            .sessionId = newSession(playerId),
+            .subscription = subscription,
+            .avatarVersion = avatarVersion};
     }
 
     // The player leaves the table, unless the seat isn't of that session anymore: the player may have come back
@@ -386,14 +465,18 @@ struct SharedState {
                         .isOnline = tableId.has_value(),
                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
                         .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0,
-                        .partyId = isParty ? tableId.value_or(0) : 0});
+                        .partyId = isParty ? tableId.value_or(0) : 0,
+                        .avatarVersion = friendUser.avatar_version()});
             });
         }
         const auto requestsOf = [&](const auto& ids) {
             auto requests = std::vector<FriendRequestData>{};
             for (const auto& id : ids) {
                 userByPlayerId(std::as_const(store), id) | OnValue([&](const User& other) {
-                    requests.push_back({.id = PlayerId{id}, .name = PlayerName{other.player_name()}});
+                    requests.push_back(
+                        {.id = PlayerId{id},
+                         .name = PlayerName{other.player_name()},
+                         .avatarVersion = other.avatar_version()});
                 });
             }
             return requests;
@@ -659,9 +742,14 @@ private:
         notifyPlayers(observers);
     }
 
+    // The friends of the player, and the players with a friend request from them or to them, whose lists show them
     auto notifyFriendsOf(const PlayerIdView playerId) -> void
     {
-        if (const auto user = userByPlayerId(std::as_const(store), playerId)) { notifyPlayers(user->get().friends()); }
+        if (const auto user = userByPlayerId(std::as_const(store), playerId)) {
+            notifyPlayers(user->get().friends());
+            notifyPlayers(user->get().friend_requests());
+        }
+        notifyPlayers(store.incomingFriendRequests(playerId));
     }
 
     // The players who look at the list of their friends get it again
@@ -670,9 +758,8 @@ private:
         const auto message = makeMessage(FriendsRequest{}).SerializeAsString();
         for (const auto& id : playerIds) {
             const auto it = friendSubscribers.find(id);
-            if (it != std::end(friendSubscribers)) {
-                if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
-            }
+            if (it == std::end(friendSubscribers)) { continue; }
+            if (auto ch = it->second.lock()) { ch->try_send(sys::error_code{}, message); }
         }
     }
 

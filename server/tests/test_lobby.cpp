@@ -2173,6 +2173,7 @@ TEST_CASE("the database")
             user.set_version(user.version());
             user.set_subscription(user.subscription());
             user.set_terms_accepted(user.terms_accepted());
+            user.set_avatar_version(user.avatar_version());
             for (auto& game : *user.mutable_games()) {
                 game.set_id(game.id());
                 game.set_game_type(game.game_type());
@@ -2316,6 +2317,36 @@ TEST_CASE("the database")
         // and upgraded by whoever writes: everybody is asked to accept them
         REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(withoutTerms));
         REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
+    }
+
+    SECTION("the versions of the pictures are read, and a database of version 4 has none")
+    {
+        auto version = AvatarVersion{};
+        {
+            auto store = GameStore{path};
+            version = store.setAvatar(idOf("boris"), std::string{"\x89PNG"}).value_or(0);
+            REQUIRE(store.flush());
+        }
+        REQUIRE(version > 0);
+        userByPlayerId(data, idOf("boris"))->get().set_avatar_version(version);
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(data));
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(data));
+
+        // version 4, as it was made: no pictures
+        {
+            auto db = openDatabase(path);
+            db.exec("DROP TABLE avatars");
+            db.exec("PRAGMA user_version = 4");
+        }
+        auto withoutPictures = data;
+        for (auto& user : *withoutPictures.mutable_users()) { user.set_avatar_version(0); }
+        // read as it is
+        REQUIRE(bytesOf(loadGameData(path)) == bytesOf(withoutPictures));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == 4);
+        // and upgraded by whoever writes
+        REQUIRE(bytesOf(GameStore{path}.data) == bytesOf(withoutPictures));
+        REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
+        REQUIRE(countOf("avatars") == 0);
     }
 
     SECTION("the games are read and written only when asked for")
@@ -3173,35 +3204,29 @@ TEST_CASE("friend requests")
     using enum UserRelation;
     using enum FriendRequestError;
 
-    SECTION("users are found by a part of the name in any case, and by the ID, the one who looks isn't")
+    SECTION("users are found by ID with at least eight characters")
     {
-        // what starts with the query first, then what has it
-        REQUIRE(search(anna, "AN") == Found{{"Annette", RELATION_NONE}, {"Johanna", RELATION_NONE}});
-        REQUIRE(search(boris, "anna") == Found{{"anna", RELATION_NONE}, {"Johanna", RELATION_NONE}});
-        REQUIRE(search(boris, " nett ") == Found{{"Annette", RELATION_NONE}});
-        REQUIRE(std::empty(search(boris, "a"))); // too short
-        REQUIRE(std::empty(search(boris, "boris"))); // nobody else
-        REQUIRE(std::empty(search(boris, "xyz")));
-        // the full ID, or its first 4 characters at least, in any case
-        REQUIRE(search(boris, idOf("clara")) == Found{{"clara", RELATION_NONE}});
-        REQUIRE(search(boris, "ID-CLARA") == Found{{"clara", RELATION_NONE}});
-        REQUIRE(search(boris, "id-c") == Found{{"clara", RELATION_NONE}});
-        REQUIRE(search(boris, "Id-An") == Found{{"anna", RELATION_NONE}, {"Annette", RELATION_NONE}});
-        REQUIRE(std::empty(search(boris, "id-"))); // not a prefix of an ID, not a part of a name
-        // nobody asks in the name of somebody else
+        addUser(data, "ExamplePlayer").set_player_id("4e37950d-27aa-47d1-94ca-a7914952d1b5");
+        const auto example = Found{{"ExamplePlayer", RELATION_NONE}};
+        REQUIRE(search(boris, "4e37950d") == example);
+        REQUIRE(search(boris, " 4E37950D-27AA ") == example);
+        REQUIRE(search(boris, "4e37950d-27aa-47d1-94ca-a7914952d1b5") == example);
+        REQUIRE(search(boris, "4e37950").empty());
+        REQUIRE(search(boris, "ExamplePlayer").empty());
+        REQUIRE(search(boris, boris.id).empty());
         const auto size = std::size(boris.inbox);
-        test.send(boris, makeSearchUsers(anna, "clara"));
+        test.send(boris, makeSearchUsers(anna, "4e37950d"));
         REQUIRE(std::size(boris.inbox) == size);
     }
 
-    SECTION("at most 20 users are found, the best matches first")
+    SECTION("at most 20 users are found, in ID order")
     {
-        for (auto i = 0; i < 25; ++i) { addUser(data, fmt::format("zed{:02}", 24 - i)); }
-        addUser(data, "zed");
-        const auto found = search(anna, "ZED");
+        for (auto i = 24; i >= 0; --i) {
+            addUser(data, fmt::format("zed{:02}", i)).set_player_id(fmt::format("4e37950d-27aa-47d1-94ca-{:012}", i));
+        }
+        const auto found = search(anna, "4E37950D");
         REQUIRE(std::size(found) == MaxFoundUsers);
-        REQUIRE(found.front().first == "zed"); // the name as it is
-        for (auto i = 1uz; i < std::size(found); ++i) { REQUIRE(found[i].first == fmt::format("zed{:02}", i - 1)); }
+        for (auto i = 0uz; i < std::size(found); ++i) { REQUIRE(found[i].first == fmt::format("zed{:02}", i)); }
     }
 
     SECTION("what a found user is to the one who looks")
@@ -3210,15 +3235,14 @@ TEST_CASE("friend requests")
         REQUIRE(request(anna, boris) == FRIEND_REQUEST_OK);
         REQUIRE(request(clara, anna) == FRIEND_REQUEST_OK);
         const auto relationOf = [&](Client& client, const std::string_view name) {
-            const auto found = search(client, name);
+            const auto found = search(client, idOf(name));
             REQUIRE(std::size(found) == 1);
             return found.front().second;
         };
         REQUIRE(relationOf(anna, "dmitri") == RELATION_FRIEND);
         REQUIRE(relationOf(anna, "boris") == RELATION_REQUEST_SENT);
         REQUIRE(relationOf(anna, "clara") == RELATION_REQUEST_RECEIVED);
-        REQUIRE(relationOf(anna, "johanna") == RELATION_NONE);
-        REQUIRE(relationOf(boris, idOf("anna")) == RELATION_REQUEST_RECEIVED);
+        REQUIRE(relationOf(anna, "Johanna") == RELATION_NONE);
     }
 
     SECTION("a request is no friendship until the other one accepts it")
@@ -3506,15 +3530,16 @@ TEST_CASE("the friend requests in the database")
         REQUIRE(friendsOf(stored, "clara") == std::vector{idOf("anna")});
     }
 
-    SECTION("a database of version 3 has no friend requests, and is upgraded to version 4")
+    SECTION("a database of version 3 has no friend requests, and is upgraded")
     {
         userByPlayerId(data, idOf("anna"))->get().add_friend_requests(idOf("boris"));
         REQUIRE(storeGameData(path, data));
         REQUIRE(requestsOf(loadGameData(path), "anna") == std::vector{idOf("boris")});
-        // version 3, as it was made: no table of the requests
+        // version 3, as it was made: no table of the requests, nor of the pictures
         {
             auto db = openDatabase(path);
             db.exec("DROP TABLE friend_requests");
+            db.exec("DROP TABLE avatars");
             db.exec("PRAGMA user_version = 3");
         }
         // read as it is
@@ -3528,9 +3553,521 @@ TEST_CASE("the friend requests in the database")
             write(store);
         }
         REQUIRE(SQLite::Database{path.string()}.execAndGet("PRAGMA user_version").getInt() == DatabaseVersion);
-        REQUIRE(DatabaseVersion == 4);
         REQUIRE(count("SELECT count(*) FROM sqlite_master WHERE name = 'friend_requests_by_to'") == 1);
+        REQUIRE(count("SELECT count(*) FROM sqlite_master WHERE name = 'avatars'") == 1);
         REQUIRE(requestsOf(loadGameData(path), "anna") == std::vector{idOf("boris")});
+    }
+}
+
+namespace {
+
+// A picture as the server checks it: the signature of a PNG and its header, of `size` bytes in all. The rest isn't
+// looked at, the server doesn't decode it.
+[[nodiscard]] auto makePng(const std::uint32_t width, const std::uint32_t height, const std::size_t size = 200)
+    -> std::string
+{
+    auto result = std::string{"\x89PNG\r\n\x1a\n", 8};
+    const auto put = [&](const std::uint32_t value) {
+        for (auto shift = 24; shift >= 0; shift -= 8) {
+            result.push_back(static_cast<char>((value >> static_cast<unsigned>(shift)) & 0xffu));
+        }
+    };
+    put(13);
+    result += "IHDR";
+    put(width);
+    put(height);
+    result += std::string{"\x08\x06\x00\x00\x00", 5}; // 8 bits, RGBA
+    put(0); // the CRC, not checked either
+    result.resize(std::max(size, std::size(result)), 'x');
+    return result;
+}
+
+[[nodiscard]] auto makeAvatarPng(const char fill = 'x') -> std::string
+{
+    auto result = makePng(AvatarSize, AvatarSize);
+    result.back() = fill; // the pictures differ
+    return result;
+}
+
+[[nodiscard]] auto makeChangeName(const Client& client, const std::string_view name)
+    -> ChangeName
+{
+    auto result = ChangeName{};
+    result.set_player_id(client.id);
+    result.set_new_name(std::string{name});
+    return result;
+}
+
+[[nodiscard]] auto makeChangePassword(
+    const Client& client, const std::string_view password, const std::string_view newPassword) -> ChangePassword
+{
+    auto result = ChangePassword{};
+    result.set_player_id(client.id);
+    result.set_password(std::string{password});
+    result.set_new_password(std::string{newPassword});
+    return result;
+}
+
+[[nodiscard]] auto makeSetAvatar(const Client& client, std::string image) -> SetAvatar
+{
+    auto result = SetAvatar{};
+    result.set_player_id(client.id);
+    result.set_image(std::move(image));
+    return result;
+}
+
+[[nodiscard]] auto makeAvatarRequest(const Client& client, const std::initializer_list<std::string_view> playerIds)
+    -> AvatarRequest
+{
+    auto result = AvatarRequest{};
+    result.set_player_id(client.id);
+    for (const auto id : playerIds) { result.add_player_ids(std::string{id}); }
+    return result;
+}
+
+// The latest answer of the kind the client has got
+template<typename Method>
+[[nodiscard]] auto lastReceived(const Client& client) -> Method
+{
+    const auto all = received<Method>(client);
+    REQUIRE_FALSE(std::empty(all));
+    return all.back();
+}
+
+} // namespace
+
+TEST_CASE("the index of the users after a rename")
+{
+    auto store = GameStore{};
+    for (const auto* name : {"anna", "boris", "Max", "max"}) { addUser(store.data, name); }
+    REQUIRE(store.findUserByName("boris") == 1); // the index is made
+    REQUIRE(store.renameUser(idOf("boris"), "Bob"));
+    REQUIRE(store.findUserByName("Bob") == 1);
+    REQUIRE_FALSE(store.findUserByName("boris"));
+    REQUIRE(store.isNameTaken("BOB"));
+    REQUIRE_FALSE(store.isNameTaken("Boris"));
+    REQUIRE(userByPlayerId(store, idOf("boris"))->get().player_name() == "Bob");
+    REQUIRE(userByPlayerName(store, "anna")->get().player_id() == idOf("anna"));
+    // the own name in another case
+    REQUIRE(store.renameUser(idOf("boris"), "BOB"));
+    REQUIRE(store.findUserByName("BOB") == 1);
+    REQUIRE_FALSE(store.findUserByName("Bob"));
+    // the name of another user, in any case
+    REQUIRE_FALSE(store.renameUser(idOf("boris"), "ANNA"));
+    REQUIRE(store.findUserByName("BOB") == 1);
+    // users made with pref-cli may differ in the case only: neither takes the name of the other
+    REQUIRE_FALSE(store.renameUser(idOf("max"), "MAX"));
+    REQUIRE_FALSE(store.renameUser(idOf("Max"), "mAx"));
+    REQUIRE(store.renameUser(idOf("Max"), "Maxim"));
+    REQUIRE(store.renameUser(idOf("max"), "MAX"));
+    REQUIRE(store.findUserByName("MAX") == 3);
+    REQUIRE_FALSE(store.renameUser("id-nobody", "Nobody"));
+    REQUIRE(std::empty(store.pendingChanges)); // a store without a database records nothing
+}
+
+TEST_CASE("a player edits their profile")
+{
+    static constexpr auto password = "secret12"sv; // a name too: one can't take it as the name
+    static constexpr auto newPassword = "another password"sv;
+    const auto passwordHash = hashPassword(password); // once: Argon2 takes its time
+    const auto setUp = [&](GameData& data) {
+        for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name).set_password(passwordHash); }
+        befriend(data, {"anna", "boris", "clara"});
+    };
+
+    SECTION("the server")
+    {
+        auto test = TestServer{};
+        auto& server = test.server;
+        auto& store = server.shared.store;
+        setUp(store.data);
+        const auto clients = test.party({"anna", "boris", "clara"});
+        auto& anna = *clients[0];
+        auto& boris = *clients[1];
+
+        SECTION("an authenticated player renames without sending a password")
+        {
+            const auto rename = [&](const std::string_view name) {
+                test.send(boris, makeChangeName(boris, name));
+                return lastReceived<ChangeNameResponse>(boris).error();
+            };
+            using enum ChangeNameError;
+            REQUIRE(rename("b") == CHANGE_NAME_INVALID_NAME);
+            REQUIRE(rename("1boris") == CHANGE_NAME_INVALID_NAME);
+            REQUIRE(rename("boris  b") == CHANGE_NAME_INVALID_NAME);
+            REQUIRE(rename(password) == CHANGE_NAME_PASSWORD_IS_NAME);
+            REQUIRE(rename("clara") == CHANGE_NAME_NAME_TAKEN);
+            REQUIRE(rename("CLARA") == CHANGE_NAME_NAME_TAKEN);
+            REQUIRE(lastReceived<ChangeNameResponse>(boris).player_name() == "boris");
+            REQUIRE(userByPlayerId(store, boris.id)->get().player_name() == "boris");
+            REQUIRE(std::empty(received<PlayerUpdated>(anna)));
+            // the own name in another case
+            REQUIRE(rename("Boris") == CHANGE_NAME_OK);
+            REQUIRE(userByPlayerId(store, boris.id)->get().player_name() == "Boris");
+        }
+
+        SECTION("the new name is the one of the login, at the table and of the friends")
+        {
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            const auto refreshes = std::size(received<FriendsRequest>(anna));
+            test.send(boris, makeChangeName(boris, "Bob"));
+            const auto response = lastReceived<ChangeNameResponse>(boris);
+            REQUIRE(response.error() == ChangeNameError::CHANGE_NAME_OK);
+            REQUIRE(response.player_name() == "Bob");
+            REQUIRE(boris.session.playerName == "Bob");
+            REQUIRE(test.tableOf("boris")->player(boris.id).name == "Bob");
+            for (const auto* client : clients) {
+                const auto updated = lastReceived<PlayerUpdated>(*client);
+                REQUIRE(updated.player_id() == boris.id);
+                REQUIRE(updated.player_name() == "Bob");
+            }
+            REQUIRE(std::size(received<FriendsRequest>(anna)) > refreshes);
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            const auto friends = lastReceived<Friends>(anna).friends();
+            REQUIRE(rng::any_of(friends, [&](const Friend& f) {
+                return f.player_id() == boris.id and f.player_name() == "Bob";
+            }));
+            // the name is free, the new one taken
+            REQUIRE_FALSE(store.isNameTaken("boris"));
+            REQUIRE(store.isNameTaken("bob"));
+            REQUIRE(store.findUserByName("Bob"));
+            // whoever comes to the table later sees the new name
+            test.leaveParty(boris);
+            test.join(anna, boris);
+            REQUIRE(lastReceived<PlayerJoined>(anna).player_name() == "Bob");
+            // the old name doesn't log in anymore, the new one does
+            auto& old = test.connect("boris");
+            test.send(old, makeLoginRequest(old, password));
+            REQUIRE(old.session.id == 0);
+            auto& login = test.connect("Bob");
+            test.send(login, makeLoginRequest(login, password));
+            REQUIRE(login.session.id != 0);
+            REQUIRE(login.session.playerId == boris.id);
+            REQUIRE(login.session.playerName == "Bob");
+        }
+
+        SECTION("not during a game")
+        {
+            test.readyCheck(clients);
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+            test.send(boris, makeChangeName(boris, "Bob"));
+            REQUIRE(lastReceived<ChangeNameResponse>(boris).error() == ChangeNameError::CHANGE_NAME_IN_GAME);
+            REQUIRE(userByPlayerId(store, boris.id)->get().player_name() == "boris");
+            REQUIRE(test.tableOf("anna")->player(boris.id).name == "boris");
+        }
+
+        SECTION("a new password, with the current one: the other tokens are revoked")
+        {
+            const auto change = [&](const std::string_view pass, const std::string_view newPass) {
+                test.send(boris, makeChangePassword(boris, pass, newPass));
+                return lastReceived<ChangePasswordResponse>(boris);
+            };
+            using enum ChangePasswordError;
+            REQUIRE(change("wrongpassword", newPassword).error() == CHANGE_PASSWORD_WRONG_PASSWORD);
+            REQUIRE(change(password, "short").error() == CHANGE_PASSWORD_INVALID_PASSWORD);
+            REQUIRE(
+                change(password, std::string(MaxPasswordLength + 1, 'a')).error() == CHANGE_PASSWORD_INVALID_PASSWORD);
+            REQUIRE(change(password, "secret\t12").error() == CHANGE_PASSWORD_INVALID_PASSWORD);
+            REQUIRE(userByPlayerId(store, boris.id)->get().password() == passwordHash);
+            // a token of another device
+            auto& other = test.auth("boris");
+            REQUIRE(other.session.id != 0);
+            // allowed during a game
+            test.readyCheck({&anna, &other, clients[2]});
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+            test.send(other, makeChangePassword(other, password, newPassword));
+            const auto response = lastReceived<ChangePasswordResponse>(other);
+            REQUIRE(response.error() == CHANGE_PASSWORD_OK);
+            REQUIRE_FALSE(std::empty(response.auth_token()));
+            const auto& user = userByPlayerId(store, boris.id)->get();
+            REQUIRE(user.auth_tokens_size() == 1);
+            REQUIRE(user.auth_tokens(0) == hashToken(hex2bytes(response.auth_token())));
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+            // the old tokens don't log in anymore, the new one does
+            auto& oldToken = test.connect("boris");
+            oldToken.authToken = boris.authToken;
+            test.send(oldToken, makeAuthRequest(oldToken));
+            REQUIRE(oldToken.session.id == 0);
+            auto& newToken = test.connect("boris");
+            newToken.authToken = response.auth_token();
+            test.send(newToken, makeAuthRequest(newToken));
+            REQUIRE(newToken.session.id != 0);
+            // nor does the old password, the new one does
+            auto& oldPassword = test.connect("boris");
+            test.send(oldPassword, makeLoginRequest(oldPassword, password));
+            REQUIRE(oldPassword.session.id == 0);
+            auto& login = test.connect("boris");
+            test.send(login, makeLoginRequest(login, newPassword));
+            REQUIRE(login.session.id != 0);
+        }
+
+        SECTION("the password isn't the name")
+        {
+            test.send(boris, makeChangeName(boris, "Borislav"));
+            REQUIRE(lastReceived<ChangeNameResponse>(boris).error() == ChangeNameError::CHANGE_NAME_OK);
+            test.send(boris, makeChangePassword(boris, password, "Borislav"));
+            REQUIRE(
+                lastReceived<ChangePasswordResponse>(boris).error()
+                == ChangePasswordError::CHANGE_PASSWORD_PASSWORD_IS_NAME);
+            test.send(boris, makeChangePassword(boris, password, "borislav"));
+            REQUIRE(lastReceived<ChangePasswordResponse>(boris).error() == ChangePasswordError::CHANGE_PASSWORD_OK);
+        }
+
+        SECTION("a picture: checked, told to the table and to the friends, asked for by its version")
+        {
+            const auto setAvatar = [&](std::string image) {
+                test.send(boris, makeSetAvatar(boris, std::move(image)));
+                return lastReceived<SetAvatarResponse>(boris);
+            };
+            using enum SetAvatarError;
+            REQUIRE(setAvatar("not a picture").error() == SET_AVATAR_INVALID_IMAGE);
+            auto notPng = makeAvatarPng();
+            notPng[1] = 'J';
+            REQUIRE(setAvatar(notPng).error() == SET_AVATAR_INVALID_IMAGE);
+            REQUIRE(setAvatar(makePng(64, 64)).error() == SET_AVATAR_INVALID_IMAGE);
+            REQUIRE(setAvatar(makePng(AvatarSize, AvatarSize + 1)).error() == SET_AVATAR_INVALID_IMAGE);
+            REQUIRE(setAvatar(makePng(AvatarSize, AvatarSize, MaxAvatarBytes + 1)).error() == SET_AVATAR_INVALID_IMAGE);
+            REQUIRE(setAvatar(makePng(AvatarSize, AvatarSize, 33)).error() == SET_AVATAR_OK); // the smallest
+            REQUIRE(setAvatar(makePng(AvatarSize, AvatarSize, MaxAvatarBytes)).error() == SET_AVATAR_OK);
+            REQUIRE(isValidAvatarPng(makePng(AvatarSize, AvatarSize, 33)));
+            REQUIRE_FALSE(isValidAvatarPng(makePng(AvatarSize, AvatarSize, 33).substr(0, 32)));
+
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            const auto refreshes = std::size(received<FriendsRequest>(anna));
+            const auto image = makeAvatarPng('a');
+            const auto first = setAvatar(image);
+            REQUIRE(first.error() == SET_AVATAR_OK);
+            REQUIRE(first.avatar_version() > 0);
+            REQUIRE(boris.session.avatarVersion == first.avatar_version());
+            REQUIRE(userByPlayerId(store, boris.id)->get().avatar_version() == first.avatar_version());
+            REQUIRE(test.tableOf("anna")->player(boris.id).avatarVersion == first.avatar_version());
+            for (const auto* client : clients) {
+                const auto updated = lastReceived<PlayerUpdated>(*client);
+                REQUIRE(updated.player_id() == boris.id);
+                REQUIRE(updated.player_name() == "boris");
+                REQUIRE(updated.avatar_version() == first.avatar_version());
+            }
+            REQUIRE(std::size(received<FriendsRequest>(anna)) > refreshes);
+            test.send(anna, makeFrom<FriendsRequest>(anna.id));
+            REQUIRE(rng::any_of(lastReceived<Friends>(anna).friends(), [&](const Friend& f) {
+                return f.player_id() == boris.id and f.avatar_version() == first.avatar_version();
+            }));
+
+            // the picture, by whoever asks; nothing of a player who has none or isn't a user
+            test.send(anna, makeAvatarRequest(anna, {boris.id, anna.id, "id-nobody", boris.id}));
+            const auto avatars = lastReceived<Avatars>(anna).avatars();
+            REQUIRE(std::size(avatars) == 3);
+            REQUIRE(avatars[0].player_id() == boris.id);
+            REQUIRE(avatars[0].version() == first.avatar_version());
+            REQUIRE(avatars[0].image() == image);
+            for (const auto& none : avatars | rv::drop(1)) {
+                REQUIRE(none.version() == 0);
+                REQUIRE(std::empty(none.image()));
+            }
+            // at most so many at once
+            auto many = makeAvatarRequest(anna, {});
+            for (auto i = 0uz; i < MaxAvatarsPerRequest * 2; ++i) { many.add_player_ids(fmt::format("id-{}", i)); }
+            test.send(anna, many);
+            REQUIRE(std::size(lastReceived<Avatars>(anna).avatars()) == MaxAvatarsPerRequest);
+
+            // whoever comes to the table later has the version
+            test.leaveParty(*clients[2]);
+            test.join(anna, *clients[2]);
+            const auto state = lastReceived<PartyState>(*clients[2]);
+            REQUIRE(rng::any_of(state.players(), [&](const PPlayer& p) {
+                return p.player_id() == boris.id and p.avatar_version() == first.avatar_version();
+            }));
+            auto& again = test.auth("boris");
+            REQUIRE(rng::any_of(lastReceived<AuthResponse>(again).players(), [&](const PPlayer& p) {
+                return p.player_id() == boris.id and p.avatar_version() == first.avatar_version();
+            }));
+
+            // a new one has a new version, allowed during a game
+            test.readyCheck({&anna, &again, clients[2]});
+            REQUIRE(test.tableOf("anna")->stage == GameStage::BIDDING);
+            test.send(again, makeSetAvatar(again, makeAvatarPng('b')));
+            const auto second = lastReceived<SetAvatarResponse>(again);
+            REQUIRE(second.error() == SET_AVATAR_OK);
+            REQUIRE(second.avatar_version() > first.avatar_version());
+            REQUIRE(lastReceived<PlayerUpdated>(anna).avatar_version() == second.avatar_version());
+            test.send(anna, makeAvatarRequest(anna, {boris.id}));
+            REQUIRE(lastReceived<Avatars>(anna).avatars(0).image() == makeAvatarPng('b'));
+
+            // removed
+            test.send(again, makeSetAvatar(again, {}));
+            REQUIRE(lastReceived<SetAvatarResponse>(again).error() == SET_AVATAR_OK);
+            REQUIRE(lastReceived<SetAvatarResponse>(again).avatar_version() == 0);
+            REQUIRE(lastReceived<PlayerUpdated>(anna).avatar_version() == 0);
+            REQUIRE(userByPlayerId(store, boris.id)->get().avatar_version() == 0);
+            test.send(anna, makeAvatarRequest(anna, {boris.id}));
+            REQUIRE(lastReceived<Avatars>(anna).avatars(0).version() == 0);
+            REQUIRE(std::empty(lastReceived<Avatars>(anna).avatars(0).image()));
+            // and a new one again: never the version of one before
+            test.send(again, makeSetAvatar(again, makeAvatarPng('c')));
+            REQUIRE(lastReceived<SetAvatarResponse>(again).avatar_version() > second.avatar_version());
+        }
+
+        SECTION("the picture goes with the account")
+        {
+            test.send(boris, makeSetAvatar(boris, makeAvatarPng()));
+            REQUIRE(lastReceived<SetAvatarResponse>(boris).error() == SetAvatarError::SET_AVATAR_OK);
+            REQUIRE(store.avatarImages.contains(boris.id));
+            auto deleteAccount = DeleteAccount{};
+            deleteAccount.set_player_id(boris.id);
+            deleteAccount.set_password(std::string{password});
+            test.send(boris, deleteAccount);
+            REQUIRE(lastReceived<DeleteAccountResponse>(boris).error() == DeleteAccountError::DELETE_ACCOUNT_OK);
+            REQUIRE_FALSE(store.avatarImages.contains(boris.id));
+            test.send(anna, makeAvatarRequest(anna, {boris.id}));
+            REQUIRE(lastReceived<Avatars>(anna).avatars(0).version() == 0);
+        }
+
+        SECTION("only of the player of the connection")
+        {
+            test.send(anna, makeChangeName(boris, "Bob"));
+            test.send(anna, makeChangePassword(boris, password, newPassword));
+            test.send(anna, makeSetAvatar(boris, makeAvatarPng()));
+            REQUIRE(std::empty(received<ChangeNameResponse>(anna)));
+            REQUIRE(std::empty(received<ChangePasswordResponse>(anna)));
+            REQUIRE(std::empty(received<SetAvatarResponse>(anna)));
+            const auto& user = userByPlayerId(store, boris.id)->get();
+            REQUIRE(user.player_name() == "boris");
+            REQUIRE(user.password() == passwordHash);
+            REQUIRE(user.avatar_version() == 0);
+        }
+    }
+
+    SECTION("the database")
+    {
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-profile-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        const auto path = dir / "game.db";
+        auto data = GameData{};
+        setUp(data);
+        addAuthToken(data, idOf("boris"), "token");
+        REQUIRE(storeGameData(path, data));
+        const auto avatarRows = [&] {
+            auto db = SQLite::Database{path.string(), SQLite::OPEN_READONLY};
+            return db.execAndGet("SELECT count(*) FROM avatars").getInt();
+        };
+
+        SECTION("a name, a password, a picture: changes written as the others")
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.renameUser(idOf("boris"), "Bob"));
+            REQUIRE(store.changePassword(idOf("boris"), passwordHash, "new hash", "new token"));
+            REQUIRE_FALSE(store.changePassword(idOf("boris"), passwordHash, "newer hash", "newer token"));
+            const auto version = store.setAvatar(idOf("boris"), makeAvatarPng('a'));
+            REQUIRE(version > 0);
+            // not written yet: the memory has it
+            REQUIRE(store.pendingAvatar(idOf("boris"))->image() == makeAvatarPng('a'));
+            REQUIRE_FALSE(store.pendingAvatar(idOf("anna")));
+            // written twice, as a write that is retried
+            const auto write = store.takeChanges();
+            REQUIRE(std::size(write->changes) == 3);
+            REQUIRE(std::holds_alternative<UserRenamed>(write->changes[0]));
+            REQUIRE(std::holds_alternative<PasswordChanged>(write->changes[1]));
+            REQUIRE(std::holds_alternative<AvatarChanged>(write->changes[2]));
+            // on its way: the memory has it still
+            REQUIRE(store.pendingAvatar(idOf("boris"))->version() == version);
+            REQUIRE(writeStoreChanges(path, *store.db, *write));
+            REQUIRE(writeStoreChanges(path, *store.db, *write));
+            store.onWritten();
+            // written: read of the database
+            REQUIRE_FALSE(store.pendingAvatar(idOf("boris")));
+            const auto ids = std::vector<PlayerId>{idOf("anna"), idOf("boris")};
+            const auto read = store.db->readAvatars(path, ids);
+            REQUIRE(std::size(read) == 1);
+            REQUIRE(read[0].player_id() == idOf("boris"));
+            REQUIRE(read[0].version() == version);
+            REQUIRE(read[0].image() == makeAvatarPng('a'));
+
+            const auto stored = loadGameData(path);
+            const auto& boris = userByPlayerId(stored, idOf("boris"))->get();
+            REQUIRE(boris.player_name() == "Bob");
+            REQUIRE(boris.password() == "new hash");
+            REQUIRE(rng::equal(boris.auth_tokens(), std::array{"new token"sv}));
+            REQUIRE(boris.avatar_version() == version);
+            REQUIRE(userByPlayerId(stored, idOf("anna"))->get().avatar_version() == 0);
+            auto restarted = GameStore{path};
+            REQUIRE(restarted.findUserByName("Bob"));
+            REQUIRE_FALSE(restarted.findUserByName("boris"));
+            REQUIRE(restarted.lastAvatarVersion == version);
+
+            // pref-cli writes the data, without the pictures: the ones of the users who are there stay
+            REQUIRE(storeGameData(path, stored, Games::None));
+            REQUIRE(avatarRows() == 1);
+            REQUIRE(userByPlayerId(loadGameData(path), idOf("boris"))->get().avatar_version() == version);
+
+            // removed
+            REQUIRE(restarted.setAvatar(idOf("boris"), {}) == 0);
+            REQUIRE(restarted.pendingAvatar(idOf("boris"))->version() == 0);
+            REQUIRE(restarted.flush());
+            REQUIRE(avatarRows() == 0);
+            REQUIRE(userByPlayerId(loadGameData(path), idOf("boris"))->get().avatar_version() == 0);
+            // there is none to remove: nothing changes
+            REQUIRE(restarted.setAvatar(idOf("boris"), {}) == 0);
+            REQUIRE(std::empty(restarted.pendingChanges));
+        }
+
+        SECTION("the picture goes with the user")
+        {
+            {
+                auto store = GameStore{path};
+                REQUIRE(store.setAvatar(idOf("boris"), makeAvatarPng()));
+                REQUIRE(store.setAvatar(idOf("anna"), makeAvatarPng()));
+                REQUIRE(store.flush());
+            }
+            REQUIRE(avatarRows() == 2);
+            {
+                auto store = GameStore{path};
+                REQUIRE(store.removeUser(idOf("boris")));
+                REQUIRE(store.pendingAvatar(idOf("boris"))->version() == 0);
+                REQUIRE(store.flush());
+            }
+            REQUIRE(avatarRows() == 1);
+            // as with pref-cli
+            auto stored = loadGameData(path, Games::None);
+            stored.mutable_users()->DeleteSubrange(0, 1); // anna
+            REQUIRE(storeGameData(path, stored, Games::None));
+            REQUIRE(avatarRows() == 0);
+        }
+
+        SECTION("the picture is read of the database when it is asked for")
+        {
+            auto writer = execpools::asio_thread_pool{1};
+            auto test = TestServer{{}, writer.get_executor()};
+            auto& server = test.server;
+            server.shared.store.path = path;
+            server.shared.store.load();
+            server.shared.saveDelay = 0ms;
+            const auto clients = test.party({"anna", "boris"});
+            auto& anna = *clients[0];
+            auto& boris = *clients[1];
+            test.send(boris, makeSetAvatar(boris, makeAvatarPng('a')));
+            const auto version = lastReceived<SetAvatarResponse>(boris).avatar_version();
+            REQUIRE(version > 0);
+            // whether or not it is written yet
+            test.send(anna, makeAvatarRequest(anna, {boris.id}));
+            REQUIRE(lastReceived<Avatars>(anna).avatars(0).image() == makeAvatarPng('a'));
+            stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
+            REQUIRE(std::empty(server.shared.store.pendingChanges));
+            REQUIRE_FALSE(server.shared.store.writing);
+            REQUIRE(avatarRows() == 1);
+            // written: the server doesn't have it, it reads it
+            REQUIRE_FALSE(server.shared.store.pendingAvatar(boris.id));
+            test.send(anna, makeAvatarRequest(anna, {boris.id, anna.id}));
+            const auto avatars = lastReceived<Avatars>(anna).avatars();
+            REQUIRE(std::size(avatars) == 2);
+            REQUIRE(avatars[0].version() == version);
+            REQUIRE(avatars[0].image() == makeAvatarPng('a'));
+            REQUIRE(avatars[1].version() == 0);
+            stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+        }
     }
 }
 

@@ -160,6 +160,8 @@ auto showUser(const GameData& data, const PlayerIdView playerId) -> void
             std::size(incomingFriendRequests(data, user.player_id())));
         std::println("Subscription: {}", user.subscription() ? "yes" : "no");
         std::println("Terms of use: {}", user.terms_accepted() ? "accepted" : "not accepted");
+        const auto version = user.avatar_version();
+        std::println("Avatar:   {}", version != 0 ? fmt::format("yes, version {}", version) : std::string{"no"});
     });
 }
 

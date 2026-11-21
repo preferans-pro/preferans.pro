@@ -164,3 +164,19 @@ def test_games_and_tokens(cli, users):
     cli('remove', '--tokens', a, b)
     assert tokens_of(a) == set() and tokens_of(b) == set() and tokens_of(c) == {'t1', 't2', 't3'}
     assert cli('show', '--tokens', c).stdout.splitlines()[-3:] == ['t1', 't2', 't3']
+
+
+def test_avatars(cli, users):
+    """`show --user` tells whether a user has a picture. The pictures aren't in the data pref-cli writes: the users
+    keep theirs, and a user removed takes theirs along."""
+    a, b, c, d = users
+    assert 'Avatar:   no' in cli('show', '--user', a).stdout
+    with sqlite3.connect(cli.db) as conn:
+        for player_id in (a, b):
+            conn.execute('INSERT INTO avatars VALUES (?, 7, ?)', (player_id, b'\x89PNG'))
+    out = cli('show', '--user', a, c).stdout
+    assert 'Avatar:   yes, version 7' in out and 'Avatar:   no' in out
+    cli('add', '--friend', a, c)
+    assert {row[0] for row in query(cli, 'SELECT player_id FROM avatars')} == {a, b}
+    cli('remove', '--user', b)
+    assert query(cli, 'SELECT player_id, version, image FROM avatars') == [(a, 7, b'\x89PNG')]

@@ -902,7 +902,8 @@ auto takeSeat(
     session.tableId = table.id;
     PREF_DD(session.tableId, session.playerId, session.playerName, session.id, session.subscription);
     table.players.emplace(
-        session.playerId, Player{session.playerId, session.playerName, session.subscription, session.id, ch});
+        session.playerId,
+        Player{session.playerId, session.playerName, session.subscription, session.avatarVersion, session.id, ch});
 }
 
 // What a player who gets to a table is answered with
@@ -935,6 +936,7 @@ auto joinTable(
     const Player::Id playerId,
     Player::Name playerName,
     const bool subscription,
+    const AvatarVersion avatarVersion,
     const PlayerSession::Id sessionId,
     JoinedAs joinedAs) -> task<PlayerSession>
 {
@@ -952,6 +954,7 @@ auto joinTable(
     }
     session.playerName = std::move(playerName);
     session.subscription = subscription;
+    session.avatarVersion = avatarVersion;
     if (isNew) { takeSeat(table, ch, playerId, session, sessionId); }
     PREF_DD(table.id, session.playerName, playerId);
     // the one who made the table what it is may be still on the way here
@@ -1001,6 +1004,7 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
             session.playerId,
             session.playerName,
             session.subscription,
+            session.avatarVersion,
             session.id,
             ChangedTable{.kind = moved->kind}));
 }
@@ -1026,6 +1030,7 @@ auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, Player
             playerId,
             std::move(playerName),
             seat->subscription,
+            seat->avatarVersion,
             seat->sessionId,
             LoggedIn{.authToken = std::move(authToken)}));
 }
@@ -1147,6 +1152,7 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
             Player::Id{playerId},
             std::move(user->playerName),
             seat->subscription,
+            seat->avatarVersion,
             seat->sessionId,
             Authenticated{}));
 }
@@ -1618,19 +1624,21 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     const auto friends = co_await server.shared.friends(session.playerId);
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
-    for (const auto& [id, name, isOnline, partySize, partyId] : friends.friends) {
+    for (const auto& [id, name, isOnline, partySize, partyId, avatarVersion] : friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
         f->set_player_name(name);
         f->set_status(isOnline ? FriendStatus::ONLINE : FriendStatus::OFFLINE);
         f->set_party_size(partySize);
         f->set_party_id(partyId);
+        f->set_avatar_version(avatarVersion);
     }
     const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
-        for (const auto& [id, name] : requests) {
+        for (const auto& [id, name, avatarVersion] : requests) {
             auto* entry = entries.Add();
             entry->set_player_id(id);
             entry->set_player_name(name);
+            entry->set_avatar_version(avatarVersion);
         }
     };
     addRequests(*result.mutable_incoming(), friends.incoming);
@@ -1652,11 +1660,12 @@ auto handleSearchUsers(Server& server, const ChannelPtr& ch, const PlayerSession
         std::size(users));
     auto result = SearchUsersResult{};
     result.set_query(request->query());
-    for (const auto& [id, name, relation] : users) {
+    for (const auto& [id, name, relation, avatarVersion] : users) {
         auto* user = result.add_users();
         user->set_player_id(id);
         user->set_player_name(name);
         user->set_relation(relation);
+        user->set_avatar_version(avatarVersion);
     }
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }
@@ -1847,6 +1856,181 @@ auto handleDeleteAccount(Server& server, const ChannelPtr& ch, PlayerSession& se
     }
 }
 
+// Whether the password is the one of the player: Argon2, as at a login, so the tables don't wait for it
+auto isPasswordOf(Server& server, const PlayerIdView playerId, std::string password) -> task<bool>
+{
+    const auto hash = co_await server.shared.passwordHash(playerId);
+    if (not hash) { co_return false; }
+    co_return co_await runOn(server.passwordCheckerEx, server.ex, [password = std::move(password), hash = *hash] {
+        return verifyPassword(password, hash);
+    });
+}
+
+// The player of the session takes the new name at the table, which is checked to have no game on, and in the shared
+// state, which checks that nobody else has it. The players at the table are told; a game that has started meanwhile
+// has the new name too: it is the name of the player by then.
+auto renameAtTable(const TablePtr tablePtr, const PlayerSession session, const PlayerName newName)
+    -> task<ChangeNameError>
+{
+    auto& table = *tablePtr;
+    PREF_DD(table.id, session.playerId, session.id, newName);
+    if (not table.isSeated(session)) { co_return ChangeNameError::CHANGE_NAME_FAILED; }
+    if (table.stage != GameStage::UNKNOWN or table.isGameStarting) { co_return ChangeNameError::CHANGE_NAME_IN_GAME; }
+    const auto error = co_await table.shared.renameUser(session.playerId, newName);
+    // the player may have left meanwhile: the user has the new name all the same
+    if (error != ChangeNameError::CHANGE_NAME_OK or not table.isSeated(session)) { co_return error; }
+    auto& player = table.player(session.playerId);
+    player.name = newName;
+    co_await sendPlayerUpdated(table, player);
+    co_return error;
+}
+
+// The player changes their name, which they log in with from now on (`GameStore::renameUser`): the player is logged
+// in, no password is asked for; a name of the rules of a sign-up that nobody else has, and not during a game
+auto handleChangeName(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<ChangeName>(session, msg, &ChangeName::player_id);
+    if (not request) { co_return; }
+    const auto reply = [&](const ChangeNameError error) {
+        return sendToOne(ch, makeChangeNameResponse(session.tableId, error, session.playerName));
+    };
+    const auto& newName = request->new_name();
+    if (not isValidPlayerName(newName)) {
+        co_await reply(ChangeNameError::CHANGE_NAME_INVALID_NAME);
+        co_return;
+    }
+    // the player is logged in: no password is asked for. The name isn't the password, as at a sign-up: the hash of the
+    // password is checked against the name, on the password checker threads
+    if (co_await isPasswordOf(server, session.playerId, std::string{newName})) {
+        co_await reply(ChangeNameError::CHANGE_NAME_PASSWORD_IS_NAME);
+        co_return;
+    }
+    auto table = co_await server.shared.findTable(session.tableId);
+    if (not table) {
+        co_await reply(ChangeNameError::CHANGE_NAME_FAILED);
+        co_return;
+    }
+    const auto sch = table->sch;
+    const auto error = co_await stdx::starts_on(sch, renameAtTable(std::move(table), session, newName));
+    if (error == ChangeNameError::CHANGE_NAME_OK) {
+        PREF_I(
+            "{}, renamed: {} to {}, {}",
+            PREF_V(session.tableId),
+            session.playerName,
+            newName,
+            PREF_V(session.playerId));
+        session.playerName = newName;
+    }
+    co_await reply(error);
+}
+
+// The player changes their password, typing the current one (`GameStore::changePassword`). Every token of the user is
+// revoked and the connection gets a new one: the other devices and Prefbuff log in again. Allowed during a game.
+auto handleChangePassword(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<ChangePassword>(session, msg, &ChangePassword::player_id);
+    if (not request) { co_return; }
+    const auto reply = [&](const ChangePasswordError error, std::string authToken = {}) {
+        return sendToOne(ch, makeChangePasswordResponse(session.tableId, error, std::move(authToken)));
+    };
+    auto newPassword = std::string{request->new_password()};
+    if (not isValidPassword(newPassword)) {
+        co_await reply(ChangePasswordError::CHANGE_PASSWORD_INVALID_PASSWORD);
+        co_return;
+    }
+    if (isPasswordTheName(session.playerName, newPassword)) {
+        co_await reply(ChangePasswordError::CHANGE_PASSWORD_PASSWORD_IS_NAME);
+        co_return;
+    }
+    auto& shared = server.shared;
+    const auto hash = co_await shared.passwordHash(session.playerId);
+    auto newHash = std::optional<std::string>{};
+    if (hash) {
+        // Argon2 twice, the check of the current password and the hash of the new one: the tables don't wait for it
+        newHash = co_await runOn(
+            server.passwordCheckerEx,
+            server.ex,
+            [password = std::string{request->password()},
+             hash = *hash,
+             newPassword = std::move(newPassword)] -> std::optional<std::string> {
+                if (not verifyPassword(password, hash)) { return std::nullopt; }
+                return hashPassword(newPassword);
+            });
+    }
+    if (not hash or not newHash) {
+        co_await reply(ChangePasswordError::CHANGE_PASSWORD_WRONG_PASSWORD);
+        co_return;
+    }
+    auto authToken = generateClientAuthToken();
+    if (not co_await shared.changePassword(
+            session.playerId, *hash, std::move(*newHash), toServerAuthToken(authToken))) {
+        co_await reply(ChangePasswordError::CHANGE_PASSWORD_FAILED);
+        co_return;
+    }
+    PREF_I(
+        "{}, password changed: {}, {}", PREF_V(session.tableId), PREF_V(session.playerName), PREF_V(session.playerId));
+    co_await reply(ChangePasswordError::CHANGE_PASSWORD_OK, std::move(authToken));
+}
+
+// The players at the table are told that the player of the session has a new picture
+auto avatarAtTable(const TablePtr tablePtr, const PlayerSession session, const AvatarVersion version) -> task<>
+{
+    auto& table = *tablePtr;
+    PREF_DD(table.id, session.playerId, version);
+    if (not table.isSeated(session)) { co_return; }
+    auto& player = table.player(session.playerId);
+    player.avatarVersion = version;
+    co_await sendPlayerUpdated(table, player);
+}
+
+// The player has a new picture, or removes theirs (`GameStore::setAvatar`): a PNG as the client makes it, which the
+// server checks without decoding it (`isValidAvatarPng`). Allowed during a game.
+auto handleSetAvatar(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<SetAvatar>(session, msg, &SetAvatar::player_id);
+    if (not request) { co_return; }
+    auto image = std::string{request->image()};
+    if (not std::empty(image) and not isValidAvatarPng(image)) {
+        PREF_W(
+            "{}, error: not a picture, {}, size: {}",
+            PREF_V(session.tableId),
+            PREF_V(session.playerId),
+            std::size(image));
+        co_await sendToOne(ch, makeSetAvatarResponse(session.tableId, SetAvatarError::SET_AVATAR_INVALID_IMAGE));
+        co_return;
+    }
+    const auto version = co_await server.shared.setAvatar(session.playerId, std::move(image));
+    if (not version) {
+        co_await sendToOne(ch, makeSetAvatarResponse(session.tableId, SetAvatarError::SET_AVATAR_FAILED));
+        co_return;
+    }
+    session.avatarVersion = *version;
+    if (auto table = co_await server.shared.findTable(session.tableId)) {
+        const auto sch = table->sch;
+        co_await stdx::starts_on(sch, avatarAtTable(std::move(table), session, *version));
+    }
+    co_await sendToOne(ch, makeSetAvatarResponse(session.tableId, SetAvatarError::SET_AVATAR_OK, *version));
+}
+
+// The pictures the client doesn't have, of the players it shows: at most MaxAvatarsPerRequest of them at once
+auto handleAvatarRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeSessionMethod<AvatarRequest>(session, msg, &AvatarRequest::player_id);
+    if (not request) { co_return; }
+    auto playerIds = std::vector<PlayerId>{};
+    for (const auto& id : request->player_ids()) {
+        if (std::size(playerIds) == MaxAvatarsPerRequest) { break; }
+        if (not rng::contains(playerIds, id)) { playerIds.emplace_back(id); }
+    }
+    PREF_DD(session.tableId, session.playerId, playerIds);
+    auto result = Avatars{};
+    for (auto& avatar : co_await server.shared.avatars(std::move(playerIds))) {
+        *result.add_avatars() = std::move(avatar);
+    }
+    co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
 // The connection of the session is over: its player gets the time to come back
 auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
 {
@@ -1956,10 +2140,17 @@ auto launchSession(Server& server, Stream ws) -> task<>
 
 } // namespace
 
-Player::Player(Id aId, Name aName, const bool aSubscription, PlayerSession::Id aSessionId, const ChannelPtr& ch)
+Player::Player(
+    Id aId,
+    Name aName,
+    const bool aSubscription,
+    const AvatarVersion aAvatarVersion,
+    PlayerSession::Id aSessionId,
+    const ChannelPtr& ch)
     : id{std::move(aId)}
     , name{std::move(aName)}
     , subscription{aSubscription}
+    , avatarVersion{aAvatarVersion}
     , sessionId{aSessionId}
     , conn{ch}
 {
@@ -2209,6 +2400,11 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     if (method == "FindMatch") { co_await handleFindMatch(server, ch, session, *msg); co_return; }
     if (method == "LeaveParty") { co_await handleLeaveParty(server, ch, session, *msg); co_return; }
     if (method == "DeleteAccount") { co_await handleDeleteAccount(server, ch, session, *msg); co_return; }
+    // The profile of the player: their name, password and picture, and the pictures of the others
+    if (method == "ChangeName") { co_await handleChangeName(server, ch, session, *msg); co_return; }
+    if (method == "ChangePassword") { co_await handleChangePassword(server, ch, session, *msg); co_return; }
+    if (method == "SetAvatar") { co_await handleSetAvatar(server, ch, session, *msg); co_return; }
+    if (method == "AvatarRequest") { co_await handleAvatarRequest(server, ch, session, *msg); co_return; }
     // The message goes to the table of the connection and to no other one, on the strand of that table.
     // The table is held until the message is handled: it may be closed in the meantime.
     auto table = co_await server.shared.findTable(session.tableId);

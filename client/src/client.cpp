@@ -375,6 +375,7 @@ struct Player {
     int totalMmr{}; // of the current season
     SeasonAwards awards; // of the finished seasons
     bool subscription{}; // talks to the other players who have one (voice chat); not shown
+    AvatarVersion avatarVersion{}; // of the picture of the player, 0 without one
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
@@ -597,9 +598,9 @@ struct SpeechBubbleMenu {
     std::map<PlayerId, std::string> text;
     r::Vector2 grabOffset{};
     bool moving{};
-    static constexpr auto VisiblePhrases = 8.f; // the rest scroll: the window fits under the settings
-    // under the settings, which end lower since they have DELETE ACCOUNT
-    r::Vector2 windowBoxPos{MenuX - windowBoxW, SettingsMenu::ButtomY + Margin * 3.f};
+    static constexpr auto VisiblePhrases = 7.f; // the rest scroll: the window fits under the settings
+    // under the settings, which end lower since they have PROFILE and DELETE ACCOUNT
+    r::Vector2 windowBoxPos{MenuX - windowBoxW, SettingsMenu::ButtomY + Margin * 5.25f};
     r::Rectangle windowBox{};
 };
 
@@ -860,6 +861,12 @@ struct DeleteAccountWindow {
     TextField password;
     GameText error = GameText::None; // what the server didn't accept
     r::Rectangle windowBox{}; // where it was drawn last
+    // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
+    bool isPlaced{};
+    bool moving{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{};
+    float windowBoxW{};
 
     auto show() -> void
     {
@@ -875,6 +882,77 @@ struct DeleteAccountWindow {
         isPending = false;
         password.wipe();
     }
+};
+
+// What a part of the window of the profile tells under its fields: what the server didn't accept, or what it did
+struct ProfileNotice {
+    GameText text = GameText::None;
+    bool isError{};
+};
+
+// The player changes their avatar, their name or their password (from the settings). Each part is sent on its own and
+// answered on its own (ChangeNameResponse, ChangePasswordResponse, SetAvatarResponse): the window tells what the
+// server didn't accept, or that it is done.
+struct ProfileWindow {
+    enum class Field : std::uint8_t {
+        NewName,
+        CurrentPassword,
+        NewPassword,
+        Confirmation,
+    };
+
+    bool isVisible{};
+    r::Rectangle box{}; // where the window is, as it was drawn last
+    // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
+    bool isPlaced{};
+    bool moving{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{};
+    float windowBoxW{};
+    Field activeField = Field::NewName;
+    TextField newName;
+    TextField currentPassword;
+    TextField newPassword;
+    TextField confirmation;
+    bool isPasswordShown{};
+    bool isNamePending{}; // sent, not answered yet
+    bool isPasswordPending{};
+    bool isAvatarPending{}; // a picture is being chosen or sent
+    std::string avatarImage; // the PNG sent: it is the player's own picture once the server takes it
+    ProfileNotice avatarNotice;
+    ProfileNotice nameNotice;
+    ProfileNotice passwordNotice;
+
+    auto show(const PlayerNameView name) -> void
+    {
+        hide();
+        isVisible = true;
+        newName.set(name);
+        activeField = Field::NewName;
+        avatarNotice = {};
+        nameNotice = {};
+        passwordNotice = {};
+    }
+
+    auto hide() -> void
+    {
+        isVisible = false;
+        isNamePending = false;
+        isPasswordPending = false;
+        isAvatarPending = false;
+        isPasswordShown = false;
+        avatarImage.clear();
+        for (auto* field : {&newName, &currentPassword, &newPassword, &confirmation}) { field->wipe(); }
+    }
+
+    [[nodiscard]] auto isPending() const noexcept -> bool
+    { return isNamePending or isPasswordPending or isAvatarPending; }
+};
+
+// The picture of a player as the client has it: of the version the server said, round and ready to draw
+struct AvatarTexture {
+    AvatarVersion version{};
+    std::optional<r::Texture> texture;
 };
 
 struct PlayerLeftPopUp {
@@ -983,12 +1061,14 @@ struct FriendEntry {
     bool isOnline{};
     int partySize{}; // the players of the party of the friend, the friend included: more than one when not solo
     std::uint64_t partyId{};
+    AvatarVersion avatarVersion{};
 };
 
 // A friend request that waits for an answer: who asks the player to be friends, or whom the player has asked
 struct PendingFriendRequest {
     PlayerId id;
     PlayerName name;
+    AvatarVersion avatarVersion{};
 };
 
 // The friends of the player, whom they invite to the party or ask to be let into theirs, and the friend requests that
@@ -1030,9 +1110,10 @@ struct FoundUserEntry {
     PlayerId id;
     PlayerName name;
     UserRelation relation{}; // when it was found: what the list of the friends tells counts from then on
+    AvatarVersion avatarVersion{};
 };
 
-// The window where the player looks for other users, by the name or the ID, to ask them to be friends (ADD FRIEND in
+// The window where the player looks for other users, by ID, to ask them to be friends (ADD FRIEND in
 // the friends panel). The query is sent 300 ms after the last key, or at once with Enter; only the results of the
 // latest one are shown, with what each user is to the player (see `relationTo`).
 struct FindFriendsWindow {
@@ -1156,6 +1237,7 @@ enum class WindowId : std::uint8_t {
     Logout, // the confirmation of the logout
     DeleteAccount,
     FindFriends, // the search of users to ask to be friends, opened from the friends panel
+    Profile, // the avatar, the name and the password of the player, opened from the settings
     TalonDiscard, // the confirmation of the discard, or of going down three tricks
     PlayerLeft,
     PartyPopUp, // an invitation to a party, or a notice about the party
@@ -1179,6 +1261,8 @@ struct WindowStack {
     std::array<std::vector<r::Rectangle>, WindowCount> rects; // where each open window was drawn in the last frame
     std::array<bool, WindowCount> isOpen{}; // since the last look (at the start of the frame and before the windows)
     std::optional<WindowId> hovered; // the topmost open window under the mouse
+    std::optional<WindowId> leftPressOwner; // empty when the press started on the scene
+    bool isLeftGestureActive{}; // includes the release frame
     std::optional<WindowId> keyboard; // the topmost open window that takes the keys (typing, Enter)
     bool isDragging{}; // a window is moved by its title bar: nothing gets the mouse
     bool isMouseActive{}; // a button or the wheel of the mouse is used in this frame
@@ -1263,6 +1347,11 @@ struct Context {
     r::Font fontAwesome;
     r::Font fontAwesomeXL;
     std::map<std::tuple<int, int, int, int>, r::Texture> starsBadgeTextures; // by size and colors
+    // The pictures of the players, by their versions (`avatarOf`): the ones drawn that the client doesn't have are
+    // asked for in one AvatarRequest a frame, and asked for again only after a while (`AvatarRetryPeriod`)
+    std::map<PlayerId, AvatarTexture> avatars;
+    std::map<PlayerId, AvatarVersion> wantedAvatars; // drawn in this frame, not had
+    std::map<PlayerId, std::pair<AvatarVersion, double>> requestedAvatars; // the version asked for, and when
     float scale = 1.f;
     float offsetX = 0.f;
     float offsetY = 0.f;
@@ -1332,6 +1421,7 @@ struct Context {
     MiserCardsPanel miserCardsPanel;
     LogoutMessage logoutMessage;
     DeleteAccountWindow deleteAccountWindow;
+    ProfileWindow profileWindow;
     SignUp signUp;
     LoginTerms loginTerms;
     // the player has just accepted the terms of use at a login: the login is asked for again, saying so
@@ -1485,24 +1575,19 @@ auto raiseWindow(const WindowId id) -> void
     }
 }
 
-// `upper` is stacked over `lower`
-[[nodiscard]] auto isWindowAbove(const WindowId upper, const WindowId lower) -> bool
-{
-    const auto& order = ctx().windows.order;
-    return rng::find(order, upper) > rng::find(order, lower);
-}
-
-// The mouse is for this window, for what it does with the mouse itself (raygui's widgets are locked instead): it isn't
-// over a window above this one, and no window is being moved. Over this window or over nothing, or a lower window.
-[[nodiscard]] auto ownsMouse(const WindowId id) -> bool
+// A left click stays with the window or scene where it began. The pointer must still be over that surface.
+[[nodiscard]] auto mouseTargets(const std::optional<WindowId> id) -> bool
 {
     const auto& windows = ctx().windows;
-    return not windows.isDragging and not(windows.hovered and isWindowAbove(*windows.hovered, id));
+    return not windows.isDragging and windows.hovered == id
+        and (not windows.isLeftGestureActive or windows.leftPressOwner == id);
 }
 
-// The mouse is for the scene (the table, the lobby, the toolbar): it isn't over any window, and none is being moved
+[[nodiscard]] auto ownsMouse(const WindowId id) -> bool
+{ return mouseTargets(id); }
+
 [[nodiscard]] auto sceneOwnsMouse() -> bool
-{ return not ctx().windows.isDragging and not ctx().windows.hovered; }
+{ return mouseTargets(std::nullopt); }
 
 // The keys are for this window (typing, Enter, Tab, the arrows): it is the topmost open window that takes them.
 // Escape is not among them: it closes one window, see `beginWindowFrame`.
@@ -3335,6 +3420,66 @@ auto sendDeleteAccount(const std::string& password) -> void
     sendMessage(ctx().ws, makeMessage(request));
 }
 
+// Sent from the window of the profile, answered with ChangeNameResponse (`handleChangeNameResponse`)
+auto sendChangeName(const PlayerNameView newName) -> bool
+{
+    auto request = ChangeName{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_new_name(std::string{newName});
+    return sendMessage(ctx().ws, makeMessage(request));
+}
+
+// Answered with ChangePasswordResponse (`handleChangePasswordResponse`)
+auto sendChangePassword(const std::string& password, const std::string& newPassword) -> bool
+{
+    auto request = ChangePassword{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_password(password);
+    request.set_new_password(newPassword);
+    return sendMessage(ctx().ws, makeMessage(request));
+}
+
+// A PNG of the player's picture, or none (empty): answered with SetAvatarResponse (`handleSetAvatarResponse`)
+auto sendSetAvatar(const std::string& image) -> bool
+{
+    auto request = SetAvatar{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_image(image);
+    return sendMessage(ctx().ws, makeMessage(request));
+}
+
+// How long a picture asked for and not got isn't asked for again
+inline constexpr auto AvatarRetryPeriod = 10.0; // seconds
+
+// The pictures drawn in this frame that the client doesn't have, or not of the version the server said: asked for in
+// one request, at most `MaxAvatarsPerRequest` (the rest in the next frames). Answered with Avatars (`handleAvatars`).
+auto requestAvatars() -> void
+{
+    auto& wanted = ctx().wantedAvatars;
+    if (std::empty(wanted) or not ctx().isLoggedIn) {
+        wanted.clear();
+        return;
+    }
+    const auto now = ctx().window.GetTime();
+    auto request = AvatarRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    for (const auto& [playerId, version] : wanted) {
+        if (std::cmp_greater_equal(request.player_ids_size(), MaxAvatarsPerRequest)) { break; }
+        const auto it = ctx().requestedAvatars.find(playerId);
+        if (it != std::end(ctx().requestedAvatars)
+            and it->second.first == version
+            and now - it->second.second < AvatarRetryPeriod) {
+            continue;
+        }
+        request.add_player_ids(playerId);
+        ctx().requestedAvatars.insert_or_assign(playerId, std::pair{version, now});
+    }
+    wanted.clear();
+    if (request.player_ids_size() == 0) { return; }
+    PREF_DD(request.player_ids_size());
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
 auto sendLogout() -> void
 { sendMessage(ctx().ws, makeMessage(makeLogout(ctx().myPlayerId, ctx().authToken))); }
 
@@ -3557,6 +3702,7 @@ auto setParty(const auto& response) -> void
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
         player.subscription = p.subscription();
+        player.avatarVersion = p.avatar_version();
         if (playerId == ctx().myPlayerId) { ctx().hasSubscription = p.subscription(); }
         if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
         if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
@@ -3661,6 +3807,175 @@ auto handleDeleteAccountResponse(const Message& msg) -> void
     // the server has let the connection go: the player has left the table, the account may be there still
     forgetSession("Account not deleted");
     ctx().loginError = GameText::AccountNotDeleted;
+}
+
+// A picture as the server gives it, a PNG of AvatarSize pixels, made round, with the edge smooth (as the badges of the
+// stars are), and with mipmaps: it is drawn much smaller than it is. Nothing when it isn't a PNG.
+[[nodiscard]] auto makeAvatarTexture(const std::string_view png) -> std::optional<r::Texture>
+{
+    if (std::empty(png)) { return std::nullopt; }
+    auto image = LoadImageFromMemory(
+        ".png", reinterpret_cast<const unsigned char*>(std::data(png)), static_cast<int>(std::size(png)));
+    if (image.data == nullptr or image.width <= 0 or image.height <= 0) {
+        UnloadImage(image);
+        return std::nullopt;
+    }
+    auto _ = gsl::finally([&] { UnloadImage(image); });
+    ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const auto pixels = std::span{
+        static_cast<unsigned char*>(image.data), static_cast<std::size_t>(image.width * image.height) * 4uz};
+    const auto radius = static_cast<float>(std::min(image.width, image.height)) * 0.5f;
+    const auto center = r::Vector2{static_cast<float>(image.width) * 0.5f, static_cast<float>(image.height) * 0.5f};
+    for (auto y = 0; y < image.height; ++y) {
+        for (auto x = 0; x < image.width; ++x) {
+            const auto distance
+                = std::hypot(static_cast<float>(x) + 0.5f - center.x, static_cast<float>(y) + 0.5f - center.y);
+            const auto coverage = std::clamp(radius - distance + 0.5f, 0.f, 1.f);
+            auto& alpha = pixels[static_cast<std::size_t>(y * image.width + x) * 4uz + 3uz];
+            alpha = static_cast<unsigned char>(static_cast<float>(alpha) * coverage);
+        }
+    }
+    auto texture = r::Texture{LoadTextureFromImage(image)};
+    texture.GenMipmaps();
+    texture.SetFilter(TEXTURE_FILTER_TRILINEAR);
+    return texture;
+}
+
+// The picture of the player of this version, when the client has it. One it doesn't have is asked for (with the next
+// `requestAvatars`); meanwhile the one it had is drawn, if any. None for version 0: the player has no picture.
+[[nodiscard]] auto avatarOf(const PlayerId& playerId, const AvatarVersion version) -> const r::Texture*
+{
+    if (version == 0) { return nullptr; }
+    const auto it = ctx().avatars.find(playerId);
+    if (it == std::end(ctx().avatars) or it->second.version != version) {
+        ctx().wantedAvatars.insert_or_assign(playerId, version);
+    }
+    if (it == std::end(ctx().avatars) or not it->second.texture) { return nullptr; }
+    return &*it->second.texture;
+}
+
+// A picture of a player, round, in the rectangle (a square)
+auto drawAvatar(const r::Texture& texture, const r::Rectangle& dest, const r::Color tint = WHITE) -> void
+{
+    texture.Draw(
+        r::Rectangle{0.f, 0.f, static_cast<float>(texture.width), static_cast<float>(texture.height)},
+        dest,
+        r::Vector2{0.f, 0.f},
+        0.f,
+        tint);
+}
+
+// The client keeps the pictures it is given, with their versions
+auto handleAvatars(const Message& msg) -> void
+{
+    const auto avatars = makeMethod<Avatars>(msg);
+    if (not avatars) { return; }
+    for (const auto& avatar : avatars->avatars()) {
+        auto playerId = PlayerId{avatar.player_id()};
+        PREF_DD(playerId, avatar.version(), std::size(avatar.image()));
+        ctx().requestedAvatars.erase(playerId);
+        auto texture = makeAvatarTexture(avatar.image());
+        if (avatar.version() != 0 and not texture) { PREF_W("error: not a picture, {}", PREF_V(playerId)); }
+        ctx().avatars.insert_or_assign(
+            std::move(playerId), AvatarTexture{.version = avatar.version(), .texture = std::move(texture)});
+    }
+}
+
+// A player at the table has a new name or a new picture: so do the friends of the list
+auto handlePlayerUpdated(const Message& msg) -> void
+{
+    const auto updated = makeMethod<PlayerUpdated>(msg);
+    if (not updated) { return; }
+    const auto playerId = PlayerId{updated->player_id()};
+    PREF_DD(playerId, updated->player_name(), updated->avatar_version());
+    if (const auto it = ctx().players.find(playerId); it != std::end(ctx().players)) {
+        it->second.name = PlayerName{updated->player_name()};
+        it->second.avatarVersion = updated->avatar_version();
+    }
+    for (auto& f : ctx().friendsPanel.friends | rv::filter([&](const FriendEntry& f) { return f.id == playerId; })) {
+        f.name = PlayerName{updated->player_name()};
+        f.avatarVersion = updated->avatar_version();
+    }
+}
+
+// The player has a new name: it is the one they log in with
+auto handleChangeNameResponse(const Message& msg) -> void
+{
+    const auto response = makeMethod<ChangeNameResponse>(msg);
+    if (not response) { return; }
+    const auto error = response->error();
+    PREF_I("error: {}", ChangeNameError_Name(error));
+    auto& window = ctx().profileWindow;
+    window.isNamePending = false;
+    window.nameNotice = std::invoke([&] -> ProfileNotice {
+        using enum ChangeNameError;
+        if (error == CHANGE_NAME_OK) { return {GameText::NameChanged, false}; }
+        if (error == CHANGE_NAME_INVALID_NAME) { return {GameText::NameRules, true}; }
+        if (error == CHANGE_NAME_NAME_TAKEN) { return {GameText::NameIsTaken, true}; }
+        if (error == CHANGE_NAME_PASSWORD_IS_NAME) { return {GameText::PasswordIsName, true}; }
+        if (error == CHANGE_NAME_IN_GAME) { return {GameText::FinishTheGameFirst, true}; }
+        return {GameText::ProfileNotChanged, true};
+    });
+    if (error != ChangeNameError::CHANGE_NAME_OK) { return; }
+    ctx().myPlayerName = PlayerName{response->player_name()};
+    saveToLocalStoragePlayerName();
+    if (const auto it = ctx().players.find(ctx().myPlayerId); it != std::end(ctx().players)) {
+        it->second.name = ctx().myPlayerName;
+    }
+    window.newName.set(ctx().myPlayerName);
+}
+
+// The player has a new password and a new token: every other one is revoked, this connection's is kept
+auto handleChangePasswordResponse(const Message& msg) -> void
+{
+    const auto response = makeMethod<ChangePasswordResponse>(msg);
+    if (not response) { return; }
+    const auto error = response->error();
+    PREF_I("error: {}", ChangePasswordError_Name(error));
+    auto& window = ctx().profileWindow;
+    window.isPasswordPending = false;
+    window.passwordNotice = std::invoke([&] -> ProfileNotice {
+        using enum ChangePasswordError;
+        if (error == CHANGE_PASSWORD_OK) { return {GameText::PasswordChanged, false}; }
+        if (error == CHANGE_PASSWORD_WRONG_PASSWORD) { return {GameText::WrongPassword, true}; }
+        if (error == CHANGE_PASSWORD_INVALID_PASSWORD) { return {GameText::PasswordRules, true}; }
+        if (error == CHANGE_PASSWORD_PASSWORD_IS_NAME) { return {GameText::PasswordIsName, true}; }
+        return {GameText::ProfileNotChanged, true};
+    });
+    if (error != ChangePasswordError::CHANGE_PASSWORD_OK) { return; }
+    ctx().authToken = std::string{response->auth_token()};
+    saveToLocalStorageAuthToken();
+    saveSessionCookies();
+    storePasswordCredential(ctx().myPlayerName, window.newPassword.text);
+    for (auto* field : {&window.currentPassword, &window.newPassword, &window.confirmation}) { field->wipe(); }
+}
+
+// The player's picture is taken (or removed): it is the one sent, the client doesn't ask for it
+auto handleSetAvatarResponse(const Message& msg) -> void
+{
+    const auto response = makeMethod<SetAvatarResponse>(msg);
+    if (not response) { return; }
+    const auto error = response->error();
+    const auto version = response->avatar_version();
+    PREF_I("error: {}, {}", SetAvatarError_Name(error), PREF_V(version));
+    auto& window = ctx().profileWindow;
+    window.isAvatarPending = false;
+    const auto image = std::exchange(window.avatarImage, {});
+    if (error == SetAvatarError::SET_AVATAR_INVALID_IMAGE) {
+        window.avatarNotice = {GameText::InvalidImage, true};
+        return;
+    }
+    if (error != SetAvatarError::SET_AVATAR_OK) {
+        window.avatarNotice = {GameText::ProfileNotChanged, true};
+        return;
+    }
+    window.avatarNotice = {version != 0 ? GameText::AvatarChanged : GameText::AvatarRemoved, false};
+    if (const auto it = ctx().players.find(ctx().myPlayerId); it != std::end(ctx().players)) {
+        it->second.avatarVersion = version;
+    }
+    ctx().requestedAvatars.erase(ctx().myPlayerId);
+    ctx().avatars.insert_or_assign(
+        ctx().myPlayerId, AvatarTexture{.version = version, .texture = makeAvatarTexture(version != 0 ? image : "")});
 }
 
 // The server didn't make the user
@@ -3805,6 +4120,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     PREF_DD(playerId, playerName);
     auto player = Player{playerId, std::move(playerName)};
     player.subscription = playerJoined->subscription();
+    player.avatarVersion = playerJoined->avatar_version();
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
     if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
     ctx().friendsPanel.invited.erase(playerId);
@@ -3905,10 +4221,16 @@ auto handleFriends(const Message& msg) -> void
         return std::tie(lhs.name, lhs.id) < std::tie(rhs.name, rhs.id);
     };
     for (const auto& request : friends->incoming()) {
-        panel.incoming.push_back({.id = PlayerId{request.player_id()}, .name = PlayerName{request.player_name()}});
+        panel.incoming.push_back(
+            {.id = PlayerId{request.player_id()},
+             .name = PlayerName{request.player_name()},
+             .avatarVersion = request.avatar_version()});
     }
     for (const auto& request : friends->outgoing()) {
-        panel.outgoing.push_back({.id = PlayerId{request.player_id()}, .name = PlayerName{request.player_name()}});
+        panel.outgoing.push_back(
+            {.id = PlayerId{request.player_id()},
+             .name = PlayerName{request.player_name()},
+             .avatarVersion = request.avatar_version()});
     }
     rng::sort(panel.incoming, byName);
     rng::sort(panel.outgoing, byName);
@@ -3920,7 +4242,8 @@ auto handleFriends(const Message& msg) -> void
              .name = PlayerName{f.player_name()},
              .isOnline = f.status() == FriendStatus::ONLINE,
              .partySize = f.party_size(),
-             .partyId = f.party_id()});
+             .partyId = f.party_id(),
+             .avatarVersion = f.avatar_version()});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
@@ -3970,7 +4293,10 @@ auto handleSearchUsersResult(const Message& msg) -> void
     auto users = std::vector<FoundUserEntry>{};
     for (const auto& user : result->users()) {
         users.push_back(
-            {.id = PlayerId{user.player_id()}, .name = PlayerName{user.player_name()}, .relation = user.relation()});
+            {.id = PlayerId{user.player_id()},
+             .name = PlayerName{user.player_name()},
+             .relation = user.relation(),
+             .avatarVersion = user.avatar_version()});
     }
     window.results = std::move(users);
     window.firstRow = 0;
@@ -4740,7 +5066,10 @@ auto updateWindowSize() -> void
 #define PREF_METHODS \
     PREF_X(AudioSignal) \
     PREF_X(AuthResponse) \
+    PREF_X(Avatars) \
     PREF_X(Bidding) \
+    PREF_X(ChangeNameResponse) \
+    PREF_X(ChangePasswordResponse) \
     PREF_X(DealCards) \
     PREF_X(DealFinished) \
     PREF_X(DeleteAccountResponse) \
@@ -4765,8 +5094,10 @@ auto updateWindowSize() -> void
     PREF_X(PlayerJoined) \
     PREF_X(PlayerLeft) \
     PREF_X(PlayerTurn) \
+    PREF_X(PlayerUpdated) \
     PREF_X(ReadyCheck) \
     PREF_X(SearchUsersResult) \
+    PREF_X(SetAvatarResponse) \
     PREF_X(SignUpResponse) \
     PREF_X(SpeechBubble) \
     PREF_X(TableOrder) \
@@ -5624,7 +5955,7 @@ auto drawInputField(
     const auto fontSize = ctx().fontSizeS();
     const auto textPad = getStyle(TEXTBOX, TEXT_PADDING) + getStyle(TEXTBOX, BORDER_WIDTH);
     const auto mousePos = r::Mouse::GetPosition();
-    const auto isHovered = mousePos.CheckCollision(rect);
+    const auto isHovered = not GuiIsLocked() and mousePos.CheckCollision(rect);
     const auto state = isActive ? STATE_PRESSED : (isHovered ? STATE_FOCUSED : STATE_NORMAL);
     if (isActive) { rect.Draw(getGuiColor(TEXTBOX, BASE_COLOR_PRESSED)); }
     rect.DrawLines(getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
@@ -5755,6 +6086,12 @@ auto drawLoginScreen() -> void
         field.set(ctx().myPlayerName);
         return field;
     });
+    // the field has the name the player has now: a new one after a rename (or after a login with the token)
+    static auto shownName = ctx().myPlayerName;
+    if (shownName != ctx().myPlayerName) {
+        shownName = ctx().myPlayerName;
+        loginField.set(shownName);
+    }
     // what the browser has remembered goes into the fields, unless the player has begun to type the password
     if (auto credential = std::exchange(ctx().rememberedCredential, std::nullopt);
         credential and not ctx().isLoginPending and std::empty(passwordField.text)) {
@@ -6552,6 +6889,7 @@ auto forgetSession(const char* const reason) -> void
     ctx().hasSubscription = false;
     ctx().deleteAccountWindow.hide();
     ctx().findFriendsWindow.hide();
+    ctx().profileWindow.hide();
     emscripten_websocket_close(ctx().ws, 1000, reason);
 }
 
@@ -6600,10 +6938,16 @@ auto drawDeleteAccountWindow() -> void
     }
     const auto width = std::max(LoginWindowWidth, textW + pad * 4.f);
     const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 6.f + lineH * 3.f + rowH * 2.f;
-    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
-    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
-                                                 : VirtualH * 0.42f - height * 0.5f;
-    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    // first over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear; then where
+    // the player moves it by its title bar
+    if (not std::exchange(window.isPlaced, true)) {
+        const auto top = ctx().lobbyButtonsTop > 0.f
+            ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
+            : VirtualH * 0.42f - height * 0.5f;
+        window.windowBoxPos = r::Vector2{(VirtualW - width) * 0.5f, top};
+    }
+    window.windowBoxW = width;
+    const auto box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, width, height};
     window.windowBox = box;
     const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
     auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
@@ -6658,6 +7002,371 @@ auto drawDeleteAccountWindow() -> void
         window.isPending = true;
         window.error = GameText::None;
         sendDeleteAccount(window.password.text);
+    }
+}
+
+// The browser asks the player for an image (on the frame of the click, which lets a page do that), and makes a PNG of
+// AvatarSize pixels of its center: the largest square in the middle, scaled. The PNG comes later, to
+// `pref_on_avatar_file` (`onAvatarFile`), empty when the browser couldn't read the image. The browser decodes what
+// the player picks, whatever its format: the client reads PNGs only.
+auto chooseAvatarFile() -> void
+{
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM({
+        const size = $0;
+        const deliver = (bytes) => Module.ccall('pref_on_avatar_file', null, ['array', 'number'], [bytes, bytes.length]);
+        let input = document.getElementById('pref-avatar-input');
+        if (!input) {
+            input = document.createElement('input');
+            input.id = 'pref-avatar-input';
+            input.type = 'file';
+            input.accept = 'image/*';
+            input.style.display = 'none';
+            document.body.appendChild(input);
+        }
+        input.onchange = () => {
+            const file = input.files && input.files[0];
+            input.value = "";
+            if (!file) { return; }
+            createImageBitmap(file)
+                .then((bitmap) => {
+                    const side = Math.min(bitmap.width, bitmap.height);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = size;
+                    canvas.height = size;
+                    const context = canvas.getContext('2d');
+                    context.imageSmoothingEnabled = true;
+                    context.imageSmoothingQuality = 'high';
+                    context.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side,
+                                      0, 0, size, size);
+                    bitmap.close();
+                    return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+                })
+                .then((blob) => (blob ? blob.arrayBuffer() : new ArrayBuffer(0)))
+                .then((buffer) => deliver(new Uint8Array(buffer)))
+                .catch(() => deliver(new Uint8Array(0)));
+        };
+        input.click();
+    }, AvatarSize);
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+// The image the player has picked, a PNG made by the browser (`chooseAvatarFile`): sent to the server, unless it isn't
+// one, the browser couldn't read the image
+auto onAvatarFile(std::string png) -> void
+{
+    auto& window = ctx().profileWindow;
+    if (not window.isVisible or not ctx().isLoggedIn or window.isAvatarPending) { return; }
+    PREF_DD(std::size(png));
+    if (not isValidAvatarPng(png)) {
+        window.avatarNotice = {GameText::InvalidImage, true};
+        return;
+    }
+    if (not sendSetAvatar(png)) {
+        window.avatarNotice = {GameText::ProfileNotChanged, true};
+        return;
+    }
+    window.isAvatarPending = true;
+    window.avatarNotice = {};
+    window.avatarImage = std::move(png);
+}
+
+auto copyPlayerId(const std::string& id) -> void
+{
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM({
+        const id = UTF8ToString($0);
+        // Clipboard API access requires a secure origin. The local game can also be served over HTTP.
+        const copyFromSelection = () => {
+            const previousFocus = document.activeElement;
+            const field = document.createElement('textarea');
+            field.value = id;
+            field.readOnly = true;
+            field.style.position = 'fixed';
+            field.style.opacity = '0';
+            document.body.appendChild(field);
+            try {
+                field.select();
+                if (!document.execCommand('copy')) { console.warn('Could not copy the player ID'); }
+            } catch (error) {
+                console.warn('Could not copy the player ID', error);
+            } finally {
+                field.remove();
+                previousFocus?.focus();
+            }
+        };
+        if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(id).catch(copyFromSelection);
+        } else {
+            copyFromSelection();
+        }
+    }, id.c_str());
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+// The player changes their avatar, their name or their password (from the settings), each part on its own and
+// answered on its own: UPLOAD asks the browser for an image (`chooseAvatarFile`), REMOVE removes the picture; CHANGE
+// NAME sends the new name outside a game; CHANGE PASSWORD
+// sends the current password and the new one, typed twice. Enter sends the part of the field typed in, Tab and the
+// arrows go from field to field. Under each part, what the server didn't accept, or that it is done, as the deletion
+// of the account tells.
+auto drawProfileWindow() -> void
+{
+    auto& window = ctx().profileWindow;
+    if (not window.isVisible) { return; }
+    if (not ctx().isLoggedIn) {
+        window.hide();
+        return;
+    }
+    // the keys are of the window on top that takes them, the mouse of the one under it; Escape closes it unless
+    // something is sent and not answered yet (see `windowTable`)
+    const auto isKeyboard = hasKeyboard(WindowId::Profile);
+    const auto isMouse = ownsMouse(WindowId::Profile);
+    using Field = ProfileWindow::Field;
+    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
+    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
+    static constexpr auto eyeGap = 4.f;
+    static constexpr auto avatarS = static_cast<float>(AvatarSize);
+    static constexpr auto maxCurrentPassword = 256uz; // users made with pref-cli aren't held to the rules: only a bound
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto sectionH = [&](const float fields) { return lineH + pad + (rowH + pad) * fields + lineH + pad + rowH; };
+    const auto avatarH = lineH + pad + avatarS + pad + lineH; // the line of the title, the picture, the hint
+    const auto height = statusBarH + pad + lineH + pad + avatarH + pad * 2.f + sectionH(1.f)
+        + pad * 2.f + sectionH(3.f) + pad * 2.f + rowH + pad;
+    if (not std::exchange(window.isPlaced, true)) {
+        static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
+        window.windowBoxPos = r::Vector2{BorderMargin * 2.f, std::min(top, VirtualH - height)};
+    }
+    window.windowBoxW = LoginWindowWidth;
+    window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
+    const auto& box = window.box;
+    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
+    const auto& me = ctx().myPlayerName;
+    const auto myAvatarVersion = ctx().players.contains(ctx().myPlayerId) ? ctx().myPlayer().avatarVersion : 0;
+    const auto isGameOn = ctx().isGameStarted;
+
+    // a separator at the end is one that is being typed: the name is without it, as at the sign-up
+    const auto& typedName = window.newName.text;
+    const auto isSeparatorLast = not std::empty(typedName) and isNameSeparator(typedName.back());
+    const auto newName = PlayerNameView{typedName}.substr(0, std::size(typedName) - (isSeparatorLast ? 1 : 0));
+    const auto& newPassword = window.newPassword.text;
+    const auto canChangeName = not isGameOn
+        and not window.isNamePending
+        and isValidPlayerName(newName)
+        and newName != me;
+    const auto canChangePassword = not window.isPasswordPending
+        and not std::empty(window.currentPassword.text)
+        and isValidPassword(newPassword)
+        and not isPasswordTheName(me, newPassword)
+        and window.confirmation.text == newPassword;
+    const auto canRemoveAvatar = not window.isAvatarPending and myAvatarVersion != 0;
+
+    // the keyboard: to the field typed in, unless what it is part of is sent and not answered yet
+    const auto isNameField = [](const Field field) { return field == Field::NewName; };
+    const auto bufferOf = [&](const Field field) -> TextField& {
+        switch (field) {
+        case Field::NewName: return window.newName;
+        case Field::CurrentPassword: return window.currentPassword;
+        case Field::NewPassword: return window.newPassword;
+        case Field::Confirmation: break;
+        }
+        return window.confirmation;
+    };
+    const auto isEditable = [&](const Field field) {
+        return isNameField(field) ? not window.isNamePending : not window.isPasswordPending;
+    };
+    const auto typed
+        = [&](const Field field) { (isNameField(field) ? window.nameNotice : window.passwordNotice) = {}; };
+    const auto edit = std::invoke([&] -> TextEdit {
+        if (not isKeyboard) { return {}; }
+        const auto field = window.activeField;
+        if (not isEditable(field)) { return {.formKey = takeFormKey()}; }
+        // the name as at the sign-up; a current password as it may be (users made with pref-cli), a new one by the rules
+        if (field == Field::NewName) { return editTextField(window.newName, false, isSignUpNameCharacter); }
+        const auto isCurrent = field == Field::CurrentPassword;
+        return editTextField(
+            bufferOf(field), true, passwordCharacters(isCurrent ? maxCurrentPassword : MaxPasswordLength));
+    });
+    if (edit.isChanged) { typed(window.activeField); }
+    static constexpr auto fields = std::array{
+        Field::NewName, Field::CurrentPassword, Field::NewPassword, Field::Confirmation};
+    const auto step = [&](const std::size_t by) {
+        const auto next = (static_cast<std::size_t>(std::to_underlying(window.activeField)) + by) % std::size(fields);
+        window.activeField = fields[next];
+    };
+    if (edit.formKey == KeyInput::Kind::Up or edit.formKey == KeyInput::Kind::ShiftTab) {
+        step(std::size(fields) - 1);
+    } else if (edit.formKey == KeyInput::Kind::Down or edit.formKey == KeyInput::Kind::Tab) {
+        step(1);
+    }
+
+    const auto isClosed = withGuiFont(ctx().fontS, [&] {
+        const auto title = ctx().localizeText(GameText::ProfileTitle);
+        return GuiWindowBox(box, title.c_str()) != 0;
+    });
+    if (isClosed and not window.isPending()) {
+        window.hide();
+        return;
+    }
+    const auto mousePos = r::Mouse::GetPosition();
+    const auto isClicked = [&](const r::Rectangle& rect) {
+        return isMouse and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and mousePos.CheckCollision(rect);
+    };
+    const auto drawSectionTitle = [&](const float y, const GameText title) {
+        withGuiFont(ctx().fontS, [&] {
+            const auto text = ctx().localizeText(title);
+            GuiLine({inner.x, y, inner.width, lineH}, text.c_str());
+        });
+    };
+    const auto drawHint
+        = [&](const float y, const LoginHint hint) { drawLoginHint({inner.x, y, inner.width, lineH}, hint); };
+    const auto drawField = [&](const r::Rectangle& rect, const Field field, const GameText placeholder) {
+        if (isClicked(rect)) { window.activeField = field; }
+        const auto isSecret = field != Field::NewName and not window.isPasswordShown;
+        drawInputField(rect, bufferOf(field), isSecret, window.activeField == field and isEditable(field), placeholder);
+    };
+    const auto drawButton = [&](const r::Rectangle& rect, const GameText text, const bool isEnabled) {
+        return withGuiFont(ctx().fontS, [&] {
+            const auto label = ctx().localizeText(text);
+            return withGuiState(STATE_DISABLED, not isEnabled, [&] { return GuiButton(rect, label.c_str()) != 0; })
+                and isEnabled;
+        });
+    };
+    auto y = box.y + statusBarH + pad;
+
+    const auto shortId = ctx().myPlayerId.substr(0, ShortPlayerIdLength);
+    const auto playerIdLabel = fmt::format("{} {}", ctx().localizeText(GameText::PlayerIdLabel), shortId);
+    const auto playerIdButton = r::Rectangle{inner.x, y, inner.width, lineH};
+    if (withGuiFont(ctx().fontS, [&] { return GuiButton(playerIdButton, playerIdLabel.c_str()) != 0; })) {
+        copyPlayerId(shortId);
+    }
+    if (isMouse and mousePos.CheckCollision(playerIdButton)) {
+        ctx().tooltip = ctx().localizeText(GameText::CopyPlayerId);
+    }
+    y += lineH + pad;
+
+    // the avatar: the picture, or the first letter of the name in its place
+    drawSectionTitle(y, GameText::AvatarSection);
+    y += lineH + pad;
+    const auto preview = r::Rectangle{inner.x, y, avatarS, avatarS};
+    if (const auto* texture = avatarOf(ctx().myPlayerId, myAvatarVersion)) {
+        drawAvatar(*texture, preview);
+    } else {
+        const auto center = r::Vector2{preview.x + avatarS * 0.5f, preview.y + avatarS * 0.5f};
+        DrawCircleV(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
+        DrawCircleLinesV(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
+        const auto letter = std::string{std::empty(me) ? std::string_view{"?"} : std::string_view{me}.substr(0, 1)};
+        const auto letterSize = ctx().fontL.MeasureText(letter, ctx().fontSizeL() * 0.8f, FontSpacing);
+        ctx().fontL.DrawText(
+            letter,
+            {center.x - letterSize.x * 0.5f, center.y - letterSize.y * 0.5f},
+            ctx().fontSizeL() * 0.8f,
+            FontSpacing,
+            getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL));
+    }
+    const auto avatarButtonX = preview.x + avatarS + pad;
+    const auto avatarButtonW = inner.x + inner.width - avatarButtonX;
+    const auto avatarButtonH = (avatarS - pad) * 0.5f;
+    const auto uploadButton = r::Rectangle{avatarButtonX, y, avatarButtonW, avatarButtonH};
+    const auto removeButton = r::Rectangle{avatarButtonX, y + avatarButtonH + pad, avatarButtonW, avatarButtonH};
+    if (drawButton(uploadButton, GameText::UploadButton, not window.isAvatarPending)) {
+        window.avatarNotice = {};
+        chooseAvatarFile();
+    }
+    if (drawButton(removeButton, GameText::RemoveButton, canRemoveAvatar)) {
+        if (sendSetAvatar({})) {
+            window.isAvatarPending = true;
+            window.avatarNotice = {};
+        }
+    }
+    y += avatarS + pad;
+    const auto avatarHint = std::invoke([&] -> LoginHint {
+        const auto& notice = window.avatarNotice;
+        return notice.text != GameText::None ? LoginHint{notice.text, notice.isError} : LoginHint{GameText::AvatarHint};
+    });
+    drawHint(y, avatarHint);
+    y += lineH + pad * 2.f;
+
+    // the name: the one the player logs in with too
+    drawSectionTitle(y, GameText::PlayerName);
+    y += lineH + pad;
+    drawField({inner.x, y, inner.width, rowH}, Field::NewName, GameText::NewName);
+    y += rowH + pad;
+    const auto nameHint = std::invoke([&] -> LoginHint {
+        const auto& notice = window.nameNotice;
+        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
+        if (isGameOn) { return {GameText::FinishTheGameFirst}; }
+        // what is wrong with what is typed
+        if (not std::empty(newName) and not isValidPlayerName(newName)) { return {GameText::NameRules, true}; }
+        return {};
+    });
+    drawHint(y, nameHint);
+    y += lineH + pad;
+    const auto isChangeNameClicked
+        = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangeNameButton, canChangeName);
+    y += rowH + pad * 2.f;
+
+    // the password: the current one, the new one twice
+    drawSectionTitle(y, GameText::Password);
+    y += lineH + pad;
+    const auto currentRect = r::Rectangle{inner.x, y, inner.width - eyeGap - rowH, rowH};
+    drawField(currentRect, Field::CurrentPassword, GameText::CurrentPassword);
+    const auto eye = r::Rectangle{currentRect.x + currentRect.width + eyeGap, y, rowH, rowH};
+    if (isClicked(eye)) { window.isPasswordShown = not window.isPasswordShown; }
+    drawEyeIcon(eye, window.isPasswordShown);
+    y += rowH + pad;
+    drawField({inner.x, y, inner.width, rowH}, Field::NewPassword, GameText::NewPassword);
+    y += rowH + pad;
+    drawField({inner.x, y, inner.width, rowH}, Field::Confirmation, GameText::ConfirmNewPassword);
+    y += rowH + pad;
+    const auto passwordHint = std::invoke([&] -> LoginHint {
+        const auto& notice = window.passwordNotice;
+        if (notice.text != GameText::None) { return {notice.text, notice.isError}; }
+        if (not std::empty(newPassword) and not isValidPassword(newPassword)) { return {GameText::PasswordRules, true}; }
+        if (isPasswordTheName(me, newPassword)) { return {GameText::PasswordIsName, true}; }
+        if (not std::empty(window.confirmation.text) and window.confirmation.text != newPassword) {
+            return {GameText::PasswordsDiffer, true};
+        }
+        return {};
+    });
+    drawHint(y, passwordHint);
+    y += lineH + pad;
+    const auto isChangePasswordClicked
+        = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangePasswordButton, canChangePassword);
+
+    y += rowH + pad * 2.f;
+    if (drawButton({inner.x, y, inner.width, rowH}, GameText::DeleteAccountButton, not isGameOn)) {
+        if (ctx().deleteAccountWindow.isVisible) {
+            raiseWindow(WindowId::DeleteAccount);
+        } else {
+            ctx().deleteAccountWindow.show();
+        }
+    }
+
+    const auto isEnter = edit.formKey == KeyInput::Kind::Enter;
+    if (canChangeName and (isChangeNameClicked or (isEnter and isNameField(window.activeField)))) {
+        if (sendChangeName(newName)) {
+            window.isNamePending = true;
+            window.nameNotice = {};
+        } else {
+            window.nameNotice = {GameText::ProfileNotChanged, true};
+        }
+    }
+    if (canChangePassword and (isChangePasswordClicked or (isEnter and not isNameField(window.activeField)))) {
+        if (sendChangePassword(window.currentPassword.text, newPassword)) {
+            window.isPasswordPending = true;
+            window.passwordNotice = {};
+        } else {
+            window.passwordNotice = {GameText::ProfileNotChanged, true};
+        }
     }
 }
 
@@ -6918,9 +7627,16 @@ auto drawConnectedPlayers() -> void
             = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + gap, namePos.y + nameSize.y * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
         if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
-        const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
-        const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
-        fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
+        // the picture of the player, above the name; the animal of the seat when they have none
+        if (const auto* picture = avatarOf(id, ctx().player(id).avatarVersion)) {
+            const auto top = y + pad * 1.5f;
+            const auto side = std::max(0.f, namePos.y - pad * 0.5f - top);
+            drawAvatar(*picture, {x + (maxSide - side) * 0.5f, top, side, side});
+        } else {
+            const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
+            const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
+            fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
+        }
         // in the corner of a player who isn't a friend: `+` asks them to be friends
         static constexpr auto friendButtonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
         drawFriendButton({x + maxSide - pad - friendButtonS, y + pad, friendButtonS, friendButtonS}, id, name);
@@ -7160,6 +7876,22 @@ auto drawFriendsPanel() -> void
         const auto rightEdge = maxFirstRow > 0
             ? std::min(panelW - pad, panelW - static_cast<float>(ScrollBarWidth) - 1.f - barGap)
             : panelW - pad;
+        // the pictures of the friends and of the others in the requests, before the names: the names are in line when
+        // some have one
+        static constexpr auto avatarS = rowH * 0.8f;
+        const auto hasAvatar = [](const auto& entries) {
+            return rng::any_of(entries, [](const auto& entry) { return entry.avatarVersion != 0; });
+        };
+        const auto hasAvatars = hasAvatar(panel.friends) or hasAvatar(panel.incoming) or hasAvatar(panel.outgoing);
+        // the picture at `x`, if any; where the name starts
+        const auto drawRowAvatar
+            = [&](const PlayerId& id, const AvatarVersion version, const float x, const float centerY, const bool isDim) {
+                  if (const auto* picture = avatarOf(id, version)) {
+                      drawAvatar(
+                          *picture, {x, centerY - avatarS * 0.5f, avatarS, avatarS}, isDim ? Fade(WHITE, 0.5f) : WHITE);
+                  }
+                  return x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
+              };
         const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
             withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
         };
@@ -7200,7 +7932,8 @@ auto drawFriendsPanel() -> void
             }
             case Incoming: {
                 const auto request = panel.incoming[row.index]; // a copy: the button may take it from the list
-                GuiLabel({textX, rowTop, secondButton.x - textX - pad * 0.5f, rowH}, request.name.c_str());
+                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, textX, centerY, false);
+                GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, request.name.c_str());
                 if (drawRowButton(secondButton, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
                     sendFriendRequestReply(request.id, true);
                 } else if (drawRowButton(button, CrossMark, GameText::DeclineFriendRequest, isMouse)) {
@@ -7213,7 +7946,8 @@ auto drawFriendsPanel() -> void
                 const auto pending = ctx().localizeText(GameText::Pending);
                 const auto pendingW = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).x;
                 const auto pendingX = button.x - pad * 0.5f - pendingW;
-                dimLabel({textX, rowTop, pendingX - textX - pad * 0.5f, rowH}, request.name);
+                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, textX, centerY, true);
+                dimLabel({nameX, rowTop, pendingX - nameX - pad * 0.5f, rowH}, request.name);
                 const auto pendingH = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).y;
                 ctx().fontS.DrawText(
                     pending,
@@ -7234,7 +7968,7 @@ auto drawFriendsPanel() -> void
                 } else {
                     DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
                 }
-                const auto nameX = dot.x + dotR + pad * 0.5f;
+                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, dot.x + dotR + pad * 0.5f, centerY, not f.isOnline);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty = f.partySize > 1
                     and not ctx().players.contains(f.id)
@@ -7314,7 +8048,7 @@ auto drawTableFriendButton(const r::Vector2& nameCenter, const Player& player, c
     drawFriendButton({x, nameCenter.y - size * 0.5f, size, size}, player.id, player.name);
 }
 
-// The player looks for other users by the name or the ID, and asks them to be friends (see `FindFriendsWindow`). The
+// The player looks for other users by ID, and asks them to be friends (see `FindFriendsWindow`). The
 // results show the name, the beginning of the ID, and what the user is to the player: `+` asks them, `…` withdraws the
 // request that waits for their answer, ✓ accepts theirs, or "friend".
 auto drawFindFriendsWindow() -> void
@@ -7333,7 +8067,6 @@ auto drawFindFriendsWindow() -> void
     static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
     static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
     static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
-    static constexpr auto IdPrefixLength = 8uz; // as git shows a hash
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto width = std::max(LoginWindowWidth, VirtualW / 4.f);
@@ -7356,7 +8089,6 @@ auto drawFindFriendsWindow() -> void
     const auto now = ctx().window.GetTime();
     const auto edit = std::invoke([&] {
         if (not hasKeys) { return TextEdit{}; }
-        // the names and the IDs are of these characters
         return editTextField(
             window.query, false, [](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
                 return ch >= U' ' and ch < 0x7F and std::size(text) < MaxSearchQueryLength;
@@ -7378,7 +8110,7 @@ auto drawFindFriendsWindow() -> void
         window.isQueryChanged = false;
         window.results.reset();
         window.firstRow = 0;
-        if (std::size(trimmed) >= MinSearchNameLength) {
+        if (std::size(trimmed) >= MinSearchIdLength) {
             window.sentQuery = window.query.text;
             sendSearchUsers(window.query.text);
         } else {
@@ -7386,11 +8118,11 @@ auto drawFindFriendsWindow() -> void
         }
     }
     auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
-    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::NameOrId);
+    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::PlayerIdLabel);
     y += fieldH + pad;
     // what the list shows, or why it shows nothing
     const auto hint = std::invoke([&] {
-        if (std::size(trimmed) < MinSearchNameLength) { return GameText::SearchRules; }
+        if (std::size(trimmed) < MinSearchIdLength) { return GameText::SearchRules; }
         if (window.isQueryChanged or not window.results) { return GameText::Searching; }
         if (std::empty(*window.results)) { return GameText::NoPlayersFound; }
         return GameText::None;
@@ -7407,17 +8139,24 @@ auto drawFindFriendsWindow() -> void
         window.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
     }
     window.firstRow = std::min(window.firstRow, maxFirstRow);
+    // the pictures before the names: the names are in line when some have one
+    static constexpr auto avatarS = rowH * 0.8f;
+    const auto hasAvatars = rng::any_of(results, [](const FoundUserEntry& user) { return user.avatarVersion != 0; });
+    const auto nameX = list.x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
     withGuiFont(ctx().fontS, [&] {
         for (auto i = 0uz; i < std::min(std::size(results), FindFriendsWindow::MaxRows); ++i) {
             const auto user = results[window.firstRow + i]; // a copy: a button may change what is shown
             const auto rowTop = list.y + rowH * static_cast<float>(i);
             const auto centerY = rowTop + rowH * 0.5f;
             const auto button = r::Rectangle{list.x + list.width - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
+            if (const auto* picture = avatarOf(user.id, user.avatarVersion)) {
+                drawAvatar(*picture, {list.x, centerY - avatarS * 0.5f, avatarS, avatarS});
+            }
             const auto nameW = ctx().fontS.MeasureText(user.name, fontSize, FontSpacing).x;
-            GuiLabel({list.x, rowTop, nameW + 4.f, rowH}, user.name.c_str());
-            const auto idPrefix = user.id.substr(0, IdPrefixLength);
+            GuiLabel({nameX, rowTop, nameW + 4.f, rowH}, user.name.c_str());
+            const auto idPrefix = user.id.substr(0, ShortPlayerIdLength);
             withGuiState(STATE_DISABLED, true, [&] {
-                GuiLabel({list.x + nameW + pad, rowTop, button.x - list.x - nameW - pad * 2.f, rowH}, idPrefix.c_str());
+                GuiLabel({nameX + nameW + pad, rowTop, button.x - nameX - nameW - pad * 2.f, rowH}, idPrefix.c_str());
             });
             const auto relation = ctx().friendsPanel.hasSnapshot ? relationTo(user.id) : user.relation;
             const auto drawStatus = [&](const GameText text, const float right) {
@@ -7746,6 +8485,16 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
         }
         return anchor;
     });
+    // the picture beside the name, on the side of the middle of the table: at the right of the name of the opponent at
+    // the left, at the left of the other names (the player's own is at the left of their cards)
+    if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
+        const auto textSize = measureGuiText(composePlayerName(player));
+        const auto side = textSize.y * 1.6f;
+        const auto gap = textSize.y * 0.4f;
+        const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
+        const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
+        drawAvatar(*picture, {x, anchor.y - side * 0.5f, side, side});
+    }
     withGuiFont(ctx().fontL, [&] {
         withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), [&] {
             const auto y = player.id != ctx().myPlayerId ? (CardHeight * 0.6f) : (CardHeight * 0.15f);
@@ -9200,7 +9949,7 @@ auto drawSettingsMenu() -> void
     const auto otherGroupBox = r::Vector2{deckListView.x - margin, deckListView.y + deckListViewH + margin * 2.5f};
     const auto fpsCheckbox = r::Vector2{otherGroupBox.x + margin, otherGroupBox.y + margin};
     const auto soundEffectsCheckbox = r::Vector2{otherGroupBox.x + margin, fpsCheckbox.y + margin * 1.5f};
-    const auto deleteAccountButton
+    const auto profileButton
         = r::Rectangle{otherGroupBox.x + margin, soundEffectsCheckbox.y + margin * 1.75f, listViewW, margin * 1.75f};
     static const auto windowBoxH = (fpsCheckbox.y + otherGroupBoxH) - ctx().settingsMenu.windowBoxPos.y;
     ctx().settingsMenu.windowBox = r::Rectangle{
@@ -9222,7 +9971,7 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.langIdSelect);
         if (ctx().settingsMenu.langIdSelect >= 0
             and ctx().settingsMenu.langIdSelect < std::ssize(lang)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto langToLoad = textToEnglish(lang[static_cast<std::size_t>(ctx().settingsMenu.langIdSelect)]);
                 ctx().settingsMenu.loadedLang != langToLoad) {
                 loadLang(langToLoad);
@@ -9238,7 +9987,7 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.colorSchemeIdSelect);
         if (ctx().settingsMenu.colorSchemeIdSelect >= 0
             and ctx().settingsMenu.colorSchemeIdSelect < std::ssize(colorScheme)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto colorSchemeToLoad
                 = textToEnglish(colorScheme[static_cast<std::size_t>(ctx().settingsMenu.colorSchemeIdSelect)]);
                 ctx().settingsMenu.loadedColorScheme != colorSchemeToLoad) {
@@ -9253,7 +10002,7 @@ auto drawSettingsMenu() -> void
             &ctx().settingsMenu.deckIdSelect);
         if (ctx().settingsMenu.deckIdSelect >= 0
             and ctx().settingsMenu.deckIdSelect < std::ssize(deck)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+            and ownsMouse(WindowId::Settings) and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (const auto deckToLoad = textToEnglish(deck[static_cast<std::size_t>(ctx().settingsMenu.deckIdSelect)]);
                 ctx().settingsMenu.loadedDeck != (deckToLoad | ToLower | ToString)) {
                 loadDeck(deckToLoad);
@@ -9284,16 +10033,20 @@ auto drawSettingsMenu() -> void
                 ctx().sound.withoutSoundEffects();
             }
         }
-        // not during a game: the server wouldn't delete the account then
-        const auto deleteAccountText = ctx().localizeText(GameText::DeleteAccountButton);
-        const auto canDeleteAccount = ctx().isLoggedIn and not ctx().isGameStarted;
-        if (withGuiState(STATE_DISABLED, not canDeleteAccount, [&] {
-                return GuiButton(deleteAccountButton, deleteAccountText.c_str()) != 0;
-            })
-            and canDeleteAccount) {
+        // during a game too: only the name isn't changed then
+        const auto profileText = ctx().localizeText(GameText::ProfileButton);
+        if (withGuiState(
+                STATE_DISABLED,
+                not ctx().isLoggedIn,
+                [&] { return GuiButton(profileButton, profileText.c_str()) != 0; })
+            and ctx().isLoggedIn) {
             ctx().settingsMenu.isVisible = false;
             ctx().logoutMessage.isVisible = false;
-            ctx().deleteAccountWindow.show();
+            if (ctx().profileWindow.isVisible) {
+                raiseWindow(WindowId::Profile);
+            } else {
+                ctx().profileWindow.show(ctx().myPlayerName);
+            }
         }
     });
 }
@@ -10571,11 +11324,9 @@ struct WindowDrag {
 // The title bar of a window, without its close button: where it is grabbed to be moved
 [[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
 {
-    return {
-        drag.windowBoxPos->x,
-        drag.windowBoxPos->y,
-        drag.windowBoxW - (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f,
-        RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
+    const auto closeAreaW = getStyle(STATUSBAR, BORDER_WIDTH)
+        + (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f;
+    return {drag.windowBoxPos->x, drag.windowBoxPos->y, drag.windowBoxW - closeAreaW, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
 }
 
 // A window of the client, as the window stack sees it (see `windowTable`)
@@ -10585,9 +11336,8 @@ struct WindowEntry {
     // top of the others.
     bool (*isOpen)() = nullptr;
     // Draws it if it is open: called every frame, in the order of the stack, so that a window that does something while
-    // closed too (the login keeps its fields) goes on doing it. raygui is locked while the mouse is used over a window
-    // above it (`isWindowLocked`); what the window does with the mouse itself asks `ownsMouse`, and with the keys
-    // `hasKeyboard`.
+    // closed too (the login keeps its fields) goes on doing it. For mouse input, raygui is locked outside the
+    // receiving window (`isWindowLocked`). Custom controls ask `ownsMouse` and keyboard controls ask `hasKeyboard`.
     void (*draw)(float reservedTop) = nullptr;
     // Where it is, after `draw`. Empty for a window that `draw` places itself (`addWindowRect`): one of several pieces
     // (the login with the virtual keyboard under it) or whose place is known only there.
@@ -10722,17 +11472,6 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().logoutMessage); }},
-    {.id = WindowId::DeleteAccount,
-     .isOpen = [] { return ctx().deleteAccountWindow.isVisible; },
-     .draw = [](float) { drawDeleteAccountWindow(); },
-     .rect = [] { return ctx().deleteAccountWindow.windowBox; },
-     .close =
-         [] {
-             if (ctx().deleteAccountWindow.isPending) { return false; } // until the server answers
-             ctx().deleteAccountWindow.hide();
-             return true;
-         },
-     .takesKeys = true}, // the password, Enter
     {.id = WindowId::FindFriends,
      .isOpen = [] { return ctx().findFriendsWindow.isVisible; },
      .draw = [](float) { drawFindFriendsWindow(); },
@@ -10743,6 +11482,30 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .takesKeys = true}, // the query, Enter
+    {.id = WindowId::Profile,
+     .isOpen = [] { return ctx().profileWindow.isVisible; },
+     .draw = [](float) { drawProfileWindow(); },
+     .rect = [] { return ctx().profileWindow.box; },
+     .close =
+         [] {
+             if (ctx().profileWindow.isPending()) { return false; } // until the server answers
+             ctx().profileWindow.hide();
+             return true;
+         },
+     .takesKeys = true, // the fields, Tab, Enter
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().profileWindow); }},
+    {.id = WindowId::DeleteAccount,
+     .isOpen = [] { return ctx().deleteAccountWindow.isVisible; },
+     .draw = [](float) { drawDeleteAccountWindow(); },
+     .rect = [] { return ctx().deleteAccountWindow.windowBox; },
+     .close =
+         [] {
+             if (ctx().deleteAccountWindow.isPending) { return false; } // until the server answers
+             ctx().deleteAccountWindow.hide();
+             return true;
+         },
+     .takesKeys = true, // the password, Enter
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().deleteAccountWindow); }},
     {.id = WindowId::TalonDiscard,
      .isOpen = [] { return isTableShown() and ctx().talonDiscardPopUp.isVisible; },
      .draw =
@@ -10853,7 +11616,12 @@ auto beginWindowFrame() -> void
     stack.isMouseActive = isMouseUsed();
     stack.hovered = windowUnderMouse(mouse);
     const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
-    if (isPressed and stack.hovered) { raiseWindow(*stack.hovered); }
+    const auto isReleased = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    stack.isLeftGestureActive = isPressed or r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) or isReleased;
+    if (isPressed) {
+        stack.leftPressOwner = stack.hovered;
+        if (stack.hovered) { raiseWindow(*stack.hovered); }
+    }
     // a window that is closed is not moved anymore
     auto wasDragging = false;
     for (const auto& window : windowTable) {
@@ -10875,7 +11643,7 @@ auto beginWindowFrame() -> void
         const auto drag = window.drag ? window.drag() : std::nullopt;
         if (not drag or not *drag->moving) { continue; }
         *drag->windowBoxPos = r::Vector2{mouse.x - drag->grabOffset->x, mouse.y - drag->grabOffset->y};
-        if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) { *drag->moving = false; }
+        if (isReleased) { *drag->moving = false; }
         isDragging = true;
     }
     // the frame of the release too: what is under the mouse then isn't clicked
@@ -10890,20 +11658,13 @@ auto beginWindowFrame() -> void
     }
 }
 
-// raygui's widgets of the window ignore the mouse: it is used (pressed, held, released, scrolled) over a window above
-// it, or a window is moved. Only when it is used: hovering alone is under the window above, unseen, and a text field
-// (raygui's ignores the keys too while locked) of a lower window that takes the keys keeps typing while the mouse
-// rests over another window.
+// During mouse input, only the surface under the pointer can handle it. Idle frames stay unlocked
+// so raygui text boxes can receive keyboard input.
 [[nodiscard]] auto isWindowLocked(const WindowId id) -> bool
-{
-    const auto& stack = ctx().windows;
-    return stack.isDragging or (stack.isMouseActive and stack.hovered and isWindowAbove(*stack.hovered, id));
-}
+{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and not ownsMouse(id)); }
 
-// raygui's widgets of the scene (the table, the lobby, the toolbar) ignore the mouse used over a window, see
-// `isWindowLocked`
 [[nodiscard]] auto isSceneLocked() -> bool
-{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and ctx().windows.hovered); }
+{ return ctx().windows.isDragging or (ctx().windows.isMouseActive and not sceneOwnsMouse()); }
 
 auto setGuiLocked(const bool isLocked) -> void
 {
@@ -10983,6 +11744,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     drawAgreements(reservedTop);
     drawWindows(reservedTop);
     drawPendingTooltip();
+    requestAvatars(); // of the players drawn in this frame
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
@@ -11037,6 +11799,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_password_credential(const char* nam
 {
     if (not name or not password) { return; }
     pref::ctx().rememberedCredential.emplace(name, password);
+}
+
+// The picture the player has picked, a PNG made by the browser; empty when it couldn't read the image
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_avatar_file(const unsigned char* data, const int size) -> void
+{
+    const auto bytes = data != nullptr and size > 0 ? static_cast<std::size_t>(size) : 0uz;
+    pref::onAvatarFile(std::string{reinterpret_cast<const char*>(data), bytes});
 }
 
 int main(const int argc, const char* const argv[])

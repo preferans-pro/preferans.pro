@@ -54,7 +54,9 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
 [[nodiscard]] inline auto playersIdents(const Table& table) -> PlayersIdents
 {
     return players(table)
-        | rv::transform([](const Player& player) { return PlayerIdent{player.id, player.name, player.subscription}; })
+        | rv::transform([](const Player& player) {
+               return PlayerIdent{player.id, player.name, player.subscription, player.avatarVersion};
+           })
         | rng::to_vector;
 }
 
@@ -122,9 +124,13 @@ inline auto sendPlayerJoined(const Table& table, const PlayerSession& session) -
 {
     return sendToAllExcept(
         table,
-        makePlayerJoined(table.id, session.playerName, session.playerId, session.subscription),
+        makePlayerJoined(table.id, session.playerName, session.playerId, session.subscription, session.avatarVersion),
         session.playerId);
 }
+
+// The player has a new name or a new picture: everyone at the table is told, the player too
+inline auto sendPlayerUpdated(const Table& table, const Player& player) -> task<>
+{ return sendToAll(table, makePlayerUpdated(table.id, player.id, player.name, player.avatarVersion)); }
 
 inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
 { return sendToAll(table, makePlayerLeft(table.id, std::move(playerId))); }

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -235,15 +236,14 @@ struct FoundUserData {
     PlayerId id;
     PlayerName name;
     UserRelation relation = UserRelation::RELATION_NONE;
+    AvatarVersion avatarVersion{};
 
     [[nodiscard]] auto operator==(const FoundUserData&) const -> bool = default;
 };
 
-// The users a player looks for, to ask them to be friends (SearchUsers): by the name, a part of it in any case
-// (`MinSearchNameLength` characters at least), or by the ID, the full one or its first `MinPlayerIdPrefix` characters
-// at least in any case. The viewer isn't found. The best matches first, `MaxFoundUsers` at most: the ID, then the name
-// as it is (in any case), a name that starts with the query, one that has it; of as good ones, by the name. A scan of
-// all the users.
+// The users a player looks for, to ask them to be friends (SearchUsers): by the ID only, the full one or its first
+// `MinSearchIdLength` characters at least, in any case; never by the name. The viewer isn't found. The full ID first,
+// then by the ID, `MaxFoundUsers` at most. A scan of all the users.
 [[nodiscard]] inline auto searchUsers(const GameData& data, const User& viewer, const std::string_view query)
     -> std::vector<FoundUserData>
 {
@@ -251,45 +251,31 @@ struct FoundUserData {
     auto trimmed = query;
     while (not std::empty(trimmed) and isSpace(trimmed.front())) { trimmed.remove_prefix(1); }
     while (not std::empty(trimmed) and isSpace(trimmed.back())) { trimmed.remove_suffix(1); }
-    if (std::size(trimmed) < MinSearchNameLength or std::size(trimmed) > MaxSearchQueryLength) { return {}; }
+    if (std::size(trimmed) < MinSearchIdLength or std::size(trimmed) > MaxSearchQueryLength) { return {}; }
     const auto folded = foldPlayerName(trimmed); // the IDs are lowercase UUIDs: folded the same way
-    struct Match {
-        int rank{};
-        PlayerName foldedName;
-        const User* user{};
-    };
-    auto matches = std::vector<Match>{};
+    auto matches = std::vector<const User*>{};
     for (const auto& user : data.users()) {
-        if (user.player_id() == viewer.player_id()) { continue; }
-        const auto id = foldPlayerName(user.player_id());
-        const auto name = foldPlayerName(user.player_name());
-        const auto rank = std::invoke([&] {
-            if (id == folded) { return 0; }
-            if (std::size(folded) >= MinPlayerIdPrefix and id.starts_with(folded)) { return 1; }
-            if (name == folded) { return 2; }
-            if (name.starts_with(folded)) { return 3; }
-            if (name.contains(folded)) { return 4; }
-            return -1;
-        });
-        if (rank >= 0) { matches.push_back({.rank = rank, .foldedName = name, .user = &user}); }
+        if (user.player_id() != viewer.player_id() and foldPlayerName(user.player_id()).starts_with(folded)) {
+            matches.push_back(&user);
+        }
     }
-    const auto key = [](const Match& match) {
-        return std::tuple{match.rank, std::string_view{match.foldedName}, std::string_view{match.user->player_id()}};
+    const auto key = [&](const User* user) {
+        return std::tuple{foldPlayerName(user->player_id()) != folded, std::string_view{user->player_id()}};
     };
-    const auto byRank = [&](const Match& lhs, const Match& rhs) { return key(lhs) < key(rhs); };
     const auto count = std::min(std::size(matches), MaxFoundUsers);
     std::partial_sort(
         std::begin(matches),
         std::next(std::begin(matches), static_cast<std::ptrdiff_t>(count)),
         std::end(matches),
-        byRank);
+        [&](const User* lhs, const User* rhs) { return key(lhs) < key(rhs); });
     matches.resize(count);
     return matches
-        | rv::transform([&](const Match& match) {
+        | rv::transform([&](const User* user) {
                return FoundUserData{
-                   .id = PlayerId{match.user->player_id()},
-                   .name = PlayerName{match.user->player_name()},
-                   .relation = userRelation(viewer, *match.user)};
+                   .id = PlayerId{user->player_id()},
+                   .name = PlayerName{user->player_name()},
+                   .relation = userRelation(viewer, *user),
+                   .avatarVersion = user->avatar_version()};
            })
         | rng::to_vector;
 }
@@ -724,12 +710,17 @@ template<typename Value>
 using StringMap = std::unordered_map<std::string, Value, StringHash, std::equal_to<>>;
 
 // Where every user is in GameData.users, by ID and by name, so that a lookup doesn't scan all the users. The first user
-// with an ID or a name is the one found, as by a scan. Users are only appended (by the server when a player signs up,
-// by pref-cli while the server is stopped, by tests in memory) and keep their ID and name: the new ones are indexed
-// with the next lookup. When the users are replaced or removed instead, the index is built anew: on fewer users, or on
-// a user found by a stale entry.
+// with an ID or a name is the one found, as by a scan. Users are appended (by the server when a player signs up, by
+// pref-cli while the server is stopped, by tests in memory) and keep their ID: the new ones are indexed with the next
+// lookup. When the users are replaced or removed instead, the index is built anew: on fewer users, or on a user found
+// by a stale entry. A user who changes their name is no stale entry for their new name: whoever renames resets the
+// index (`reset`).
 class UserIndex {
 public:
+    // Built anew with the next lookup: a name has changed
+    auto reset() -> void
+    { m_count = 0; }
+
     [[nodiscard]] auto byPlayerId(const GameData& data, const PlayerIdView playerId) -> std::optional<int>
     { return find(data, &UserIndex::m_byId, playerId, &User::player_id); }
 
@@ -839,7 +830,7 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
 // functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
 // `addUser`, `acceptTerms`, `removeUser`, `requestFriend`, `answerFriendRequest`, `cancelFriendRequest`,
-// `removeFriendship`):
+// `removeFriendship`, `renameUser`, `changePassword`, `setAvatar`):
 // what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
 // as everything ever played.
 struct GameStore {
@@ -876,6 +867,10 @@ struct GameStore {
         season.reset();
         incomingRequests.reset();
         prepareSeasons();
+        lastAvatarVersion = 0;
+        for (const auto& user : data.users()) {
+            lastAvatarVersion = std::max(lastAvatarVersion, user.avatar_version());
+        }
     }
 
     // Game IDs are unique and grow across all the tables: a season is a range of them
@@ -984,6 +979,7 @@ struct GameStore {
         removeFromAllFriends(data, playerId);
         incomingRequests.reset();
         if (seasonAwards) { seasonAwards->erase(PlayerId{playerId}); }
+        avatarImages.erase(PlayerId{playerId});
         recordChange(UserRemoved{.playerId = PlayerId{playerId}});
         return true;
     }
@@ -1058,6 +1054,103 @@ struct GameStore {
         const auto& index = incoming();
         const auto it = index.find(playerId);
         return it != std::end(index) ? it->second : none;
+    }
+
+    // The user has a new name, which they log in with from now on: one that no other user has in any case (see
+    // `foldPlayerName`), their own one in another case included. Returns whether the user has that name now.
+    [[nodiscard]] auto renameUser(const PlayerIdView playerId, const PlayerNameView playerName) -> bool
+    {
+        const auto user = findUser(playerId);
+        if (not user or isNameTakenByOther(*user, playerName)) { return false; }
+        auto& renamed = *data.mutable_users(*user);
+        if (renamed.player_name() == playerName) { return true; }
+        renamed.set_player_name(std::string{playerName});
+        // the index has the user by the old name: a rename is rare, the index is made anew with the next lookup
+        userIndex.reset();
+        recordChange(UserRenamed{.playerId = PlayerId{playerId}, .playerName = PlayerName{playerName}});
+        return true;
+    }
+
+    // The user has a new password (its hash), and the token is the only one they have from now on: the other devices
+    // and Prefbuff log in again. `checkedHash` is the hash the current password was checked against: when it isn't the
+    // one of the user anymore (the password has been changed meanwhile), nothing changes. Returns whether it has.
+    [[nodiscard]] auto changePassword(
+        const PlayerIdView playerId,
+        const std::string_view checkedHash,
+        std::string passwordHash,
+        std::string serverAuthToken) -> bool
+    {
+        const auto user = findUser(playerId);
+        if (not user or data.users(*user).password() != checkedHash) { return false; }
+        auto& changed = *data.mutable_users(*user);
+        changed.set_password(passwordHash);
+        changed.clear_auth_tokens();
+        changed.add_auth_tokens(serverAuthToken);
+        recordChange(
+            PasswordChanged{
+                .playerId = PlayerId{playerId},
+                .passwordHash = std::move(passwordHash),
+                .authToken = std::move(serverAuthToken)});
+        return true;
+    }
+
+    // The user has a new picture, a PNG (see `isValidAvatarPng`), or none when it is empty. Returns its version (0 for
+    // none), nothing when there is no such user. Only the version stays in the memory, with the user: the picture goes
+    // to the database, which it is read from when it is asked for (`pendingAvatar`, `StoreDatabase::readAvatars`). A
+    // store without a database keeps it.
+    [[nodiscard]] auto setAvatar(const PlayerIdView playerId, std::string image) -> std::optional<AvatarVersion>
+    {
+        const auto user = findUser(playerId);
+        if (not user) { return std::nullopt; }
+        auto& changed = *data.mutable_users(*user);
+        if (std::empty(image) and changed.avatar_version() == 0) { return AvatarVersion{}; } // there is none
+        const auto version = std::empty(image) ? AvatarVersion{} : nextAvatarVersion();
+        changed.set_avatar_version(version);
+        if (std::empty(path)) {
+            if (version == 0) {
+                avatarImages.erase(PlayerId{playerId});
+            } else {
+                avatarImages.insert_or_assign(PlayerId{playerId}, std::move(image));
+            }
+            return version;
+        }
+        recordChange(AvatarChanged{.playerId = PlayerId{playerId}, .version = version, .image = std::move(image)});
+        return version;
+    }
+
+    // The picture of the user as the memory has it: of a change that isn't written yet (the latest one), or, without a
+    // database, the picture itself. Nothing when it is to be read from the database.
+    [[nodiscard]] auto pendingAvatar(const PlayerIdView playerId) const -> std::optional<Avatar>
+    {
+        const auto makeAvatar = [&](const AvatarVersion version, std::string image) {
+            auto result = Avatar{};
+            result.set_player_id(std::string{playerId});
+            result.set_version(version);
+            result.set_image(std::move(image));
+            return result;
+        };
+        if (std::empty(path)) {
+            const auto user = findUser(playerId);
+            const auto it = avatarImages.find(playerId);
+            if (not user or it == std::end(avatarImages)) { return makeAvatar(AvatarVersion{}, {}); }
+            return makeAvatar(data.users(*user).avatar_version(), it->second);
+        }
+        const auto latest = [&](const std::vector<StoreChange>& changes) -> std::optional<Avatar> {
+            for (const auto& change : changes | rv::reverse) {
+                if (const auto* avatar = std::get_if<AvatarChanged>(&change);
+                    avatar != nullptr and avatar->playerId == playerId) {
+                    return makeAvatar(avatar->version, avatar->image);
+                }
+                if (const auto* removed = std::get_if<UserRemoved>(&change);
+                    removed != nullptr and removed->playerId == playerId) {
+                    return makeAvatar(AvatarVersion{}, {});
+                }
+            }
+            return std::nullopt;
+        };
+        // the changes not taken yet are later than the ones of the write on its way
+        if (auto avatar = latest(pendingChanges)) { return avatar; }
+        return writing ? latest(writing->changes) : std::nullopt;
     }
 
     // The deal of the game (see `makeDeal`) is over: it goes to the disk only, the data doesn't have the deals
@@ -1137,6 +1230,20 @@ struct GameStore {
     [[nodiscard]] auto isNameTaken(const PlayerNameView playerName) const -> bool
     { return userIndex.byFoldedName(data, playerName).has_value(); }
 
+    // A name the user (in GameData.users) can't take: another user has it, in any case
+    [[nodiscard]] auto isNameTakenByOther(const int user, const PlayerNameView playerName) const -> bool
+    {
+        const auto first = userIndex.byFoldedName(data, playerName);
+        if (not first) { return false; }
+        if (*first != user) { return true; }
+        // the user is the first one with the name: users made with pref-cli may differ in the case only
+        const auto folded = foldPlayerName(playerName);
+        for (auto u = user + 1; u < data.users_size(); ++u) {
+            if (foldPlayerName(data.users(u).player_name()) == folded) { return true; }
+        }
+        return false;
+    }
+
     fs::path path;
     std::shared_ptr<StoreDatabase> db = std::make_shared<StoreDatabase>();
     GameData data;
@@ -1154,8 +1261,20 @@ struct GameStore {
     // loaded or one of them is removed, and kept up to date by the functions of the store that change the requests,
     // which are the only ones that do: a request put into `data` directly isn't seen here.
     mutable std::optional<StringMap<std::vector<PlayerId>>> incomingRequests;
+    AvatarVersion lastAvatarVersion{}; // the latest version of a picture given out, or of the database
+    StringMap<std::string> avatarImages; // the pictures of the users, when there is no database to keep them
 
 private:
+    // A version of a picture is never given twice, not even after a restart of the server or a picture removed: it is
+    // the time (in seconds since 2026), unless that isn't more than the last one given out
+    [[nodiscard]] auto nextAvatarVersion() -> AvatarVersion
+    {
+        static constexpr auto epoch = std::chrono::sys_days{std::chrono::January / 1 / 2026};
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now() - epoch).count();
+        lastAvatarVersion = std::max(lastAvatarVersion + 1, gsl::narrow_cast<AvatarVersion>(now));
+        return lastAvatarVersion;
+    }
+
     auto recordChange(StoreChange change) -> void
     {
         if (std::empty(path)) { return; } // the server runs without a database

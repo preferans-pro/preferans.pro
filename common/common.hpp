@@ -87,7 +87,10 @@ using PlayerIdView = std::string_view;
 using PlayerName = std::string;
 using PlayerNameView = std::string_view;
 
-using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/>;
+// The version of the picture of a player (`User.avatar_version`), 0 when they have none
+using AvatarVersion = std::int32_t;
+
+using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/, AvatarVersion>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
 
@@ -96,10 +99,13 @@ using PlayersIdentsView = std::span<const PlayerIdent>;
 inline constexpr auto MinPlayerNameLength = 3uz;
 inline constexpr auto MaxPlayerNameLength = 10uz;
 inline constexpr auto MinPasswordLength = 8uz;
-// The search for other users (SearchUsers): by a part of a name of 2 characters at least, in any case, or by an ID (see
-// `MinPlayerIdPrefix` of the server). A query longer than the longest one that could match finds nobody.
-inline constexpr auto MinSearchNameLength = 2uz;
-inline constexpr auto MaxSearchQueryLength = 64uz;
+// The search for other users (SearchUsers): by the ID only, never by a name, so that nobody browses the users: the
+// full ID or its first 8 characters at least, in any case (`4e37950d`, as the profile shows the ID). A query longer
+// than an ID finds nobody.
+inline constexpr auto MinSearchIdLength = 8uz;
+inline constexpr auto MaxSearchQueryLength = 36uz; // a UUID
+// What the profile shows of the player's ID, and what another player types to find them
+inline constexpr auto ShortPlayerIdLength = MinSearchIdLength;
 inline constexpr auto MaxFoundUsers = 20uz; // the best matches of a query, the others aren't sent
 // The friend requests of a player that wait for an answer: no more are sent until some are answered or withdrawn
 inline constexpr auto MaxPendingFriendRequests = 50uz;
@@ -161,6 +167,36 @@ inline constexpr auto TermsNotAccepted = std::string_view{"terms of use not acce
 [[nodiscard]] constexpr auto isPasswordTheName(const PlayerNameView name, const std::string_view password) noexcept
     -> bool
 { return not std::empty(password) and password == name; }
+
+// The picture of a player is a PNG of this size, which the client makes of whatever image the player picks, and a
+// file of at most this many bytes (a picture of this size, even one that doesn't compress, is less than that)
+inline constexpr auto AvatarSize = 128;
+inline constexpr auto MaxAvatarBytes = 80uz * 1024uz;
+// The most pictures one AvatarRequest gets
+inline constexpr auto MaxAvatarsPerRequest = 32uz;
+
+// A picture as the server takes it, without decoding it: a PNG (its signature), whose header (the IHDR chunk, which
+// comes first) is of AvatarSize x AvatarSize pixels, of MaxAvatarBytes at most
+[[nodiscard]] constexpr auto isValidAvatarPng(const std::string_view image) noexcept -> bool
+{
+    static constexpr auto signature = std::string_view{"\x89PNG\r\n\x1a\n"};
+    static constexpr auto headerType = std::string_view{"IHDR"};
+    static constexpr auto headerLength = 13u;
+    // the signature, the length and the type of the chunk, its data, its CRC
+    static constexpr auto minSize = std::size(signature) + 8uz + headerLength + 4uz;
+    if (std::size(image) < minSize or std::size(image) > MaxAvatarBytes) { return false; }
+    if (not image.starts_with(signature)) { return false; }
+    const auto bigEndian = [&](const std::size_t at) {
+        auto result = std::uint32_t{};
+        for (auto i = 0uz; i < 4uz; ++i) { result = (result << 8u) | static_cast<unsigned char>(image[at + i]); }
+        return result;
+    };
+    const auto chunk = std::size(signature);
+    return bigEndian(chunk) == headerLength
+        and image.substr(chunk + 4uz, std::size(headerType)) == headerType
+        and bigEndian(chunk + 8uz) == static_cast<std::uint32_t>(AvatarSize)
+        and bigEndian(chunk + 12uz) == static_cast<std::uint32_t>(AvatarSize);
+}
 
 using CardName = std::string;
 using CardNameView = std::string_view;
@@ -439,6 +475,15 @@ PREF_DEFINE_METHOD_NAME(SignUpRequest)
 PREF_DEFINE_METHOD_NAME(SignUpResponse)
 PREF_DEFINE_METHOD_NAME(DeleteAccount)
 PREF_DEFINE_METHOD_NAME(DeleteAccountResponse)
+PREF_DEFINE_METHOD_NAME(ChangeName)
+PREF_DEFINE_METHOD_NAME(ChangeNameResponse)
+PREF_DEFINE_METHOD_NAME(ChangePassword)
+PREF_DEFINE_METHOD_NAME(ChangePasswordResponse)
+PREF_DEFINE_METHOD_NAME(SetAvatar)
+PREF_DEFINE_METHOD_NAME(SetAvatarResponse)
+PREF_DEFINE_METHOD_NAME(AvatarRequest)
+PREF_DEFINE_METHOD_NAME(Avatars)
+PREF_DEFINE_METHOD_NAME(PlayerUpdated)
 PREF_DEFINE_METHOD_NAME(SpeechBubble)
 PREF_DEFINE_METHOD_NAME(TableOrder)
 PREF_DEFINE_METHOD_NAME(TrickFinished)

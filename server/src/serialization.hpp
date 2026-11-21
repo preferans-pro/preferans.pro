@@ -50,11 +50,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_kind(kind);
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
-    for (const auto& [id, name, subscription] : players) {
+    for (const auto& [id, name, subscription, avatarVersion] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
+        p->set_avatar_version(avatarVersion);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -97,6 +98,36 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+[[nodiscard]] inline auto makeChangeNameResponse(
+    const TableId tableId, const ChangeNameError error, const PlayerNameView playerName) -> std::string
+{
+    PREF_I("{}, error: {}, {}", PREF_V(tableId), ChangeNameError_Name(error), PREF_V(playerName));
+    auto result = ChangeNameResponse{};
+    result.set_error(error);
+    result.set_player_name(playerName);
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makeChangePasswordResponse(
+    const TableId tableId, const ChangePasswordError error, std::string authToken = {}) -> std::string
+{
+    PREF_I("{}, error: {}", PREF_V(tableId), ChangePasswordError_Name(error));
+    auto result = ChangePasswordResponse{};
+    result.set_error(error);
+    result.set_auth_token(std::move(authToken));
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makeSetAvatarResponse(
+    const TableId tableId, const SetAvatarError error, const AvatarVersion avatarVersion = {}) -> std::string
+{
+    PREF_I("{}, error: {}, {}", PREF_V(tableId), SetAvatarError_Name(error), PREF_V(avatarVersion));
+    auto result = SetAvatarResponse{};
+    result.set_error(error);
+    result.set_avatar_version(avatarVersion);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeSignUpResponse(const SignUpError error) -> std::string
 {
     PREF_I("error: {}", SignUpError_Name(error));
@@ -117,11 +148,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_name(playerName);
-    for (const auto& [id, name, subscription] : players) {
+    for (const auto& [id, name, subscription, avatarVersion] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
+        p->set_avatar_version(avatarVersion);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -152,11 +184,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
     auto result = PartyState{};
     result.set_kind(kind);
-    for (const auto& [id, name, subscription] : players) {
+    for (const auto& [id, name, subscription, avatarVersion] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
+        p->set_avatar_version(avatarVersion);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -209,14 +242,33 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 [[nodiscard]] inline auto makePlayerJoined(
-    const TableId tableId, const PlayerNameView playerName, const PlayerIdView playerId, const bool subscription)
-    -> std::string
+    const TableId tableId,
+    const PlayerNameView playerName,
+    const PlayerIdView playerId,
+    const bool subscription,
+    const AvatarVersion avatarVersion) -> std::string
 {
-    PREF_DD(tableId, playerName, playerId, subscription);
+    PREF_DD(tableId, playerName, playerId, subscription, avatarVersion);
     auto result = PlayerJoined{};
     result.set_player_id(playerId);
     result.set_player_name(playerName);
     result.set_subscription(subscription);
+    result.set_avatar_version(avatarVersion);
+    return makeMessage(result).SerializeAsString();
+}
+
+// A player at the table has a new name or a new picture
+[[nodiscard]] inline auto makePlayerUpdated(
+    const TableId tableId,
+    const PlayerIdView playerId,
+    const PlayerNameView playerName,
+    const AvatarVersion avatarVersion) -> std::string
+{
+    PREF_DD(tableId, playerId, playerName, avatarVersion);
+    auto result = PlayerUpdated{};
+    result.set_player_id(playerId);
+    result.set_player_name(playerName);
+    result.set_avatar_version(avatarVersion);
     return makeMessage(result).SerializeAsString();
 }
 

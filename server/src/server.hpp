@@ -41,6 +41,7 @@ struct PlayerSession {
     std::string playerId;
     std::string playerName;
     bool subscription{}; // talks to the other players who have one (voice chat)
+    AvatarVersion avatarVersion{}; // of the picture of the player, which the connection keeps up to date
     TableId tableId{};
 };
 
@@ -52,11 +53,18 @@ struct Player {
     using NameView = PlayerNameView;
 
     Player() = default;
-    Player(Id aId, Name aName, bool aSubscription, PlayerSession::Id aSessionId, const ChannelPtr& ch);
+    Player(
+        Id aId,
+        Name aName,
+        bool aSubscription,
+        AvatarVersion aAvatarVersion,
+        PlayerSession::Id aSessionId,
+        const ChannelPtr& ch);
 
     Id id;
     Name name;
     bool subscription{}; // talks to the other players at the table who have one (voice chat)
+    AvatarVersion avatarVersion{}; // of the picture of the player
     PlayerSession::Id sessionId{};
     Connection conn;
     Hand hand;
