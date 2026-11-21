@@ -719,6 +719,8 @@ struct InitialDealAnimation {
     double startedAt{};
 };
 
+struct TextField;
+
 // A key that the player has pressed, as the browser has told it (`onKeyDown`, `onKeyPress`), in the order it came:
 // every repeat of a held key is one more, as the system makes them. The text fields take them (`editTextField`).
 struct KeyInput {
@@ -748,6 +750,7 @@ struct KeyInput {
     Kind kind{};
     char32_t codepoint{};
     Span span = Span::Character;
+    const TextField* target{}; // paste belongs to the field that received it
 };
 
 [[nodiscard]] constexpr auto isFormKey(const KeyInput::Kind kind) noexcept -> bool
@@ -5556,6 +5559,25 @@ auto pushKeyInput(const KeyInput input) -> void
     if (std::size(queue) < KeyInputs::MaxSize) { queue.push_back(input); }
 }
 
+// Use the browser's paste event so a keyboard shortcut works on HTTP as well as HTTPS.
+auto listenForPlayerIdPaste() -> void
+{
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM({
+        const maxLength = $0;
+        window.addEventListener('paste', (event) => {
+            const text = event.clipboardData?.getData('text/plain').trim().slice(0, maxLength);
+            if (text && Module.ccall('pref_on_player_id_paste', 'number', ['string'], [text])) {
+                event.preventDefault();
+            }
+        });
+    }, MaxSearchQueryLength);
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
 // The keys that the text fields take, from the browser: every keydown, the repeats of a held key included, so that the
 // system decides how soon and how fast a held key repeats, as in its own fields. GLFW (raylib) sees them as well, and
 // keeps the browser from acting on a Backspace and a Tab.
@@ -5725,6 +5747,7 @@ struct TextEdit {
     while (not std::empty(inputs.queue)) {
         const auto input = inputs.queue.front();
         inputs.queue.pop_front();
+        if (input.target and input.target != &field) { continue; }
         if (isFormKey(input.kind)) {
             inputs.isKept = true;
             edit.formKey = input.kind;
@@ -5858,7 +5881,7 @@ auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
         isShiftOn = false;
     };
     auto y = startY;
-    for (const auto& [i, row] : rows | rv::enumerate) {
+    for (const auto [i, row] : rows | rv::enumerate) {
         auto x = startX + keyStep * row.offset;
         for (const auto [j, key] : row.keys | rv::enumerate) {
             const auto isLetter = isAsciiLetter(key);
@@ -11808,6 +11831,23 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_avatar_file(const unsigned char* da
     pref::onAvatarFile(std::string{reinterpret_cast<const char*>(data), bytes});
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_player_id_paste(const char* text) -> int
+{
+    auto& ctx = pref::ctx();
+    auto& window = ctx.findFriendsWindow;
+    if (not text or not ctx.isLoggedIn or ctx.isGameStarted or not window.isVisible
+        or not pref::hasKeyboard(pref::WindowId::FindFriends)) {
+        return 0;
+    }
+    for (const auto ch : std::string_view{text}) {
+        pref::pushKeyInput({
+            .kind = pref::KeyInput::Kind::Character,
+            .codepoint = static_cast<unsigned char>(ch),
+            .target = &window.query});
+    }
+    return 1;
+}
+
 int main(const int argc, const char* const argv[])
 {
     spdlog::set_pattern("[%^%l%$][%!] %v");
@@ -11845,6 +11885,7 @@ int main(const int argc, const char* const argv[])
     // the keys for the text fields, in order and with every repeat (`editTextField`)
     emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyDown);
     emscripten_set_keypress_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyPress);
+    pref::listenForPlayerIdPaste();
     if (not std::empty(ctx.myPlayerId) and not std::empty(ctx.authToken)) {
         ctx.isLoginInProgress = true;
         pref::setupWebsocket();
