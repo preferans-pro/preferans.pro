@@ -7,6 +7,7 @@
 #include "common/logger.hpp"
 #include "common/time.hpp"
 #include "proto/pref.pb.h"
+#include "smooth_shapes.hpp"
 #include "version.hpp"
 
 #include <docopt.h>
@@ -311,6 +312,16 @@ struct CardShineShader {
     bool isLoaded = false;
     const Card* hoveredCard = nullptr;
     double hoverStartTime = 0.0;
+};
+
+// The frame, drawn at the virtual resolution, made smaller for the window: a sample of the frame per pixel of the
+// window skips what is between the samples, and the edges flicker and are jagged. This one averages a grid of samples
+// over what a pixel covers. Mipmaps would do it too, but WebGL 1 has none for a texture of this size.
+struct ScreenShader {
+    ::Shader shader{};
+    int texelLoc = -1; // the size of a pixel of the frame, in texture coordinates
+    int footprintLoc = -1; // how many pixels of the frame a pixel of the window covers
+    bool isLoaded = false;
 };
 
 [[nodiscard]] auto suitValue(const std::string_view suit) -> int
@@ -1031,6 +1042,7 @@ auto loadCards() -> void
 { auto&& _ = getCard(PREF_SEVEN_OF_SPADES); }
 
 auto loadCardShineShader() -> void;
+auto loadScreenShader() -> void;
 
 [[nodiscard]] auto getSmallCard(const CardNameView name) -> const SmallCard&
 {
@@ -1366,6 +1378,8 @@ struct Context {
     r::Font initialFont;
     r::Font fontAwesome;
     r::Font fontAwesomeXL;
+    // the eyes of the passwords, of the size they are drawn in: a glyph drawn much smaller isn't smooth
+    r::Font fontEye;
     std::map<std::tuple<int, int, int, int>, r::Texture> starsBadgeTextures; // by size and colors
     // The pictures of the players, by their versions (`avatarOf`): the ones drawn that the client doesn't have are
     // asked for in one AvatarRequest a frame, and asked for again only after a while (`AvatarRetryPeriod`)
@@ -1381,6 +1395,7 @@ struct Context {
     r::RenderTexture target{static_cast<int>(VirtualW), static_cast<int>(VirtualH)};
     r::AudioDevice audio;
     CardShineShader cardShineShader;
+    ScreenShader screenShader;
     Sound sound;
     Mic microphone;
     Voice voice;
@@ -1641,6 +1656,57 @@ auto loadCardShineShader() -> void
     }
     cardShineShader.timeLoc = GetShaderLocation(cardShineShader.shader, "uTime");
     cardShineShader.cardSizeLoc = GetShaderLocation(cardShineShader.shader, "uCardSize");
+}
+
+auto loadScreenShader() -> void
+{
+    // the same shader for the GLSL of every OpenGL raylib runs on: WebGL 1 (ES 2.0) on the web, 3.3 natively
+    const auto version = rlGetVersion();
+    const auto header = std::invoke([&] -> std::string {
+        if (version == RL_OPENGL_ES_30) { return "#version 300 es\nprecision mediump float;\n"; }
+        if (version == RL_OPENGL_33 or version == RL_OPENGL_43) { return "#version 330\n"; }
+        if (version == RL_OPENGL_21) { return "#version 120\n"; }
+        return "#version 100\nprecision mediump float;\n";
+    });
+    const auto isLegacy = version == RL_OPENGL_21 or version == RL_OPENGL_ES_20;
+    const auto io = std::string{
+        isLegacy ? "varying vec2 fragTexCoord;\n"
+                   "varying vec4 fragColor;\n"
+                   "#define SAMPLE texture2D\n"
+                   "#define OUT gl_FragColor\n"
+                 : "in vec2 fragTexCoord;\n"
+                   "in vec4 fragColor;\n"
+                   "out vec4 finalColor;\n"
+                   "#define SAMPLE texture\n"
+                   "#define OUT finalColor\n"};
+    // 3 by 3 samples, each of them bilinear (of 2 by 2 pixels): enough for a window down to a third of the frame
+    static constexpr auto body = R"(
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec2 uTexel;
+uniform float uFootprint;
+void main()
+{
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            vec2 offset = (vec2(float(i), float(j)) - 1.0) / 3.0 * uFootprint;
+            sum += SAMPLE(texture0, fragTexCoord + offset * uTexel);
+        }
+    }
+    OUT = sum / 9.0 * colDiffuse * fragColor;
+}
+)";
+    const auto source = header + io + body;
+    auto& screenShader = ctx().screenShader;
+    screenShader.shader = LoadShaderFromMemory(nullptr, source.c_str());
+    screenShader.isLoaded = IsShaderValid(screenShader.shader);
+    if (not screenShader.isLoaded) {
+        PREF_E("failed to load the shader of the screen");
+        return;
+    }
+    screenShader.texelLoc = GetShaderLocation(screenShader.shader, "uTexel");
+    screenShader.footprintLoc = GetShaderLocation(screenShader.shader, "uFootprint");
 }
 
 auto initAudioEngine() -> void;
@@ -2016,6 +2082,94 @@ auto preventSilentPasswordAccess() -> void
     return {order[static_cast<std::size_t>(leftIndex)], order[static_cast<std::size_t>(rightIndex)]};
 }
 
+// The last trick or the talon: small cards in the corner at the left of the own hand, centered under the column of the
+// opponent at the left, each in a slot as wide as the glyph of its card, a bit less (drawLastTrickOrTalonCards)
+inline constexpr auto LastTrickOrTalonCenterX = CardBorderMargin + CardWidth * 0.5f;
+inline constexpr auto LastTrickOrTalonCardH = CardHeight / 2.5f;
+inline constexpr auto LastTrickOrTalonCardW = LastTrickOrTalonCardH * CardAspectRatio;
+
+[[nodiscard]] auto lastTrickOrTalonScale() -> float
+{ return LastTrickOrTalonCardH / static_cast<float>(ctx().fontL.baseSize); }
+
+[[nodiscard]] auto lastTrickOrTalonSlotWidth(const CardNameView card) -> float
+{
+    static constexpr auto slotCompression = 0.84f;
+    const auto glyph = GetGlyphInfo(ctx().fontL, cardNameCodepoint(card));
+    const auto advance = glyph.advanceX > 0 ? static_cast<float>(glyph.advanceX) //
+                                            : static_cast<float>(ctx().fontL.baseSize) * 0.5f;
+    return advance * lastTrickOrTalonScale() * slotCompression;
+}
+
+[[nodiscard]] auto lastTrickOrTalonWidth(const std::vector<float>& slotWidths) -> float
+{
+    const auto spacings = static_cast<float>(std::max<std::ptrdiff_t>(std::ssize(slotWidths) - 1, 0));
+    return rng::fold_left(slotWidths, 0.f, std::plus{}) + FontSpacing * lastTrickOrTalonScale() * spacings;
+}
+
+// Where the cards there end at the right at most: a trick of the widest ones, with the card of the talon that the trick
+// of an all-pass game takes along (handleTrickFinished). The opponent at the left has their cards and their bid above
+// them, no wider.
+[[nodiscard]] auto lastTrickRightX() -> float
+{
+    auto widest = 0.f;
+#define PREF_X(PREF_CARD_NAME) widest = std::max(widest, lastTrickOrTalonSlotWidth(PREF_CARD_NAME));
+    PREF_CARDS
+#undef PREF_X
+    const auto width = lastTrickOrTalonWidth(std::vector(NumberOfPlayers + 1, widest));
+    // the card is centered in the last slot, and may be wider than it
+    return LastTrickOrTalonCenterX + width * 0.5f + std::max(0.f, LastTrickOrTalonCardW - widest) * 0.5f;
+}
+
+// The picture beside a name and the gap between them, of the height of the text (drawPlayerName)
+inline constexpr auto PlayerPictureSide = 1.6f;
+inline constexpr auto PlayerPictureGap = 0.4f;
+
+// How wide the own name is at the left of the hand (drawPlayerName, in the default font): the picture and the gap to
+// it, the text, half of its height to the hand. With the arrow of the turn and the sign of the forehand always, and
+// with the picture as soon as there is one, before it comes: so the hand stays where it is during the whole game,
+// whoever's turn it is, and whatever comes first of a new deal, its cards (which fly to their places in the hand at
+// once) or who is the forehand.
+[[nodiscard]] auto myNameWidth() -> float
+{
+    const auto& player = ctx().myPlayer();
+    const auto text = fmt::format("{} {} {}", PREF_ARROW_RIGHT, player.name, PREF_FOREHAND_SIGN);
+    const auto& font = ctx().fontM;
+    const auto size = MeasureTextEx(font, text.c_str(), static_cast<float>(font.baseSize), FontSpacing);
+    const auto picture = player.avatarVersion != 0 ? PlayerPictureSide + PlayerPictureGap : 0.f;
+    return size.x + size.y * (0.5f + picture);
+}
+
+struct MyHandLayout {
+    float left{}; // of the first card
+    float gapX{}; // from a card to the next one
+};
+
+// The own hand, at the bottom, centered as the cards in the middle of the table. The own name at its left mustn't reach
+// what is at its height under the opponent at the left (the last trick or the talon, their bid above it), and neither
+// the name nor its picture get smaller. So the hand begins where the name ends at the least: its cards get closer to
+// each other, the hand still centered, as long as their corners stay readable. A longer name moves the hand to the
+// right as much as it needs, its right end no further than usual (the toolbar is there), its cards closer still.
+[[nodiscard]] auto myHandLayout(const std::size_t cardCount) -> MyHandLayout
+{
+    const auto count = std::max(cardCount, 1uz);
+    const auto gapX = handCardGapX(count);
+    const auto gaps = static_cast<float>(count - 1);
+    const auto width = gaps * gapX + CardWidth;
+    const auto left = (VirtualW - width) * 0.5f;
+    const auto minLeft = lastTrickRightX() + ctx().fontSizeM() * 0.5f + myNameWidth();
+    if (left >= minLeft) { return {left, gapX}; }
+    if (count == 1) { return {minLeft, gapX}; }
+    // the index in the corner of a card and a margin
+    static constexpr auto readableGapX = CardWidth * 0.35f;
+    // the corners still visible, however long the name
+    static constexpr auto minGapX = CardWidth * 0.3f;
+    if (const auto centeredGapX = (VirtualW - minLeft * 2.f - CardWidth) / gaps; centeredGapX >= readableGapX) {
+        return {minLeft, centeredGapX};
+    }
+    const auto rightEndGapX = (left + width - minLeft - CardWidth) / gaps;
+    return {minLeft, std::max(minGapX, std::min(readableGapX, rightEndGapX))};
+}
+
 struct PlaySlots {
     r::Vector2 top;
     r::Vector2 left;
@@ -2056,9 +2210,8 @@ struct PlaySlots {
     if (std::empty(playerId) or not ctx().areAllPlayersJoined()) { return std::nullopt; }
     const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     if (playerId == ctx().myPlayerId) {
-        const auto cardCount = std::max<std::size_t>(1, std::size(ctx().myPlayer().hand));
-        const auto totalWidth = (static_cast<float>(cardCount) - 1.f) * handCardGapX(cardCount) + CardWidth;
-        return r::Vector2{(VirtualW - totalWidth) * 0.5f, VirtualH - CardHeight - MyCardBorderMarginY};
+        return r::Vector2{
+            myHandLayout(std::size(ctx().myPlayer().hand)).left, VirtualH - CardHeight - MyCardBorderMarginY};
     }
     const auto isRight = playerId == rightOpponentId;
     const auto isLeft = playerId == leftOpponentId;
@@ -2114,7 +2267,19 @@ auto drawCardFace(const Card& card, const r::Rectangle& dest, const Color tint =
     if (dest.width <= 0.f or dest.height <= 0.f) { return; }
     const auto& texture = card.faceTexture();
     const auto source = r::Rectangle{0.f, 0.f, static_cast<float>(texture.width), static_cast<float>(texture.height)};
+    // A card is drawn pixel for pixel, sharp. One of another size, squeezed as it turns over, is filtered, or it is
+    // blocky: for that card only, so what was batched before it is drawn with the filter it had.
+    const auto isScaled // the texture is CardWidth by CardHeight, rounded down to whole pixels
+        = std::abs(dest.width - source.width) >= 1.f or std::abs(dest.height - source.height) >= 1.f;
+    if (isScaled) {
+        rlDrawRenderBatchActive();
+        SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
+    }
     DrawTexturePro(texture, source, dest, {0.f, 0.f}, 0.f, tint);
+    if (isScaled) {
+        rlDrawRenderBatchActive();
+        SetTextureFilter(texture, TEXTURE_FILTER_POINT);
+    }
 }
 
 auto drawCardShineEffect(const Card& card, const r::Vector2& cardPosition, const r::Color tint, const float elapsed)
@@ -2139,16 +2304,15 @@ auto drawBackCard(const r::Rectangle& card) -> void
 {
     if (card.width <= 0.f or card.height <= 0.f) { return; }
     const auto roundness = 0.2f;
-    const auto segments = 0; // auto
     const auto borderThick = card.width / 25.f;
     const auto border = r::Rectangle{
         card.x + borderThick * 0.5f, card.y + borderThick * 0.5f, card.width - borderThick, card.height - borderThick};
     const auto bottomLeft = r::Vector2{border.x, border.y + border.height};
     const auto bottomRight = r::Vector2{border.x + border.width, border.y + border.height};
     const auto topRight = r::Vector2{border.x + border.width, border.y};
-    card.DrawRounded(roundness, segments, getGuiColor(BASE_COLOR_NORMAL));
-    DrawTriangle(bottomLeft, bottomRight, topRight, getGuiColor(BASE_COLOR_DISABLED));
-    border.DrawRoundedLines(roundness, segments, borderThick, getGuiColor(BORDER_COLOR_NORMAL));
+    smooth::fillRoundedRectangle(card, roundness, getGuiColor(BASE_COLOR_NORMAL));
+    smooth::fillTriangle(bottomLeft, bottomRight, topRight, getGuiColor(BASE_COLOR_DISABLED));
+    smooth::strokeRoundedRectangle(border, roundness, borderThick, getGuiColor(BORDER_COLOR_NORMAL));
 }
 
 auto drawMovingCards() -> void
@@ -2202,7 +2366,8 @@ auto startHandRevealAnimation(const PlayerId& playerId) -> void
 auto drawRevealingHand(const r::Vector2& pos, Player& player, const Shift shift, const float progress) -> void
 {
     using enum Shift;
-    const auto cardGapX = handCardGapX(std::size(player.hand));
+    // along the bottom, the hand is the own one
+    const auto cardGapX = hasShift(shift, Horizont) ? myHandLayout(std::size(player.hand)).gapX : 0.f;
     const auto cardGapY = handCardGapY(std::size(player.hand));
     const auto toPos = [&](const auto i) {
         return hasShift(shift, Horizont) ? r::Vector2{pos.x + static_cast<float>(i) * cardGapX, pos.y}
@@ -2270,13 +2435,11 @@ auto drawPassGameTalon() -> void
 
 [[nodiscard]] auto myHandCardPositions(const std::list<const Card*>& hand) -> std::map<CardNameView, r::Vector2>
 {
-    const auto cardCount = std::ssize(hand);
-    const auto gapX = handCardGapX(std::size(hand));
-    const auto totalWidth = (static_cast<float>(cardCount) - 1.f) * gapX + CardWidth;
-    const auto firstPos = r::Vector2{(VirtualW - totalWidth) * 0.5f, VirtualH - CardHeight - MyCardBorderMarginY};
+    const auto [left, gapX] = myHandLayout(std::size(hand));
+    const auto y = VirtualH - CardHeight - MyCardBorderMarginY;
     auto positions = std::map<CardNameView, r::Vector2>{};
     for (auto&& [i, card] : hand | rv::enumerate) {
-        positions.emplace(card->name, r::Vector2{firstPos.x + static_cast<float>(i) * gapX, firstPos.y});
+        positions.emplace(card->name, r::Vector2{left + static_cast<float>(i) * gapX, y});
     }
     return positions;
 }
@@ -2608,9 +2771,9 @@ auto startVisibleHandReflowAnimation(
 [[nodiscard]] auto myHandLayoutMetricsForCount(const int cardCount) -> HandLayoutMetrics
 {
     const auto safeCardCount = std::max(cardCount, 1);
-    const auto totalWidth
-        = (static_cast<float>(safeCardCount) - 1.f) * handCardGapX(static_cast<std::size_t>(safeCardCount)) + CardWidth;
-    return {{(VirtualW - totalWidth) * 0.5f, VirtualH - CardHeight - MyCardBorderMarginY}, totalWidth};
+    const auto [left, gapX] = myHandLayout(static_cast<std::size_t>(safeCardCount));
+    const auto totalWidth = (static_cast<float>(safeCardCount) - 1.f) * gapX + CardWidth;
+    return {{left, VirtualH - CardHeight - MyCardBorderMarginY}, totalWidth};
 }
 
 [[nodiscard]] auto currentMyHandLayoutMetrics() -> HandLayoutMetrics
@@ -5282,19 +5445,7 @@ auto withGuiFont(const r::Font& font, std::invocable auto draw) -> auto
 auto drawSmoothAngledLine(const r::Vector2 start, const r::Vector2 end, const float thickness, const Color color)
     -> void
 {
-    DrawLineEx(start, end, thickness, color);
-
-    const auto delta = end - start;
-    const auto length = std::sqrt((delta.x * delta.x) + (delta.y * delta.y));
-    if (length <= 0.0f) { return; }
-
-    const auto normal = r::Vector2{-delta.y / length, delta.x / length};
-    const auto edgeOffset = thickness * 0.38f;
-    const auto edgeThickness = std::max(1.0f, thickness * 0.32f);
-    const auto edgeColor = Fade(color, 0.32f);
-    const auto offset = normal * edgeOffset;
-    DrawLineEx(start + offset, end + offset, edgeThickness, edgeColor);
-    DrawLineEx(start - offset, end - offset, edgeThickness, edgeColor);
+    smooth::line(start, end, thickness, color);
 }
 
 auto drawGuiLabelCentered(const std::string& text, const r::Vector2& anchor) -> void
@@ -5364,10 +5515,9 @@ auto drawRectangleRoundedWithBorder(
     const r::Color& fillColor = getGuiColor(BASE_COLOR_NORMAL),
     const r::Color& borderColor = getGuiColor(BORDER_COLOR_NORMAL)) -> void
 {
-    static constexpr int segments = 64;
     const auto fillRect = rect + thick;
-    fillRect.DrawRounded(roundness, segments, fillColor);
-    rect.DrawRoundedLines(roundness, segments, thick, borderColor);
+    smooth::fillRoundedRectangle(fillRect, roundness, fillColor);
+    smooth::strokeRoundedRectangle(rect, roundness, thick, borderColor);
 }
 
 auto drawSpeechBubbleText(r::Vector2 p3, const std::string& text, const DrawPosition drawPosition) -> void
@@ -5394,9 +5544,15 @@ auto drawSpeechBubbleText(r::Vector2 p3, const std::string& text, const DrawPosi
     const auto colorText = getGuiColor(TEXT_COLOR_NORMAL);
     const auto thick = getGuiButtonBorderWidth();
     drawRectangleRoundedWithBorder(rect, roundness);
-    isRight(drawPosition) ? DrawTriangle(p3, p2, p1, colorBackground) : DrawTriangle(p1, p2, p3, colorBackground);
-    p3.DrawLine(p1, thick, colorBorder);
-    p3.DrawLine(p2, thick, colorBorder);
+    // the tail covers the border where it meets the bubble: it goes on into the bubble along its sides, so that its
+    // soft edge is over the fill and not over the border
+    const auto extended = [&](const r::Vector2 p) {
+        const auto k = 1.f + thick * 2.f / std::max(1.f, std::abs(p.x - p3.x));
+        return r::Vector2{p3.x + (p.x - p3.x) * k, p3.y + (p.y - p3.y) * k};
+    };
+    smooth::fillTriangle(extended(p1), extended(p2), p3, colorBackground);
+    smooth::line(p3, p1, thick, colorBorder);
+    smooth::line(p3, p2, thick, colorBorder);
     ctx().fontM.DrawText(text.c_str(), {rect.x + padding, rect.y + padding}, fontSize, FontSpacing, colorText);
 }
 
@@ -5580,11 +5736,11 @@ auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
         ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
         : GuiState{STATE_NORMAL};
     rec.Draw(getGuiColor(BUTTON, BASE + state * 3));
-    static const auto fSize = fontSize(ctx().fontAwesomeXL) * 0.15f;
+    const auto fSize = fontSize(ctx().fontEye);
     const auto icon = isEye ? EyeIcon : EyeSlashIcon;
-    const auto bounds = ctx().fontAwesomeXL.MeasureText(icon, fSize, FontSpacing);
+    const auto bounds = ctx().fontEye.MeasureText(icon, fSize, FontSpacing);
     const auto pos = r::Vector2{rec.x + (rec.width - bounds.x) * 0.5f, rec.y + (rec.height - bounds.y) * 0.5f};
-    ctx().fontAwesomeXL.DrawText(icon, pos, fSize, FontSpacing, getGuiColor(BUTTON, TEXT + state * 3));
+    ctx().fontEye.DrawText(icon, pos, fSize, FontSpacing, getGuiColor(BUTTON, TEXT + state * 3));
 }
 
 // Under the window of the login or of the sign-up: goes to the other one
@@ -6690,7 +6846,8 @@ enum class TermsAnswer : std::uint8_t {
             if (isTextClicked and isUnderMouse) { openUrl(span.url); }
         }
         if (line.isItemStart) { // in the middle of the indent, at the height of the middle of a small letter
-            DrawCircleV({textX + fontSize * 0.6f, glyphsTop + fontSize * 0.56f}, fontSize * 0.14f, yellowColor());
+            smooth::fillCircle(
+                {textX + fontSize * 0.6f, glyphsTop + fontSize * 0.56f}, fontSize * 0.14f, yellowColor());
         }
     }
     const auto background = getGuiColor(BACKGROUND_COLOR);
@@ -7395,8 +7552,8 @@ auto drawProfileWindow() -> void
         drawAvatar(*texture, preview);
     } else {
         const auto center = r::Vector2{preview.x + avatarS * 0.5f, preview.y + avatarS * 0.5f};
-        DrawCircleV(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
-        DrawCircleLinesV(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
+        smooth::fillCircle(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
+        smooth::ring(center, avatarS * 0.5f - 1.f, avatarS * 0.5f, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
         const auto letter = std::string{std::empty(me) ? std::string_view{"?"} : std::string_view{me}.substr(0, 1)};
         const auto letterSize = ctx().fontL.MeasureText(letter, ctx().fontSizeL() * 0.8f, FontSpacing);
         ctx().fontL.DrawText(
@@ -7649,7 +7806,8 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
     ctx().tooltip = formatAwards(awards);
 }
 
-auto drawFriendButton(const r::Rectangle& button, const PlayerId& playerId, const PlayerName& name) -> void;
+// The friends panel, at the right of the lobby (drawFriendsPanel)
+inline constexpr auto FriendsPanelW = VirtualW / 5.5f;
 
 auto drawConnectedPlayers() -> void
 {
@@ -7674,37 +7832,56 @@ auto drawConnectedPlayers() -> void
     static constexpr auto avatars = std::array{PREF_MOUSE_FACE, PREF_MONKEY_FACE, PREF_COW_FACE, PREF_CAT_FACE};
     const auto players = rv::zip(
         pref::players() | rv::transform([](const auto& player) { return std::pair{player.id, player.name}; }), avatars);
-    // The tiles, and the buttons under them, have one size whoever is at the table, so that they don't change as
-    // players come and go: as high as the avatar and the name. A long name is drawn smaller to fit the tile.
+    // Every player is drawn in one size, the circle and the name, however long the name: in a tile as high as the
+    // circle and the name, and as wide, unless the name with its stars is wider. The tiles stay between AGREEMENTS and
+    // FRIENDS: centered on the screen, or moved toward the side with more room, or closer to each other. Only when even
+    // that isn't enough (three very long names), the stars go on the circles, so that the names alone are side by side.
+    // The title and the buttons stay centered on the tiles.
     const auto maxSide = std::invoke([&] {
         const auto nameH = fontName.MeasureText("Ag", fontNameSize, FontSpacing).y;
         const auto avatarH = fontAvatar.MeasureText(PREF_MOUSE_FACE, fontAvatarSize, FontSpacing).y;
         return nameH + avatarH + pad * 1.5f + pad * 2.0f;
     });
-    struct FittedName {
-        float size{}; // of the font, of the name and of its badge
+    struct LobbyName {
         StarsBadge badge;
         r::Vector2 textSize;
-        float width{}; // the name with the badge
+        float width{}; // with the stars beside the name
     };
-    const auto fitName = [&](const PlayerId& id, const PlayerName& name) {
-        const auto available = maxSide - pad * 2.0f;
-        auto fitted = FittedName{.size = fontNameSize, .badge = {}, .textSize = {}, .width = {}};
-        for (auto i = 0; i < 2; ++i) {
-            fitted.badge = makeStarsBadge(fontName, fitted.size, totalHalfStars(ctx().player(id).awards));
-            fitted.textSize = fontName.MeasureText(name, fitted.size, FontSpacing);
-            fitted.width = fitted.textSize.x + starsBadgeRoom(fitted.badge, fitted.size * 0.25f);
-            if (fitted.width <= available) { break; }
-            fitted.size *= available / fitted.width; // the badge scales with the size, the gap and the spacing nearly
-        }
-        return fitted;
+    auto names = std::vector<LobbyName>{};
+    for (const auto& [player, _] : players) {
+        const auto& [id, name] = player;
+        auto badge = makeStarsBadge(fontName, fontNameSize, totalHalfStars(ctx().player(id).awards));
+        const auto textSize = r::Vector2{fontName.MeasureText(name, fontNameSize, FontSpacing)};
+        const auto width = textSize.x + starsBadgeRoom(badge, fontNameSize * 0.25f);
+        names.push_back({std::move(badge), textSize, width});
+    }
+    const auto roomLeft = BorderMargin + agreementsWidth() + fontSpacingX * 0.5f;
+    const auto roomRight = VirtualW - BorderMargin - FriendsPanelW - fontSpacingX * 0.5f;
+    const auto room = roomRight - roomLeft;
+    const auto gaps = static_cast<float>(std::max<std::ptrdiff_t>(std::ssize(names) - 1, 0));
+    const auto minGap = fontNameSize * 0.5f; // between two names
+    // the width of the tiles without their margins, which are the gap between them
+    const auto tileWidths = [&](const bool areStarsBeside) {
+        return names
+            | rv::transform([&](const LobbyName& lobbyName) {
+                   return std::max(maxSide - pad * 2.f, areStarsBeside ? lobbyName.width : lobbyName.textSize.x);
+               })
+            | rng::to_vector;
     };
-    const auto playerSize = static_cast<float>(std::size(players));
-    const auto totalWidth = maxSide * playerSize + fontSpacingX * (playerSize - 1.0f);
-    const auto startX = (VirtualW - totalWidth) / 2.0f;
+    const auto sumOf = [](const std::vector<float>& widths) { return rng::fold_left(widths, 0.f, std::plus{}); };
+    const auto areStarsBeside = sumOf(tileWidths(true)) + minGap * gaps <= room;
+    const auto widths = tileWidths(areStarsBeside);
+    const auto gap = gaps > 0.f ? std::clamp((room - sumOf(widths)) / gaps, minGap, pad * 2.f + fontSpacingX) : 0.f;
+    const auto totalWidth = sumOf(widths) + gap * gaps;
+    const auto startX = totalWidth > room
+        ? roomLeft + (room - totalWidth) * 0.5f
+        : std::clamp((VirtualW - totalWidth) * 0.5f, roomLeft, roomRight - totalWidth);
+    const auto centerX = startX + totalWidth * 0.5f;
     const auto y = (VirtualH - maxSide) / 2.0f;
     auto x = startX;
-    for (auto&& [player, avatar] : players) {
+    for (auto&& [i, entry] : rv::zip(players, widths) | rv::enumerate) {
+        const auto& [playerAndAvatar, tileW] = entry;
+        const auto& [player, avatar] = playerAndAvatar;
         const auto& [id, name] = player;
         const auto [rectColor, textColor] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
             const auto& scheme = ctx().settingsMenu.loadedColorScheme;
@@ -7728,29 +7905,42 @@ auto drawConnectedPlayers() -> void
             }
             return {rectColorDefault, textColorDefault};
         });
-        drawRectangleWithBorder({x, y, maxSide, maxSide}, rectColor, textColor);
-        const auto [fontSize, badge, nameSize, nameWithBadgeW] = fitName(id, name);
-        const auto gap = fontSize * 0.25f;
-        const auto namePos = r::Vector2{x + (maxSide - nameWithBadgeW) / 2.0f, y + maxSide - pad - nameSize.y};
-        fontName.DrawText(name, namePos, fontSize, FontSpacing, textColor);
-        const auto badgeRect
-            = drawStarsBadge(fontName, badge, namePos.x + nameSize.x + gap, namePos.y + nameSize.y * 0.5f);
+        const auto& [badge, nameSize, nameWithBadgeW] = names[static_cast<std::size_t>(i)];
+        const auto lineW = areStarsBeside ? nameWithBadgeW : nameSize.x;
+        const auto namePos = r::Vector2{x + (tileW - lineW) / 2.0f, y + maxSide - pad - nameSize.y};
+        // under the circle, on the background of the lobby: in the color of its labels
+        fontName.DrawText(name, namePos, fontNameSize, FontSpacing, getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+        // the player is a circle above the name: their picture, or the animal of the seat when they have none, as large
+        // as the circle allows, on a circle filled with the color of their answer to the ready check
+        const auto avatarTop = y + pad * 1.5f;
+        const auto avatarSide = std::max(0.f, namePos.y - pad * 0.5f - avatarTop);
+        const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
+        const auto radius = avatarSide * 0.5f;
+        if (const auto* picture = avatarOf(id, ctx().player(id).avatarVersion)) {
+            // on the background itself: a circle under it would show through its smooth edge as a rim
+            drawAvatar(*picture, {center.x - radius, center.y - radius, avatarSide, avatarSide});
+        } else {
+            smooth::fillCircle(center, radius, rectColor);
+            // the face of the animal is round: its box fits in the square inside the circle, with a margin
+            const auto measured = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
+            const auto fit = radius * std::numbers::sqrt2_v<float> * 0.95f;
+            const auto size = fontAvatarSize * std::min(1.f, fit / std::max({measured.x, measured.y, 1.f}));
+            const auto avatarSize = fontAvatar.MeasureText(avatar, size, FontSpacing);
+            const auto avatarPos = r::Vector2{center.x - avatarSize.x * 0.5f, center.y - avatarSize.y * 0.5f};
+            fontAvatar.DrawText(avatar, avatarPos, size, FontSpacing, textColor);
+        }
+        // the stars beside the name, or on the circle at its lower right
+        const auto badgeRect = areStarsBeside
+            ? drawStarsBadge(
+                  fontName, badge, namePos.x + nameSize.x + fontNameSize * 0.25f, namePos.y + nameSize.y * 0.5f)
+            : drawStarsBadge(
+                  fontName,
+                  badge,
+                  center.x + radius * std::numbers::sqrt2_v<float> * 0.5f - badge.size.x * 0.5f,
+                  center.y + radius * std::numbers::sqrt2_v<float> * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
         if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
-        // the picture of the player, above the name; the animal of the seat when they have none
-        if (const auto* picture = avatarOf(id, ctx().player(id).avatarVersion)) {
-            const auto top = y + pad * 1.5f;
-            const auto side = std::max(0.f, namePos.y - pad * 0.5f - top);
-            drawAvatar(*picture, {x + (maxSide - side) * 0.5f, top, side, side});
-        } else {
-            const auto avatarSize = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
-            const auto avatarPos = r::Vector2{x + (maxSide - avatarSize.x) * 0.5f, y + (maxSide - avatarSize.y) * 0.5f};
-            fontAvatar.DrawText(avatar, avatarPos, fontAvatarSize, FontSpacing, textColor);
-        }
-        // in the corner of a player who isn't a friend: `+` asks them to be friends
-        static constexpr auto friendButtonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
-        drawFriendButton({x + maxSide - pad - friendButtonS, y + pad, friendButtonS, friendButtonS}, id, name);
-        x += maxSide + fontSpacingX;
+        x += tileW + gap;
     }
     const auto isFull = ctx().areAllPlayersJoined();
     const auto isMatch = ctx().partyKind == PartyKind::MATCH;
@@ -7759,10 +7949,9 @@ auto drawConnectedPlayers() -> void
         ? fmt::format(
               "{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), std::size(ctx().players), NumberOfPlayers)
         : ctx().localizeText(GameText::CurrentPlayers);
-    drawGuiLabelCentered(title, {VirtualW * 0.5f, y - ctx().fontSizeM()});
+    drawGuiLabelCentered(title, {centerX, y - ctx().fontSizeM()});
     ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
-    // Of this frame: the tiles are as wide as the longest name of the players who are here now, and the buttons are
-    // as wide as three of them, whoever comes or leaves
+    // The buttons are as wide as three usual tiles, whoever comes or leaves
     const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
         + (fontSpacingX * (static_cast<float>(NumberOfPlayers) - 1.f));
     const auto buttonH = maxSide * 0.5f;
@@ -7770,7 +7959,7 @@ auto drawConnectedPlayers() -> void
     const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
     ctx().lobbyButtonsTop = buttonY;
 
-    const auto mainButton = r::Rectangle{(VirtualW * 0.5f) - (buttonW * 0.5f), buttonY, buttonW, buttonH};
+    const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), buttonY, buttonW, buttonH};
     const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + fontSpacingX, buttonW, buttonH * 0.6f};
     if (not isFull) {
         // Three play: a solo player looks for a match, and stops looking; two invite one more friend
@@ -7780,7 +7969,7 @@ auto drawConnectedPlayers() -> void
             if (GuiButton(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str())) { sendFindMatch(); }
         } else {
             drawGuiLabelCentered(
-                ctx().localizeText(GameText::InviteOneMoreFriend), {VirtualW * 0.5f, buttonY + buttonH * 0.5f});
+                ctx().localizeText(GameText::InviteOneMoreFriend), {centerX, buttonY + buttonH * 0.5f});
             if (GuiButton(leaveButton, ctx().localizeText(GameText::LEAVEPARTY).c_str())) { sendLeaveParty(); }
         }
         return;
@@ -7892,7 +8081,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     static constexpr auto addButtonH = rowH * 0.85f;
     static constexpr auto addButtonGap = pad * 0.5f;
     static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
-    static constexpr auto panelW = VirtualW / 5.5f;
+    static constexpr auto panelW = FriendsPanelW;
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
     // only who has no party asks to be let into one
@@ -8073,9 +8262,9 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto f = panel.friends[row.index];
                 const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
                 if (f.isOnline) {
-                    DrawCircleV(dot, dotR, greenColor());
+                    smooth::fillCircle(dot, dotR, greenColor());
                 } else {
-                    DrawCircleLinesV(dot, dotR, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                    smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
                 }
                 const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not f.isOnline);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
@@ -8112,49 +8301,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
         }
     });
-}
-
-// The button by a player at the table who isn't a friend: `+` asks them to be friends, `…` tells that the request
-// waits for their answer, ✓ accepts theirs. None for a friend, for the player themselves, nor before the server has
-// told who the friends are.
-auto drawFriendButton(const r::Rectangle& button, const PlayerId& playerId, const PlayerName& name) -> void
-{
-    if (playerId == ctx().myPlayerId or not ctx().friendsPanel.hasSnapshot) { return; }
-    const auto relation = relationTo(playerId);
-    if (relation == UserRelation::RELATION_FRIEND) { return; }
-    // a part of the scene: not through a window over it
-    const auto isReachable = sceneOwnsMouse();
-    withGuiFont(ctx().fontS, [&] {
-        if (relation == UserRelation::RELATION_REQUEST_SENT) {
-            withGuiState(STATE_DISABLED, true, [&] { GuiButton(button, Ellipsis); });
-            if (isReachable and r::Mouse::GetPosition().CheckCollision(button)) {
-                ctx().tooltip = ctx().localizeText(GameText::FriendRequestSent);
-            }
-            return;
-        }
-        const auto isAccept = relation == UserRelation::RELATION_REQUEST_RECEIVED;
-        const auto tooltip = isAccept ? GameText::AcceptFriendRequest : GameText::AddToFriends;
-        if (not drawRowButton(button, isAccept ? CheckMark : "+", tooltip, isReachable) or not isReachable) { return; }
-        if (isAccept) {
-            sendFriendRequestReply(playerId, true);
-        } else {
-            sendFriendRequest(playerId, name);
-        }
-    });
-}
-
-[[nodiscard]] auto composePlayerName(const Player& player) -> std::string;
-
-// Next to the name of a player at the card table who isn't a friend, toward the middle of the table: right of the
-// name of the player on the left, left of the one on the right. Clear of the cards and of the bids, which are under
-// the name.
-auto drawTableFriendButton(const r::Vector2& nameCenter, const Player& player, const bool isRightPlayer) -> void
-{
-    static constexpr auto size = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
-    const auto nameW = measureGuiText(composePlayerName(player)).x;
-    const auto gap = size * 0.5f;
-    const auto x = isRightPlayer ? nameCenter.x - nameW * 0.5f - gap - size : nameCenter.x + nameW * 0.5f + gap;
-    drawFriendButton({x, nameCenter.y - size * 0.5f, size, size}, player.id, player.name);
 }
 
 auto drawRemoveFriendConfirmation() -> void
@@ -8438,7 +8584,6 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
 {
     if (isOfferPending() or ctx().isDealFinished) { return; };
     static constexpr auto roundness = 0.08f;
-    static constexpr auto segments = 0;
     static constexpr auto glowInset = 8.f;
     static constexpr auto frameInset = 18.f;
     static constexpr auto framePulse = 8.f;
@@ -8455,9 +8600,9 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
     const auto baseColor = getGuiColor(BORDER_COLOR_NORMAL);
     const auto accentColor = getGuiColor(BORDER_COLOR_NORMAL);
 
-    glowRect.DrawRounded(roundness, segments, baseColor.Alpha(0.07f + breath * 0.05f));
-    (glowRect + 10.f).DrawRounded(roundness, segments, baseColor.Alpha(0.025f + breath * 0.025f));
-    frameRect.DrawRoundedLines(roundness, segments, frameThickness, baseColor.Alpha(0.12f + breath * 0.10f));
+    smooth::fillRoundedRectangle(glowRect, roundness, baseColor.Alpha(0.07f + breath * 0.05f));
+    smooth::fillRoundedRectangle(glowRect + 10.f, roundness, baseColor.Alpha(0.025f + breath * 0.025f));
+    smooth::strokeRoundedRectangle(frameRect, roundness, frameThickness, baseColor.Alpha(0.12f + breath * 0.10f));
 
     const auto cornerLength
         = std::min(std::min(frameRect.width, frameRect.height) * (0.16f + breath * 0.06f), CardWidth * 0.62f);
@@ -8471,7 +8616,7 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
         const auto vertical = r::Vector2{corner.x, corner.y + dirY * std::max(cornerLength, minCornerLength)};
         DrawLineEx(corner, horizontal, cornerThickness, bracketColor);
         DrawLineEx(corner, vertical, cornerThickness, bracketColor);
-        corner.DrawCircle(cornerThickness * 0.42f, accentColor);
+        smooth::fillCircle(corner, cornerThickness * 0.42f, accentColor);
     };
     drawBracket({left, top}, 1.f, 1.f);
     drawBracket({right, top}, -1.f, 1.f);
@@ -8482,6 +8627,9 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
 auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
 {
     using enum Shift;
+    // along the bottom, the hand is the own one
+    const auto cardGapX = hasShift(shift, Horizont) ? myHandLayout(std::size(player.hand)).gapX : 0.f;
+    const auto cardGapY = handCardGapY(std::size(player.hand));
     const auto isMyHand = ctx().myPlayerId == player.id;
     const auto isTheirHand = ctx().myPlayer().playsOnBehalfOf == player.id;
     const auto isRightTurn = (isMyHand and isMyTurn() and not isSomeonePlayingOnMyBehalf())
@@ -8493,16 +8641,12 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
         and not ctx().bidding.isVisible
         and not ctx().cardsOnTable.contains(player.id)) {
         const auto handSize = static_cast<float>(std::size(player.hand));
-        const auto cardGapX = handCardGapX(std::size(player.hand));
-        const auto cardGapY = handCardGapY(std::size(player.hand));
         const auto cardsRect = hasShift(shift, Horizont)
             ? r::Rectangle{pos.x, pos.y, (handSize - 1.f) * cardGapX + CardWidth, CardHeight}
             : r::Rectangle{pos.x, pos.y, CardWidth, (handSize - 1.f) * cardGapY + CardHeight};
         drawHandTurnAura(cardsRect);
     }
     const auto mousePos = r::Mouse::GetPosition();
-    const auto cardGapX = handCardGapX(std::size(player.hand));
-    const auto cardGapY = handCardGapY(std::size(player.hand));
     const auto toPos = [&](const auto i, const float offset = 0.f) {
         return hasShift(shift, Horizont) ? r::Vector2{pos.x + static_cast<float>(i) * cardGapX, pos.y + offset}
                                          : r::Vector2{pos.x + offset, pos.y + static_cast<float>(i) * cardGapY};
@@ -8624,8 +8768,18 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     });
     const auto trick = animatedTrickCounter(player);
     const auto [prefix, suffix] = composePlayerNameDecorationsOnly(player);
+    // The name of an opponent is centered over their cards, at the edge of the screen. A long one is moved toward the
+    // middle, as much as it needs with the arrow of the turn and the sign of the forehand, so that it stays on the
+    // screen and doesn't move further when they come. Its picture is on the side of the middle anyway.
+    const auto namePos = std::invoke([&] {
+        if (player.id == ctx().myPlayerId) { return pos; }
+        const auto halfW
+            = measureGuiText(fmt::format("{} {} {}", PREF_ARROW_RIGHT, player.name, PREF_FOREHAND_SIGN)).x * 0.5f;
+        if (player.id == getOpponentIds().first) { return r::Vector2{std::max(pos.x, BorderMargin + halfW), pos.y}; }
+        return r::Vector2{std::min(pos.x, VirtualW - BorderMargin - halfW), pos.y};
+    });
     auto anchor = withGuiStyle(LABEL, TEXT_COLOR_NORMAL, turnColor, player.id == ctx().turnPlayerId, [&] {
-        return drawGameText(pos, composePlayerName(player), shift).second;
+        return drawGameText(namePos, composePlayerName(player), shift).second;
     });
     const auto trickAnchor = std::invoke([&] {
         using enum Shift;
@@ -8635,14 +8789,15 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
             const auto shiftX = (prefixSize.x - suffixSize.x) * 0.5f;
             return r::Vector2{anchor.x + shiftX, anchor.y};
         }
-        return anchor;
+        // over the middle of the cards of the opponent, even when their name is moved to stay on the screen
+        return r::Vector2{pos.x, anchor.y};
     });
     // the picture beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
     if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
         const auto textSize = measureGuiText(composePlayerName(player));
-        const auto side = textSize.y * 1.6f;
-        const auto gap = textSize.y * 0.4f;
+        const auto side = textSize.y * PlayerPictureSide;
+        const auto gap = textSize.y * PlayerPictureGap;
         const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
         const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
         drawAvatar(*picture, {x, anchor.y - side * 0.5f, side, side});
@@ -8853,8 +9008,8 @@ auto drawOfferButton() -> void
     }
 }
 
-[[nodiscard]] auto drawYourTurn(
-    const r::Vector2& pos, const float gap, const float totalWidth, const PlayerId& playerId) -> float
+// Centered on the screen, as the cards in the middle of the table, wherever the own hand begins (myHandLayout)
+[[nodiscard]] auto drawYourTurn(const r::Vector2& pos, const float gap, const PlayerId& playerId) -> float
 {
     const auto isPlayerTurnOnBehalfOfSomeone = pref::isPlayerTurnOnBehalfOfSomeone(playerId);
     const auto text = std::invoke([&] {
@@ -8865,7 +9020,7 @@ auto drawOfferButton() -> void
         return ctx().localizeText(GameText::YourTurn);
     });
     const auto textSize = measureGuiText(text);
-    const auto textX = pos.x + (totalWidth - textSize.x) * 0.5f;
+    const auto textX = (VirtualW - textSize.x) * 0.5f;
     const auto textY = (pos.y + BidOriginY + BidMenuH - textSize.y) * 0.5f;
     if (isOfferPending() or isOfferUiVisible() or isInitialDealAnimating()) { return textY; };
     if (ctx().isGameFreezed
@@ -9052,7 +9207,7 @@ auto drawMyHand() -> void
         drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
     }
     const auto playerNameCenter = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
-    const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, totalWidth, ctx().myPlayerId);
+    const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId);
     drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
         or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
     drawSpeechBubble({playerNameCenter.x, yourTurnTopY + gap * 2}, ctx().myPlayerId, Left);
@@ -9102,7 +9257,6 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
     drawCards(
         cardFirstLeftTopPos, player, (isRight(drawPosition) ? Negative : Positive) | Vertical, cardCount, cardGapY);
     const auto playerNameCenter = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
-    drawTableFriendButton(playerNameCenter, player, isRight(drawPosition));
     drawWhist(cardLastCenterBottomPos, player, Positive | Vertical) //
         or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
     drawSpeechBubble({playerNameCenter.x, cardFirstLeftTopPos.y - VirtualH / 25.f}, playerId, drawPosition);
@@ -9625,7 +9779,7 @@ auto handleCardClick(
 }
 
 [[nodiscard]] auto makeAwesomeLargeCodepoints()
-{ return std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon, EyeIconHex, EyeSlashIconHex}; }
+{ return std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon}; }
 
 auto loadFonts() -> void
 {
@@ -9633,12 +9787,14 @@ auto loadFonts() -> void
     static constexpr auto FontSizeM = static_cast<int>(VirtualH / 30.f);
     static constexpr auto FontSizeL = static_cast<int>(VirtualH / 11.25f);
     static constexpr auto FontSizeXL = static_cast<int>(VirtualH / 6.f);
+    static constexpr auto FontSizeEye = static_cast<int>(FontSizeXL * 0.15f); // the size the eye is drawn in
     const auto fontPath = fonts("DejaVuSans.ttf");
     const auto fontAwesomePath = fonts("Font-Awesome-7-Free-Solid-900.otf");
     auto codepoints = makeCodepoints();
     auto codepointsLarge = makeCodepointsLarge();
     auto awesomeCodepoints = makeAwesomeCodepoints();
     auto awesomeLargeCodepoints = makeAwesomeLargeCodepoints();
+    auto eyeCodepoints = std::array{EyeIconHex, EyeSlashIconHex};
     ctx().fontS = LoadFontEx(fontPath.c_str(), FontSizeS, std::data(codepoints), std::ssize(codepoints));
     ctx().fontM = LoadFontEx(fontPath.c_str(), FontSizeM, std::data(codepoints), std::ssize(codepoints));
     ctx().fontL = LoadFontEx(fontPath.c_str(), FontSizeL, std::data(codepointsLarge), std::ssize(codepointsLarge));
@@ -9650,7 +9806,10 @@ auto loadFonts() -> void
     SetTextureFilter(ctx().fontM.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontL.texture, TEXTURE_FILTER_BILINEAR);
     SetTextureFilter(ctx().fontAwesome.texture, TEXTURE_FILTER_BILINEAR);
+    ctx().fontEye = LoadFontEx(
+        fontAwesomePath.c_str(), FontSizeEye, std::data(eyeCodepoints), std::ssize(eyeCodepoints));
     SetTextureFilter(ctx().fontAwesomeXL.texture, TEXTURE_FILTER_BILINEAR);
+    SetTextureFilter(ctx().fontEye.texture, TEXTURE_FILTER_BILINEAR);
     setDefaultFont();
 }
 
@@ -10489,11 +10648,11 @@ auto drawScoreSheet() -> void
     rl.DrawLines(borderColor, thick);
     rs.DrawLines(borderColor, thick);
     rm.DrawLines(borderColor, thick);
-    center.DrawLine(e0, thick, borderColor);
-    center.DrawLine(e6, thick, borderColor);
+    smooth::line(center, e0, thick, borderColor);
+    smooth::line(center, e6, thick, borderColor);
     center.DrawLine(a3, thick, borderColor);
-    center.DrawCircle(radius, borderColor);
-    center.DrawCircle(radius - thick, sheetColor);
+    smooth::fillCircle(center, radius, borderColor);
+    smooth::fillCircle(center, radius - thick, sheetColor);
     b0.DrawLine(b1, thick, borderColor);
     b6.DrawLine(b5, thick, borderColor);
     e3.DrawLine(d3, thick, borderColor);
@@ -11045,40 +11204,24 @@ auto drawLadder() -> void
 auto drawLastTrickOrTalonCards(const std::vector<CardNameView>& cards, const float flipScaleX) -> void
 {
     if (std::empty(cards)) { return; }
-    static constexpr auto cardCenterX = CardBorderMargin + CardWidth * 0.5f;
-    static constexpr auto symbolHeight = CardHeight / 2.5f;
-    static constexpr auto slotCompression = 0.84f;
-    static constexpr auto y = VirtualH - BorderMargin - symbolHeight;
-    const auto codepoints = cards | rv::transform(&cardNameCodepoint) | rng::to_vector;
-    const auto scale = symbolHeight / static_cast<float>(ctx().fontL.baseSize);
-    const auto imageWidth = symbolHeight * CardAspectRatio;
-    auto slotWidths = std::vector<float>{};
-    slotWidths.reserve(std::size(codepoints));
-    auto totalWidth = 0.f;
-    for (const auto codepoint : codepoints) {
-        const auto glyph = GetGlyphInfo(ctx().fontL, codepoint);
-        const auto advance = glyph.advanceX > 0 ? static_cast<float>(glyph.advanceX) //
-                                                : static_cast<float>(ctx().fontL.baseSize) * 0.5f;
-        const auto slotWidth = advance * scale * slotCompression;
-        slotWidths.push_back(slotWidth);
-        totalWidth += slotWidth;
-    }
-    if (std::size(codepoints) > 1) {
-        totalWidth += FontSpacing * scale * static_cast<float>(std::size(codepoints) - 1);
-    }
-    const auto startX = cardCenterX - totalWidth * 0.5f;
+    static constexpr auto y = VirtualH - BorderMargin - LastTrickOrTalonCardH;
+    const auto scale = lastTrickOrTalonScale();
+    const auto slotWidths = cards | rv::transform(&lastTrickOrTalonSlotWidth) | rng::to_vector;
+    const auto totalWidth = lastTrickOrTalonWidth(slotWidths);
+    const auto startX = LastTrickOrTalonCenterX - totalWidth * 0.5f;
     auto x = startX;
     for (const auto [i, cardName] : cards | rv::enumerate) {
         const auto slotWidth = slotWidths[i];
-        const auto imageX = x + (slotWidth - imageWidth) * 0.5f;
+        const auto imageX = x + (slotWidth - LastTrickOrTalonCardW) * 0.5f;
         const auto& texture = getSmallCard(cardName).faceTexture();
         const auto sourceRec
             = r::Rectangle{0.f, 0.f, static_cast<float>(texture.width), static_cast<float>(texture.height)};
-        const auto visibleWidth = imageWidth * flipScaleX;
-        const auto destRec = r::Rectangle{imageX + (imageWidth - visibleWidth) * 0.5f, y, visibleWidth, symbolHeight};
+        const auto visibleWidth = LastTrickOrTalonCardW * flipScaleX;
+        const auto destRec = r::Rectangle{
+            imageX + (LastTrickOrTalonCardW - visibleWidth) * 0.5f, y, visibleWidth, LastTrickOrTalonCardH};
         texture.Draw(sourceRec, destRec, {0.f, 0.f}, 0.f, r::Color::White());
         x += slotWidth;
-        if ((i + 1) < std::size(codepoints)) { x += FontSpacing * scale; }
+        if ((i + 1) < std::size(cards)) { x += FontSpacing * scale; }
     }
 }
 
@@ -11897,6 +12040,18 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
+    // a window smaller than the frame averages it (`ScreenShader`); a larger one is as sharp as the filter makes it
+    const auto& screenShader = ctx().screenShader;
+    const auto isAveraged = screenShader.isLoaded and ctx().scale < 1.f;
+    if (isAveraged) {
+        const auto& texture = ctx().target.GetTexture();
+        const auto texel
+            = std::array{1.f / static_cast<float>(texture.width), 1.f / static_cast<float>(texture.height)};
+        const auto footprint = 1.f / ctx().scale;
+        SetShaderValue(screenShader.shader, screenShader.texelLoc, std::data(texel), SHADER_UNIFORM_VEC2);
+        SetShaderValue(screenShader.shader, screenShader.footprintLoc, &footprint, SHADER_UNIFORM_FLOAT);
+        BeginShaderMode(screenShader.shader);
+    }
     ctx().target.GetTexture().Draw(
         r::Rectangle{
             0,
@@ -11904,6 +12059,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             static_cast<float>(ctx().target.GetTexture().width),
             -static_cast<float>(ctx().target.GetTexture().height)}, // flip vertically
         r::Rectangle{ctx().offsetX, ctx().offsetY, VirtualW * ctx().scale, VirtualH * ctx().scale});
+    if (isAveraged) { EndShaderMode(); }
     ctx().window.EndDrawing();
     endKeyInputFrame();
 }
@@ -11988,6 +12144,7 @@ int main(const int argc, const char* const argv[])
     pref::loadCards();
     pref::loadSmallCards();
     pref::loadCardShineShader();
+    pref::loadScreenShader();
     const auto resize
         = []([[maybe_unused]] const int eventType, [[maybe_unused]] const auto* e, [[maybe_unused]] void* ud) {
               pref::updateWindowSize();
