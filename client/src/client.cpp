@@ -1102,14 +1102,6 @@ struct FriendsPanel {
     bool hasSnapshot{}; // the server has told who the friends are since the login
     std::uint64_t viewerTableId{};
     static constexpr auto AnswerTimeout = 30.0; // seconds
-    static constexpr auto MaxRows = 19uz; // more rows than that are scrolled
-    static constexpr auto windowBoxW = VirtualW / 5.5f;
-    bool isVisible{};
-    bool moving{};
-    bool positioned{};
-    r::Vector2 grabOffset{};
-    r::Vector2 windowBoxPos{};
-    r::Rectangle windowBox{};
     std::size_t firstRow{}; // the row the shown rows start with
     std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
     std::optional<PlayerId> friendToRemove;
@@ -1251,7 +1243,6 @@ enum class WindowId : std::uint8_t {
     Login, // with the virtual keyboard under it
     SignUp, // its terms of use first, then its fields, with the virtual keyboard under them
     LoginTerms, // the terms of use at a login of a user who hasn't accepted them yet
-    Friends, // the friends panel of the lobby: always open there
     RemoveFriend, // confirmation opened from the friends panel
     ScoreSheet,
     Scoreboard, // the overall scoreboard
@@ -5474,10 +5465,10 @@ auto drawPendingTooltip() -> void
     ctx().tooltip.clear();
 }
 
-auto drawAgreements(const float reservedTop) -> void
+auto drawAgreements(const float reservedTop) -> float
 {
-    if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
-    withGuiFont(ctx().fontS, [&] {
+    if (not ctx().isLoggedIn or ctx().isGameStarted) { return 0.f; }
+    return withGuiFont(ctx().fontS, [&] {
         const auto agreement = [](const GameText name, const GameText value, const GameText tooltip) {
             return std::tuple{ctx().localizeText(name), ctx().localizeText(value), ctx().localizeText(tooltip)};
         };
@@ -5514,8 +5505,7 @@ auto drawAgreements(const float reservedTop) -> void
         const auto valueLabelWidth = valueTextWidth + labelHorizontalPadding;
         const auto groupBoxWidth = pad + nameLabelWidth + pad + valueLabelWidth + pad;
         static constexpr auto groupBoxHeight = pad * static_cast<float>(agreements.size() + 2);
-        static const auto availableHeight = VirtualH - reservedTop;
-        static const auto anchor = r::Vector2{BorderMargin, reservedTop + (availableHeight - groupBoxHeight) * 0.5f};
+        const auto anchor = r::Vector2{BorderMargin, reservedTop + (VirtualH - reservedTop - groupBoxHeight) * 0.5f};
         const auto valueColumnX = anchor.x + pad + nameLabelWidth + pad;
         const auto mousePos = r::Mouse::GetPosition();
         auto isTooltipVisible = false;
@@ -5545,6 +5535,7 @@ auto drawAgreements(const float reservedTop) -> void
         }
 
         if (isTooltipVisible) { drawTooltip(hoveredTooltipText, mousePos); }
+        return groupBoxHeight;
     });
 }
 
@@ -7809,7 +7800,7 @@ auto drawRowButton(
 // player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend to
 // the party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
 // player has sent (✗ withdraws one). ADD FRIEND under them opens the window of FIND FRIENDS.
-auto drawFriendsPanel() -> void
+auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
     auto& panel = ctx().friendsPanel;
@@ -7818,12 +7809,14 @@ auto drawFriendsPanel() -> void
         sendFriendsRequest();
     }
     static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
-    static constexpr auto pad = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.6f;
+    static constexpr auto pad = 24.f;
     static constexpr auto dotR = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.22f;
     static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
     static constexpr auto buttonGap = pad * 0.4f;
     static constexpr auto addButtonH = rowH * 0.85f;
-    static constexpr auto panelW = FriendsPanel::windowBoxW;
+    static constexpr auto addButtonGap = pad * 0.5f;
+    static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
+    static constexpr auto panelW = VirtualW / 5.5f;
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
     // only who has no party asks to be let into one
@@ -7831,26 +7824,21 @@ auto drawFriendsPanel() -> void
     withGuiFont(ctx().fontS, [&] {
         using enum FriendsRowKind;
         const auto rows = makeFriendsRows(panel);
-        // The panel is as high as the rows it shows, `MaxRows` at most: the rest is scrolled to, with the wheel or
-        // by the bar at the right edge
-        const auto shownRows = std::min(std::size(rows), FriendsPanel::MaxRows);
+        // Reserve space for ADD FRIEND, then show only the whole rows that fit within the height of AGREEMENTS.
+        const auto maxRows = static_cast<std::size_t>((maxHeight - fixedHeight) / rowH);
+        const auto shownRows = std::min(std::size(rows), maxRows);
         const auto maxFirstRow = std::size(rows) - shownRows;
         const auto rowCount = static_cast<float>(shownRows);
-        const auto panelH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 3.f + rowH * rowCount + addButtonH;
-        if (not panel.positioned) {
-            panel.windowBoxPos = r::Vector2{VirtualW - BorderMargin - panelW, (VirtualH - panelH) * 0.5f};
-            panel.positioned = true;
-        }
-        const auto bounds = r::Rectangle{panel.windowBoxPos.x, panel.windowBoxPos.y, panelW, panelH};
-        panel.windowBox = bounds;
-        GuiPanel(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
-        const auto top = bounds.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
+        const auto panelH = maxFirstRow > 0 ? maxHeight : fixedHeight + rowH * rowCount;
+        const auto panelY = reservedTop + (VirtualH - reservedTop - panelH) * 0.5f;
+        const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, panelY, panelW, panelH};
+        GuiGroupBox(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
+        const auto top = bounds.y + pad;
         const auto addButton
-            = r::Rectangle{bounds.x + pad, top + rowH * rowCount + pad, panelW - pad * 2.f, addButtonH};
+            = r::Rectangle{bounds.x + pad, bounds.y + panelH - pad - addButtonH, panelW - pad * 2.f, addButtonH};
         if (GuiButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) { ctx().findFriendsWindow.show(); }
         const auto mousePos = r::Mouse::GetPosition();
-        // the bar and the wheel, and the tooltips of the buttons, are for the mouse that isn't over a window above
-        const auto isMouse = ownsMouse(WindowId::Friends);
+        const auto isMouse = sceneOwnsMouse();
         if (maxFirstRow > 0) {
             const auto trackH = rowH * rowCount;
             // as wide as the other scroll bars of the game, at the right edge inside the border
@@ -11417,7 +11405,7 @@ struct WindowEntry {
     bool (*close)() = nullptr;
     // It takes the keys (typing, Enter, Tab, the arrows): it gets them when it is the topmost open window that does
     bool takesKeys{};
-    // It is moved by its title bar (when there is one: the friends panel only once it is placed)
+    // It is moved by its title bar
     std::optional<WindowDrag> (*drag)() = nullptr;
 };
 
@@ -11457,14 +11445,6 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .takesKeys = true},
-    {.id = WindowId::Friends,
-     .isOpen = [] { return ctx().friendsPanel.isVisible; },
-     .draw = [](float) { drawFriendsPanel(); },
-     .rect = [] { return ctx().friendsPanel.windowBox; },
-     .drag = []() -> std::optional<WindowDrag> {
-         if (not ctx().friendsPanel.positioned) { return {}; } // it is placed when it is drawn first
-         return windowDrag(ctx().friendsPanel);
-     }},
     {.id = WindowId::ScoreSheet,
      .isOpen = [] { return isTableShown() and ctx().scoreSheet.isVisible; },
      .draw =
@@ -11673,7 +11653,7 @@ auto updateOpenWindows() -> void
 
 // The start of a frame, before anything else sees the mouse or the keys:
 // - Escape closes one window: the topmost open one that it closes. The scene gets Enter and Escape only when no
-//   open window takes a key (closes on Escape or takes the keys); the friends panel takes none.
+//   open window takes a key (closes on Escape or takes the keys).
 // - A window that has opened since the last frame goes on top: every way of opening one is caught (a button, the
 //   server: an invitation, a player who left).
 // - The mouse is over the topmost open window that was drawn under it. A press there raises that window first, and
@@ -11770,7 +11750,6 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateMusic(ctx().sound.soundTrack);
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
-    ctx().friendsPanel.isVisible = ctx().isLoggedIn and not ctx().isGameStarted;
     beginWindowFrame();
     handleMousePress();
 
@@ -11816,7 +11795,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     drawFullScreenButton();
     drawPingAndFps();
     drawVersion();
-    drawAgreements(reservedTop);
+    const auto agreementsHeight = drawAgreements(reservedTop);
+    drawFriendsPanel(reservedTop, agreementsHeight);
     drawWindows(reservedTop);
     drawPendingTooltip();
     requestAvatars(); // of the players drawn in this frame
