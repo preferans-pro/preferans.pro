@@ -14,6 +14,9 @@ message PPlayer {
   string player_name = 2;
   bool subscription = 3; // talks to the other players who have one (voice chat)
   int32 avatar_version = 4; // of the picture of the player (see `Avatar`), 0 when they have none
+  // The connection of the player is gone and their seat waits for them (see `PlayerConnectionChanged`). Never set for
+  // the player the message is sent to.
+  bool disconnected = 5;
 }
 
 // What the client of a player is: the browser (the WebAssembly build) or the desktop app
@@ -235,6 +238,15 @@ message PlayerLeft {
   string player_id = 1;
 }
 
+// The connection of a player at the table is gone, or the player has come back: sent to the other players at the
+// table, who keep seeing the player at it (nobody has left, and the game goes on). The seat waits for the player for
+// the time to reconnect; when it is over, everyone gets PlayerLeft. What the player is when a client gets to the table
+// is in `PPlayer.disconnected`.
+message PlayerConnectionChanged {
+  string player_id = 1;
+  bool disconnected = 2; // true: the connection is gone, false: the player is back
+}
+
 enum ReadyCheckState {
   NOT_REQUESTED = 0;
   REQUESTED = 1;
@@ -265,6 +277,7 @@ message PartyState {
 enum FriendStatus {
   OFFLINE = 0;
   ONLINE = 1;
+  DISCONNECTED = 2; // has a seat (and a party) still, but the connection is gone: they may come back
 }
 
 message Friend {
@@ -277,6 +290,7 @@ message Friend {
   // Shared by friends at the same party; zero when offline or looking for a match.
   uint64 party_id = 5;
   int32 avatar_version = 6; // as in PPlayer
+  int64 last_seen_ago_seconds = 7; // only when offline and the server knows when the last session ended
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server

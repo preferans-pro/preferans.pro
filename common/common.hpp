@@ -86,7 +86,7 @@ using PlayerNameView = std::string_view;
 // The version of the picture of a player (`User.avatar_version`), 0 when they have none
 using AvatarVersion = std::int32_t;
 
-using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/, AvatarVersion>;
+using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/, AvatarVersion, bool /*disconnected*/>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
 
@@ -502,6 +502,7 @@ PREF_DEFINE_METHOD_NAME(PingPong)
 PREF_DEFINE_METHOD_NAME(PlayCard)
 PREF_DEFINE_METHOD_NAME(PlayerJoined)
 PREF_DEFINE_METHOD_NAME(PlayerLeft)
+PREF_DEFINE_METHOD_NAME(PlayerConnectionChanged)
 PREF_DEFINE_METHOD_NAME(PlayerTurn)
 PREF_DEFINE_METHOD_NAME(ReadyCheck)
 PREF_DEFINE_METHOD_NAME(SignUpRequest)

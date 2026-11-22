@@ -6,7 +6,8 @@ import pytest
 import sqlite3
 import subprocess
 import pref_pb2
-from conftest import PASSWORD, open_client, recv_until, send_message
+from contextlib import AsyncExitStack
+from conftest import PASSWORD, open_client, recv_until, send_join, send_message
 from websockets import connect
 
 
@@ -84,12 +85,156 @@ async def test_server(server_proc):
         pt2 = await recv_until(ws2, lambda m: m.method == 'PlayerTurn', timeout=5)
         assert pt0.method == pt1.method == pt2.method == 'PlayerTurn'
 
+        async def expect_connection(ws, disconnected):
+            message = await recv_until(ws, lambda m: m.method in ('PlayerConnectionChanged', 'PlayerLeft'))
+            assert message.method == 'PlayerConnectionChanged'
+            change = pref_pb2.PlayerConnectionChanged.FromString(message.payload)
+            assert (change.player_id, change.disconnected) == (ids[0], disconnected)
+
+        await ws0.close()
+        await asyncio.gather(expect_connection(ws1, True), expect_connection(ws2, True))
+
+        # A fresh snapshot also shows the reserved but disconnected seat. Taking over an
+        # active connection doesn't mark that player disconnected on the other clients.
+        ws1 = await open_client(port, 'Player1')
+        snapshot = await recv_until(ws1, lambda m: m.method == 'LoginResponse')
+        response = pref_pb2.LoginResponse.FromString(snapshot.payload)
+        assert response.stage == pref_pb2.GameStage.BIDDING
+        assert {p.player_id: p.disconnected for p in response.players} == dict(zip(ids, (True, False, False)))
+        await recv_until(ws1, lambda m: m.method == 'DealCards')
+
+        ws0 = await connect(f'ws://127.0.0.1:{port}')
+        token = pref_pb2.LoginResponse.FromString(jr0.payload).auth_token
+        await send_message(ws0, 'AuthRequest', pref_pb2.AuthRequest(player_id=ids[0], auth_token=token))
+        snapshot = await recv_until(ws0, lambda m: m.method == 'AuthResponse')
+        response = pref_pb2.AuthResponse.FromString(snapshot.payload)
+        assert response.stage == pref_pb2.GameStage.BIDDING
+        assert not any(p.disconnected for p in response.players)
+        await asyncio.gather(expect_connection(ws1, False), expect_connection(ws2, False))
+        replay = await recv_until(ws0, lambda m: m.method == 'DealCards')
+        assert set(pref_pb2.DealCards.FromString(replay.payload).cards) == set(
+            pref_pb2.DealCards.FromString(dc0.payload).cards)
+
     finally:
         await asyncio.gather(
             ws0.close(code=1000),
             ws1.close(code=1000),
             ws2.close(code=1000),
             return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_friend_connection_status(server_proc):
+    port = server_proc
+    async with connect(f'ws://127.0.0.1:{port}') as observer:
+        await send_join(observer, 'Player0')
+        login = await recv_until(observer, lambda m: m.method == 'LoginResponse')
+        viewer_id = pref_pb2.LoginResponse.FromString(login.payload).player_id
+        friend = await open_client(port, 'Player1')
+
+        async def expect_status(status):
+            await send_message(observer, 'FriendsRequest', pref_pb2.FriendsRequest(player_id=viewer_id))
+            message = await recv_until(observer, lambda m: m.method == 'Friends')
+            friends = pref_pb2.Friends.FromString(message.payload)
+            entry = next(f for f in friends.friends if f.player_name == 'Player1')
+            assert entry.status == status
+            if status != pref_pb2.FriendStatus.OFFLINE:
+                assert not entry.HasField('last_seen_ago_seconds')
+
+        async def expect_refresh():
+            await recv_until(observer, lambda m: m.method == 'FriendsRequest')
+
+        try:
+            await recv_until(friend, lambda m: m.method == 'LoginResponse')
+            await expect_status(pref_pb2.FriendStatus.ONLINE)
+
+            await friend.close()
+            await expect_refresh()
+            await expect_status(pref_pb2.FriendStatus.DISCONNECTED)
+
+            friend = await open_client(port, 'Player1')
+            login = await recv_until(friend, lambda m: m.method == 'LoginResponse')
+            response = pref_pb2.LoginResponse.FromString(login.payload)
+            await expect_refresh()
+            await expect_status(pref_pb2.FriendStatus.ONLINE)
+
+            await send_message(friend, 'Logout', pref_pb2.Logout(
+                player_id=response.player_id, auth_token=response.auth_token))
+            await expect_refresh()
+            await expect_status(pref_pb2.FriendStatus.OFFLINE)
+        finally:
+            await friend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize('matchmaking,accepted_before_drop',
+                         [(True, False), (True, True), (False, True)],
+                         ids=['matchmaking-pending', 'matchmaking-accepted', 'friends-party'])
+async def test_disconnect_during_ready_check(server_proc, matchmaking, accepted_before_drop):
+    async def receive(ws, message_type):
+        message = await recv_until(ws, lambda m: m.method == message_type.__name__)
+        return message_type.FromString(message.payload)
+
+    async with AsyncExitStack() as stack:
+        async def login(name):
+            ws = await stack.enter_async_context(connect(f'ws://127.0.0.1:{server_proc}'))
+            await send_join(ws, name)
+            return ws, await receive(ws, pref_pb2.LoginResponse)
+
+        players = [await login(f'Player{i}') for i in range(3)]
+        host, first = players[0]
+        departing, second = players[1]
+        observer, third = players[2]
+
+        for ws, player in players:
+            if matchmaking:
+                await send_message(ws, 'FindMatch', pref_pb2.FindMatch(player_id=player.player_id))
+            elif ws is not host:
+                invite = pref_pb2.PartyInvite(from_player_id=first.player_id, to_player_id=player.player_id)
+                await send_message(host, 'PartyInvite', invite)
+                await receive(ws, pref_pb2.PartyInvite)
+                reply = pref_pb2.PartyInviteReply(
+                    from_player_id=first.player_id, to_player_id=player.player_id,
+                    state=pref_pb2.PartyInviteState.INVITE_ACCEPTED)
+                await send_message(ws, 'PartyInviteReply', reply)
+            else:
+                continue
+            assert not (await receive(ws, pref_pb2.PartyState)).error
+
+        if not matchmaking:
+            await send_message(host, 'ReadyCheck', pref_pb2.ReadyCheck(
+                player_id=first.player_id, state=pref_pb2.ReadyCheckState.REQUESTED))
+        assert (await receive(observer, pref_pb2.ReadyCheck)).state == pref_pb2.ReadyCheckState.REQUESTED
+
+        # Even a player who has already accepted must be removed from an unconfirmed match.
+        if accepted_before_drop:
+            await send_message(departing, 'ReadyCheck', pref_pb2.ReadyCheck(
+                player_id=second.player_id, state=pref_pb2.ReadyCheckState.ACCEPTED))
+            accepted = await receive(observer, pref_pb2.ReadyCheck)
+            assert (accepted.player_id, accepted.state) == (second.player_id, pref_pb2.ReadyCheckState.ACCEPTED)
+        await departing.close()
+
+        departure = await recv_until(observer, lambda m: m.method in ('PlayerLeft', 'PlayerConnectionChanged'))
+        if matchmaking:
+            assert departure.method == 'PlayerLeft'
+            assert pref_pb2.PlayerLeft.FromString(departure.payload).player_id == second.player_id
+        else:
+            assert departure.method == 'PlayerConnectionChanged'
+            change = pref_pb2.PlayerConnectionChanged.FromString(departure.payload)
+            assert (change.player_id, change.disconnected) == (second.player_id, True)
+
+        reconnected, snapshot = await login('Player1')
+        expected = {second.player_id} if matchmaking else {first.player_id, second.player_id, third.player_id}
+        assert snapshot.kind == pref_pb2.PartyKind.PARTY
+        assert {p.player_id for p in snapshot.players} == expected
+        if matchmaking:
+            await send_message(reconnected, 'FindMatch', pref_pb2.FindMatch(player_id=second.player_id))
+            state = await receive(reconnected, pref_pb2.PartyState)
+            assert {p.player_id for p in state.players} == {first.player_id, second.player_id, third.player_id}
+            restarted = await receive(observer, pref_pb2.ReadyCheck)
+            assert restarted.state == pref_pb2.ReadyCheckState.REQUESTED
 
 
 async def sign_up(port, name, password):

@@ -51,11 +51,18 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
     return table.players.at(*declarerId);
 }
 
-[[nodiscard]] inline auto playersIdents(const Table& table) -> PlayersIdents
+// `viewerId` is the player the list is for: their connection is the one it is sent to, so they never are
+// disconnected in it (it may be that the table doesn't know yet that they are back)
+[[nodiscard]] inline auto playersIdents(const Table& table, const Player::IdView viewerId = {}) -> PlayersIdents
 {
     return players(table)
-        | rv::transform([](const Player& player) {
-               return PlayerIdent{player.id, player.name, player.subscription, player.avatarVersion};
+        | rv::transform([&](const Player& player) {
+               return PlayerIdent{
+                   player.id,
+                   player.name,
+                   player.subscription,
+                   player.avatarVersion,
+                   player.conn.disconnectedAt != 0 and player.id != viewerId};
            })
         | rng::to_vector;
 }
@@ -92,7 +99,9 @@ inline auto sendLoginResponse(
     const Table& table, const ChannelPtr& ch, const Player::IdView playerId, std::string authToken) -> task<>
 {
     co_await sendToOne(
-        ch, makeLoginResponse(table.id, table.stage, table.kind, playerId, std::move(authToken), playersIdents(table)));
+        ch,
+        makeLoginResponse(
+            table.id, table.stage, table.kind, playerId, std::move(authToken), playersIdents(table, playerId)));
 }
 
 // A player who isn't let in learns nothing about the tables
@@ -102,8 +111,13 @@ inline auto sendLoginError(const ChannelPtr& ch, std::string error) -> task<>
 inline auto sendSignUpError(const ChannelPtr& ch, const SignUpError error) -> task<>
 { co_await sendToOne(ch, makeSignUpResponse(error)); }
 
-inline auto sendAuthResponse(const Table& table, const ChannelPtr& ch, const Player::NameView playerName) -> task<>
-{ co_await sendToOne(ch, makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table))); }
+inline auto sendAuthResponse(
+    const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const Player::NameView playerName)
+    -> task<>
+{
+    co_await sendToOne(
+        ch, makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table, playerId)));
+}
 
 // To a player who has come from another table
 inline auto sendPartyStateToOne(const Table& table, const ChannelPtr& ch) -> task<>
@@ -141,6 +155,18 @@ inline auto sendPlayerUpdated(const Table& table, const Player& player) -> task<
 
 inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
 { return sendToAll(table, makePlayerLeft(table.id, std::move(playerId))); }
+
+// The connection of the player is gone, or they are back: the other players at the table are told, without waiting.
+// Nothing is suspended, so the state of the table can't change between what it was told and the caller's next step
+// (the reconnect timer is armed right after it), and a full channel, of a player whose connection is gone too, doesn't
+// hold the table: it loses the message.
+inline auto notifyConnectionChanged(const Table& table, const Player::IdView playerId, const bool disconnected) -> void
+{
+    const auto payload = makePlayerConnectionChanged(table.id, playerId, disconnected);
+    for (const auto& player : players(table)) {
+        if (player.id != playerId) { std::ignore = trySendToOne(player.conn.ch, payload); }
+    }
+}
 
 inline auto sendReadyCheckToOne(
     const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const ReadyCheckState state) -> task<>

@@ -50,12 +50,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_kind(kind);
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
-    for (const auto& [id, name, subscription, avatarVersion] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
+        p->set_disconnected(disconnected);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -190,12 +191,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_name(playerName);
-    for (const auto& [id, name, subscription, avatarVersion] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
+        p->set_disconnected(disconnected);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -226,12 +228,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
     auto result = PartyState{};
     result.set_kind(kind);
-    for (const auto& [id, name, subscription, avatarVersion] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
+        p->set_disconnected(disconnected);
     }
     return makeMessage(result).SerializeAsString();
 }
@@ -319,6 +322,17 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     PREF_DD(tableId, playerId);
     auto result = PlayerLeft{};
     result.set_player_id(std::move(playerId));
+    return makeMessage(result).SerializeAsString();
+}
+
+// The connection of a player at the table is gone, or they are back: they are still at the table
+[[nodiscard]] inline auto makePlayerConnectionChanged(
+    const TableId tableId, const PlayerIdView playerId, const bool disconnected) -> std::string
+{
+    PREF_DD(tableId, playerId, disconnected);
+    auto result = PlayerConnectionChanged{};
+    result.set_player_id(playerId);
+    result.set_disconnected(disconnected);
     return makeMessage(result).SerializeAsString();
 }
 

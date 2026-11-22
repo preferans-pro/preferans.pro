@@ -404,6 +404,7 @@ struct Player {
     int totalMmr{}; // of the current season
     SeasonAwards awards; // of the finished seasons
     bool subscription{}; // talks to the other players who have one (voice chat); not shown
+    bool disconnected{}; // temporarily gone, but still seated
     AvatarVersion avatarVersion{}; // of the picture of the player, 0 without one
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
@@ -1135,10 +1136,14 @@ struct PassGameTalon {
 struct FriendEntry {
     PlayerId id;
     PlayerName name;
-    bool isOnline{};
+    FriendStatus status = FriendStatus::OFFLINE;
     int partySize{}; // the players of the party of the friend, the friend included: more than one when not solo
     std::uint64_t partyId{};
     AvatarVersion avatarVersion{};
+    std::optional<std::int64_t> lastSeenAgo{};
+
+    [[nodiscard]] auto isOnline() const noexcept -> bool
+    { return status == FriendStatus::ONLINE; }
 };
 
 // A friend request that waits for an answer: who asks the player to be friends, or whom the player has asked
@@ -3856,7 +3861,7 @@ auto sendFriendRequestReply(const PlayerId& fromId, const bool accept) -> void
     auto& panel = ctx().friendsPanel;
     const auto it = rng::find(panel.incoming, fromId, &PendingFriendRequest::id);
     if (accept and it != std::end(panel.incoming) and not rng::contains(panel.friends, fromId, &FriendEntry::id)) {
-        panel.friends.push_back({.id = fromId, .name = it->name, .isOnline = false, .partySize = 0, .partyId = 0});
+        panel.friends.push_back({.id = fromId, .name = it->name});
     }
     erasePendingFriendRequest(panel.incoming, fromId);
 }
@@ -4019,6 +4024,7 @@ auto setParty(const auto& response) -> void
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
         player.subscription = p.subscription();
+        player.disconnected = p.disconnected();
         player.avatarVersion = p.avatar_version();
         if (playerId == ctx().myPlayerId) { ctx().hasSubscription = p.subscription(); }
         if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
@@ -4508,6 +4514,15 @@ auto handleAuthResponse(const Message& msg) -> void
     finishLogin(*authResponse);
 }
 
+auto handlePlayerConnectionChanged(const Message& msg) -> void
+{
+    const auto change = makeMethod<PlayerConnectionChanged>(msg);
+    if (not change) { return; }
+    if (const auto it = ctx().players.find(PlayerId{change->player_id()}); it != ctx().players.end()) {
+        it->second.disconnected = change->disconnected();
+    }
+}
+
 auto handlePlayerJoined(const Message& msg) -> void
 {
     auto playerJoined = makeMethod<PlayerJoined>(msg);
@@ -4652,31 +4667,37 @@ auto handleFriends(const Message& msg) -> void
         panel.friends.push_back(
             {.id = PlayerId{f.player_id()},
              .name = PlayerName{f.player_name()},
-             .isOnline = f.status() == FriendStatus::ONLINE,
+             .status = f.status(),
              .partySize = f.party_size(),
              .partyId = f.party_id(),
-             .avatarVersion = f.avatar_version()});
+             .avatarVersion = f.avatar_version(),
+             .lastSeenAgo = f.status() == FriendStatus::OFFLINE and f.has_last_seen_ago_seconds()
+                 ? std::optional{f.last_seen_ago_seconds()}
+                 : std::nullopt});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
-        return std::tie(rhs.isOnline, lhs.name) < std::tie(lhs.isOnline, rhs.name);
+        return lhs.isOnline() == rhs.isOnline() ? lhs.name < rhs.name : lhs.isOnline();
     });
-    // Keep each party together, ordered by its first friend's name. Zero is an unknown party (older servers).
-    auto partyNames = std::map<std::uint64_t, PlayerName>{};
+    // Keep each party together, even when a friend in it loses their connection. Its first friend sets its order.
+    // Zero is an unknown party (older servers).
+    auto partyKeys = std::map<std::uint64_t, std::pair<bool, PlayerName>>{};
     for (const auto& f : panel.friends) {
-        if (f.partyId != 0 and f.partySize > 1) { partyNames.try_emplace(f.partyId, f.name); }
+        if (f.partyId != 0 and f.partySize > 1) { partyKeys.try_emplace(f.partyId, not f.isOnline(), f.name); }
     }
-    rng::stable_sort(panel.friends, [&](const FriendEntry& lhs, const FriendEntry& rhs) {
-        const auto& left = lhs.partyId != 0 and lhs.partySize > 1 ? partyNames.at(lhs.partyId) : lhs.name;
-        const auto& right = rhs.partyId != 0 and rhs.partySize > 1 ? partyNames.at(rhs.partyId) : rhs.name;
-        return std::tie(rhs.isOnline, left, lhs.name) < std::tie(lhs.isOnline, right, rhs.name);
+    rng::stable_sort(panel.friends, {}, [&](const FriendEntry& f) {
+        if (f.partyId != 0 and f.partySize > 1) {
+            const auto& [isAway, name] = partyKeys.at(f.partyId);
+            return std::tuple{isAway, std::string_view{name}, f.partyId};
+        }
+        return std::tuple{not f.isOnline(), std::string_view{f.name}, std::uint64_t{0}};
     });
     // a friend who has gone doesn't answer, nor does one who has taken too long
     const auto now = ctx().window.GetTime();
     std::erase_if(panel.invited, [&](const auto& entry) {
         const auto& [id, askedAt] = entry;
         return now - askedAt >= FriendsPanel::AnswerTimeout
-            or not rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == id and f.isOnline; });
+            or not rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == id and f.isOnline(); });
     });
     if (hadSnapshot and not ctx().isGameStarted) { noticeFriendRequests(oldIncoming, oldOutgoing); }
 }
@@ -5542,6 +5563,7 @@ auto updateWindowSize() -> void
     PREF_X(PartyState) \
     PREF_X(PingPong) \
     PREF_X(PlayCard) \
+    PREF_X(PlayerConnectionChanged) \
     PREF_X(PlayerJoined) \
     PREF_X(PlayerLeft) \
     PREF_X(PlayerTurn) \
@@ -8271,6 +8293,32 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
 // The friends panel, at the right of the lobby (drawFriendsPanel)
 inline constexpr auto FriendsPanelW = VirtualW / 5.5f;
 
+inline constexpr auto ConnectionBadgeBorder = 1.5f;
+inline constexpr auto ConnectionBadgePadX = 8.f;
+
+// The status is centered on the seat's X when it fits and kept within the given edges.
+auto drawConnectionBadge(
+    const GameText label, const r::Vector2 top, const float left, const float right, const float padY = 4.f) -> void
+{
+    const auto text = ctx().localizeText(label);
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    const auto natural = font.MeasureText(text, size, FontSpacing);
+    const auto scale = std::min(1.f, (right - left - ConnectionBadgePadX * 2.f) / natural.x);
+    const auto width = natural.x * scale + ConnectionBadgePadX * 2.f;
+    const auto height = natural.y + padY * 2.f;
+    const auto box
+        = r::Rectangle{std::clamp(top.x - width * 0.5f, left, std::max(left, right - width)), top.y, width, height};
+    smooth::fillRoundedRectangle(box, 1.f, getGuiColor(BACKGROUND_COLOR));
+    smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, yellowColor());
+    font.DrawText(
+        text,
+        {box.x + ConnectionBadgePadX, box.y + (height - natural.y * scale) * 0.5f},
+        size * scale,
+        FontSpacing * scale,
+        getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+}
+
 // The answer of a player to the ready check: a round mark on the edge of their circle at the lower right, or at the
 // lower left when the stars are there, with ✓ for accepted, ✗ for declined, in the colors of the answer (the ones the
 // circle of an animal takes). A picture can't take the color, so it gets a ring of it over its edge too
@@ -8381,9 +8429,10 @@ auto drawConnectedPlayers() -> void
         const auto& [playerAndAvatar, tileW] = entry;
         const auto& [player, avatar] = playerAndAvatar;
         const auto& [id, name] = player;
+        const auto& seat = ctx().player(id);
         const auto [rectColor, textColor] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
             const auto& scheme = ctx().settingsMenu.loadedColorScheme;
-            const auto state = ctx().player(id).readyCheckState;
+            const auto state = seat.readyCheckState;
             if (state == ReadyCheckState::ACCEPTED) {
                 if (scheme == "dracula") { return {getGuiColor(TEXT_COLOR_FOCUSED), getGuiColor(BASE_COLOR_FOCUSED)}; }
                 if (scheme == "genesis") { return {getGuiColor(TEXT_COLOR_PRESSED), getGuiColor(TEXT_COLOR_FOCUSED)}; }
@@ -8414,7 +8463,7 @@ auto drawConnectedPlayers() -> void
         const auto avatarSide = std::max(0.f, namePos.y - pad * 0.5f - avatarTop);
         const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
         const auto radius = avatarSide * 0.5f;
-        const auto* picture = avatarOf(id, ctx().player(id).avatarVersion);
+        const auto* picture = avatarOf(id, seat.avatarVersion);
         if (picture) {
             // on the background itself: a circle under it would show through its smooth edge as a rim
             drawAvatar(*picture, {center.x - radius, center.y - radius, avatarSide, avatarSide});
@@ -8428,7 +8477,7 @@ auto drawConnectedPlayers() -> void
             const auto avatarPos = r::Vector2{center.x - avatarSize.x * 0.5f, center.y - avatarSize.y * 0.5f};
             fontAvatar.DrawText(avatar, avatarPos, size, FontSpacing, textColor);
         }
-        if (const auto state = ctx().player(id).readyCheckState;
+        if (const auto state = seat.readyCheckState;
             state == ReadyCheckState::ACCEPTED or state == ReadyCheckState::DECLINED) {
             drawReadyCheckAnswer(
                 center,
@@ -8449,7 +8498,8 @@ auto drawConnectedPlayers() -> void
                   center.x + radius * std::numbers::sqrt2_v<float> * 0.5f - badge.size.x * 0.5f,
                   center.y + radius * std::numbers::sqrt2_v<float> * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
-        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, ctx().player(id).awards); }
+        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards); }
+        if (seat.disconnected) { drawConnectionBadge(GameText::Connecting, {center.x, y + maxSide}, x, x + tileW); }
         x += tileW + gap;
     }
     const auto isFull = ctx().areAllPlayersJoined();
@@ -8569,6 +8619,20 @@ auto drawRowButton(
         ctx().tooltip = ctx().localizeText(tooltip);
     }
     return isClicked and isEnabled;
+}
+
+[[nodiscard]] auto formatFriendLastSeen(const std::int64_t seconds) -> std::string
+{
+    const auto format = [](const GameText text, const std::int64_t count) {
+        return fmt::format(fmt::runtime(ctx().localizeText(text)), count);
+    };
+    const auto minutes = seconds / 60;
+    const auto hours = minutes / 60;
+    if (minutes < 1) { return ctx().localizeText(GameText::LastSeenJustNow); }
+    if (hours < 1) { return format(GameText::LastSeenMinutesAgo, minutes); }
+    // Keep the more helpful hour count until two whole days have passed.
+    if (hours < 48) { return format(GameText::LastSeenHoursAgo, hours); }
+    return format(GameText::LastSeenDaysAgo, hours / 24);
 }
 
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
@@ -8770,29 +8834,73 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             case Friend: {
                 const auto f = panel.friends[row.index];
+                const auto isOnline = f.isOnline();
+                const auto isDisconnected = f.status == FriendStatus::DISCONNECTED;
                 const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
-                if (f.isOnline) {
+                if (isOnline) {
                     smooth::fillCircle(dot, dotR, greenColor());
+                } else if (isDisconnected) {
+                    const auto color = yellowColor();
+                    const auto halfSlash = dotR * 0.5f;
+                    smooth::ring(dot, dotR - 1.5f, dotR, color);
+                    smooth::line(
+                        {dot.x - halfSlash, dot.y + halfSlash}, {dot.x + halfSlash, dot.y - halfSlash}, 1.5f, color);
                 } else {
                     smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
                 }
-                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not f.isOnline);
+                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not isOnline);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty = f.partySize > 1
                     and not ctx().players.contains(f.id)
                     and (f.partyId == 0 or f.partyId != panel.viewerTableId);
                 const auto name
                     = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
-                withGuiState(STATE_DISABLED, not f.isOnline, [&] {
-                    GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, name.c_str());
-                });
+                const auto nameW = secondButton.x - nameX - pad * 0.5f;
+                if (isDisconnected) {
+                    GuiLabel({nameX, rowTop, nameW, rowH * 0.5f}, name.c_str());
+                    const auto status = ctx().localizeText(GameText::Connecting);
+                    const auto size = ctx().fontSizeS() * 0.85f;
+                    const auto statusW = ctx().fontS.MeasureText(status, size, FontSpacing).x;
+                    const auto scale = std::min(1.f, nameW / statusW);
+                    ctx().fontS.DrawText(
+                        status,
+                        {nameX, centerY + 1.f},
+                        size * scale,
+                        FontSpacing * scale,
+                        getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                } else if (f.status == FriendStatus::OFFLINE) {
+                    const auto age = f.lastSeenAgo ? formatFriendLastSeen(*f.lastSeenAgo)
+                                                   : ctx().localizeText(GameText::LastSeenNever);
+                    const auto& font = ctx().fontS;
+                    const auto nameSize = ctx().fontSizeS();
+                    const auto ageSize = nameSize * 0.85f;
+                    const auto nameBounds = font.MeasureText(name, nameSize, FontSpacing);
+                    const auto ageBounds = font.MeasureText(age, ageSize, FontSpacing);
+                    const auto inset = getStyle(LABEL, BORDER_WIDTH) + getStyle(LABEL, TEXT_PADDING);
+                    const auto left = nameX + inset;
+                    const auto textW = nameW - inset;
+                    // Drawing the name directly avoids ellipsis.
+                    const auto nameScale = nameBounds.x > textW ? textW / nameBounds.x : 1.f;
+                    const auto ageScale = ageBounds.x > textW ? textW / ageBounds.x : 1.f;
+                    const auto nameH = nameBounds.y * nameScale;
+                    const auto ageH = ageBounds.y * ageScale;
+                    static constexpr auto lineGap = 2.f;
+                    const auto nameY = centerY - (nameH + ageH + lineGap) * 0.5f;
+                    const auto ageY = nameY + nameH + lineGap;
+                    const auto color = getGuiColor(LABEL, TEXT_COLOR_DISABLED);
+                    font.DrawText(name, {left, nameY}, nameSize * nameScale, FontSpacing * nameScale, color);
+                    font.DrawText(age, {left, ageY}, ageSize * ageScale, FontSpacing * ageScale, color);
+                } else {
+                    withGuiState(
+                        STATE_DISABLED, not isOnline, [&] { GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str()); });
+                }
                 const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
                 if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
                     panel.friendToRemove = f.id;
                     raiseWindow(WindowId::RemoveFriend);
                     break;
                 }
-                if (not f.isOnline or ctx().players.contains(f.id)) { break; }
+                if (not isOnline or ctx().players.contains(f.id)) { break; }
                 if (panel.invited.contains(f.id)) {
                     withGuiState(STATE_DISABLED, true, [&] { GuiLabel(button, "..."); });
                     break;
@@ -9275,11 +9383,13 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
+    // Match the faded pictures in the friends list without losing the turn or forehand ring.
+    const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
     if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
-        drawAvatar(*picture, dest);
+        drawAvatar(*picture, dest, tint(WHITE));
     } else {
-        smooth::fillCircle(center, radius, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
-        smooth::ring(center, radius - 1.f, radius, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
+        smooth::fillCircle(center, radius, tint(getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
+        smooth::ring(center, radius - 1.f, radius, tint(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL)));
         const auto name = std::string_view{player.name};
         const auto letter = std::string{name.substr(0, nextCharacter(name, 0))};
         const auto fontSize = ctx().fontSizeM();
@@ -9289,7 +9399,7 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
             {center.x - letterSize.x * 0.5f, center.y - letterSize.y * 0.5f},
             fontSize,
             FontSpacing,
-            getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL));
+            tint(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
     }
     const auto color = std::invoke([&] -> std::optional<r::Color> {
         if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed) { return greenColor(); }
@@ -9299,7 +9409,7 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
     if (not color) { return; }
     // over the edge, as the ring of the answer to the ready check
     const auto thick = radius * PlayerRingThickness;
-    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), radius + thick * PlayerRingOutside, *color);
+    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), radius + thick * PlayerRingOutside, tint(*color));
 }
 
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> r::Vector2
@@ -9337,7 +9447,33 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
         const auto gap = textSize.y * PlayerPictureGap;
         const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
         const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
-        drawPlayerCircle(player, {x, anchor.y - side * 0.5f, side, side});
+        const auto picture = r::Rectangle{x, anchor.y - side * 0.5f, side, side};
+        drawPlayerCircle(player, picture);
+        if (player.disconnected and hasShift(shift, Shift::Vertical)) {
+            // Dock the badge just above the name. Slide it away from the avatar if its rounded end would touch the
+            // ring; only lift it if the screen edge prevents that slide.
+            static constexpr auto padY = 1.f;
+            const auto fontSize = ctx().fontSizeS();
+            const auto halfHeight = fontSize * 0.5f + padY;
+            const auto badgeRadius = halfHeight + ConnectionBadgeBorder;
+            const auto dock = textSize.y * 0.5f + 10.f + badgeRadius;
+            const auto radius = side * 0.5f;
+            const auto ringRadius = radius * (1.f + PlayerRingThickness * PlayerRingOutside);
+            const auto clearance = ringRadius + badgeRadius + 2.f;
+            const auto arc
+                = [&](const float offset) { return std::sqrt(std::max(0.f, clearance * clearance - offset * offset)); };
+            const auto text = ctx().localizeText(GameText::Connecting);
+            const auto textWidth = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
+            const auto halfWidth = textWidth * 0.5f + ConnectionBadgePadX;
+            const auto halfSpine = halfWidth - halfHeight;
+            const auto avatarX = picture.x + radius;
+            const auto inset = halfSpine + arc(dock);
+            const auto targetX = isAtRight ? std::min(anchor.x, avatarX - inset) : std::max(anchor.x, avatarX + inset);
+            const auto badgeX = std::clamp(targetX, BorderMargin + halfWidth, VirtualW - BorderMargin - halfWidth);
+            const auto dx = std::max(0.f, std::abs(avatarX - badgeX) - halfSpine);
+            const auto top = anchor.y - std::max(dock, arc(dx)) - halfHeight;
+            drawConnectionBadge(GameText::Connecting, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
+        }
     }
     withGuiFont(ctx().fontL, [&] {
         withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), [&] {
@@ -9775,9 +9911,10 @@ auto drawMyHand() -> void
 auto drawOpponentHand(const DrawPosition drawPosition) -> void
 {
     using enum Shift;
+    const auto isRightSeat = isRight(drawPosition);
     const auto playerId = std::invoke([&] {
         const auto [leftId, rightId] = getOpponentIds();
-        return isRight(drawPosition) ? rightId : leftId;
+        return isRightSeat ? rightId : leftId;
     });
     auto& player = ctx().player(playerId);
     const auto baseCardCount = pref::cardCount(player.hand, drawPosition);
@@ -9790,8 +9927,7 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
     const auto cardCenterX = cardFirstLeftTopPos.x + CardWidth * 0.5f;
     const auto cardFirstCenterTopPos = r::Vector2{cardCenterX, cardFirstLeftTopPos.y};
     const auto cardLastCenterBottomPos = r::Vector2{cardCenterX, cardFirstLeftTopPos.y + totalHeight};
-    drawCards(
-        cardFirstLeftTopPos, player, (isRight(drawPosition) ? Negative : Positive) | Vertical, cardCount, cardGapY);
+    drawCards(cardFirstLeftTopPos, player, (isRightSeat ? Negative : Positive) | Vertical, cardCount, cardGapY);
     const auto playerNameCenter = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
     drawWhist(cardLastCenterBottomPos, player, Positive | Vertical) //
         or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
@@ -10484,16 +10620,14 @@ auto drawToolbarButton(
     const int indexFromRight, const char* icon, const auto onClick, bool isBottom = true, bool isRight = true) -> void
 {
     assert(indexFromRight >= 1);
-    static constexpr auto buttonW = VirtualW / 30.f;
-    static constexpr auto buttonH = buttonW;
     static constexpr auto gapBetweenButtons = BorderMargin / 5.f;
     const auto i = static_cast<float>(indexFromRight);
     const auto bounds = r::Rectangle{
-        isRight ? VirtualW - buttonW * i - BorderMargin - gapBetweenButtons * (i - 1)
-                : BorderMargin + buttonW * (i - 1) + gapBetweenButtons * (i - 1),
-        isBottom ? VirtualH - buttonH - BorderMargin : BorderMargin,
-        buttonW,
-        buttonH};
+        isRight ? VirtualW - ToolbarButtonSize * i - BorderMargin - gapBetweenButtons * (i - 1)
+                : BorderMargin + ToolbarButtonSize * (i - 1) + gapBetweenButtons * (i - 1),
+        isBottom ? VirtualH - ToolbarButtonSize - BorderMargin : BorderMargin,
+        ToolbarButtonSize,
+        ToolbarButtonSize};
     withGuiFont(ctx().fontAwesome, [&] {
         if (GuiButton(bounds, icon)) { onClick(); }
     });

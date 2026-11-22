@@ -368,26 +368,43 @@ TEST_CASE("lobbies")
     {
         befriend(data, {"anna", "boris"});
         befriend(data, {"anna", "clara"});
+        befriend(data, {"anna", "elena"});
+        const auto age = std::chrono::seconds{std::chrono::hours{34}}.count();
+        const auto lastSeen = localTimeSinceEpochInSec() - age;
+        userByPlayerId(data, idOf("boris"))->get().set_last_seen(lastSeen);
         auto& anna = test.auth("anna");
         test.auth("clara");
         auto& dmitri = test.auth("dmitri");
         const auto friendsOf = [&](Client& client) {
             test.send(client, makeFrom<FriendsRequest>(client.id));
-            auto result = std::map<PlayerId, std::pair<PlayerName, FriendStatus>>{};
-            for (const auto& f : received<Friends>(client).back().friends()) {
-                result.emplace(f.player_id(), std::pair{PlayerName{f.player_name()}, f.status()});
-            }
+            auto result = std::map<PlayerId, Friend>{};
+            for (const auto& f : received<Friends>(client).back().friends()) { result.emplace(f.player_id(), f); }
             return result;
         };
-        REQUIRE(
-            friendsOf(anna)
-            == std::map<PlayerId, std::pair<PlayerName, FriendStatus>>{
-                {idOf("boris"), {"boris", FriendStatus::OFFLINE}},
-                {idOf("clara"), {"clara", FriendStatus::ONLINE}},
-            });
+        const auto initial = friendsOf(anna);
+        REQUIRE(std::size(initial) == 3);
+        REQUIRE(initial.at(idOf("clara")).player_name() == "clara");
+        REQUIRE(initial.at(idOf("clara")).status() == FriendStatus::ONLINE);
+        REQUIRE_FALSE(initial.at(idOf("clara")).has_last_seen_ago_seconds());
+        REQUIRE(initial.at(idOf("elena")).status() == FriendStatus::OFFLINE);
+        REQUIRE_FALSE(initial.at(idOf("elena")).has_last_seen_ago_seconds());
+
+        const auto& offline = initial.at(idOf("boris"));
+        REQUIRE(offline.player_name() == "boris");
+        REQUIRE(offline.status() == FriendStatus::OFFLINE);
+        REQUIRE(offline.has_last_seen_ago_seconds());
+        REQUIRE(offline.last_seen_ago_seconds() >= age);
+        REQUIRE(offline.last_seen_ago_seconds() <= localTimeSinceEpochInSec() - lastSeen);
         REQUIRE(std::empty(friendsOf(dmitri)));
-        test.auth("boris");
-        REQUIRE(friendsOf(anna).at(idOf("boris")).second == FriendStatus::ONLINE);
+        auto& boris = test.auth("boris");
+        const auto online = friendsOf(anna).at(idOf("boris"));
+        REQUIRE(online.status() == FriendStatus::ONLINE);
+        REQUIRE_FALSE(online.has_last_seen_ago_seconds());
+        test.send(boris, makeFrom<Logout>(boris.id));
+        const auto loggedOut = friendsOf(anna).at(idOf("boris"));
+        REQUIRE(loggedOut.status() == FriendStatus::OFFLINE);
+        REQUIRE(loggedOut.has_last_seen_ago_seconds());
+        REQUIRE(loggedOut.last_seen_ago_seconds() < offline.last_seen_ago_seconds());
         // nobody asks for the friends of somebody else
         const auto size = std::size(dmitri.inbox);
         test.send(dmitri, makeFrom<FriendsRequest>(anna.id));

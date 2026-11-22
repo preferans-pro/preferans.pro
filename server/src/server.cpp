@@ -267,7 +267,9 @@ auto restartTrustCheckDecision(Table& table, const Player::IdView secondDefender
     return result;
 }
 
-// The connection of `session` takes the seat of the player over from their previous one
+// The connection of `session` takes the seat of the player over from their previous one. If the seat was waiting for
+// the player (the connection of the previous session was gone), the others are told that they are back at once,
+// before anything is waited for: a newer connection may take the seat over meanwhile, and it finds nothing to tell.
 auto prepareNewSession(
     Table& table, const Player::IdView playerId, PlayerSession& session, const PlayerSession::Id sessionId) -> task<>
 {
@@ -284,7 +286,8 @@ auto prepareNewSession(
     session.playerId = playerId;
     session.playerName = player.name; // keep the first connected player's name
     session.tableId = table.id;
-    player.conn.disconnectedAt = 0;
+    // `isLeaving` stays until the new connection has its state (`reconnectPlayer`): no game starts before that
+    if (std::exchange(player.conn.disconnectedAt, 0) != 0) { notifyConnectionChanged(table, playerId, false); }
     if (player.conn.reconnectTimer) { player.conn.cancelReconnectTimer(table.id); }
     // the channel might be already close
     if (player.conn.ch->is_open()) { co_await player.conn.closeStream(table.id); }
@@ -357,6 +360,16 @@ auto openCardsAndLetAnotherWhisterPlay(Table& table) -> task<>
         and not table.isGameStarting;
 }
 
+auto startGame(Table& table) -> task<>;
+
+// Everyone at the table has answered the ready check, and nobody is giving up the seat (see `Player::isLeaving`)
+[[nodiscard]] auto isEveryoneReady(const Table& table) -> bool
+{
+    return std::size(table.players) == NumberOfPlayers and rng::all_of(players(table), [](const Player& player) {
+               return player.readyCheckState == ReadyCheckState::ACCEPTED and not player.isLeaving;
+           });
+}
+
 auto reconnectPlayer(
     Table& table,
     const ChannelPtr& ch,
@@ -367,6 +380,8 @@ auto reconnectPlayer(
     co_await prepareNewSession(table, playerId, session, sessionId);
     // the player may have been removed while the previous connection was being closed
     if (not table.isSeated(session)) { co_return; }
+    // `isLeaving` stays set here (see below): the awaits of the bootstrap may let another connection take the seat over
+    // or another answer of the ready check in
     table.player(playerId).conn.replaceChannel(table.id, ch);
     PREF_DD(table.id, session.playerName, session.playerId, session.id);
     const auto players = pref::players(table);
@@ -388,6 +403,16 @@ auto reconnectPlayer(
         for (auto&& [id, check] : readyChecks) { co_await sendReadyCheckToOne(table, ch, id, check); }
         // the leagues of the players, for their badges
         co_await sendLadderToOne(table, ch);
+        // A newer connection has the seat, which is the one that goes on: it finds the mark still set
+        if (not table.isSeated(session)) { co_return; }
+        // The seat is kept: a removal that was on its way gives it up for no one. The mark, set until now, held the
+        // game back while this connection got its state, and nobody has started it for the player: this connection
+        // does, the last one to get here. Nothing is waited for between taking the mark and the start, and the
+        // player has no game to be told of (the stage is `UNKNOWN`): the deal goes to their channel once, with the
+        // game. Not if the game has started meanwhile (`isMatchReady`).
+        if (std::exchange(table.player(playerId).isLeaving, false) and isMatchReady(table) and isEveryoneReady(table)) {
+            co_await startGame(table);
+        }
         co_return;
     }
     // TODO: combine all the messages in a batch
@@ -607,7 +632,8 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     co_return moved;
 }
 
-// Waits for the player to come back and removes them otherwise.
+// Waits for the player to come back and removes them otherwise. The others at the table and the friends of the player
+// are told that the connection is gone, and told again if they come back.
 // The table is held: it may be closed in the meantime.
 auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<>
 {
@@ -616,9 +642,38 @@ auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<
     PREF_DD(table.id, playerId);
     // nothing to wait for when the player has left or another connection took the seat over
     if (not table.isSeated(session)) { co_return; }
+    // The three players of a match are being asked whether they are ready: the other two wait for this one, so the
+    // seat doesn't wait for them to come back. The player leaves as one who logs out does, and the others are told to
+    // look again. A party of friends keeps the seat, and so does a game that has started (`isGameStarting` included).
+    if (isMatchReady(table)) {
+        PREF_I("{}, {}, disconnected during the ready check of a match", PREF_V(table.id), PREF_V(playerId));
+        // Marked with no suspension after the check above: the last answer of the others may arrive while the shared
+        // state is asked for the seat, and no game starts with a player who is on the way out (`isEveryoneReady`,
+        // `startGame`). A game that is starting already (`isGameStarting`) has made `isMatchReady` false: its players
+        // keep their seats, and nobody is removed from a game that is recorded.
+        table.player(playerId).isLeaving = true;
+        co_await removePlayer(table, playerId, session.id);
+        // The seat is given up: the player is gone with the mark, the players left are reset (`clearGameState`), and
+        // the check starts again with the next one who joins. Or another connection of the player took the seat over
+        // meanwhile: the mark stays for it, which clears it when it has its channel (`reconnectPlayer`) and starts the
+        // game that was held back. Or the shared state didn't give the seat up as a newer session of the player has
+        // it, and this session has it still: the mark stays for that session too, and the code below handles this
+        // one as any lost connection.
+        if (not table.isSeated(session)) { co_return; }
+    }
+    // The shared state tells whether the seat is still held by this session: a newer connection of the player may be
+    // on its way to the table, which doesn't know it yet. Their friends are told if it is.
+    const auto holdsSeat = co_await table.shared.setDisconnected(table.id, playerId, session.id);
+    // the player may have come back or left while the shared state was asked
+    if (not table.isSeated(session)) { co_return; }
     auto& player = table.player(playerId);
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(table.ex); }
-    player.conn.disconnectedAt = localTimeSinceEpochInSec();
+    // Nothing is waited for from here to the wait for the timer, so a connection that comes back can't be missed: it
+    // finds the timer armed and the player marked, and cancels the one and clears the other.
+    if (holdsSeat) {
+        player.conn.disconnectedAt = localTimeSinceEpochInSec();
+        notifyConnectionChanged(table, playerId, true);
+    }
     player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
     if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
         if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
@@ -1017,7 +1072,7 @@ auto joinTable(
     } else if (auto* loggedIn = std::get_if<LoggedIn>(&joinedAs)) {
         co_await sendLoginResponse(table, ch, playerId, std::move(loggedIn->authToken));
     } else {
-        co_await sendAuthResponse(table, ch, session.playerName);
+        co_await sendAuthResponse(table, ch, playerId, session.playerName);
     }
     if (not isNew) {
         co_await reconnectPlayer(table, ch, playerId, session, sessionId);
@@ -1278,19 +1333,15 @@ auto handleReadyCheck(Table& table, const Message& msg) -> task<bool>
         }
     }
     table.player(playerId).readyCheckState = (state == ReadyCheckState::REQUESTED) ? ReadyCheckState::ACCEPTED : state;
-    const auto isEveryoneReady = [&] {
-        return std::size(table.players) == NumberOfPlayers
-            and rng::all_of(players(table), equalTo(ReadyCheckState::ACCEPTED), &Player::readyCheckState);
-    };
     // Decided before the message is forwarded: the players may answer at the same moment,
     // and only the answer that completes the check starts the game
-    const auto isCheckCompleted = isEveryoneReady();
+    const auto isCheckCompleted = isEveryoneReady(table);
     const auto isLeaving = state == ReadyCheckState::DECLINED
         and table.kind == PartyKind::MATCH
         and table.stage == GameStage::UNKNOWN
         and not table.isGameStarting;
     co_await forwardToAllExcept(table, msg, playerId);
-    if (isCheckCompleted and isEveryoneReady()) { co_await startGame(table); }
+    if (isCheckCompleted and isEveryoneReady(table)) { co_await startGame(table); }
     co_return isLeaving;
 }
 
@@ -1706,14 +1757,18 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     const auto friends = co_await server.shared.friends(session.playerId);
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
-    for (const auto& [id, name, isOnline, partySize, partyId, avatarVersion] : friends.friends) {
+    for (const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo] :
+         friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
         f->set_player_name(name);
-        f->set_status(isOnline ? FriendStatus::ONLINE : FriendStatus::OFFLINE);
+        f->set_status(
+            not isOnline ? FriendStatus::OFFLINE
+                         : (isDisconnected ? FriendStatus::DISCONNECTED : FriendStatus::ONLINE));
         f->set_party_size(partySize);
         f->set_party_id(partyId);
         f->set_avatar_version(avatarVersion);
+        if (lastSeenAgo) { f->set_last_seen_ago_seconds(*lastSeenAgo); }
     }
     const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
         for (const auto& [id, name, avatarVersion] : requests) {

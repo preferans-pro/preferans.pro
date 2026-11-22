@@ -32,6 +32,7 @@ inline constexpr auto MyCardBorderMarginY = CardHeight / 10.8f;
 inline constexpr auto CardInnerMargin = VirtualW / 100.f;
 inline constexpr auto FontSpacing = 1.f;
 inline constexpr auto BorderMargin = VirtualW / 52.f;
+inline constexpr auto ToolbarButtonSize = VirtualW / 30.f;
 inline constexpr auto ScrollBarWidth = static_cast<int>(VirtualW / 106.f);
 inline constexpr auto MenuX = VirtualW - CardBorderMargin - CardWidth - CardInnerMargin;
 
@@ -406,6 +407,11 @@ enum class GameLang : std::size_t {
     PREF_X(RemoveFromFriends, "Remove from friends", "Видалити з друзів", "Удалить из друзей")                         \
     PREF_X(RemoveFriendTitle, "REMOVE FRIEND", "ВИДАЛИТИ ДРУГА", "УДАЛИТЬ ДРУГА")                                      \
     PREF_X(ConfirmRemoveFriend, "Remove {} from friends?", "Видалити {} з друзів?", "Удалить {} из друзей?")          \
+    PREF_X(LastSeenNever, "never", "ніколи", "никогда")                                                               \
+    PREF_X(LastSeenJustNow, "just now", "щойно", "только что")                                                         \
+    PREF_X(LastSeenMinutesAgo, "{}m ago", "{} хв тому", "{} мин назад")                                                \
+    PREF_X(LastSeenHoursAgo, "{}h ago", "{} год тому", "{} ч назад")                                                   \
+    PREF_X(LastSeenDaysAgo, "{}d ago", "{} дн. тому", "{} дн. назад")                                                   \
     PREF_X(WantsToBeFriends, "wants to be your friend.", "хоче додати вас у друзі.", "хочет добавить вас в друзья.")   \
     PREF_X(AcceptedFriendRequest, "accepted your friend request.", "прийняв(ла) ваш запит у друзі.", "принял(а) вашу заявку в друзья.") \
     PREF_X(NowFriends, "You are friends now.", "Тепер ви друзі.", "Теперь вы друзья.")                                 \
@@ -440,6 +446,7 @@ enum class GameLang : std::size_t {
     PREF_X(PressEnterToLogIn, "Press Enter to log in.", "Натисніть «Увійти».", "Нажмите «Войти».")                     \
     PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
     PREF_X(PlayerLeftTheGame, "left the game.", "покинув(а) гру.", "покинул(ла) игру.")                                \
+    PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
     PREF_X(PlayerIsBusy, "The player is busy.", "Гравець зайнятий.", "Игрок занят.")                                   \
     PREF_X(PlayerIsOffline, "The player is offline.", "Гравець не в мережі.", "Игрок не в сети.")                      \
     PREF_X(Poker, "Poker", "Покерна", "Покерная")                                                                      \

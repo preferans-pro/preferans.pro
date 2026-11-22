@@ -85,6 +85,11 @@ struct Player {
     std::string howToPlayChoice;
     int tricksTaken{};
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
+    // The connection was lost during the ready check of a match, and the seat is being given up in the shared state:
+    // the player isn't ready for the check meanwhile (`isEveryoneReady`), so no game starts with them. It goes with the
+    // player when the seat is given up, or is cleared by the connection that takes the seat over, once that has its
+    // channel and its state (`reconnectPlayer`), which then starts the game the mark held back. `clear` leaves it.
+    bool isLeaving{};
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
 

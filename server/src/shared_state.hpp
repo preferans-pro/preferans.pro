@@ -84,10 +84,12 @@ struct Moved {
 struct FriendData {
     PlayerId id;
     PlayerName name;
-    bool isOnline{};
+    bool isOnline{}; // has a seat: also while their connection is gone and the seat waits for them
+    bool isDisconnected{}; // online, and the connection is gone
     std::int32_t partySize{}; // the players of their party, them included; zero when offline or looking for a match
     TableId partyId{};
     AvatarVersion avatarVersion{};
+    std::optional<std::int64_t> lastSeenAgo;
 };
 
 // A friend request that waits for an answer: who has asked the player, or whom the player has asked
@@ -239,6 +241,12 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         store.endLogin(id, playerId, duration);
         store.save();
+        // A logout can release the seat before the session end is recorded.
+        if (not lobbies->findByPlayer(playerId)) {
+            if (const auto user = userByPlayerId(std::as_const(store), playerId)) {
+                notifyPlayers(user->get().friends());
+            }
+        }
     }
 
     // Something has happened to an account or to the server, see `GameStore::recordEvent`. Returns its ID.
@@ -726,6 +734,8 @@ struct SharedState {
         auto table = tableByPlayer(playerId);
         if (not table) { table = openTableFor(playerId); }
         if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
+        // a connection has come: the player is back, if they were gone
+        disconnectedPlayers.erase(playerId);
         notifyFriendsOf(playerId);
         co_return Seat{
             .table = std::move(table),
@@ -744,11 +754,26 @@ struct SharedState {
         if (not holdsSeat(tableId, playerId, sessionId)) { co_return Unseated::SeatNotHeld; }
         const auto oldLobby = lobbies->find(tableId);
         sessions.erase(sessions.find(playerId));
+        disconnectedPlayers.erase(playerId);
         friendSubscribers.erase(playerId);
         dropInvitesOf(playerId);
         const auto closed = leaveLobby(tableId, playerId);
         if (oldLobby) { notifyFriends(*oldLobby); }
         co_return closed ? Unseated::Closed : Unseated::Left;
+    }
+
+    // The connection of the session is gone, and the seat waits for the player to come back. Returns whether the
+    // session holds the seat (the one at the table, with that session): not when the player has left, or has a newer
+    // session, whose connection is on its way to the table. Nothing changes then, and the player isn't disconnected:
+    // that is how a connection that is closed because another one took the seat over is told from the one that is
+    // lost. The friends who look at the list of friends get it again, with the player disconnected, once.
+    [[nodiscard]] auto setDisconnected(const TableId tableId, const PlayerIdView playerId, const SessionId sessionId)
+        -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not holdsSeat(tableId, playerId, sessionId)) { co_return false; }
+        if (disconnectedPlayers.emplace(playerId).second) { notifyFriendsOf(playerId); }
+        co_return true;
     }
 
     // The player, who sits at the table with that session, goes to another one: into the party they were invited
@@ -797,28 +822,34 @@ struct SharedState {
     }
 
     // The friends of the player, and the friend requests that wait for an answer, the ones the player has got and the
-    // ones they have sent. The friends who have a seat are online: a friend whose connection is gone is, while their
-    // seat waits for them.
+    // ones they have sent. The friends who have a seat are online: a friend whose connection is gone is too, while
+    // their seat waits for them, and is told so (`FriendData::isDisconnected`).
     [[nodiscard]] auto friends(const PlayerIdView playerId) -> task<FriendsData>
     {
         co_await exec::reschedule_coroutine_on(sch);
         auto result = FriendsData{};
         const auto user = userByPlayerId(std::as_const(store), playerId);
         if (not user) { co_return result; }
+        const auto now = localTimeSinceEpochInSec();
         for (const auto& friendId : user->get().friends()) {
             userByPlayerId(std::as_const(store), friendId) | OnValue([&](const User& friendUser) {
                 const auto tableId = lobbies->findByPlayer(friendId);
                 const auto lobby = tableId ? lobbies->find(*tableId) : std::nullopt;
                 const auto isParty = lobby and lobby->kind == PartyKind::PARTY;
+                const auto lastSeen = friendUser.last_seen();
                 result.friends.push_back(
                     FriendData{
                         .id = PlayerId{friendId},
                         .name = PlayerName{friendUser.player_name()},
                         .isOnline = tableId.has_value(),
+                        .isDisconnected = tableId.has_value() and disconnectedPlayers.contains(friendId),
                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
                         .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0,
                         .partyId = isParty ? tableId.value_or(0) : 0,
-                        .avatarVersion = friendUser.avatar_version()});
+                        .avatarVersion = friendUser.avatar_version(),
+                        .lastSeenAgo = not tableId and lastSeen > 0
+                            ? std::optional{std::max<std::int64_t>(0, now - lastSeen)}
+                            : std::nullopt});
             });
         }
         const auto requestsOf = [&](const auto& ids) {
@@ -918,7 +949,8 @@ struct SharedState {
         if (lobby->isFull()) { co_return error(PartyIsFull); }
         const auto friendTableId = lobbies->findByPlayer(friendId);
         auto table = friendTableId ? tableById(*friendTableId) : nullptr;
-        if (not table) { co_return error(PlayerIsOffline); }
+        // a friend whose connection is gone can't answer, and nothing would remind them when they come back
+        if (not table or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
         if (friendTableId == tableId) { co_return error(PlayerIsBusy); } // is in the party already
         invites[PlayerId{friendId}][tableId].insert(PlayerId{playerId});
         invitesByTable[tableId].insert(PlayerId{friendId});
@@ -944,7 +976,7 @@ struct SharedState {
         if (lobby->kind != PartyKind::PARTY or std::size(lobby->players) != 1) { co_return error(NotSolo); }
         const auto partyId = lobbies->findByPlayer(friendId);
         const auto party = partyId ? lobbies->find(*partyId) : std::nullopt;
-        if (not party) { co_return error(PlayerIsOffline); }
+        if (not party or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
         if (party->kind != PartyKind::PARTY) { co_return error(PlayerIsBusy); }
         if (party->isFull()) { co_return error(PartyIsFull); }
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -1085,6 +1117,7 @@ struct SharedState {
         auto closing = std::exchange(tables, {});
         for (const auto& [tableId, _] : closing) { lobbies->remove(tableId); }
         sessions.clear();
+        disconnectedPlayers.clear();
         invites.clear();
         invitesByTable.clear();
         co_return closing;
@@ -1129,6 +1162,9 @@ struct SharedState {
     std::chrono::milliseconds standingsRefresh = 1s;
     SessionId lastSessionId{};
     std::map<PlayerId, SessionId, std::less<>> sessions; // the latest session of every seated player
+    // The seated players whose connection is gone, and whose seat waits for them (in memory only, nothing is stored):
+    // a new session or the leaving of the player ends it, see `setDisconnected`
+    std::set<PlayerId, std::less<>> disconnectedPlayers;
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
     bool isSaving{};
     bool isStopping{};
