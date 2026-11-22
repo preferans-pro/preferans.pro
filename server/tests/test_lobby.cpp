@@ -953,6 +953,9 @@ TEST_CASE("lobbies")
         {
             test.readyCheck(clients);
             REQUIRE(table->phase() == TablePhase::Game);
+            const auto loginId = boris.session.login.id;
+            const auto token = hashToken(hex2bytes(boris.authToken));
+            REQUIRE(loginId != 0);
             test.leaveParty(boris);
             REQUIRE(table->phase() == TablePhase::Lobby);
             REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
@@ -963,6 +966,16 @@ TEST_CASE("lobbies")
             // the one who left is told where they are now instead
             REQUIRE(std::empty(received<DealFinished>(boris)));
             REQUIRE(idsIn(received<PartyState>(boris).back()) == idsOf({"boris"}));
+            REQUIRE(boris.session.login.id == loginId);
+            REQUIRE(verifyPlayerIdAndAuthToken(data, boris.id, token));
+
+            // Only logging out from the lobby ends the login and revokes its token.
+            auto logout = makeFrom<Logout>(boris.id);
+            logout.set_auth_token(boris.authToken);
+            test.send(boris, logout);
+            REQUIRE(boris.session.login.id == 0);
+            REQUIRE_FALSE(verifyPlayerIdAndAuthToken(data, boris.id, token));
+            REQUIRE_FALSE(server.shared.lobbies->findByPlayer(boris.id));
         }
 
         SECTION("but not for a table the server has no room for")

@@ -50,6 +50,7 @@ inline constexpr auto MicOffIcon = "";
 inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
 inline constexpr auto KeyboardIcon = "";
+inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto LeagueIcon = "\uf3ed"; // shield-halved
 inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
 inline constexpr auto ChampionIcon = "\uf521"; // crown
@@ -295,7 +296,11 @@ enum class GameLang : std::size_t {
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
-    PREF_X(LogOutOfTheAccount, "Leave the game and log out?","Покинути гру та вийти?", "Покинуть игру и выйти?")       \
+    PREF_X(LogOutOfTheAccount, "Log out of your account?", "Вийти з акаунта?", "Выйти из аккаунта?")                   \
+    PREF_X(LeaveGameTitle, "LEAVE GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                              \
+    PREF_X(LeaveGameConfirm, "Do you want to leave the game?\nThe game will end for everyone.\nYou may receive a penalty.", \
+                             "Ви точно хочете вийти з гри?\nГра закінчиться для всіх.\nВи можете отримати штраф.",     \
+                             "Точно хотите выйти из игры?\nИгра закончится для всех.\nВы можете получить штраф.")     \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
     PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛЕННЯ АКАУНТА", "УДАЛЕНИЕ АККАУНТА")                             \
     PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \

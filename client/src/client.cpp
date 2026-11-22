@@ -885,8 +885,12 @@ struct SignUp {
     bool areTermsAccepted{};
 };
 
+// What the toolbar's last button asks: to log out in the lobby, to leave the game during one
+enum class LogoutMode { LogOut, LeaveGame };
+
 struct LogoutMessage {
     bool isVisible{};
+    LogoutMode mode{}; // what it was opened for
     static constexpr auto windowBoxW = VirtualW / 5.f + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
     r::Vector2 grabOffset{};
     bool moving{};
@@ -1561,6 +1565,9 @@ struct Context {
     bool isGameFreezed{};
     double tick = 0.0;
     bool isGameStarted{};
+    // Counts the games the client has dropped (it left or lost the seat, was logged out, the game ended): what a
+    // callback that waits for a game to start, to be played or to end checks to know that it is still the same one
+    std::uint64_t gameEpoch{};
     bool isGameOver{};
     bool isDealFinished{};
 
@@ -4772,9 +4779,11 @@ auto handlePartyState(const Message& msg) -> void
     if (not state) { return; }
     if (const auto& error = state->error(); not std::empty(error)) {
         PREF_DW(error);
-        showPartyNotice(localizePartyError(error));
+        // The player stays where they were. In a game it is the refusal of LEAVE GAME, told at the table.
+        showPartyNotice(localizePartyError(error), ctx().isGameStarted ? GameText::LeaveGameTitle : GameText::PARTY);
         return;
     }
+    ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
     PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
     // Friends at our old table become visible as another party as soon as setParty runs. Update the cached
     // snapshot first, so it doesn't briefly include us while the server's next friends response is in flight.
@@ -4832,14 +4841,24 @@ auto handleForehand(const Message& msg) -> void
 auto handleDealCards(const Message& msg) -> void
 {
     ctx().isDealFinished = false;
+    // The delays below belong to the game that is starting: a player who has left it by then (logged out, lost the
+    // seat, went to the lobby) isn't brought into it, and doesn't hear its sounds and music in the lobby
+    const auto isSameGame = [epoch = ctx().gameEpoch] { return ctx().isLoggedIn and ctx().gameEpoch == epoch; };
     if (not ctx().isGameStarted) {
-        waitFor(1s, [] { playSound(ctx().sound.gameAboutToStarted); });
-        waitFor(3s, [] {
+        waitFor(1s, [isSameGame] {
+            if (isSameGame()) { playSound(ctx().sound.gameAboutToStarted); }
+        });
+        waitFor(3s, [isSameGame] {
+            if (not isSameGame()) { return; }
             ctx().isGameStarted = true;
             resetReadyCheck();
             playSound(ctx().sound.gameStarted);
             playSound(ctx().sound.dealCards);
-            waitFor(5s, [] { playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused); });
+            waitFor(5s, [isSameGame] {
+                if (isSameGame() and ctx().isGameStarted) {
+                    playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
+                }
+            });
         });
     }
     auto dealCards = makeMethod<DealCards>(msg);
@@ -4867,8 +4886,11 @@ auto handleDealCards(const Message& msg) -> void
         if (ctx().isGameStarted) {
             startInitialDealAnimations();
         } else {
-            waitFor(3s, [] {
-                if (ctx().isGameStarted && ctx().areAllPlayersJoined() && !ctx().myPlayer().hand.empty()) {
+            waitFor(3s, [isSameGame] {
+                if (isSameGame()
+                    && ctx().isGameStarted
+                    && ctx().areAllPlayersJoined()
+                    && !ctx().myPlayer().hand.empty()) {
                     startInitialDealAnimations();
                 }
             });
@@ -5238,7 +5260,11 @@ auto handleDealFinished(const Message& msg) -> void
         | rv::transform(unpair([](const auto& playerId, const auto& mmr) { return std::pair{playerId, mmr}; }))
         | rng::to<std::map<PlayerId, std::int32_t>>();
     if (not std::empty(ctx().myPlayer().hand)) { ctx().scoreSheet.isVisible = true; }
-    const auto overGame = [] {
+    // Drops this game after its end screen has been shown for a while. A player who has left it meanwhile (to the
+    // lobby, to another game, logged out) isn't touched: what the client has by then isn't this game's.
+    const auto overGame = [epoch = ctx().gameEpoch] {
+        if (ctx().gameEpoch != epoch) { return; }
+        ++ctx().gameEpoch;
         ctx().sound.stopAllMusic();
         ctx().clear();
         ctx().scoreSheet.clear();
@@ -5581,6 +5607,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         and getCloseReason(e->code) == "Policy violation"
         and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
+        ctx().logoutMessage.isVisible = false;
+        ++ctx().gameEpoch; // the seat is lost: nothing of its game is waited for anymore
         return EM_TRUE;
     }
     // TODO: draw error message: e.g., server is down, etc.
@@ -7335,6 +7363,9 @@ auto drawLoginTerms(const float reservedTop) -> void
 [[nodiscard]] auto logoutMessageRect() noexcept -> r::Rectangle
 { return makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos); }
 
+[[nodiscard]] auto currentLogoutMode() -> LogoutMode
+{ return ctx().isGameStarted ? LogoutMode::LeaveGame : LogoutMode::LogOut; }
+
 [[nodiscard]] auto talonDiscardPopUpRect() noexcept -> r::Rectangle
 { return makeMessageBoxRectFromTopLeft(ctx().talonDiscardPopUp.windowBoxPos); }
 
@@ -7376,6 +7407,8 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     }
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
+    ++ctx().gameEpoch; // what waits for a game to start, to be played or to end isn't of the next login
+    ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
     ctx().sound.stopAllMusic();
     ctx().clear();
     ctx().scoreSheet.clear();
@@ -7388,26 +7421,36 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     emscripten_websocket_close(ctx().ws, 1000, reason);
 }
 
+// The confirmation of the toolbar's last button. In the lobby it logs out. During a game it leaves the game: the server
+// ends it for everyone and answers with the player's new party (`handlePartyState`), or refuses (`drawPartyNotice`).
+// It is closed, not turned into the other question, when the session ends or the game starts or ends meanwhile.
 auto drawLogoutMessage() -> void
 {
-    if (not ctx().logoutMessage.isVisible) { return; }
-    assert(ctx().isLoggedIn);
-    const auto messageBox = logoutMessageRect();
+    auto& message = ctx().logoutMessage;
+    if (not message.isVisible) { return; }
+    if (not ctx().isLoggedIn or message.mode != currentLogoutMode()) {
+        message.isVisible = false;
+        return;
+    }
+    const auto isLeaving = message.mode == LogoutMode::LeaveGame;
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        const auto logoutText = ctx().localizeText(GameText::LogOut);
-        const auto areYouSureText = ctx().localizeText(GameText::LogOutOfTheAccount);
-        const auto yesNoText = std::format(
-            "{};{}", //
-            ctx().localizeText(GameText::Yes),
-            ctx().localizeText(GameText::No));
-        return GuiMessageBox(messageBox, logoutText.c_str(), areYouSureText.c_str(), yesNoText.c_str());
+        const auto title = ctx().localizeText(isLeaving ? GameText::LeaveGameTitle : GameText::LogOut);
+        const auto text = ctx().localizeText(isLeaving ? GameText::LeaveGameConfirm : GameText::LogOutOfTheAccount);
+        const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
+        // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
+        return withGuiStyle(DEFAULT, TEXT_LINE_SPACING, static_cast<int>(getGuiTextSize() * 1.5f), [&] {
+            return GuiMessageBox(logoutMessageRect(), title.c_str(), text.c_str(), buttons.c_str());
+        });
     });
     if (clicked == PREF_NO_CLICK) { return; }
-    if (clicked == PREF_OK_CLICK) {
+    message.isVisible = false;
+    if (clicked != PREF_OK_CLICK) { return; } // No, or the cross of the window
+    if (isLeaving) {
+        sendLeaveParty();
+    } else {
         sendLogout();
         forgetSession("Logout");
     }
-    ctx().logoutMessage.isVisible = false;
 }
 
 // The player deletes their account (from the settings): what goes is told, the password is typed again, and DELETE
@@ -8928,10 +8971,18 @@ auto drawFindFriendsWindow() -> void
     });
 }
 
+// The refusal of LEAVE GAME is the only notice told at the table; the others wait for the lobby
+[[nodiscard]] auto isLeaveRefusal() -> bool
+{ return ctx().partyNotice.title == GameText::LeaveGameTitle; }
+
+// at the table there is no place between the title and the players: as the pop-up of a player who has left
+[[nodiscard]] auto partyPopUpRect() -> r::Rectangle
+{ return ctx().isGameStarted ? playerLeftPopUpRect() : lobbyPopUpRect(); }
+
 auto drawPartyPopUp(const std::string& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
     -> int
 {
-    const auto rect = lobbyPopUpRect();
+    const auto rect = partyPopUpRect();
     const auto title = ctx().localizeText(titleText);
     return withGuiFont(
         ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
@@ -8978,6 +9029,11 @@ auto drawPartyNotice() -> void
     if (std::empty(notice.text)) { return; }
     if (not ctx().isLoggedIn or ctx().window.GetTime() >= notice.visibleUntil) {
         notice.clear();
+        return;
+    }
+    // the refusal goes with its game; the other notices wait for the lobby
+    if (isLeaveRefusal() != ctx().isGameStarted) {
+        if (isLeaveRefusal()) { notice.clear(); }
         return;
     }
     // an invitation is answered first
@@ -10223,6 +10279,7 @@ auto handleCardClick(
         LadderIcon,
         StatIcon,
         LogoutIcon,
+        LeaveGameIcon,
         HandshakeIcon,
         MicOnIcon,
         MicOffIcon,
@@ -10478,16 +10535,20 @@ auto drawHandshakeOfferButton() -> void
         STATE_DISABLED, not ctx().offerButton.isPossible, [&] { drawMenuButton(ctx().offerButton, 6, HandshakeIcon); });
 }
 
+// LOG OUT in the lobby, LEAVE GAME (a door) during a game; the confirmation keeps the mode it was opened in
 auto drawLogoutButton() -> void
 {
     if (not ctx().isLoggedIn) { return; }
-    withGuiState(STATE_PRESSED, ctx().logoutMessage.isVisible, [&] {
+    const auto mode = currentLogoutMode();
+    const auto isAsking = ctx().logoutMessage.isVisible and ctx().logoutMessage.mode == mode;
+    withGuiState(STATE_PRESSED, isAsking, [&] {
         drawToolbarButton(
             1,
-            LogoutIcon,
+            mode == LogoutMode::LeaveGame ? LeaveGameIcon : LogoutIcon,
             [&] {
                 ctx().settingsMenu.isVisible = false;
                 ctx().logoutMessage.isVisible = true;
+                ctx().logoutMessage.mode = mode;
             },
             false);
     });
@@ -12548,16 +12609,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
     {.id = WindowId::PartyPopUp,
      .isOpen =
          [] {
-             return ctx().isLoggedIn
-                 and not ctx().isGameStarted
-                 and (not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text));
+             if (not ctx().isLoggedIn) { return false; }
+             if (ctx().isGameStarted) { return isLeaveRefusal(); }
+             return not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text);
          },
      .draw =
          [](float) {
              drawPartyInvitePopUp();
              drawPartyNotice(); // when there is no invitation
          },
-     .rect = [] { return lobbyPopUpRect(); }},
+     .rect = [] { return partyPopUpRect(); }},
     {.id = WindowId::Announcement,
      .isOpen = [] { return ctx().announcementWindow.isShownNow(ctx().isLoggedIn); },
      .draw = [](float) { drawAnnouncementWindow(); },
