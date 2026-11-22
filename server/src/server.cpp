@@ -351,6 +351,7 @@ auto openCardsAndLetAnotherWhisterPlay(Table& table) -> task<>
 [[nodiscard]] auto isMatchReady(const Table& table) -> bool
 {
     return table.kind == PartyKind::MATCH
+        and not table.isMatchPlayed
         and std::size(table.players) == NumberOfPlayers
         and table.stage == GameStage::UNKNOWN
         and not table.isGameStarting;
@@ -369,6 +370,12 @@ auto reconnectPlayer(
     table.player(playerId).conn.replaceChannel(table.id, ch);
     PREF_DD(table.id, session.playerName, session.playerId, session.id);
     const auto players = pref::players(table);
+    // the game of the match is over, and the player hasn't left it yet
+    if (table.isMatchPlayed and table.stage == GameStage::UNKNOWN and not table.isGameStarting) {
+        co_await sendLadderToOne(table, ch);
+        co_await sendLeaveMatchToOne(ch);
+        co_return;
+    }
     if (table.stage == GameStage::UNKNOWN) {
         const auto readyChecks = players
             | rv::filter(notEqualTo(ReadyCheckState::NOT_REQUESTED), &Player::readyCheckState)
@@ -512,11 +519,15 @@ auto clearGameState(Table& table) -> void
 auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed) -> task<>
 {
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
+    const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
     table.players.erase(playerId);
     table.isClosed = isClosed;
     clearGameState(table);
     co_await sendPlayerLeft(table, std::move(playerId));
     co_await sendToAll(table, std::move(dealFinished));
+    // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
+    // solo again. After the game they have been told already.
+    if (table.isMatchPlayed and isGameOn) { co_await sendLeaveMatch(table); }
 }
 
 // The players who wait in the match are told that a seat is free in another one: their clients look again
@@ -524,7 +535,7 @@ auto promptMatchRetry(const TablePtr tablePtr) -> task<>
 {
     const auto& table = *tablePtr;
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
-    if (table.isClosed or table.kind != PartyKind::MATCH or isGameOn) { co_return; }
+    if (table.isClosed or table.kind != PartyKind::MATCH or table.isMatchPlayed or isGameOn) { co_return; }
     PREF_DD(table.id);
     co_await sendFindMatchRetry(table);
 }
@@ -533,7 +544,8 @@ auto promptMatchRetry(const TablePtr tablePtr) -> task<>
 // when another is fuller, are told to look again. The server moves nobody by itself, see `changeTable`.
 auto seatOpened(const Table& table) -> task<>
 {
-    if (table.isClosed or table.kind != PartyKind::MATCH) { co_return; }
+    // a match that has had its game takes nobody: its players leave it
+    if (table.isClosed or table.kind != PartyKind::MATCH or table.isMatchPlayed) { co_return; }
     for (auto& waiting : co_await table.shared.matchesToRetry()) {
         const auto sch = waiting->sch;
         co_await stdx::starts_on(sch, promptMatchRetry(std::move(waiting)));
@@ -561,6 +573,7 @@ auto setKind(Table& table, const PartyKind kind) -> void
 {
     if (table.kind == kind) { return; }
     table.kind = kind;
+    table.isMatchPlayed = false; // the last player of a match that is over stays at it, solo
     table.kindSince = localTimeSinceEpochInSec();
 }
 
@@ -883,13 +896,18 @@ auto startGame(Table& table) -> task<>
     const auto playerIds = table.players | rv::keys | rng::to_vector;
     // TODO: use UTC on the server and local time zone on the client
     const auto gameStarted = localTimeSinceEpochInSec();
-    const auto gameId = co_await table.shared.startGame(playerIds, gameStarted);
+    const auto gameId = co_await table.shared.startGame(table.id, playerIds, gameStarted);
     if (gameId == 0) {
         co_await refuseGame(table, std::nullopt);
         co_return;
     }
-    // a player may have left meanwhile: nobody plays that game
-    if (not rng::equal(table.players | rv::keys, playerIds)) { co_return; }
+    // the shared state has taken the match out of the search
+    if (table.kind == PartyKind::MATCH) { table.isMatchPlayed = true; }
+    // a player may have left meanwhile: nobody plays that game, and the match is over for the others
+    if (not rng::equal(table.players | rv::keys, playerIds)) {
+        if (table.isMatchPlayed) { co_await sendLeaveMatch(table); }
+        co_return;
+    }
     table.gameStarted = gameStarted;
     table.gameId = gameId;
     table.dealId = 0;
@@ -1252,8 +1270,8 @@ auto handleReadyCheck(Table& table, const Message& msg) -> task<bool>
     const auto playerId = readyCheck->player_id();
     const auto state = readyCheck->state();
     PREF_D("{}, {}, state: {}", PREF_V(table.id), PREF_V(playerId), ReadyCheckState_Name(state));
-    // a game is of three players: two aren't ready for whoever joins them later
-    if (std::size(table.players) != NumberOfPlayers) { co_return false; }
+    // a game is of three players: two aren't ready for whoever joins them later. A match has one game.
+    if (std::size(table.players) != NumberOfPlayers or table.isMatchPlayed) { co_return false; }
     if (state == ReadyCheckState::REQUESTED) {
         for (auto& readyCheckState : players(table) | rv::transform(&Player::readyCheckState)) {
             readyCheckState = ReadyCheckState::NOT_REQUESTED;
@@ -1350,6 +1368,8 @@ auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
     PREF_DD(table.id, *isGameOver);
     if (*isGameOver) {
         clearGameState(table);
+        // the players of a match don't play another game together: each one is solo again
+        if (table.isMatchPlayed) { co_await sendLeaveMatch(table); }
         co_return;
     }
     co_await sleepFor(table.dealPause, table.ex);

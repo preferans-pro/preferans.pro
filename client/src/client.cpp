@@ -1535,6 +1535,9 @@ struct Context {
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
     PartyKind partyKind = PartyKind::PARTY; // a party, or solo players who look for a match
+    // The game of the match is over and the server has told the player to leave it: the client does once the end
+    // screen of the game is over (`handleDealFinished`)
+    bool leavesMatch{};
     FriendsPanel friendsPanel;
     FindFriendsWindow findFriendsWindow;
     PartyInvitePopUp partyInvitePopUp;
@@ -4583,6 +4586,20 @@ auto handleFindMatch(const Message&) -> void
     sendFindMatch(true);
 }
 
+// The game of the match is over: the server tells its players to leave it, each one to be solo again. A player who
+// still sees the end of the game leaves after it.
+auto handleLeaveParty(const Message&) -> void
+{
+    if (ctx().partyKind != PartyKind::MATCH) { return; }
+    PREF_DD(ctx().isGameStarted);
+    if (ctx().isGameStarted) {
+        ctx().leavesMatch = true;
+        return;
+    }
+    ctx().leavesMatch = false;
+    sendLeaveParty();
+}
+
 auto handleFriendsRequest(const Message&) -> void
 {
     if (ctx().isLoggedIn) { sendFriendsRequest(); }
@@ -4784,6 +4801,7 @@ auto handlePartyState(const Message& msg) -> void
         return;
     }
     ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
+    ctx().leavesMatch = false;
     PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
     // Friends at our old table become visible as another party as soon as setParty runs. Update the cached
     // snapshot first, so it doesn't briefly include us while the server's next friends response is in flight.
@@ -5269,7 +5287,14 @@ auto handleDealFinished(const Message& msg) -> void
         ctx().clear();
         ctx().scoreSheet.clear();
         ctx().isGameStarted = false;
-        if (ctx().areAllPlayersJoined()) { ctx().startGameButton.isVisible = true; }
+        // the players of a match don't play another game together: each one goes back to the lobby alone
+        if (std::exchange(ctx().leavesMatch, false)) {
+            sendLeaveParty();
+            return;
+        }
+        if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY) {
+            ctx().startGameButton.isVisible = true;
+        }
     };
     if (ctx().isGameOver) {
         if (ctx().areAllPlayersJoined()) {
@@ -5506,6 +5531,7 @@ auto updateWindowSize() -> void
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
     PREF_X(Leaderboard) \
+    PREF_X(LeaveParty) \
     PREF_X(LoginResponse) \
     PREF_X(MakeOffer) \
     PREF_X(MiserCards) \
@@ -7408,6 +7434,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
     ++ctx().gameEpoch; // what waits for a game to start, to be played or to end isn't of the next login
+    ctx().leavesMatch = false;
     ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
     ctx().sound.stopAllMusic();
     ctx().clear();

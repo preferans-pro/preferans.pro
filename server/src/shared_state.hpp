@@ -976,12 +976,16 @@ struct SharedState {
         co_return tableById(tableId);
     }
 
-    // A game of the players starts. Game IDs are unique and grow across all the tables: a season is a range of them.
-    [[nodiscard]] auto startGame(const std::vector<PlayerId>& playerIds, const std::int64_t started)
-        -> task<std::int32_t>
+    // A game of the players at the table starts. Game IDs are unique and grow across all the tables: a season is a
+    // range of them. A match has one game: it takes nobody from now on, even when a seat opens.
+    [[nodiscard]] auto startGame(
+        const TableId tableId, const std::vector<PlayerId>& playerIds, const std::int64_t started) -> task<std::int32_t>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (maintenance.on) { co_return 0; } // no game starts during the maintenance
+        if (const auto lobby = lobbies->find(tableId); lobby and lobby->kind == PartyKind::MATCH) {
+            lobbies->setPlayed(tableId);
+        }
         const auto gameId = store.nextGameId();
         for (const auto& playerId : playerIds) {
             store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED, started));
@@ -1172,8 +1176,9 @@ private:
                 .playerName = {},
                 .subscription = {},
                 .avatarVersion = {}};
-            // the player doesn't look for a match anymore: what the server told them is out of date
-            if (lobby->kind != PartyKind::MATCH) { return stays; }
+            // the player doesn't look for a match anymore, or has played the one they were in: what the server told
+            // them is out of date
+            if (lobby->kind != PartyKind::MATCH or lobby->isPlayed) { return stays; }
             // the match with the most players: the one of the player, or one that is at least as full
             const auto matchId = lobbies->findOpenMatch();
             if (not matchId or *matchId == tableId) { return stays; }

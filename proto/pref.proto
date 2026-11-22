@@ -399,7 +399,8 @@ message PartyInviteReply {
   string error = 4;
 }
 
-// The player leaves the party, or stops looking for a match, and is solo again
+// The player leaves the party, or stops looking for a match, and is solo again. The server sends it, empty, to the
+// players of a match whose game is over (a match has one game): their clients leave it, each one to be solo again.
 message LeaveParty {
   string player_id = 1;
 }

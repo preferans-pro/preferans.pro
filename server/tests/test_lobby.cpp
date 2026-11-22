@@ -1079,7 +1079,90 @@ TEST_CASE("lobbies")
                 // nobody new is found for a full table, nor during the game
                 auto& dmitri = test.auth("dmitri");
                 test.findMatch(dmitri);
-                REQUIRE(seatedIds(*test.tableOf("dmitri")) == idsOf({"dmitri"}));
+                const auto dmitrisTable = test.tableOf("dmitri");
+                REQUIRE(seatedIds(*dmitrisTable) == idsOf({"dmitri"}));
+                REQUIRE(table->isMatchPlayed);
+                REQUIRE(lobbyOf("anna").isPlayed);
+                // how many times the server has told the player to leave the match
+                const auto toldToLeave = [](const Client& client) { return std::size(received<LeaveParty>(client)); };
+                // the client leaves when told: the player is alone at a table that is theirs, and looks for nothing
+                const auto requireSolo = [&](const Client& client) {
+                    INFO(client.name);
+                    const auto own = test.tableOf(client.name);
+                    REQUIRE(seatedIds(*own) == std::set{client.id});
+                    REQUIRE(client.session.tableId == own->id);
+                    requireKind(client.name, PartyKind::PARTY);
+                    REQUIRE_FALSE(own->isMatchPlayed);
+                    REQUIRE_FALSE(lobbyOf(client.name).isPlayed);
+                    const auto state = received<PartyState>(client).back();
+                    REQUIRE(state.kind() == PartyKind::PARTY);
+                    REQUIRE(idsIn(state) == std::set{client.id});
+                };
+
+                SECTION("a player who leaves the game ends the match: the others are told to leave it too")
+                {
+                    test.leaveParty(anna);
+                    REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+                    REQUIRE(table->phase() == TablePhase::Lobby);
+                    requireSolo(anna);
+                    REQUIRE(toldToLeave(anna) == 0);
+                    for (const auto* client : {&boris, &clara}) {
+                        REQUIRE(received<DealFinished>(*client).back().is_game_over());
+                        REQUIRE(toldToLeave(*client) == 1);
+                        REQUIRE(std::empty(received<FindMatch>(*client)));
+                    }
+                    // the free seat isn't for anyone: nobody who waits is told about it, nobody who looks gets it
+                    REQUIRE(std::empty(received<FindMatch>(dmitri)));
+                    REQUIRE(server.shared.lobbies->findOpenMatch() == dmitrisTable->id);
+                    auto& elena = test.auth("elena");
+                    test.findMatch(elena);
+                    REQUIRE(seatedIds(*dmitrisTable) == idsOf({"dmitri", "elena"}));
+                    REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+                    // nor do its players go to another match by a late retry
+                    test.retryFindMatch(boris);
+                    REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+
+                    // what their clients do when told
+                    test.leaveParty(boris);
+                    requireSolo(boris);
+                    REQUIRE(test.tableOf("boris") != table);
+                    REQUIRE(toldToLeave(clara) == 1); // once: the game was over already
+                    test.leaveParty(clara);
+                    requireSolo(clara);
+                    REQUIRE(test.tableOf("clara") == table);
+                    // a player who looks for a match again is found as anyone else
+                    test.findMatch(clara);
+                    REQUIRE(seatedIds(*dmitrisTable) == idsOf({"dmitri", "elena", "clara"}));
+                }
+
+                SECTION("the game is over when all the pools are full, and its players don't play another one")
+                {
+                    for (const auto* client : {&anna, &boris, &clara}) {
+                        table->scoreSheet[client->id].pool = {ScoreTarget};
+                    }
+                    test.playSixOfSpades(*table);
+                    for (auto i = 0; i < 30 and table->stage != GameStage::UNKNOWN; ++i) { test.playCard(*table); }
+                    REQUIRE(table->stage == GameStage::UNKNOWN);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+                    for (const auto* client : {&anna, &boris, &clara}) {
+                        REQUIRE(received<DealFinished>(*client).back().is_game_over());
+                        REQUIRE(toldToLeave(*client) == 1);
+                        REQUIRE(askedTimes(*client) == 1);
+                    }
+                    // no other game starts at the table
+                    test.readyCheck({&anna, &boris, &clara});
+                    REQUIRE(table->phase() == TablePhase::Seated);
+                    REQUIRE(std::size(received<TableOrder>(anna)) == 1);
+                    // a player who comes back is told again
+                    auto& borisAgain = test.auth("boris");
+                    REQUIRE(toldToLeave(borisAgain) == 1);
+                    REQUIRE(askedTimes(borisAgain) == 0);
+                    // each one goes back alone
+                    for (auto* client : {&anna, &borisAgain, &clara}) { test.leaveParty(*client); }
+                    for (const auto* client : {&anna, &borisAgain, &clara}) { requireSolo(*client); }
+                    REQUIRE(tableById(server, table->id) == table); // the last one stays at it
+                    for (const auto* client : {&anna, &boris, &clara}) { REQUIRE(toldToLeave(*client) == 1); }
+                }
             }
 
             SECTION("the one who isn't ready is solo again, the others go on looking")
@@ -1309,6 +1392,8 @@ TEST_CASE("lobbies")
         for (const auto* client : {clients[1], clients[2]}) {
             REQUIRE(received<PlayerLeft>(*client).back().player_id() == clients[0]->id);
             REQUIRE(received<DealFinished>(*client).back().is_game_over());
+            // friends stay in their party: only the players of a match are told to leave it
+            REQUIRE(std::empty(received<LeaveParty>(*client)));
         }
         // nothing reaches the table from a connection that has left it
         const auto sizes = std::array{std::size(clients[1]->inbox), std::size(clients[2]->inbox)};

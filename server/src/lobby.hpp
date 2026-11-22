@@ -44,11 +44,12 @@ inline constexpr auto DefaultMaxTables = std::size_t{1024};
 // What the lobby lookup knows about a lobby: who sits in it and what they are, nothing about its game.
 // A party (`PartyKind::PARTY`) is entered by an invitation only, and a solo player is a party of one. The players of
 // a match (`PartyKind::MATCH`) are solo players who look for a game: it takes whoever looks for one while it has a
-// free seat.
+// free seat, until its game starts: a match has one game, after which its players leave it.
 struct LobbyInfo {
     TableId id{};
     std::vector<PlayerId> players;
     PartyKind kind = PartyKind::PARTY;
+    bool isPlayed{}; // a match whose game has started: it takes nobody anymore, even with a free seat
 
     [[nodiscard]] auto isFull() const noexcept -> bool
     { return std::size(players) >= NumberOfPlayers; }
@@ -72,7 +73,10 @@ public:
     virtual auto unseat(PlayerIdView playerId) -> void = 0;
     [[nodiscard]] virtual auto find(TableId id) const -> std::optional<LobbyInfo> = 0;
     [[nodiscard]] virtual auto findByPlayer(PlayerIdView playerId) const -> std::optional<TableId> = 0;
+    // A lobby that becomes something else isn't a played match anymore
     virtual auto setKind(TableId id, PartyKind kind) -> void = 0;
+    // The game of the match starts: see `LobbyInfo::isPlayed`
+    virtual auto setPlayed(TableId id) -> void = 0;
     // Where a solo player who looks for a match goes: the match with a free seat that has the most players, the
     // oldest of such ones. None when a new one is to be opened.
     [[nodiscard]] virtual auto findOpenMatch() const -> std::optional<TableId> = 0;
@@ -86,7 +90,7 @@ public:
     [[nodiscard]] auto create() -> TableId override
     {
         const auto id = ++m_lastId;
-        m_lobbies.emplace(id, LobbyInfo{.id = id, .players = {}, .kind = PartyKind::PARTY});
+        m_lobbies.emplace(id, LobbyInfo{.id = id, .players = {}, .kind = PartyKind::PARTY, .isPlayed = false});
         return id;
     }
 
@@ -137,7 +141,16 @@ public:
     {
         const auto it = m_lobbies.find(id);
         if (it == std::end(m_lobbies)) { return; }
+        if (it->second.kind != kind) { it->second.isPlayed = false; }
         it->second.kind = kind;
+        updateOpenMatch(it->second);
+    }
+
+    auto setPlayed(const TableId id) -> void override
+    {
+        const auto it = m_lobbies.find(id);
+        if (it == std::end(m_lobbies)) { return; }
+        it->second.isPlayed = true;
         updateOpenMatch(it->second);
     }
 
@@ -166,7 +179,7 @@ public:
 private:
     auto updateOpenMatch(const LobbyInfo& lobby) -> void
     {
-        if (lobby.kind == PartyKind::MATCH and not lobby.isFull()) {
+        if (lobby.kind == PartyKind::MATCH and not lobby.isPlayed and not lobby.isFull()) {
             m_openMatches.insert(lobby.id);
         } else {
             m_openMatches.erase(lobby.id);

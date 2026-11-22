@@ -268,6 +268,9 @@ struct Table {
     // A party, or solo players who look for a match: as the lobby lookup has it, which whoever changes it tells the
     // table
     PartyKind kind = PartyKind::PARTY;
+    // A match whose game has started: it takes nobody anymore and starts no other game, and once the game is over
+    // its players are told to leave it, each one to be solo again (`sendLeaveMatch`)
+    bool isMatchPlayed{};
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
     Player::Id whoseTurnPlayerId;

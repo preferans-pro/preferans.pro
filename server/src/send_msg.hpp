@@ -117,6 +117,13 @@ inline auto sendPartyState(const Table& table) -> task<>
 inline auto sendFindMatchRetry(const Table& table) -> task<>
 { return sendToAll(table, makeMessage(FindMatch{}).SerializeAsString()); }
 
+// The game of the match is over: its players are told to leave it, and their clients do, each one to be solo again
+inline auto sendLeaveMatch(const Table& table) -> task<>
+{ return sendToAll(table, makeMessage(LeaveParty{}).SerializeAsString()); }
+
+inline auto sendLeaveMatchToOne(const ChannelPtr& ch) -> task<>
+{ co_await sendToOne(ch, makeMessage(LeaveParty{}).SerializeAsString()); }
+
 inline auto sendAuthError(const ChannelPtr& ch, std::string error) -> task<>
 { co_await sendToOne(ch, makeAuthError(std::move(error))); }
 
