@@ -89,7 +89,8 @@ def test_every_page_has_a_title_description_canonical_and_heading(pages):
     for loc, (head, _) in pages.items():
         assert head.lang in ('ru', 'uk', 'en'), loc
         assert 10 <= len(head.title.strip()) <= 70, (loc, head.title)
-        assert head.description and 50 <= len(head.description) <= 200, (loc, head.description)
+        # Bing calls a description of more than 160 characters an error
+        assert head.description and 50 <= len(head.description) <= 160, (loc, len(head.description))
         assert head.canonical == loc, loc
         assert head.h1 == 1, loc
 
