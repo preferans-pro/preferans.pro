@@ -43,9 +43,31 @@
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     button, input, select, textarea { font: inherit; color: inherit; }
-    .app { display: grid; grid-template-columns: 260px minmax(0, 1fr); min-height: 100vh; }
+    .app {
+      display: grid;
+      position: relative;
+      grid-template-columns: var(--sidebar-width, 220px) minmax(0, 1fr);
+      min-height: 100vh;
+    }
     .app.no-nav { grid-template-columns: 1fr; }
-    .app.no-nav > .nav { display: none; }
+    .app.no-nav > .nav,
+    .app.no-nav > .sidebar-resizer { display: none; }
+    .sidebar-resizer {
+      position: absolute;
+      inset: 0 auto 0 var(--sidebar-width, 220px);
+      z-index: 1;
+      width: 14px;
+      cursor: col-resize;
+      touch-action: none;
+    }
+    .sidebar-resizer:hover, .is-resizing > .sidebar-resizer {
+      box-shadow: -1px 0 var(--accent);
+    }
+    .sidebar-resizer:focus-visible {
+      outline: none;
+      box-shadow: -2px 0 var(--accent);
+    }
+    .app.is-resizing, .app.is-resizing * { cursor: col-resize !important; user-select: none; }
 
     /* the rail of the pages */
     .nav {
@@ -119,6 +141,7 @@
     @media (max-width: 1200px) { .grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 980px) {
       .app { grid-template-columns: minmax(0, 1fr); }
+      .sidebar-resizer { display: none; }
       .nav {
         position: static; height: auto; flex-direction: row; flex-wrap: wrap;
         box-shadow: none; border-bottom: 1px solid var(--line);
@@ -853,6 +876,9 @@ function renderShell() {
   if ($("#shell")) return;
   $("#root").innerHTML = `<div class="app" id="shell">
     <nav class="nav" id="nav"></nav>
+    <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="nav"
+         aria-label="Navigation width" aria-valuemin="160" aria-valuemax="240" aria-valuenow="220"
+         aria-valuetext="220 pixels" title="Drag to resize the sidebar (or use the Left and Right arrow keys)"></div>
     <main class="main">
       <div class="topbar"><h1 id="title"></h1><span class="sub" id="subtitle"></span><span class="spacer"></span>
         <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><input id="search" type="text" placeholder="Find a player by name or ID" autocomplete="off"><div class="results" id="search-results" hidden></div></div>
@@ -862,6 +888,45 @@ function renderShell() {
       <div id="page"></div>
     </main>
   </div>`;
+  wireSidebarResize($("#shell"));
+}
+
+function wireSidebarResize(appEl) {
+  const handle = appEl.querySelector(".sidebar-resizer");
+  const minWidth = Number(handle.getAttribute("aria-valuemin"));
+  const maxWidth = Number(handle.getAttribute("aria-valuemax"));
+  let width = Number(handle.getAttribute("aria-valuenow"));
+  let drag;
+
+  function setWidth(value) {
+    const next = Math.max(minWidth, Math.min(maxWidth, Math.round(value)));
+    if (next === width) return;
+    width = next;
+    appEl.style.setProperty("--sidebar-width", `${width}px`);
+    handle.setAttribute("aria-valuenow", width);
+    handle.setAttribute("aria-valuetext", `${width} pixels`);
+  }
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || drag) return;
+    handle.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, x: event.clientX, width };
+    appEl.classList.add("is-resizing");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (drag?.id === event.pointerId) setWidth(drag.width + event.clientX - drag.x);
+  });
+  handle.addEventListener("lostpointercapture", (event) => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    appEl.classList.remove("is-resizing");
+  });
+  handle.addEventListener("keydown", (event) => {
+    const next = { ArrowLeft: width - 10, ArrowRight: width + 10, Home: minWidth, End: maxWidth }[event.key];
+    if (typeof next !== "number") return;
+    event.preventDefault();
+    setWidth(next);
+  });
 }
 
 function renderNav() {

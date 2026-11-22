@@ -37,15 +37,33 @@
     }
     .app {
       display: grid;
-      grid-template-columns: 260px minmax(0, 1fr);
+      position: relative;
+      grid-template-columns: var(--sidebar-width, 220px) minmax(0, 1fr);
       min-height: 100vh;
     }
     .app.sidebar-hidden {
       grid-template-columns: 1fr;
     }
-    .app.sidebar-hidden > .sidebar {
+    .app.sidebar-hidden > .sidebar,
+    .app.sidebar-hidden > .sidebar-resizer {
       display: none;
     }
+    .sidebar-resizer {
+      position: absolute;
+      inset: 0 auto 0 var(--sidebar-width, 220px);
+      z-index: 1;
+      width: 14px;
+      cursor: col-resize;
+      touch-action: none;
+    }
+    .sidebar-resizer:hover, .is-resizing > .sidebar-resizer {
+      box-shadow: -1px 0 var(--accent);
+    }
+    .sidebar-resizer:focus-visible {
+      outline: none;
+      box-shadow: -2px 0 var(--accent);
+    }
+    .app.is-resizing, .app.is-resizing * { cursor: col-resize !important; user-select: none; }
     .user-header {
       display: flex;
       flex-wrap: wrap;
@@ -824,6 +842,7 @@
     }
     @media (max-width: 980px) {
       .app { grid-template-columns: minmax(0, 1fr); }
+      .sidebar-resizer { display: none; }
       .sidebar { box-shadow: none; border-bottom: 1px solid var(--line); max-height: 36vh; }
       .summary-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
@@ -837,7 +856,7 @@
 </head>
 <body>
   <div id="app" class="app">
-    <aside class="sidebar">
+    <aside id="sidebar" class="sidebar">
       <h1 class="app-title">
         <button id="app-title" type="button" title="Clear selection" aria-label="Preferans Pro Prefbuff: clear selection">
           <span class="preferans-logo" role="img" aria-label="Preferans Pro">
@@ -853,6 +872,9 @@
       </div>
       <div id="users"></div>
     </aside>
+    <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="sidebar"
+         aria-label="Player sidebar width" aria-valuemin="160" aria-valuemax="240" aria-valuenow="220"
+         aria-valuetext="220 pixels" title="Drag to resize the sidebar (or use the Left and Right arrow keys)"></div>
     <main class="main">
       <div id="content" class="section">
         <div class="empty">Select a user to view games and deals.</div>
@@ -3563,6 +3585,49 @@
       }, 5000);
     }
 
+    function wireSidebarResize(appEl) {
+      const handle = appEl.querySelector(".sidebar-resizer");
+      const minWidth = Number(handle.getAttribute("aria-valuemin"));
+      const maxWidth = Number(handle.getAttribute("aria-valuemax"));
+      let width = Number(handle.getAttribute("aria-valuenow"));
+      let drag;
+
+      function setWidth(value) {
+        const next = Math.max(minWidth, Math.min(maxWidth, Math.round(value)));
+        if (next === width) return false;
+        width = next;
+        appEl.style.setProperty("--sidebar-width", `${width}px`);
+        handle.setAttribute("aria-valuenow", width);
+        handle.setAttribute("aria-valuetext", `${width} pixels`);
+        return true;
+      }
+
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || drag) return;
+        handle.setPointerCapture(event.pointerId);
+        drag = { id: event.pointerId, x: event.clientX, width };
+        appEl.classList.add("is-resizing");
+      });
+      handle.addEventListener("pointermove", (event) => {
+        if (drag?.id === event.pointerId && setWidth(drag.width + event.clientX - drag.x)) {
+          updateOverviewFloatingButton();
+        }
+      });
+      handle.addEventListener("lostpointercapture", (event) => {
+        if (drag?.id !== event.pointerId) return;
+        const resized = width !== drag.width;
+        drag = null;
+        appEl.classList.remove("is-resizing");
+        if (resized) renderMain();
+      });
+      handle.addEventListener("keydown", (event) => {
+        const next = { ArrowLeft: width - 10, ArrowRight: width + 10, Home: minWidth, End: maxWidth }[event.key];
+        if (typeof next !== "number") return;
+        event.preventDefault();
+        if (setWidth(next)) renderMain();
+      });
+    }
+
     async function boot() {
       try {
         const appTitle = document.getElementById("app-title");
@@ -3582,6 +3647,7 @@
           updateOverviewFloatingButton();
         };
         const appEl = document.getElementById("app");
+        wireSidebarResize(appEl);
         const SIDEBAR_HIDDEN_KEY = "prefbuff_sidebar_hidden";
         if (appEl && localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1") {
           appEl.classList.add("sidebar-hidden");
