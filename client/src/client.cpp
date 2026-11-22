@@ -405,6 +405,7 @@ struct Player {
     SeasonAwards awards; // of the finished seasons
     bool subscription{}; // talks to the other players who have one (voice chat); not shown
     bool disconnected{}; // temporarily gone, but still seated
+    std::optional<double> reconnectDeadline; // in the local window's clock
     AvatarVersion avatarVersion{}; // of the picture of the player, 0 without one
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
@@ -4015,6 +4016,15 @@ auto repeatPingPong() -> void
     shedulePingPong();
 }
 
+auto setPlayerConnection(Player& player, const auto& state) -> void
+{
+    player.disconnected = state.disconnected();
+    player.reconnectDeadline.reset();
+    if (player.disconnected and state.has_reconnect_left_sec()) {
+        player.reconnectDeadline = ctx().window.GetTime() + state.reconnect_left_sec();
+    }
+}
+
 // The players of the table the player is at: the party, or the solo players who look for a match
 auto setParty(const auto& response) -> void
 {
@@ -4024,7 +4034,7 @@ auto setParty(const auto& response) -> void
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
         player.subscription = p.subscription();
-        player.disconnected = p.disconnected();
+        setPlayerConnection(player, p);
         player.avatarVersion = p.avatar_version();
         if (playerId == ctx().myPlayerId) { ctx().hasSubscription = p.subscription(); }
         if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
@@ -4519,7 +4529,7 @@ auto handlePlayerConnectionChanged(const Message& msg) -> void
     const auto change = makeMethod<PlayerConnectionChanged>(msg);
     if (not change) { return; }
     if (const auto it = ctx().players.find(PlayerId{change->player_id()}); it != ctx().players.end()) {
-        it->second.disconnected = change->disconnected();
+        setPlayerConnection(it->second, *change);
     }
 }
 
@@ -5813,7 +5823,7 @@ auto drawRectangleRoundedWithBorder(
     smooth::strokeRoundedRectangle(rect, roundness, thick, borderColor);
 }
 
-auto drawSpeechBubbleText(r::Vector2 p3, const std::string& text, const DrawPosition drawPosition) -> void
+auto drawSpeechBubbleText(const r::Vector2 p3, const std::string& text, const DrawPosition drawPosition) -> void
 {
     using enum DrawPosition;
     static constexpr auto roundness = 0.7f;
@@ -5822,8 +5832,6 @@ auto drawSpeechBubbleText(r::Vector2 p3, const std::string& text, const DrawPosi
     const auto padding = textSize.y * 0.5f;
     const auto bubbleWidth = textSize.x + padding * 2.f;
     const auto bubbleHeight = textSize.y + padding * 2.f;
-    static constexpr auto shift = VirtualH / 10.0f;
-    p3 = isRight(drawPosition) ? r::Vector2{p3.x - shift, p3.y} : r::Vector2{p3.x + shift, p3.y};
     const auto pos = isRight(drawPosition) ? r::Vector2{p3.x - textSize.y - bubbleWidth, p3.y - bubbleHeight * 0.5f}
                                            : r::Vector2{p3.x + textSize.y, p3.y - bubbleHeight * 0.5f};
     const auto rect = r::Rectangle{pos.x, pos.y, bubbleWidth, bubbleHeight};
@@ -7409,7 +7417,13 @@ auto drawLoginTerms(const float reservedTop) -> void
 }
 
 [[nodiscard]] auto logoutMessageRect() noexcept -> r::Rectangle
-{ return makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos); }
+{
+    auto rect = makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos);
+    if (ctx().logoutMessage.mode == LogoutMode::LeaveGame and ctx().partyKind == PartyKind::MATCH) {
+        rect.height += ctx().fontSizeS() * 1.5f; // one extra line for the penalty
+    }
+    return rect;
+}
 
 [[nodiscard]] auto currentLogoutMode() -> LogoutMode
 { return ctx().isGameStarted ? LogoutMode::LeaveGame : LogoutMode::LogOut; }
@@ -7484,7 +7498,9 @@ auto drawLogoutMessage() -> void
     const auto isLeaving = message.mode == LogoutMode::LeaveGame;
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         const auto title = ctx().localizeText(isLeaving ? GameText::LeaveGameTitle : GameText::LogOut);
-        const auto text = ctx().localizeText(isLeaving ? GameText::LeaveGameConfirm : GameText::LogOutOfTheAccount);
+        const auto leaveText
+            = ctx().partyKind == PartyKind::MATCH ? GameText::LeaveMatchConfirm : GameText::LeaveGameConfirm;
+        const auto text = ctx().localizeText(isLeaving ? leaveText : GameText::LogOutOfTheAccount);
         const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
         // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
         return withGuiStyle(DEFAULT, TEXT_LINE_SPACING, static_cast<int>(getGuiTextSize() * 1.5f), [&] {
@@ -8296,11 +8312,18 @@ inline constexpr auto FriendsPanelW = VirtualW / 5.5f;
 inline constexpr auto ConnectionBadgeBorder = 1.5f;
 inline constexpr auto ConnectionBadgePadX = 8.f;
 
+[[nodiscard]] auto connectionBadgeText(const Player& player) -> std::string
+{
+    if (not player.reconnectDeadline) { return ctx().localizeText(GameText::Connecting); }
+    const auto left
+        = static_cast<std::uint32_t>(std::ceil(std::max(0.0, *player.reconnectDeadline - ctx().window.GetTime())));
+    return fmt::format(fmt::runtime(ctx().localizeText(GameText::ConnectingCountdown)), left / 60, left % 60);
+}
+
 // The status is centered on the seat's X when it fits and kept within the given edges.
 auto drawConnectionBadge(
-    const GameText label, const r::Vector2 top, const float left, const float right, const float padY = 4.f) -> void
+    const std::string& text, const r::Vector2 top, const float left, const float right, const float padY = 4.f) -> void
 {
-    const auto text = ctx().localizeText(label);
     const auto& font = ctx().fontS;
     const auto size = ctx().fontSizeS();
     const auto natural = font.MeasureText(text, size, FontSpacing);
@@ -8499,7 +8522,9 @@ auto drawConnectedPlayers() -> void
                   center.y + radius * std::numbers::sqrt2_v<float> * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
         if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards); }
-        if (seat.disconnected) { drawConnectionBadge(GameText::Connecting, {center.x, y + maxSide}, x, x + tileW); }
+        if (seat.disconnected) {
+            drawConnectionBadge(connectionBadgeText(seat), {center.x, y + maxSide}, x, x + tileW);
+        }
         x += tileW + gap;
     }
     const auto isFull = ctx().areAllPlayersJoined();
@@ -9375,6 +9400,9 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     return {true, anchor};
 }
 
+[[nodiscard]] constexpr auto playerRingOuterRadius(const float radius) -> float
+{ return radius + radius * PlayerRingThickness * PlayerRingOutside; }
+
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
 // (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
@@ -9409,10 +9437,15 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
     if (not color) { return; }
     // over the edge, as the ring of the answer to the ready check
     const auto thick = radius * PlayerRingThickness;
-    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), radius + thick * PlayerRingOutside, tint(*color));
+    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
 }
 
-[[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> r::Vector2
+struct PlayerNameLayout {
+    r::Vector2 center;
+    float pictureInnerEdgeX; // the edge toward the table center, including room for the ring
+};
+
+[[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> PlayerNameLayout
 {
     const auto turnColor = std::invoke([&] {
         const auto& scheme = ctx().settingsMenu.loadedColorScheme;
@@ -9442,12 +9475,15 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
     const auto trickAnchor = hasShift(shift, Shift::Horizont) ? anchor : r::Vector2{pos.x, anchor.y};
     // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
-    {
+    const auto pictureInnerEdgeX = std::invoke([&] {
         const auto side = textSize.y * PlayerPictureSide;
         const auto gap = textSize.y * PlayerPictureGap;
         const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
         const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
         const auto picture = r::Rectangle{x, anchor.y - side * 0.5f, side, side};
+        const auto radius = picture.width * 0.5f;
+        const auto ringRadius = playerRingOuterRadius(radius);
+        const auto avatarX = picture.x + radius;
         drawPlayerCircle(player, picture);
         if (player.disconnected and hasShift(shift, Shift::Vertical)) {
             // Dock the badge just above the name. Slide it away from the avatar if its rounded end would touch the
@@ -9457,24 +9493,22 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
             const auto halfHeight = fontSize * 0.5f + padY;
             const auto badgeRadius = halfHeight + ConnectionBadgeBorder;
             const auto dock = textSize.y * 0.5f + 10.f + badgeRadius;
-            const auto radius = side * 0.5f;
-            const auto ringRadius = radius * (1.f + PlayerRingThickness * PlayerRingOutside);
             const auto clearance = ringRadius + badgeRadius + 2.f;
             const auto arc
                 = [&](const float offset) { return std::sqrt(std::max(0.f, clearance * clearance - offset * offset)); };
-            const auto text = ctx().localizeText(GameText::Connecting);
+            const auto text = connectionBadgeText(player);
             const auto textWidth = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
             const auto halfWidth = textWidth * 0.5f + ConnectionBadgePadX;
             const auto halfSpine = halfWidth - halfHeight;
-            const auto avatarX = picture.x + radius;
             const auto inset = halfSpine + arc(dock);
             const auto targetX = isAtRight ? std::min(anchor.x, avatarX - inset) : std::max(anchor.x, avatarX + inset);
             const auto badgeX = std::clamp(targetX, BorderMargin + halfWidth, VirtualW - BorderMargin - halfWidth);
             const auto dx = std::max(0.f, std::abs(avatarX - badgeX) - halfSpine);
             const auto top = anchor.y - std::max(dock, arc(dx)) - halfHeight;
-            drawConnectionBadge(GameText::Connecting, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
+            drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
         }
-    }
+        return isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
+    });
     withGuiFont(ctx().fontL, [&] {
         withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), [&] {
             const auto y = player.id != ctx().myPlayerId ? (CardHeight * 0.6f) : (CardHeight * 0.15f);
@@ -9482,7 +9516,7 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
                 {trickAnchor.x, trickAnchor.y - y}, trick.text, Shift::None, trick.scaleX, trick.scaleY);
         });
     });
-    return anchor;
+    return {anchor, pictureInnerEdgeX};
 }
 
 [[nodiscard]] auto getCodepoint(const char* text) -> int
@@ -9841,12 +9875,12 @@ using PhraseSet = std::array<std::vector<std::string>, std::to_underlying(GameLa
     return text;
 }
 
-auto drawSpeechBubble(const r::Vector2& pos, const PlayerId& playerId, const DrawPosition drawPosition) -> void
+auto drawSpeechBubble(const r::Vector2& tip, const PlayerId& playerId, const DrawPosition drawPosition) -> void
 {
     if (not ctx().speechBubbleMenu.text.contains(playerId) or std::empty(ctx().speechBubbleMenu.text[playerId])) {
         return;
     }
-    drawSpeechBubbleText(pos, localizePhrase(ctx().speechBubbleMenu.text[playerId]), drawPosition);
+    drawSpeechBubbleText(tip, localizePhrase(ctx().speechBubbleMenu.text[playerId]), drawPosition);
     waitFor(
         5s,
         [](void* ud) {
@@ -9878,11 +9912,12 @@ auto drawMyHand() -> void
             drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
         }
     }
-    const auto playerNameCenter = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
+    const auto playerNameCenter = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont).center;
     const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId);
     drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
         or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
-    drawSpeechBubble({playerNameCenter.x, yourTurnTopY + gap * 2}, ctx().myPlayerId, Left);
+    static constexpr auto phraseShift = VirtualH / 10.f;
+    drawSpeechBubble({playerNameCenter.x + phraseShift, yourTurnTopY + gap * 2}, ctx().myPlayerId, Left);
     static constexpr auto shift = 40.0f; // TOOD: make reative or calculate properly
     if (ctx().offerStatusMessage.isVisible) {
         if (ctx().window.GetTime() >= ctx().offerStatusMessage.visibleUntil) {
@@ -9928,14 +9963,16 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
     const auto cardFirstCenterTopPos = r::Vector2{cardCenterX, cardFirstLeftTopPos.y};
     const auto cardLastCenterBottomPos = r::Vector2{cardCenterX, cardFirstLeftTopPos.y + totalHeight};
     drawCards(cardFirstLeftTopPos, player, (isRightSeat ? Negative : Positive) | Vertical, cardCount, cardGapY);
-    const auto playerNameCenter = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
+    const auto playerName = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
     drawWhist(cardLastCenterBottomPos, player, Positive | Vertical) //
         or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
-    drawSpeechBubble({playerNameCenter.x, cardFirstLeftTopPos.y - VirtualH / 25.f}, playerId, drawPosition);
+    const auto phraseGap = ctx().fontSizeM() * 0.25f;
+    const auto phraseX = playerName.pictureInnerEdgeX + (isRightSeat ? -phraseGap : phraseGap);
+    drawSpeechBubble({phraseX, cardFirstLeftTopPos.y - VirtualH / 25.f}, playerId, drawPosition);
     // drawDebugVertLine(cardCenterX, "cardCenterX");
     // drawDebugDot(cardFirstCenterTopPos, "cardFirstCenterTopPos");
     // drawDebugDot(cardLastCenterBottomPos, "cardLastCenterBottomPos");
-    // drawDebugVertLine(playerNameCenter.x, "playerNameCenterX");
+    // drawDebugVertLine(playerName.center.x, "playerNameCenterX");
 }
 
 auto drawRightHand() -> void

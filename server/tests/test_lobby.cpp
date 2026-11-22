@@ -1006,6 +1006,37 @@ TEST_CASE("lobbies")
         }
     }
 
+    SECTION("leaving a friends party game does not change anyone's game record")
+    {
+        befriend(data, {"anna", "boris", "clara"});
+        const auto clients = test.party({"anna", "boris", "clara"});
+        const auto table = test.tableOf("anna");
+        REQUIRE(table->kind == PartyKind::PARTY);
+        test.readyCheck(clients);
+        REQUIRE(table->phase() == TablePhase::Game);
+        const auto gameId = table->gameId;
+        auto before = std::vector<UserGame>{};
+        for (const auto* client : clients) {
+            before.push_back(*server.shared.store.currentSeasonGame(client->id, gameId));
+        }
+
+        SECTION("explicitly leaving")
+        { test.leaveParty(*clients[0]); }
+        SECTION("the reconnect time expires")
+        {
+            table->reconnectTimeout = 0s;
+            test.run(connectionClosed(server, clients[0]->session));
+            stdx::sync_wait(server.reconnects.on_empty());
+        }
+        REQUIRE(table->phase() == TablePhase::Lobby);
+        REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+        for (auto i = std::size_t{0}; i < std::size(clients); ++i) {
+            REQUIRE(
+                server.shared.store.currentSeasonGame(clients[i]->id, gameId)->SerializeAsString()
+                == before[i].SerializeAsString());
+        }
+    }
+
     SECTION("a solo player who leaves the party stays where they are")
     {
         auto& anna = test.auth("anna");
@@ -1118,7 +1149,27 @@ TEST_CASE("lobbies")
 
                 SECTION("a player who leaves the game ends the match: the others are told to leave it too")
                 {
+                    const auto gameId = table->gameId;
+                    const auto gameOf = [&](const Client& client) {
+                        return *server.shared.store.currentSeasonGame(client.id, gameId);
+                    };
+                    const auto annaBefore = gameOf(anna);
+                    const auto borisBefore = gameOf(boris);
+                    const auto claraBefore = gameOf(clara);
+                    auto forged = makeFrom<Logout>(boris.id);
+                    forged.set_auth_token(boris.authToken);
+                    test.send(anna, forged);
+                    REQUIRE(table->phase() == TablePhase::Game);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaBefore.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
                     test.leaveParty(anna);
+                    auto annaExpected = annaBefore;
+                    annaExpected.set_mmr(annaBefore.mmr() - 100);
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
                     REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
                     REQUIRE(table->phase() == TablePhase::Lobby);
                     requireSolo(anna);
@@ -1147,9 +1198,65 @@ TEST_CASE("lobbies")
                     test.leaveParty(clara);
                     requireSolo(clara);
                     REQUIRE(test.tableOf("clara") == table);
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
                     // a player who looks for a match again is found as anyone else
                     test.findMatch(clara);
                     REQUIRE(seatedIds(*dmitrisTable) == idsOf({"dmitri", "elena", "clara"}));
+                }
+
+                SECTION("a disconnected player who does not return is penalized once")
+                {
+                    const auto gameId = table->gameId;
+                    const auto gameOf = [&](const Client& client) {
+                        return *server.shared.store.currentSeasonGame(client.id, gameId);
+                    };
+                    auto annaExpected = gameOf(anna);
+                    const auto borisBefore = gameOf(boris);
+                    const auto claraBefore = gameOf(clara);
+                    annaExpected.set_mmr(annaExpected.mmr() - 100);
+                    table->reconnectTimeout = 0s;
+                    test.run(connectionClosed(server, anna.session));
+                    stdx::sync_wait(server.reconnects.on_empty());
+                    REQUIRE(table->phase() == TablePhase::Lobby);
+                    REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    test.leaveParty(boris);
+                    test.leaveParty(clara);
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                }
+
+                SECTION("a disconnected player who returns in time is not penalized")
+                {
+                    const auto gameId = table->gameId;
+                    const auto gameOf = [&](const Client& client) {
+                        return *server.shared.store.currentSeasonGame(client.id, gameId);
+                    };
+                    const auto annaBefore = gameOf(anna);
+                    const auto borisBefore = gameOf(boris);
+                    const auto claraBefore = gameOf(clara);
+                    table->reconnectTimeout = 5s;
+                    test.run(connectionClosed(server, anna.session));
+                    const auto waitForDisconnect = [&]() -> task<> {
+                        for (auto i = 0; i < 100 and not table->player(anna.id).conn.reconnectTimer; ++i) {
+                            co_await sleepFor(1ms, server.ex);
+                        }
+                    };
+                    test.run(waitForDisconnect());
+                    REQUIRE(table->player(anna.id).conn.reconnectTimer.has_value());
+                    auto& annaAgain = test.auth("anna");
+                    stdx::sync_wait(server.reconnects.on_empty());
+                    REQUIRE(table->phase() == TablePhase::Game);
+                    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+                    REQUIRE(annaAgain.session.tableId == table->id);
+                    REQUIRE(gameOf(anna).SerializeAsString() == annaBefore.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
                 }
 
                 SECTION("the game is over when all the pools are full, and its players don't play another one")
@@ -2376,13 +2483,20 @@ TEST_CASE("the database")
         server.shared.store.path = path;
         server.shared.store.data = loadGameData(path);
         server.shared.saveDelay = 0ms;
-        const auto clients = test.party({"anna", "boris", "clara"});
+        const auto clients = test.match({"anna", "boris", "clara"});
         const auto table = test.tableOf("anna");
-        test.readyCheck(clients);
+        REQUIRE(table->kind == PartyKind::MATCH);
+        for (auto* client : clients) { test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED)); }
         REQUIRE(table->dealId == 1);
         test.playSixOfSpades(*table);
         for (auto i = 0; i < 30 and table->dealId == 1; ++i) { test.playCard(*table); }
         REQUIRE(table->dealId == 2);
+        const auto gameId = table->gameId;
+        auto expectedGames = std::vector<UserGame>{};
+        for (const auto* client : clients) {
+            expectedGames.push_back(*server.shared.store.currentSeasonGame(client->id, gameId));
+        }
+        expectedGames[2].set_mmr(expectedGames[2].mmr() - 100);
         auto logout = makeFrom<Logout>(idOf("clara"));
         logout.set_auth_token(clients[2]->authToken);
         test.send(*clients[2], logout);
@@ -2397,6 +2511,11 @@ TEST_CASE("the database")
         const auto expected = bytesOf(kept);
         REQUIRE(bytesOf(loadGameData(path, Games::None)) == expected);
         const auto stored = loadGameData(path);
+        for (auto i = std::size_t{0}; i < std::size(clients); ++i) {
+            const auto& games = userByPlayerId(stored, clients[i]->id)->get().games();
+            REQUIRE(std::size(games) == 1);
+            REQUIRE(games[0].SerializeAsString() == expectedGames[i].SerializeAsString());
+        }
         REQUIRE(std::size(stored.games()) == 1);
         REQUIRE(stored.games(0).id() == table->gameId);
         REQUIRE(std::size(stored.games(0).deals()) == 1);

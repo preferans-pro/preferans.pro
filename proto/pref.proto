@@ -17,6 +17,7 @@ message PPlayer {
   // The connection of the player is gone and their seat waits for them (see `PlayerConnectionChanged`). Never set for
   // the player the message is sent to.
   bool disconnected = 5;
+  uint32 reconnect_left_sec = 6; // present only while disconnected
 }
 
 // What the client of a player is: the browser (the WebAssembly build) or the desktop app
@@ -245,6 +246,7 @@ message PlayerLeft {
 message PlayerConnectionChanged {
   string player_id = 1;
   bool disconnected = 2; // true: the connection is gone, false: the player is back
+  uint32 reconnect_left_sec = 3; // present only while disconnected
 }
 
 enum ReadyCheckState {

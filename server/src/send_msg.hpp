@@ -13,10 +13,14 @@
 #include <boost/asio.hpp>
 #include <range/v3/all.hpp>
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <coroutine>
+#include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -51,6 +55,15 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
     return table.players.at(*declarerId);
 }
 
+[[nodiscard]] inline auto reconnectLeftSec(const Player& player) -> std::optional<std::uint32_t>
+{
+    if (player.conn.disconnectedAt == 0 or not player.conn.reconnectTimer) { return {}; }
+    const auto left = std::chrono::ceil<std::chrono::seconds>(
+                          player.conn.reconnectTimer->expiry() - std::chrono::steady_clock::now())
+                          .count();
+    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(left, 0, std::numeric_limits<std::uint32_t>::max()));
+}
+
 // `viewerId` is the player the list is for: their connection is the one it is sent to, so they never are
 // disconnected in it (it may be that the table doesn't know yet that they are back)
 [[nodiscard]] inline auto playersIdents(const Table& table, const Player::IdView viewerId = {}) -> PlayersIdents
@@ -62,7 +75,8 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
                    player.name,
                    player.subscription,
                    player.avatarVersion,
-                   player.conn.disconnectedAt != 0 and player.id != viewerId};
+                   player.conn.disconnectedAt != 0 and player.id != viewerId,
+                   player.id != viewerId ? reconnectLeftSec(player) : std::nullopt};
            })
         | rng::to_vector;
 }
@@ -158,11 +172,12 @@ inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
 
 // The connection of the player is gone, or they are back: the other players at the table are told, without waiting.
 // Nothing is suspended, so the state of the table can't change between what it was told and the caller's next step
-// (the reconnect timer is armed right after it), and a full channel, of a player whose connection is gone too, doesn't
+// and a full channel, of a player whose connection is gone too, doesn't
 // hold the table: it loses the message.
 inline auto notifyConnectionChanged(const Table& table, const Player::IdView playerId, const bool disconnected) -> void
 {
-    const auto payload = makePlayerConnectionChanged(table.id, playerId, disconnected);
+    const auto payload = makePlayerConnectionChanged(
+        table.id, playerId, disconnected, disconnected ? reconnectLeftSec(table.player(playerId)) : std::nullopt);
     for (const auto& player : players(table)) {
         if (player.id != playerId) { std::ignore = trySendToOne(player.conn.ch, payload); }
     }

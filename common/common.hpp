@@ -86,7 +86,13 @@ using PlayerNameView = std::string_view;
 // The version of the picture of a player (`User.avatar_version`), 0 when they have none
 using AvatarVersion = std::int32_t;
 
-using PlayerIdent = std::tuple<PlayerId, PlayerName, bool /*subscription*/, AvatarVersion, bool /*disconnected*/>;
+using PlayerIdent = std::tuple<
+    PlayerId,
+    PlayerName,
+    bool /*subscription*/,
+    AvatarVersion,
+    bool /*disconnected*/,
+    std::optional<std::uint32_t> /*reconnect left in seconds*/>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
 

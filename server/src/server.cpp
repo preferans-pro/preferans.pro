@@ -535,19 +535,25 @@ auto clearGameState(Table& table) -> void
     table.tableOrder.clear();
     table.scoreSheet = {};
     table.gameStarted = {};
+    table.isGameFinishing = false;
     table.gameDuration = {};
     table.dealId = {};
 }
 
 // The seat of the player is given up in the shared state: the player is gone from the table, with the game of the
 // table, if any, and with the ready check, whose state is dropped at once, before anyone else can act on it
-auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed) -> task<>
+auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bool penalize = false) -> task<>
 {
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
+    const auto penaltyGameId
+        = penalize and table.kind == PartyKind::MATCH and table.gameStarted != 0 and not table.isGameFinishing
+        ? table.gameId
+        : 0;
     table.players.erase(playerId);
     table.isClosed = isClosed;
     clearGameState(table);
+    if (penaltyGameId != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, penaltyGameId); }
     co_await sendPlayerLeft(table, std::move(playerId));
     co_await sendToAll(table, std::move(dealFinished));
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
@@ -578,7 +584,8 @@ auto seatOpened(const Table& table) -> task<>
 }
 
 // The player leaves with the session that holds their seat. The game of the table, if any, is over.
-auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id sessionId) -> task<>
+auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id sessionId, const bool penalize = false)
+    -> task<>
 {
     PREF_DD(table.id, playerId, sessionId);
     // The seat is given up in the shared state, the table is changed here. Not if the seat isn't of this session
@@ -589,7 +596,7 @@ auto removePlayer(Table& table, Player::Id playerId, const PlayerSession::Id ses
     }
     const auto unseated = co_await table.shared.unseat(table.id, playerId, sessionId);
     if (unseated == Unseated::SeatNotHeld) { co_return; }
-    co_await vacateSeat(table, std::move(playerId), unseated == Unseated::Closed);
+    co_await vacateSeat(table, std::move(playerId), unseated == Unseated::Closed, penalize);
     co_await seatOpened(table);
 }
 
@@ -627,7 +634,7 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     }
     // The seat is of that session still: the shared state has just checked, and gives a newer one of the player the
     // seat at the other table. The one who leaves learns that the game is over from what the other table tells them.
-    co_await vacateSeat(table, session.playerId, moved->isClosed);
+    co_await vacateSeat(table, session.playerId, moved->isClosed, std::holds_alternative<ToSolo>(target));
     co_await seatOpened(table);
     co_return moved;
 }
@@ -670,18 +677,18 @@ auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(table.ex); }
     // Nothing is waited for from here to the wait for the timer, so a connection that comes back can't be missed: it
     // finds the timer armed and the player marked, and cancels the one and clears the other.
+    player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
     if (holdsSeat) {
         player.conn.disconnectedAt = localTimeSinceEpochInSec();
         notifyConnectionChanged(table, playerId, true);
     }
-    player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
     if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
         if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
         co_return;
     }
     // the player may have come back or left while the timer was firing
     if (not table.isSeated(session)) { co_return; }
-    co_await removePlayer(table, playerId, session.id);
+    co_await removePlayer(table, playerId, session.id, true);
 }
 
 using TrickComparator = std::function<bool(int, int)>;
@@ -891,18 +898,19 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
         tricks,
         playerDealScores,
         table.trickHistory);
-    co_await table.shared.recordDeal(gameId, deal, userGames);
-    if (not isGameOn()) { co_return std::nullopt; }
-    PREF_DD(table.id, finalResult);
-    co_await sendUserGames(table);
-    co_await sendLadder(table);
-    if (not isGameOn()) { co_return std::nullopt; }
     const auto pools = table.scoreSheet
         | rv::values
         | rv::transform(&Score::pool)
         | rv::transform([](const auto& pool) { return rng::accumulate(pool, 0); });
     const auto isGameOver = allPoolsSatisfy(pools, [](const std::int32_t pool) { return pool == ScoreTarget; });
     PREF_DD(table.id, isGameOver, pools);
+    table.isGameFinishing = isGameOver;
+    co_await table.shared.recordDeal(gameId, deal, userGames);
+    if (not isGameOn()) { co_return std::nullopt; }
+    PREF_DD(table.id, finalResult);
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
+    if (not isGameOn()) { co_return std::nullopt; }
     co_await sendDealFinished(table, lastDealMmr, lastDealScoreSheet, isGameOver);
     table.clear();
     co_return isGameOver;
@@ -1304,16 +1312,16 @@ template<typename Method>
     return result;
 }
 
-auto handleLogout(Table& table, const Message& msg) -> task<>
+auto handleLogout(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     auto logout = makeTableMethod<Logout>(table, msg);
-    if (not logout) { co_return; }
+    if (not logout or logout->player_id() != session.playerId) { co_return; }
     auto& playerId = *logout->mutable_player_id();
     PREF_DD(table.id, playerId);
     // of now: the player may come back with another connection while the token is revoked, and stays then
     const auto sessionId = table.player(playerId).sessionId;
     co_await table.shared.revokeAuthToken(playerId, toServerAuthToken(logout->auth_token()));
-    co_await removePlayer(table, std::move(playerId), sessionId);
+    co_await removePlayer(table, std::move(playerId), sessionId, true);
 }
 
 // Returns whether the player leaves the table with their answer: a solo player who isn't ready for the match they
@@ -2210,7 +2218,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
             PREF_V(session.playerId));
         co_return false;
     }
-    if (method == "Logout") { co_await handleLogout(table, msg); co_return false; }
+    if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
     if (method == "ReadyCheck") { co_return co_await handleReadyCheck(table, msg); }
     if (method == "Bidding") { co_await handleBidding(table, msg); co_return false; }
     if (method == "DiscardTalon") { co_await handleDiscardTalon(table, msg); co_return false; }

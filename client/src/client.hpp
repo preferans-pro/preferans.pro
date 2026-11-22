@@ -298,10 +298,20 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
     PREF_X(LogOutOfTheAccount, "Log out of your account?", "Вийти з акаунта?", "Выйти из аккаунта?")                   \
-    PREF_X(LeaveGameTitle, "LEAVE GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                              \
-    PREF_X(LeaveGameConfirm, "Do you want to leave the game?\nThe game will end for everyone.\nYou may receive a penalty.", \
-                             "Ви точно хочете вийти з гри?\nГра закінчиться для всіх.\nВи можете отримати штраф.",     \
-                             "Точно хотите выйти из игры?\nИгра закончится для всех.\nВы можете получить штраф.")     \
+    PREF_X(LeaveGameTitle, "ABANDON GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                            \
+    PREF_X(                                                                                                            \
+        LeaveGameConfirm,                                                                                              \
+        "Abandon this game?\nThe game will end for everyone.\nThere is no MMR penalty.",                                \
+        "Покинути цю гру?\nГра закінчиться для всіх.\nШтрафу в MMR не буде.",                                           \
+        "Покинуть эту игру?\nИгра закончится для всех.\nШтрафа в MMR не будет.")                                         \
+    PREF_X(                                                                                                            \
+        LeaveMatchConfirm,                                                                                             \
+        "Abandon this game?\nThe game will end for everyone.\n"                                                          \
+        "You’ll lose an additional 100 MMR\non top of your deal results.",                                               \
+        "Покинути цю гру?\nГра закінчиться для всіх.\n"                                                                  \
+        "Ви втратите ще 100 MMR\nна додачу до результатів роздач.",                                                       \
+        "Покинуть эту игру?\nИгра закончится для всех.\n"                                                                \
+        "Вы потеряете ещё 100 MMR\nсверх итога сыгранных сдач.")                                                          \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
     PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛЕННЯ АКАУНТА", "УДАЛЕНИЕ АККАУНТА")                             \
     PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \
@@ -447,6 +457,11 @@ enum class GameLang : std::size_t {
     PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
     PREF_X(PlayerLeftTheGame, "left the game.", "покинув(а) гру.", "покинул(ла) игру.")                                \
     PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
+    PREF_X(                                                                                                            \
+        ConnectingCountdown,                                                                                           \
+        "Connecting… ({}:{:02})",                                                                                      \
+        "Підключення… ({}:{:02})",                                                                                    \
+        "Подключение… ({}:{:02})")                                                                                    \
     PREF_X(PlayerIsBusy, "The player is busy.", "Гравець зайнятий.", "Игрок занят.")                                   \
     PREF_X(PlayerIsOffline, "The player is offline.", "Гравець не в мережі.", "Игрок не в сети.")                      \
     PREF_X(Poker, "Poker", "Покерна", "Покерная")                                                                      \

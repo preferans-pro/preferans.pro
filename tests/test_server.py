@@ -90,6 +90,9 @@ async def test_server(server_proc):
             assert message.method == 'PlayerConnectionChanged'
             change = pref_pb2.PlayerConnectionChanged.FromString(message.payload)
             assert (change.player_id, change.disconnected) == (ids[0], disconnected)
+            assert change.HasField('reconnect_left_sec') == disconnected
+            if disconnected:
+                assert change.reconnect_left_sec > 0
 
         await ws0.close()
         await asyncio.gather(expect_connection(ws1, True), expect_connection(ws2, True))
@@ -101,6 +104,10 @@ async def test_server(server_proc):
         response = pref_pb2.LoginResponse.FromString(snapshot.payload)
         assert response.stage == pref_pb2.GameStage.BIDDING
         assert {p.player_id: p.disconnected for p in response.players} == dict(zip(ids, (True, False, False)))
+        for player in response.players:
+            assert player.HasField('reconnect_left_sec') == (player.player_id == ids[0])
+            if player.player_id == ids[0]:
+                assert player.reconnect_left_sec > 0
         await recv_until(ws1, lambda m: m.method == 'DealCards')
 
         ws0 = await connect(f'ws://127.0.0.1:{port}')
@@ -110,6 +117,7 @@ async def test_server(server_proc):
         response = pref_pb2.AuthResponse.FromString(snapshot.payload)
         assert response.stage == pref_pb2.GameStage.BIDDING
         assert not any(p.disconnected for p in response.players)
+        assert not any(p.HasField('reconnect_left_sec') for p in response.players)
         await asyncio.gather(expect_connection(ws1, False), expect_connection(ws2, False))
         replay = await recv_until(ws0, lambda m: m.method == 'DealCards')
         assert set(pref_pb2.DealCards.FromString(replay.payload).cards) == set(

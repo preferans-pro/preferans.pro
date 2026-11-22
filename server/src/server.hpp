@@ -270,6 +270,7 @@ struct Table {
     std::chrono::seconds reconnectTimeout{};
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
+    bool isGameFinishing{}; // the final deal has been submitted for recording
     // A party, or solo players who look for a match: as the lobby lookup has it, which whoever changes it tells the
     // table
     PartyKind kind = PartyKind::PARTY;
