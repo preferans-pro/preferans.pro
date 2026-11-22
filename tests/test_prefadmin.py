@@ -138,6 +138,18 @@ def query(db, sql, *params):
         return conn.execute(sql, params).fetchall()
 
 
+def test_shared_logo(setup, project_dir):
+    client = setup.client()
+    page = client.get('')[1]
+    assert b'class="preferans-logo' in page
+    assert b'class="preferans-logo-title">PREFERANS<' in page
+    stylesheet = Path(project_dir) / 'client' / 'web' / 'preferans-logo.css'
+    assert stylesheet.read_bytes() in page
+    status, body, headers = client.get('preferans-logo.woff2')
+    font = stylesheet.with_suffix('.woff2')
+    assert (status, headers['Content-Type'], body) == (200, 'font/woff2', font.read_bytes())
+
+
 def test_login_and_what_is_shown(setup):
     client = setup.client()
     assert client.get('api/health')[0] == 200

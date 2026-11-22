@@ -85,6 +85,24 @@ def test_sitemap_has_the_pages(pages):
     assert set(pages) == {f'{SITE}{p}' for p in ('/', '/ru/', '/ua/', '/en/', '/ru/rules/', '/ua/rules/', '/en/rules/')}
 
 
+@pytest.mark.parametrize('page', ['404.html', *(f'{lang}/{kind}index.html'
+                                              for lang in ('en', 'ru', 'ua') for kind in ('', 'rules/'))])
+def test_public_pages_use_the_shared_logo(web, page):
+    html = (web / page).read_text(encoding='utf-8')
+    wordmark = 'PREFERANS' if page.startswith('en/') else 'ПРЕФЕРАНС'
+    assert 'href="/preferans-logo.css"' in html
+    assert 'class="preferans-logo' in html
+    assert f'class="preferans-logo-title">{wordmark}<' in html
+
+
+def test_game_loading_screen_uses_the_shared_logo(project_dir):
+    shell = Path(project_dir) / 'client' / 'resources' / 'html' / 'index.html.in'
+    html = shell.read_text(encoding='utf-8')
+    assert 'href="/preferans-logo.css"' in html
+    assert 'class="preferans-logo' in html
+    assert 'class="preferans-logo-title">ПРЕФЕРАНС<' in html
+
+
 def test_every_page_has_a_title_description_canonical_and_heading(pages):
     for loc, (head, _) in pages.items():
         assert head.lang in ('ru', 'uk', 'en'), loc
@@ -125,5 +143,5 @@ def test_robots_names_the_sitemap_and_hides_the_tools(web):
 
 
 def test_the_files_the_pages_link_exist(web):
-    for name in ('site.css', 'og.png', 'apple-touch-icon.png', '404.html'):
+    for name in ('site.css', 'preferans-logo.css', 'preferans-logo.woff2', 'og.png', 'apple-touch-icon.png', '404.html'):
         assert (web / name).is_file(), name

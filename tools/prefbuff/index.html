@@ -4,13 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="/prefbuff/favicon.ico" sizes="any" />
+  <link rel="stylesheet" href="preferans-logo.css" />
   <title>PREFBUFF - Preferans Statistics</title>
   <style>
-    @font-face {
-      font-family: "PreferansClient";
-      src: url("/assets/fonts/DejaVuSans.ttf") format("truetype");
-      font-display: swap;
-    }
     :root {
       --bg: #282a36;
       --panel: #44475a;
@@ -32,6 +28,7 @@
       --table-total-bg: #3a415a;
     }
     * { box-sizing: border-box; }
+    html { scrollbar-gutter: stable; }
     body {
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
@@ -40,7 +37,7 @@
     }
     .app {
       display: grid;
-      grid-template-columns: 131px 1fr;
+      grid-template-columns: 260px minmax(0, 1fr);
       min-height: 100vh;
     }
     .app.sidebar-hidden {
@@ -84,67 +81,34 @@
     }
     .sidebar-toggle:hover { border-color: var(--accent); }
     .sidebar {
-      border-right: 1px solid var(--line);
+      box-shadow: inset -1px 0 var(--line);
       background: rgba(40, 42, 54, 0.8);
       backdrop-filter: blur(3px);
-      padding: 14px;
+      padding: 14px 12px;
       overflow: auto;
+      scrollbar-gutter: stable both-edges;
     }
     .main {
       padding: 16px;
     }
-    h1 { margin: 0 0 6px; font-size: 16px; text-align: center; cursor: pointer; }
-    .app-title {
+    .app-title { margin: 0 0 10px; }
+    .app-title button {
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      gap: 3px;
-      max-width: 100%;
-      font-family: "PreferansClient", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      gap: 5px;
+      width: 100%;
+      padding: 4px 0;
+      border: 0;
+      border-radius: 4px;
+      background: none;
+      cursor: pointer;
     }
-    .app-title-top {
-      display: flex;
-      align-items: flex-start;
-      justify-content: center;
-      gap: 4px;
-      text-shadow: 1px 1px 0 rgba(126, 138, 168, 0.35);
-    }
-    .app-title-main {
-      line-height: 1;
-      font-weight: 400;
-    }
-    .app-title-pro-wrap {
-      display: inline-flex;
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 2px;
-      margin-top: 2px;
-    }
-    .app-title-pro {
-      color: var(--orange);
-      font-size: 0.42em;
-      line-height: 1;
-      letter-spacing: 0.05em;
-      font-weight: 400;
-      text-shadow: 0.5px 0.5px 0 rgba(255, 184, 108, 0.4);
-    }
-    .app-title-pro-line {
-      width: calc(100% + 2px);
-      height: 1px;
-      margin-left: 0;
-      background: var(--orange);
-      transform: rotate(-6deg);
-      transform-origin: left center;
-      opacity: 0.85;
-      border-radius: 999px;
-    }
+    .app-title button:focus-visible { outline: 2px solid var(--accent); }
     .app-title-sub {
-      color: var(--muted);
-      font-size: 1.23em;
-      line-height: 1;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
+      color: #b6b9c8;
+      font: 600 12px/1.25 ui-sans-serif, system-ui, sans-serif;
+      letter-spacing: 0.12em;
     }
     .sub { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
     .list-item {
@@ -859,8 +823,8 @@
       padding: 0;
     }
     @media (max-width: 980px) {
-      .app { grid-template-columns: 1fr; }
-      .sidebar { border-right: none; border-bottom: 1px solid var(--line); max-height: 36vh; }
+      .app { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { box-shadow: none; border-bottom: 1px solid var(--line); max-height: 36vh; }
       .summary-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 640px) {
@@ -874,15 +838,13 @@
 <body>
   <div id="app" class="app">
     <aside class="sidebar">
-      <h1 id="app-title" class="app-title" title="Clear selection">
-        <span class="app-title-top">
-          <span class="app-title-main">PREFERANS</span>
-          <span class="app-title-pro-wrap">
-            <span class="app-title-pro">PRO</span>
-            <span class="app-title-pro-line" aria-hidden="true"></span>
+      <h1 class="app-title">
+        <button id="app-title" type="button" title="Clear selection" aria-label="Preferans Pro Prefbuff: clear selection">
+          <span class="preferans-logo" role="img" aria-label="Preferans Pro">
+            <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
           </span>
-        </span>
-        <span class="app-title-sub">PREFBUFF</span>
+          <span class="app-title-sub">PREFBUFF</span>
+        </button>
       </h1>
       <div class="compare-controls">
         <select id="season-select" class="season-select" aria-label="Season" title="Season" hidden></select>

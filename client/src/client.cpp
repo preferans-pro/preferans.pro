@@ -5908,6 +5908,7 @@ auto drawSpeechBubbleText(const r::Vector2 p3, const std::string& text, const Dr
 auto drawWelcomeScreen() -> float
 {
     if (ctx().isGameStarted) { return {}; }
+    // Match the wordmark styling in client/web/preferans-logo.css, regardless of the UI theme.
     const auto title = ctx().localizeText(GameText::Preferans);
     static constexpr auto proScale = 0.42f;
     static constexpr auto proGap = 12.0f;
@@ -5921,25 +5922,30 @@ auto drawWelcomeScreen() -> float
     const auto y = VirtualH / 54.f;
     const auto titlePos = r::Vector2{x, y};
     const auto proPos = r::Vector2{x + titleSize.x + proGap, y + titleFontSize * 0.14f};
-    const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
-    const auto shadowColor = Fade(getGuiColor(BORDER_COLOR_NORMAL), 0.45f);
-    const auto proColor = yellowColor();
-    const auto proGlowColor = Fade(yellowColor(), 0.4f);
+    static constexpr auto textColor = Color{248, 248, 248, 255};
+    static constexpr auto shadowTint = Color{189, 147, 249, 255};
+    static constexpr auto proColor = Color{255, 184, 108, 255};
     static constexpr auto underlineThickness = 4.5f;
     static constexpr auto underlineOffsetY = 5.0f;
-    static constexpr auto underlineTiltY = 5.0f;
+    static constexpr auto underlineAngle = 2.83f * std::numbers::pi_v<float> / 180.f;
     static constexpr auto underlineInsetX = 1.0f;
     static constexpr auto underlineExtraWidth = 4.0f;
     const auto underlineStartX = proPos.x - underlineInsetX;
     const auto underlineEndX = proPos.x + proSize.x + underlineExtraWidth;
+    const auto underlineRise = (underlineEndX - underlineStartX) * std::tan(underlineAngle);
 
-    ctx().fontL.DrawText(title, titlePos + 4.0f, titleFontSize, FontSpacing, shadowColor);
+    // Give the white and orange wordmark a dark backing on the light theme.
+    if (ctx().settingsMenu.loadedColorScheme == "bluish") {
+        static constexpr auto pad = 16.0f;
+        smooth::fillRoundedRectangle({x - pad, y, totalWidth + 2.f * pad, titleSize.y}, 0.24f, Color{40, 42, 54, 255});
+    }
+    ctx().fontL.DrawText(title, titlePos + 4.0f, titleFontSize, FontSpacing, Fade(shadowTint, 0.45f));
     ctx().fontL.DrawText(title, titlePos, titleFontSize, FontSpacing, textColor);
-    ctx().fontM.DrawText(proText, {proPos.x + 3.0f, proPos.y + 3.0f}, proFontSize, FontSpacing, proGlowColor);
+    ctx().fontM.DrawText(proText, proPos + 3.0f, proFontSize, FontSpacing, Fade(proColor, 0.4f));
     ctx().fontM.DrawText(proText, proPos, proFontSize, FontSpacing, proColor);
     drawSmoothAngledLine(
         {underlineStartX, proPos.y + proSize.y + underlineOffsetY},
-        {underlineEndX, proPos.y + proSize.y + underlineOffsetY - underlineTiltY},
+        {underlineEndX, proPos.y + proSize.y + underlineOffsetY - underlineRise},
         underlineThickness,
         Fade(proColor, 0.85f));
     return y + titleSize.y;

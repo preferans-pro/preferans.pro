@@ -83,6 +83,17 @@ def prefbuff(project_dir, cli_path, tmp_path):
     proc.wait(timeout=5)
 
 
+def test_shared_logo(prefbuff, project_dir):
+    page = prefbuff('')[1]
+    assert b'href="preferans-logo.css"' in page
+    assert b'class="preferans-logo' in page
+    assert b'class="preferans-logo-title">PREFERANS<' in page
+    stylesheet = Path(project_dir) / 'client' / 'web' / 'preferans-logo.css'
+    assert prefbuff('preferans-logo.css') == (200, stylesheet.read_bytes())
+    font = stylesheet.with_suffix('.woff2')
+    assert prefbuff('preferans-logo.woff2') == (200, font.read_bytes())
+
+
 def test_who_may_see_what(prefbuff):
     alice, bob, carol = prefbuff.ids
     assert prefbuff('api/health') == (200, b'{"ok": true}')

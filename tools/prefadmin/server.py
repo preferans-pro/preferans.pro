@@ -778,6 +778,7 @@ def make_handler(config: Config):
     page_path = Path(__file__).with_name("index.html")
     fonts_dir = prefdata.ROOT / "client" / "resources" / "fonts"
     favicon = prefdata.ROOT / "tools" / "prefbuff" / "cards" / "favicon.ico"
+    web_dir = prefdata.ROOT / "client" / "web"
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "Prefadmin"
@@ -909,6 +910,8 @@ def make_handler(config: Config):
         def _page(self) -> None:
             nonce = secrets.token_urlsafe(18)
             html = page_path.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
+            # Keep the shared stylesheet under the same nonce as the rest of the page's CSS.
+            html = html.replace("{{LOGO_CSS}}", (web_dir / "preferans-logo.css").read_text(encoding="utf-8"))
             csp = (
                 "default-src 'none'; "
                 f"script-src 'nonce-{nonce}'; "
@@ -929,6 +932,11 @@ def make_handler(config: Config):
             path = unquote(parsed.path).lstrip("/")
             if path in ("", "index.html"):
                 self._page()
+                return
+            if path == "preferans-logo.woff2":
+                prefdata.binary_response(
+                    self, (web_dir / path).read_bytes(), "font/woff2", headers=self._headers(api=False)
+                )
                 return
             if path == "favicon.ico":
                 if favicon.is_file():

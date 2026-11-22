@@ -25,6 +25,7 @@
     <meta name="theme-color" content="#282a36"/>
     <link rel="icon" href="/favicon.ico"/>
     <link rel="apple-touch-icon" href="/apple-touch-icon.png"/>
+    <link rel="stylesheet" href="/preferans-logo.css"/>
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -90,70 +91,6 @@
         gap: 18px;
         padding: 24px 28px;
       }
-      .loading-title {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 3px;
-        max-width: 100%;
-        font-family: "DejaVu Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
-        font-size: 42px;
-      }
-      .loading-title-top {
-        display: flex;
-        align-items: flex-start;
-        justify-content: center;
-        gap: 4px;
-      }
-      .loading-title-main {
-        position: relative;
-        line-height: 1;
-        font-weight: 400;
-        text-transform: uppercase;
-      }
-      .loading-title-main-shadow,
-      .loading-title-main-text {
-        display: block;
-        line-height: 1;
-      }
-      .loading-title-main-shadow {
-        position: absolute;
-        top: 2px;
-        left: 2px;
-        color: #605482;
-        pointer-events: none;
-      }
-      .loading-title-main-text {
-        position: relative;
-        color: #f8f8f8;
-      }
-      .loading-title-pro-wrap {
-        display: inline-flex;
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 2px;
-        margin-top: 2px;
-      }
-      .loading-title-pro {
-        color: #ffb86c;
-        font-size: 0.42em;
-        line-height: 1;
-        letter-spacing: 0.05em;
-        font-weight: 400;
-        text-transform: uppercase;
-        text-shadow: 0.5px 0.5px 0 #705d51;
-      }
-      .loading-title-pro-line {
-        width: calc(100% + 2px);
-        height: 2px;
-        margin-left: 0;
-        background: #ffb86c;
-        transform: rotate(-6deg);
-        transform-origin: left center;
-        opacity: 0.85;
-        border-radius: 999px;
-      }
       .loading-spinner {
         width: 104px;
         height: 104px;
@@ -212,18 +149,9 @@
   <body>
     <div id="loading-screen" aria-live="polite">
       <div class="loading-panel">
-        <div class="loading-title" aria-label="Preferans Pro">
-          <div class="loading-title-top">
-            <span class="loading-title-main">
-              <span class="loading-title-main-shadow" aria-hidden="true" id="loading-title-main-shadow">ПРЕФЕРАНС</span>
-              <span class="loading-title-main-text" id="loading-title-main-text">ПРЕФЕРАНС</span>
-            </span>
-            <span class="loading-title-pro-wrap">
-              <span class="loading-title-pro">PRO</span>
-              <span class="loading-title-pro-line" aria-hidden="true"></span>
-            </span>
-          </div>
-        </div>
+        <span class="preferans-logo" id="loading-logo" role="img" aria-label="Преферанс Про">
+          <span class="preferans-logo-title">ПРЕФЕРАНС</span> <span class="preferans-logo-pro">PRO</span>
+        </span>
         <div class="loading-spinner" aria-hidden="true"></div>
         <div class="loading-status" id="loading-status">Загрузка игры...</div>
         <!-- What the page is, for whoever reads it before the game is there (search engines too); in the language of
@@ -272,7 +200,8 @@
 
       var language = pickLanguage();
       var loadingTexts = {
-        english: { title: "PREFERANS", loading: "Loading game...", remaining: "Loading game... {n} remaining",
+        english: { loading: "Loading game...", remaining: "Loading game... {n} remaining",
+                   logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
                    failed: "Loading failed. Check the browser console.",
                    about: "Preferans online",
                    aboutText: "Classic three-player preferans in the browser: Sochi, a pool of 10, whist and half-whist, "
@@ -281,7 +210,8 @@
                    rules: "Preferans rules", rulesUrl: "/en/rules/",
                    others: [["/ru/", "ru", "По-русски"], ["/ua/", "uk", "Українською"]],
                    pageTitle: "Preferans online — play free with friends | Preferans Pro" },
-        ukrainian: { title: "ПРЕФЕРАНС", loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
+        ukrainian: { loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
+                     logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                      failed: "Не вдалося завантажити. Перевірте консоль браузера.",
                      about: "Преферанс онлайн",
                      aboutText: "Класичний преферанс на трьох у браузері: сочинка, пулька до 10, віст і піввіста, "
@@ -289,18 +219,18 @@
                      rules: "Правила преферансу", rulesUrl: "/ua/rules/",
                      others: [["/ru/", "ru", "По-русски"], ["/en/", "en", "In English"]],
                      pageTitle: "Преферанс онлайн — грати безкоштовно з друзями | Preferans Pro" },
-        russian: { title: "ПРЕФЕРАНС", loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
+        russian: { loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
+                   logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                    pageTitle: document.title, // the page is in Russian
                    failed: "Не удалось загрузить. Проверьте консоль браузера." },
       }[language];
       document.documentElement.lang = { english: "en", ukrainian: "uk", russian: "ru" }[language];
 
-      function applyLoadingTitleLanguage() {
+      function applyLoadingLanguage() {
         document.title = loadingTexts.pageTitle;
-        var shadow = document.getElementById("loading-title-main-shadow");
-        var text = document.getElementById("loading-title-main-text");
-        if (shadow) { shadow.textContent = loadingTexts.title; }
-        if (text) { text.textContent = loadingTexts.title; }
+        var logo = document.getElementById("loading-logo");
+        logo.querySelector(".preferans-logo-title").textContent = loadingTexts.logoTitle;
+        logo.setAttribute("aria-label", loadingTexts.logoLabel);
         setLoadingStatus("");
         if (loadingTexts.about) { // Russian is what the page has
           document.getElementById("about-title").textContent = loadingTexts.about;
@@ -331,7 +261,7 @@
         document.body.classList.add("game-ready");
       }
 
-      applyLoadingTitleLanguage();
+      applyLoadingLanguage();
 
       var Module = {
         preRun: [],

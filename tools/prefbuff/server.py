@@ -313,6 +313,7 @@ def make_handler(store: DataStore):
     index_path = Path(__file__).with_name("index.html")
     cards_dir = Path(__file__).with_name("cards")
     fonts_dir = Path(__file__).resolve().parents[2] / "client" / "resources" / "fonts"
+    web_dir = prefdata.ROOT / "client" / "web"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_: Any) -> None:
@@ -421,6 +422,12 @@ def make_handler(store: DataStore):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if path == "/preferans-logo.css":
+                _binary_response(self, (web_dir / path[1:]).read_bytes(), "text/css; charset=utf-8")
+                return
+            if path == "/preferans-logo.woff2":
+                _binary_response(self, (web_dir / path[1:]).read_bytes(), "font/woff2")
                 return
             if path == "/favicon.ico" or path == "/prefbuff/favicon.ico":
                 icon_path = cards_dir / "favicon.ico"
