@@ -100,6 +100,15 @@ constexpr auto AuthTokenStorageKey = "auth_token";
     return lhs;
 }
 
+// Keep the outline inside the painted rectangle, so adjacent pieces keep their original spacing.
+auto strokeInsetRoundedRectangle(const r::Rectangle& bounds, const float radius, const float width, const Color tint)
+    -> void
+{
+    if (width <= 0.f or tint.a == 0) { return; }
+    const auto path = smooth::roundedRectanglePoints(bounds - width, radius - width * 0.5f);
+    smooth::strokeClosed(path, width, tint);
+}
+
 enum class Shift : std::uint8_t {
     None = 1 << 0,
     Horizont = 1 << 1,
@@ -2392,16 +2401,30 @@ auto drawCardShineEffect(const Card& card, const r::Vector2& cardPosition, const
 auto drawBackCard(const r::Rectangle& card) -> void
 {
     if (card.width <= 0.f or card.height <= 0.f) { return; }
-    const auto roundness = 0.2f;
-    const auto borderThick = card.width / 25.f;
-    const auto border = r::Rectangle{
-        card.x + borderThick * 0.5f, card.y + borderThick * 0.5f, card.width - borderThick, card.height - borderThick};
-    const auto bottomLeft = r::Vector2{border.x, border.y + border.height};
-    const auto bottomRight = r::Vector2{border.x + border.width, border.y + border.height};
-    const auto topRight = r::Vector2{border.x + border.width, border.y};
-    smooth::fillRoundedRectangle(card, roundness, getGuiColor(BASE_COLOR_NORMAL));
-    smooth::fillTriangle(bottomLeft, bottomRight, topRight, getGuiColor(BASE_COLOR_DISABLED));
-    smooth::strokeRoundedRectangle(border, roundness, borderThick, getGuiColor(BORDER_COLOR_NORMAL));
+    const auto shortSide = std::min(card.width, card.height);
+    const auto radius = shortSide * 0.1f;
+    const auto outline = smooth::roundedRectanglePoints(card, radius);
+    smooth::fillConvexPolygon(outline, getGuiColor(BASE_COLOR_NORMAL));
+
+    // Clip the existing diagonal to the rounded silhouette instead of hiding its square corners with a thick border.
+    const auto sideOfDiagonal = [&](const Vector2 point) {
+        return (point.x - card.x) * card.height + (point.y - card.y - card.height) * card.width;
+    };
+    auto accent = std::vector<Vector2>{};
+    accent.reserve(outline.size());
+    auto from = outline.back();
+    auto fromSide = sideOfDiagonal(from);
+    for (const auto to : outline) {
+        const auto toSide = sideOfDiagonal(to);
+        if ((fromSide < 0.f and toSide > 0.f) or (fromSide > 0.f and toSide < 0.f)) {
+            accent.push_back(Vector2Lerp(from, to, fromSide / (fromSide - toSide)));
+        }
+        if (toSide >= 0.f) { accent.push_back(to); }
+        from = to;
+        fromSide = toSide;
+    }
+    smooth::fillConvexPolygon(accent, getGuiColor(BASE_COLOR_DISABLED));
+    strokeInsetRoundedRectangle(card, radius, shortSide / 70.f, getGuiColor(BORDER_COLOR_NORMAL));
 }
 
 auto drawMovingCards() -> void
@@ -5809,6 +5832,31 @@ auto drawRectangleWithBorder(const r::Rectangle& rect, const r::Color& fillColor
 {
     rect.Draw(fillColor);
     rect.DrawLines(borderColor, getGuiButtonBorderWidth());
+}
+
+auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, const Color border) -> void
+{
+    const auto radius = std::min(15.f, std::min(bounds.width, bounds.height) * 0.5f);
+    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(bounds, radius), fill);
+    strokeInsetRoundedRectangle(bounds, radius, std::min(getGuiButtonBorderWidth(), 2.f), border);
+}
+
+[[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text) -> bool
+{
+    // Match the bundled GuiButton's state for painting only; raygui still owns the hitbox, text and click.
+    auto state = GuiGetState();
+    if (state != STATE_DISABLED
+        and not GuiIsLocked()
+        and not guiControlExclusiveMode
+        and CheckCollisionPointRec(guiMousePosition(), bounds)) {
+        state = IsMouseButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
+    }
+    const auto base = BASE_COLOR_NORMAL + 3 * static_cast<int>(state);
+    const auto border = BORDER_COLOR_NORMAL + 3 * static_cast<int>(state);
+    drawRoundedButtonSurface(
+        bounds, GuiFade(getGuiColor(BUTTON, base), guiAlpha), GuiFade(getGuiColor(BUTTON, border), guiAlpha));
+    return withGuiStyle(
+        BUTTON, base, 0, [&] { return withGuiStyle(BUTTON, border, 0, [&] { return GuiButton(bounds, text) != 0; }); });
 }
 
 auto drawRectangleRoundedWithBorder(
@@ -9651,9 +9699,11 @@ auto drawOfferButton() -> void
             sendMakeOffer(offer);
             whenOfferDeclined(ctx().myPlayerId);
         };
-        if (GuiButton({acceptX, buttonY, acceptDeclineW, buttonH}, textAccept.c_str())) {
+        if (drawRoundedButton({acceptX, buttonY, acceptDeclineW, buttonH}, textAccept.c_str())) {
             handleOffer(Offer::OFFER_ACCEPTED);
-        } else if (GuiButton({acceptX + pad + acceptDeclineW, buttonY, acceptDeclineW, buttonH}, textDecline.c_str())) {
+        } else if (
+            drawRoundedButton(
+                {acceptX + pad + acceptDeclineW, buttonY, acceptDeclineW, buttonH}, textDecline.c_str())) {
             handleOffer(Offer::OFFER_DECLINED);
         }
         return;
@@ -9702,7 +9752,7 @@ auto drawOfferButton() -> void
                 &toggleIndex);
             ctx().offerButton.selectedTricks = std::clamp(toggleIndex, 0, maxTricks);
         }
-        if (GuiButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str())) {
+        if (drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str())) {
             ctx().myPlayer().offerTricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
             ctx().myPlayer().offer = Offer::OFFER_REQUESTED;
             ctx().offerPopUp.requesterId = ctx().myPlayerId;
@@ -10137,7 +10187,7 @@ auto drawBiddingMenu() -> void
                 return r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
             });
             const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-            drawRectangleWithBorder(
+            drawRoundedButtonSurface(
                 cell,
                 getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state)),
                 getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state)));
@@ -10197,8 +10247,7 @@ auto drawMenu(
         const auto borderColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
         const auto bgColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
         const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-        rect.Draw(bgColor);
-        rect.DrawLines(borderColor, getGuiButtonBorderWidth());
+        drawRoundedButtonSurface(rect, bgColor, borderColor);
         const auto text = ctx().localizeText(buttonName);
         const auto textSize = ctx().fontM.MeasureText(text, ctx().fontSizeM(), FontSpacing);
         const auto textX = rect.x + (rect.width - textSize.x) * 0.5f;
@@ -10666,7 +10715,7 @@ auto drawToolbarButton(
         ToolbarButtonSize,
         ToolbarButtonSize};
     withGuiFont(ctx().fontAwesome, [&] {
-        if (GuiButton(bounds, icon)) { onClick(); }
+        if (drawRoundedButton(bounds, icon)) { onClick(); }
     });
 }
 
