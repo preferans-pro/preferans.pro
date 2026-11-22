@@ -44,9 +44,6 @@ inline constexpr std::string_view ClubSign = PREF_CLUB;
 inline constexpr std::string_view HeartSign = PREF_HEART;
 inline constexpr std::string_view DiamondSign = PREF_DIAMOND;
 
-#define PREF_ARROW_RIGHT "▶"
-#define PREF_FOREHAND_SIGN "\xF0\x9F\x83\x8F"
-
 #define PREF_SIX "6"
 #define PREF_SEVEN "7"
 #define PREF_EIGHT "8"

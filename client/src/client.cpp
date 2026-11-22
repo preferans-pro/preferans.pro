@@ -2187,23 +2187,29 @@ inline constexpr auto LastTrickOrTalonCardW = LastTrickOrTalonCardH * CardAspect
     return LastTrickOrTalonCenterX + width * 0.5f + std::max(0.f, LastTrickOrTalonCardW - widest) * 0.5f;
 }
 
-// The picture beside a name and the gap between them, of the height of the text (drawPlayerName)
+// The circle beside a name (the picture, or the first letter of the name) and the gap between them, of the height of
+// the text (drawPlayerName)
 inline constexpr auto PlayerPictureSide = 1.6f;
 inline constexpr auto PlayerPictureGap = 0.4f;
 
-// How wide the own name is at the left of the hand (drawPlayerName, in the default font): the picture and the gap to
-// it, the text, half of its height to the hand. With the arrow of the turn and the sign of the forehand always, and
-// with the picture as soon as there is one, before it comes: so the hand stays where it is during the whole game,
-// whoever's turn it is, and whatever comes first of a new deal, its cards (which fly to their places in the hand at
-// once) or who is the forehand.
+// How thick a ring on the edge of the circle of a player is (drawPlayerCircle), of its radius
+inline constexpr auto PlayerRingThickness = 0.12f;
+
+// How much of that ring is out of the circle (drawPlayerCircle), of its thickness
+inline constexpr auto PlayerRingOutside = 0.4f;
+
+// How wide the own name is at the left of the hand (drawPlayerName, in the default font): the circle with its ring,
+// the gap to it, the text, half of its height to the hand. The circle is there with or without a picture, and the
+// ring takes its room whether it is on or not: so the hand stays where it is during the whole game, whoever's
+// turn it is, and whatever comes first of a new deal, its cards (which fly to their places in the hand at once) or who
+// is the forehand.
 [[nodiscard]] auto myNameWidth() -> float
 {
     const auto& player = ctx().myPlayer();
-    const auto text = fmt::format("{} {} {}", PREF_ARROW_RIGHT, player.name, PREF_FOREHAND_SIGN);
     const auto& font = ctx().fontM;
-    const auto size = MeasureTextEx(font, text.c_str(), static_cast<float>(font.baseSize), FontSpacing);
-    const auto picture = player.avatarVersion != 0 ? PlayerPictureSide + PlayerPictureGap : 0.f;
-    return size.x + size.y * (0.5f + picture);
+    const auto size = MeasureTextEx(font, player.name.c_str(), static_cast<float>(font.baseSize), FontSpacing);
+    const auto circle = PlayerPictureSide * (1.f + PlayerRingThickness * PlayerRingOutside * 0.5f);
+    return size.x + size.y * (0.5f + PlayerPictureGap + circle);
 }
 
 struct MyHandLayout {
@@ -9178,21 +9184,39 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     return {true, anchor};
 }
 
-[[nodiscard]] auto composePlayerName(const Player& player) -> std::string
+// The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
+// circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
+// (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
+// name doesn't push the hand aside (myNameWidth).
+auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
 {
-    return fmt::format(
-        "{}{}{}",
-        ctx().turnPlayerId == player.id and not ctx().isGameFreezed ? fmt::format("{} ", PREF_ARROW_RIGHT) : "",
-        player.name,
-        player.id == ctx().forehandId ? fmt::format(" {}", PREF_FOREHAND_SIGN) : "");
-}
-
-[[nodiscard]] auto composePlayerNameDecorationsOnly(const Player& player) -> std::pair<std::string, std::string>
-{
-    const auto prefix
-        = ctx().turnPlayerId == player.id and not ctx().isGameFreezed ? fmt::format("{} ", PREF_ARROW_RIGHT) : "";
-    const auto suffix = player.id == ctx().forehandId ? fmt::format(" {}", PREF_FOREHAND_SIGN) : "";
-    return {prefix, suffix};
+    const auto radius = dest.width * 0.5f;
+    const auto center = r::Vector2{dest.x + radius, dest.y + radius};
+    if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
+        drawAvatar(*picture, dest);
+    } else {
+        smooth::fillCircle(center, radius, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
+        smooth::ring(center, radius - 1.f, radius, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
+        const auto name = std::string_view{player.name};
+        const auto letter = std::string{name.substr(0, nextCharacter(name, 0))};
+        const auto fontSize = ctx().fontSizeM();
+        const auto letterSize = ctx().fontM.MeasureText(letter, fontSize, FontSpacing);
+        ctx().fontM.DrawText(
+            letter,
+            {center.x - letterSize.x * 0.5f, center.y - letterSize.y * 0.5f},
+            fontSize,
+            FontSpacing,
+            getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL));
+    }
+    const auto color = std::invoke([&] -> std::optional<r::Color> {
+        if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed) { return greenColor(); }
+        if (player.id == ctx().forehandId) { return yellowColor(); }
+        return std::nullopt;
+    });
+    if (not color) { return; }
+    // over the edge, as the ring of the answer to the ready check
+    const auto thick = radius * PlayerRingThickness;
+    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), radius + thick * PlayerRingOutside, *color);
 }
 
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> r::Vector2
@@ -9207,40 +9231,30 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
         return BASE_COLOR_PRESSED;
     });
     const auto trick = animatedTrickCounter(player);
-    const auto [prefix, suffix] = composePlayerNameDecorationsOnly(player);
+    const auto textSize = measureGuiText(player.name);
     // The name of an opponent is centered over their cards, at the edge of the screen. A long one is moved toward the
-    // middle, as much as it needs with the arrow of the turn and the sign of the forehand, so that it stays on the
-    // screen and doesn't move further when they come. Its picture is on the side of the middle anyway.
+    // middle, as much as it needs to stay on the screen. Its circle is on the side of the middle anyway.
     const auto namePos = std::invoke([&] {
         if (player.id == ctx().myPlayerId) { return pos; }
-        const auto halfW
-            = measureGuiText(fmt::format("{} {} {}", PREF_ARROW_RIGHT, player.name, PREF_FOREHAND_SIGN)).x * 0.5f;
+        const auto halfW = textSize.x * 0.5f;
         if (player.id == getOpponentIds().first) { return r::Vector2{std::max(pos.x, BorderMargin + halfW), pos.y}; }
         return r::Vector2{std::min(pos.x, VirtualW - BorderMargin - halfW), pos.y};
     });
-    auto anchor = withGuiStyle(LABEL, TEXT_COLOR_NORMAL, turnColor, player.id == ctx().turnPlayerId, [&] {
-        return drawGameText(namePos, composePlayerName(player), shift).second;
-    });
-    const auto trickAnchor = std::invoke([&] {
-        using enum Shift;
-        const auto prefixSize = measureGuiText(prefix);
-        const auto suffixSize = measureGuiText(suffix);
-        if (hasShift(shift, Horizont)) {
-            const auto shiftX = (prefixSize.x - suffixSize.x) * 0.5f;
-            return r::Vector2{anchor.x + shiftX, anchor.y};
-        }
-        // over the middle of the cards of the opponent, even when their name is moved to stay on the screen
-        return r::Vector2{pos.x, anchor.y};
-    });
-    // the picture beside the name, on the side of the middle of the table: at the right of the name of the opponent at
+    // in the color of the turn as long as the ring of the turn is on (drawPlayerCircle)
+    const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed;
+    auto anchor = withGuiStyle(
+        LABEL, TEXT_COLOR_NORMAL, turnColor, isTurn, [&] { return drawGameText(namePos, player.name, shift).second; });
+    // over the own name, or over the middle of the cards of the opponent, even when their name is moved to stay on the
+    // screen
+    const auto trickAnchor = hasShift(shift, Shift::Horizont) ? anchor : r::Vector2{pos.x, anchor.y};
+    // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
-    if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
-        const auto textSize = measureGuiText(composePlayerName(player));
+    {
         const auto side = textSize.y * PlayerPictureSide;
         const auto gap = textSize.y * PlayerPictureGap;
         const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
         const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
-        drawAvatar(*picture, {x, anchor.y - side * 0.5f, side, side});
+        drawPlayerCircle(player, {x, anchor.y - side * 0.5f, side, side});
     }
     withGuiFont(ctx().fontL, [&] {
         withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), [&] {
@@ -10182,7 +10196,7 @@ auto handleCardClick(
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
         "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", CheckMark, CrossMark, Ellipsis,
-        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, PREF_ARROW_RIGHT, PREF_FOREHAND_SIGN, "×",
+        PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
     ); // clang-format on
