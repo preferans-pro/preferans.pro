@@ -58,9 +58,11 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
 [[nodiscard]] inline auto reconnectLeftSec(const Player& player) -> std::optional<std::uint32_t>
 {
     if (player.conn.disconnectedAt == 0 or not player.conn.reconnectTimer) { return {}; }
-    const auto left = std::chrono::ceil<std::chrono::seconds>(
-                          player.conn.reconnectTimer->expiry() - std::chrono::steady_clock::now())
-                          .count();
+    const auto left
+        = std::chrono::ceil<std::chrono::seconds>(
+              player.conn.reconnectLeft ? *player.conn.reconnectLeft
+                                        : player.conn.reconnectTimer->expiry() - std::chrono::steady_clock::now())
+              .count();
     return static_cast<std::uint32_t>(std::clamp<std::int64_t>(left, 0, std::numeric_limits<std::uint32_t>::max()));
 }
 
@@ -183,6 +185,15 @@ inline auto notifyConnectionChanged(const Table& table, const Player::IdView pla
     }
 }
 
+// A pause or a resume has held or given back the waits for the players who are gone: the others are told what is left
+// of each, after the state of the pause
+inline auto notifyReconnectTimes(const Table& table) -> void
+{
+    for (const auto& player : players(table)) {
+        if (player.conn.disconnectedAt != 0) { notifyConnectionChanged(table, player.id, true); }
+    }
+}
+
 inline auto sendReadyCheckToOne(
     const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const ReadyCheckState state) -> task<>
 { co_await sendToOne(ch, makeReadyCheck(table.id, playerId, state)); }
@@ -279,6 +290,60 @@ inline auto sendMiserCardsToOne(const Table& table, const ChannelPtr& ch) -> tas
 
 inline auto sendMiserCards(const Table& table) -> task<>
 { return sendToAll(table, makeMiserCards(table)); }
+
+// How long until the opponents of the one who paused may resume, in milliseconds, rounded up: nothing once the lockout
+// is over and while the game runs
+[[nodiscard]] inline auto lockoutLeftMs(const Table& table) -> std::uint32_t
+{
+    if (not table.isPaused()) { return 0; }
+    const auto left
+        = std::chrono::ceil<std::chrono::milliseconds>(table.pause.opponentsMayResumeAt - table.pauseRules.now())
+              .count();
+    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(left, 0, std::numeric_limits<std::uint32_t>::max()));
+}
+
+// How long until the player may resume the pause, in milliseconds: nothing for the one who paused, the lockout for the
+// others
+[[nodiscard]] inline auto resumeAfterMs(const Table& table, const Player::IdView playerId) -> std::uint32_t
+{ return table.isPaused() and table.pause.by == playerId ? 0 : lockoutLeftMs(table); }
+
+[[nodiscard]] inline auto pausesLeft(const Table& table, const Player::IdView playerId) -> std::uint32_t
+{
+    const auto it = table.pause.used.find(playerId);
+    const auto used = it != std::end(table.pause.used) ? it->second : 0u;
+    return table.pauseRules.pausesPerGame > used ? table.pauseRules.pausesPerGame - used : 0u;
+}
+
+// The state of the pause as the player sees it. `blockedMethod` is the method of a message refused because of the
+// pause.
+[[nodiscard]] inline auto makeGamePauseStateFor(
+    const Table& table, const Player::IdView playerId, const std::string_view blockedMethod = {}) -> std::string
+{
+    return makeGamePauseState(
+        table.id,
+        table.pause.id,
+        table.isPaused() ? table.pause.by : Player::IdView{},
+        pausesLeft(table, playerId),
+        resumeAfterMs(table, playerId),
+        lockoutLeftMs(table),
+        blockedMethod);
+}
+
+// Everyone at the table is told the state of the pause, each one their own, without waiting: nothing is suspended, so
+// the messages go out in the order of the changes (a pause and its resume can't swap) and a full channel, of a player
+// whose connection is gone, doesn't hold the table: it loses the message.
+inline auto notifyGamePause(const Table& table) -> void
+{
+    for (const auto& player : players(table)) {
+        std::ignore = trySendToOne(player.conn.ch, makeGamePauseStateFor(table, player.id));
+    }
+}
+
+// The same to one player, on `ch`, with the method that was refused, if any
+inline auto notifyGamePauseToOne(
+    const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const std::string_view blockedMethod = {})
+    -> void
+{ std::ignore = trySendToOne(ch, makeGamePauseStateFor(table, playerId, blockedMethod)); }
 
 inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
 {

@@ -530,6 +530,33 @@ message GameState {
   repeated CardsLeft cards_left = 3;
 }
 
+// A player asks to pause the running game or to resume it. The player is the one of the connection (the table session),
+// no ID of a player is sent. `pause` true asks to pause; false asks to resume the pause `pause_id`, which must be the
+// current one: a resume of an older pause (of an earlier game too) is refused.
+message GamePauseRequest {
+  bool pause = 1;
+  uint64 pause_id = 2; // for a resume only
+}
+
+// Whether the game of the table is paused, for the player who gets it: every player gets their own. Sent to every
+// player when a game starts (not paused), when the game is paused or resumed, to a player who reconnects, and to a
+// player whose request was refused. It is cleared by the end of the game, which sends nothing of its own.
+message GamePauseState {
+  uint64 pause_id = 1; // 0: the game is running, otherwise the ID of the pause, never zero or repeated in a game or across games
+  string paused_by = 2; // the ID of the player who paused, empty while running
+  uint32 pauses_left = 3; // of the player who gets the message, in this game
+  // How long until the player may resume: 0 for the one who paused (always) and for anyone once the time is over, and
+  // while the game runs. The server counts it on its own monotonic clock, the client counts down from here.
+  uint32 resume_after_ms = 4;
+  // Set when this message answers a refused request: the method of the message that was refused because the game is
+  // paused (e.g. "PlayCard"), with the current state of the sender. Empty in every other message. A request to pause or
+  // to resume that is refused is answered with the current state and no method.
+  string blocked_method = 5;
+  // How long until the opponents of the one who paused may resume, the same for every player (so the one who paused
+  // sees it too): 0 while the game runs and once the lockout is over.
+  uint32 lockout_left_ms = 6;
+}
+
 message TrickFinished {
   repeated Tricks tricks = 1;
 }

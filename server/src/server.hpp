@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -204,6 +205,28 @@ struct PassGame {
     }
 };
 
+// The rules of the pauses of a game (as in Dota 2): any player of the table can pause the running game at once, a
+// limited number of times per game, and resume it at once; the opponents of the one who paused can resume only after
+// the lockout of that pause is over. `now` is the clock the lockout is counted by: a seam for the tests.
+struct PauseRules {
+    std::uint32_t pausesPerGame = 3;
+    std::chrono::milliseconds lockout = 30s;
+    std::function<std::chrono::steady_clock::time_point()> now = [] { return std::chrono::steady_clock::now(); };
+};
+
+// The pause of the game of a table. The quota and the numbering belong to the game (`clearGameState`, `startGame`
+// reset them), not to the deal.
+struct GamePause {
+    std::uint64_t id{}; // of the current pause, 0 while the game runs
+    Player::Id by; // who paused, while paused
+    std::chrono::steady_clock::time_point opponentsMayResumeAt; // by `PauseRules::now`, while paused
+    std::uint32_t count{}; // the pauses of the game so far: they number the pauses
+    std::map<Player::Id, std::uint32_t, std::less<>> used; // the pauses taken by each player in the game
+
+    [[nodiscard]] auto isPaused() const noexcept -> bool
+    { return id != 0; }
+};
+
 // The state of the table is derived from who sits at it and from its game
 enum class TablePhase {
     Lobby, // waits for the players
@@ -216,7 +239,7 @@ enum class TablePhase {
 // is shared with the other tables: what is, it reaches through the coroutines of `shared`.
 // It runs on a strand of its own (`ex`): whatever reads or changes it is started on `sch`, so the steps of a table
 // run one at a time while the tables run in parallel. They still take turns where they wait, see `SharedState`.
-struct Table {
+struct Table : std::enable_shared_from_this<Table> {
     using Players = std::map<Player::Id, Player, std::less<>>;
 
     Table(
@@ -224,13 +247,17 @@ struct Table {
         net::any_io_executor executor,
         SharedState& sharedState,
         const std::chrono::milliseconds pauseBetweenDeals,
-        const std::chrono::seconds timeToReconnect)
+        const std::chrono::seconds timeToReconnect,
+        PauseRules aPauseRules = {},
+        ex::async_scope* const aDealScope = nullptr)
         : id{aId}
         , ex{std::move(executor)}
         , sch{ex}
         , shared{sharedState}
         , dealPause{pauseBetweenDeals}
         , reconnectTimeout{timeToReconnect}
+        , pauseRules{std::move(aPauseRules)}
+        , dealScope{aDealScope}
     {
     }
 
@@ -246,6 +273,8 @@ struct Table {
     [[nodiscard]] auto isPassAfterHalfWhist() const -> bool;
     [[nodiscard]] auto isWhistAfterHalfWhist() const -> bool;
     [[nodiscard]] auto countWhistingChoice(WhistingChoice choice) const -> std::ptrdiff_t;
+    [[nodiscard]] auto isPaused() const noexcept -> bool
+    { return pause.isPaused(); }
 
     auto clear() -> void
     {
@@ -268,6 +297,17 @@ struct Table {
     SharedState& shared; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::chrono::milliseconds dealPause{};
     std::chrono::seconds reconnectTimeout{};
+    PauseRules pauseRules;
+    // Owns the wait between the deals and the next deal, which go on without the connection of the player who played
+    // the last card (`finishDeal`); the server's, awaited at its shutdown. None: they run in that connection's step.
+    ex::async_scope* dealScope{};
+    GamePause pause;
+    // Wakes `waitBetweenDeals`: cancelled by a pause, a resume and the end of the game
+    std::optional<SteadyTimer> dealTimer;
+    // What is left of the wait between the deals while it waits (or is held by a pause), and whether it waits
+    std::atomic<std::chrono::milliseconds> dealDelayLeft{};
+    std::atomic<bool> isDealDelayed{};
+    bool dealDelayHeld{}; // a pause has stored what is left of the wait, which isn't armed again yet
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
     bool isGameFinishing{}; // the final deal has been submitted for recording
@@ -329,13 +369,17 @@ struct Server {
     net::any_io_executor ex;
     net::any_io_executor passwordCheckerEx;
     std::chrono::milliseconds dealPause = 3s;
+    // The settings of the pauses of the games, the ones of the time the table is opened at
+    PauseRules pauseRules;
     // How long the seat of a player whose connection is gone waits for them: the game ends for everyone when it runs
     // out, so it covers more than a page reload (a laptop that wakes up, a router that restarts, a phone that changes
-    // the network). The others can leave the table sooner.
-    std::chrono::seconds reconnectTimeout = 5min;
+    // the network). It doesn't run while the game is paused. The others can leave the table sooner.
+    std::chrono::seconds reconnectTimeout = 3min;
     SharedState shared;
     // Reconnect waits belong to the server after their connections end.
     ex::async_scope reconnects;
+    // The waits between the deals and the deals after them (`Table::dealScope`): they too outlive their connections.
+    ex::async_scope deals;
     // The connections the acceptor accepted: `shutdown` waits for them before closing the tables.
     ex::async_scope sessions;
 };
@@ -371,6 +415,11 @@ struct Beat {
 // `scoreSheet` is the score of the game before the deal
 [[nodiscard]] auto calculateDealScore(
     const ScoreSheet& scoreSheet, const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore;
+
+// Waits `Table::dealPause` before the next deal of the game `gameId`, as long as the game isn't paused: a pause holds
+// what is left of the wait and a resume gives it back. Returns whether the game is still on. On the strand of the
+// table; declared for the tests.
+auto waitBetweenDeals(Table& table, std::int32_t gameId) -> task<bool>;
 
 // Handles a message of the connection `ch` that `session` belongs to. It runs where it is called, on the strand of
 // the connection, and goes to the shared state and to the table of the connection by itself.

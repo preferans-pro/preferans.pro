@@ -1829,6 +1829,7 @@ TEST_CASE("lobbies")
             co_await test.dispatch(*leaver, logout);
         };
         test.run(test.dispatch(last, makePlayCard(last.id, *std::begin(table.player(last.id).hand))), leave());
+        stdx::sync_wait(server.deals.on_empty()); // the wait for the next deal ends with the game
 
         // the game is over, no new deal is dealt to those who stay
         REQUIRE(table.phase() == TablePhase::Lobby);
@@ -5622,6 +5623,887 @@ TEST_CASE("many full games", "[.benchmark]")
         static_cast<double>(tablesCount * static_cast<std::size_t>(Games)) / seconds,
         static_cast<double>(totalDeals) / seconds);
     bench.print(fmt::format("full games ({} per table)", Games), extra, stalls);
+}
+
+namespace {
+
+// Whether `isTrue`, asked on the game thread, becomes true within `limit`
+auto waitUntil(TestServer& test, const auto& isTrue, const std::chrono::milliseconds limit = 5s) -> bool
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    auto result = false;
+    const auto poll = [&]() -> task<> {
+        while (not(result = isTrue()) and std::chrono::steady_clock::now() < deadline) {
+            co_await sleepFor(1ms, test.server.ex);
+        }
+    };
+    test.run(poll());
+    return result;
+}
+
+// The connection of the client is gone, and the table waits for the player
+auto disconnectSeat(TestServer& test, const Table& table, Client& client) -> void
+{
+    test.run(connectionClosed(test.server, client.session));
+    REQUIRE(waitUntil(test, [&] { return table.player(client.id).conn.disconnectedAt != 0; }));
+}
+
+// Shuts the server down when the test is left, by a failed assertion too: no wait that a pause holds outlives it
+auto shutdownAtExit(TestServer& test)
+{
+    return ex::scope_guard{
+        [&test] noexcept { stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), test.server.shutdown())); }};
+}
+
+} // namespace
+
+// The pause of a game (as in Dota 2): at once, a quota per player and game, a lockout for the opponents of the one
+// who paused, no cooldown after a resume, and nothing that moves the game is accepted meanwhile. The lockout is counted
+// by a clock of the test (`PauseRules::now`).
+TEST_CASE("the pause of a game")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    auto elapsed = std::atomic<std::int64_t>{}; // ms
+    const auto start = std::chrono::steady_clock::now();
+    server.pauseRules.now = [&] { return start + std::chrono::milliseconds{elapsed.load()}; };
+    constexpr auto lockoutMs = 30'000u;
+    REQUIRE(server.pauseRules.lockout == std::chrono::milliseconds{lockoutMs});
+    REQUIRE(server.pauseRules.pausesPerGame == 3);
+
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients[0];
+    auto& boris = *clients[1];
+    auto& clara = *clients[2];
+    const auto table = test.tableOf("anna");
+    const auto makePause = [](const bool pause, const std::uint64_t id = 0) {
+        auto result = GamePauseRequest{};
+        result.set_pause(pause);
+        result.set_pause_id(id);
+        return result;
+    };
+    const auto latest = [](const Client& client) {
+        const auto states = received<GamePauseState>(client);
+        REQUIRE_FALSE(std::empty(states));
+        return states.back();
+    };
+    const auto count = [](const Client& client) { return std::size(received<GamePauseState>(client)); };
+
+    SECTION("there is nothing to pause before the game")
+    {
+        test.send(anna, makePause(true));
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(latest(anna).pause_id() == 0);
+        REQUIRE(std::empty(latest(anna).blocked_method()));
+    }
+
+    test.readyCheck(clients);
+    REQUIRE(table->phase() == TablePhase::Game);
+    REQUIRE(table->stage == GameStage::BIDDING);
+
+    SECTION("every player is told at the start that the game runs, with the whole quota")
+    {
+        for (const auto* client : clients) {
+            const auto states = received<GamePauseState>(*client);
+            REQUIRE(std::size(states) == 1);
+            REQUIRE(states.front().pause_id() == 0);
+            REQUIRE(std::empty(states.front().paused_by()));
+            REQUIRE(states.front().pauses_left() == 3);
+            REQUIRE(states.front().resume_after_ms() == 0);
+            REQUIRE(states.front().lockout_left_ms() == 0);
+            REQUIRE(std::empty(states.front().blocked_method()));
+        }
+    }
+
+    SECTION("a pause stops the game at once for everyone and tells who paused, the quota and the lockout")
+    {
+        test.send(boris, makePause(true));
+        REQUIRE(table->isPaused());
+        const auto pauseId = table->pause.id;
+        REQUIRE(pauseId != 0);
+        REQUIRE((pauseId >> 32) == static_cast<std::uint64_t>(table->gameId));
+        for (const auto* client : clients) {
+            const auto state = latest(*client);
+            REQUIRE(state.pause_id() == pauseId);
+            REQUIRE(state.paused_by() == boris.id);
+            REQUIRE(std::empty(state.blocked_method()));
+            // the one who paused is told the lockout of the others too
+            REQUIRE(state.lockout_left_ms() == lockoutMs);
+            if (client == &boris) {
+                REQUIRE(state.pauses_left() == 2);
+                REQUIRE(state.resume_after_ms() == 0);
+            } else {
+                REQUIRE(state.pauses_left() == 3);
+                REQUIRE(state.resume_after_ms() == lockoutMs);
+            }
+        }
+
+        SECTION("what moves the game is refused and not kept, and the sender is told")
+        {
+            auto& mover = test.clientOf(table->whoseTurnId());
+            const auto moverId = PlayerId{mover.id};
+            const auto hand = table->player(moverId).hand;
+            const auto turns = std::size(received<PlayerTurn>(clara));
+            const auto bids = std::size(received<Bidding>(anna))
+                + std::size(received<Bidding>(boris))
+                + std::size(received<Bidding>(clara));
+            const auto before = std::size(mover.inbox);
+            test.send(mover, makeBidding(moverId, PREF_SIX PREF_SPADE));
+            auto discard = makeFrom<DiscardTalon>(moverId);
+            discard.set_bid(PREF_PASS);
+            test.send(mover, discard);
+            auto whisting = makeFrom<Whisting>(moverId);
+            whisting.set_choice(PREF_WHIST);
+            test.send(mover, whisting);
+            auto howToPlay = makeFrom<HowToPlay>(moverId);
+            howToPlay.set_choice(PREF_OPENLY);
+            test.send(mover, howToPlay);
+            auto offer = makeFrom<MakeOffer>(moverId);
+            offer.set_offer(Offer::OFFER_REQUESTED);
+            test.send(mover, offer);
+            test.send(mover, makePlayCard(moverId, *std::begin(hand)));
+            REQUIRE(table->whoseTurnId() == moverId);
+            REQUIRE(table->stage == GameStage::BIDDING);
+            REQUIRE(std::empty(table->player(moverId).bid));
+            REQUIRE(table->player(moverId).hand == hand);
+            REQUIRE(std::empty(table->trick));
+            REQUIRE(received<PlayerTurn>(clara).size() == turns);
+            REQUIRE(
+                received<Bidding>(anna).size() + received<Bidding>(boris).size() + received<Bidding>(clara).size()
+                == bids);
+            // each refusal is answered to the sender only, with the state and the method refused
+            const auto states = received<GamePauseState>(mover);
+            REQUIRE(std::size(mover.inbox) > before);
+            auto refused = std::vector<std::string>{};
+            for (const auto& state : states) {
+                if (std::empty(state.blocked_method())) { continue; }
+                REQUIRE(state.pause_id() == pauseId);
+                REQUIRE(state.paused_by() == boris.id);
+                refused.emplace_back(state.blocked_method());
+            }
+            REQUIRE(
+                refused
+                == std::vector<std::string>{
+                    "Bidding", "DiscardTalon", "Whisting", "HowToPlay", "MakeOffer", "PlayCard"});
+            for (const auto* other : clients) {
+                if (other == &mover) { continue; }
+                for (const auto& state : received<GamePauseState>(*other)) {
+                    REQUIRE(std::empty(state.blocked_method()));
+                }
+            }
+            // after the resume the player's next move is taken, as nothing was kept
+            test.send(boris, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+            REQUIRE(table->whoseTurnId() == moverId);
+            REQUIRE(std::empty(table->player(moverId).bid));
+            test.bid(*table, PREF_PASS);
+            REQUIRE(table->player(moverId).bid == PREF_PASS);
+        }
+
+        SECTION("the controls around the game still work")
+        {
+            const auto bubbles = std::size(received<SpeechBubble>(anna));
+            auto bubble = makeFrom<SpeechBubble>(boris.id);
+            test.send(boris, bubble);
+            REQUIRE(std::size(received<SpeechBubble>(anna)) == bubbles + 1);
+            REQUIRE(table->isPaused());
+        }
+
+        SECTION("opponents can resume only when the lockout is over, the one who paused at once")
+        {
+            const auto before = count(clara);
+            test.send(clara, makePause(false, pauseId));
+            REQUIRE(table->isPaused());
+            // refused: answered to the sender with the time left, without a method
+            REQUIRE(count(clara) == before + 1);
+            REQUIRE(latest(clara).pause_id() == pauseId);
+            REQUIRE(latest(clara).resume_after_ms() == lockoutMs);
+            REQUIRE(std::empty(latest(clara).blocked_method()));
+            REQUIRE(count(anna) == count(boris)); // the others are not bothered
+
+            elapsed = 10'000;
+            test.send(anna, makePause(false, pauseId));
+            REQUIRE(table->isPaused());
+            REQUIRE(latest(anna).resume_after_ms() == lockoutMs - 10'000);
+            REQUIRE(latest(anna).lockout_left_ms() == lockoutMs - 10'000);
+
+            elapsed = lockoutMs - 1;
+            test.send(anna, makePause(false, pauseId));
+            REQUIRE(table->isPaused());
+            REQUIRE(latest(anna).resume_after_ms() == 1);
+
+            // the expiry resumes nothing by itself
+            elapsed = lockoutMs + 5'000;
+            REQUIRE(table->isPaused());
+
+            test.send(clara, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+            for (const auto* client : clients) {
+                const auto state = latest(*client);
+                REQUIRE(state.pause_id() == 0);
+                REQUIRE(std::empty(state.paused_by()));
+                REQUIRE(state.resume_after_ms() == 0);
+                REQUIRE(state.lockout_left_ms() == 0);
+            }
+            // no cooldown: the game goes on at once, and the same player can pause again at once
+            test.bid(*table, PREF_PASS);
+            test.send(clara, makePause(true));
+            REQUIRE(table->isPaused());
+            REQUIRE(latest(clara).paused_by() == clara.id);
+            REQUIRE(latest(clara).pauses_left() == 2);
+        }
+
+        SECTION("the one who paused resumes at once")
+        {
+            test.send(boris, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+            test.bid(*table, PREF_PASS);
+            REQUIRE(table->player(PlayerId{boris.id}).bid.empty() == (table->whoseTurnId() == boris.id));
+        }
+
+        SECTION("a request to pause while paused, or a stale or foreign resume, changes nothing")
+        {
+            test.send(anna, makePause(true));
+            REQUIRE(table->pause.id == pauseId);
+            REQUIRE(table->pause.by == boris.id);
+            REQUIRE(latest(anna).pauses_left() == 3);
+            test.send(boris, makePause(false, pauseId + 1));
+            test.send(boris, makePause(false, 0));
+            test.send(boris, makePause(false, 1)); // the number of an earlier game's pause
+            REQUIRE(table->pause.id == pauseId);
+
+            elapsed = lockoutMs;
+            test.send(boris, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+            // a resume of a pause that is over, or of none
+            test.send(boris, makePause(false, pauseId));
+            test.send(anna, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+            REQUIRE(latest(anna).pause_id() == 0);
+            // a new pause has a new ID, and the earlier one's can't resume it
+            test.send(boris, makePause(true));
+            REQUIRE(table->isPaused());
+            REQUIRE(table->pause.id != pauseId);
+            test.send(boris, makePause(false, pauseId));
+            REQUIRE(table->isPaused());
+            test.send(boris, makePause(false, table->pause.id));
+            REQUIRE_FALSE(table->isPaused());
+        }
+    }
+
+    SECTION("each player pauses three times in a game, and then is told they can't")
+    {
+        for (auto i = 1u; i <= 3; ++i) {
+            test.send(anna, makePause(true));
+            REQUIRE(table->isPaused());
+            const auto pauseId = table->pause.id;
+            REQUIRE(latest(anna).pauses_left() == 3 - i);
+            REQUIRE(latest(boris).pauses_left() == 3);
+            elapsed += lockoutMs;
+            // the opponents resume the first two, the owner the last
+            test.send(i < 3 ? boris : anna, makePause(false, pauseId));
+            REQUIRE_FALSE(table->isPaused());
+        }
+        const auto pausesBefore = count(anna);
+        test.send(anna, makePause(true));
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(count(anna) == pausesBefore + 1);
+        REQUIRE(latest(anna).pause_id() == 0);
+        REQUIRE(latest(anna).pauses_left() == 0);
+        REQUIRE(count(boris) == pausesBefore); // nobody else is told
+        // the others' quotas are their own
+        test.send(boris, makePause(true));
+        REQUIRE(table->isPaused());
+        REQUIRE(latest(boris).pauses_left() == 2);
+        REQUIRE(latest(anna).pauses_left() == 0);
+        // the quota survives the deals and the reconnects: the table's, not the deal's
+        REQUIRE(table->pause.used.at(anna.id) == 3);
+    }
+
+    SECTION("a player who reconnects learns the state, a disconnected pauser resumes at once")
+    {
+        test.send(anna, makePause(true));
+        const auto pauseId = table->pause.id;
+        elapsed = 12'000;
+        disconnectSeat(test, *table, boris);
+        // the seat waits, its time held by the pause
+        REQUIRE(table->player(boris.id).conn.reconnectTimer.has_value());
+        auto& borisAgain = test.auth("boris");
+        REQUIRE_FALSE(received<PlayerConnectionChanged>(clara).back().disconnected());
+        const auto states = received<GamePauseState>(borisAgain);
+        REQUIRE(std::size(states) == 1);
+        REQUIRE(states.front().pause_id() == pauseId);
+        REQUIRE(states.front().paused_by() == anna.id);
+        REQUIRE(states.front().pauses_left() == 3);
+        REQUIRE(states.front().resume_after_ms() == lockoutMs - 12'000);
+        REQUIRE(table->isPaused());
+
+        disconnectSeat(test, *table, anna);
+        auto& annaAgain = test.auth("anna");
+        const auto annaStates = received<GamePauseState>(annaAgain);
+        REQUIRE(std::size(annaStates) == 1);
+        REQUIRE(annaStates.front().pause_id() == pauseId);
+        REQUIRE(annaStates.front().pauses_left() == 2);
+        REQUIRE(annaStates.front().resume_after_ms() == 0);
+        REQUIRE(annaStates.front().lockout_left_ms() == lockoutMs - 12'000);
+        test.send(annaAgain, makePause(false, pauseId));
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(latest(borisAgain).pause_id() == 0);
+        REQUIRE(latest(clara).pause_id() == 0);
+    }
+
+    SECTION("a game that ends during a pause leaves no pause behind")
+    {
+        test.send(anna, makePause(true));
+        REQUIRE(table->isPaused());
+        auto logout = makeFrom<Logout>(boris.id);
+        logout.set_auth_token(boris.authToken);
+        test.send(boris, logout);
+        REQUIRE(table->phase() == TablePhase::Lobby);
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(table->pause.id == 0);
+        REQUIRE(std::empty(table->pause.used));
+    }
+
+    SECTION("a new game has the whole quota again and its own pause IDs")
+    {
+        test.send(anna, makePause(true));
+        const auto firstGamePause = table->pause.id;
+        auto logout = makeFrom<Logout>(boris.id);
+        logout.set_auth_token(boris.authToken);
+        test.send(boris, logout);
+        REQUIRE(table->phase() == TablePhase::Lobby);
+        // boris comes back and the friends play another game
+        auto& borisAgain = test.auth("boris");
+        const auto again = std::vector<Client*>{&anna, &borisAgain, &clara};
+        test.join(anna, borisAgain);
+        test.readyCheck(again);
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->pause.used.empty());
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(latest(anna).pauses_left() == 3);
+        test.send(anna, makePause(true));
+        REQUIRE(table->pause.id != firstGamePause);
+        // the pause of the first game doesn't resume the second's
+        test.send(anna, makePause(false, firstGamePause));
+        REQUIRE(table->isPaused());
+    }
+}
+
+// A pause holds the wait for the seat of a player whose connection is gone, and a resume gives back what was left of
+// it. The timeouts are real ones, in whole seconds.
+TEST_CASE("the pause holds the wait for a seat")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& data = test.server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients[0];
+    auto& boris = *clients[1];
+    auto& clara = *clients[2];
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+
+    const auto setPause = [&](const bool isOn) {
+        auto request = GamePauseRequest{};
+        request.set_pause(isOn);
+        request.set_pause_id(table->pause.id);
+        test.send(anna, request);
+        REQUIRE(table->isPaused() == isOn);
+    };
+    const auto told = [&] { return std::size(received<PlayerConnectionChanged>(clara)); };
+    // what clara was told last about the connection of boris: gone, with this much time left
+    const auto timeLeft = [&] {
+        const auto change = received<PlayerConnectionChanged>(clara).back();
+        REQUIRE(change.player_id() == boris.id);
+        REQUIRE(change.disconnected());
+        return change.reconnect_left_sec();
+    };
+    const auto isGameOver = [&] { return table->phase() == TablePhase::Lobby; };
+
+    SECTION("disconnected before the pause: what was left is kept, not reset")
+    {
+        table->reconnectTimeout = 3s;
+        disconnectSeat(test, *table, boris);
+        std::this_thread::sleep_for(1100ms);
+        auto before = told();
+        setPause(true);
+        // the state of the pause, then the connection with its time
+        REQUIRE(told() == before + 1);
+        REQUIRE(clara.inbox.back().method() == "PlayerConnectionChanged");
+        const auto left = timeLeft();
+        REQUIRE(left < 3u);
+        REQUIRE_FALSE(waitUntil(test, isGameOver, 3100ms)); // longer than the whole timeout
+        before = told();
+        setPause(false);
+        REQUIRE(told() == before + 1);
+        REQUIRE(timeLeft() == left);
+        REQUIRE_FALSE(isGameOver());
+        REQUIRE(waitUntil(test, isGameOver));
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+    }
+
+    SECTION("disconnected during the pause: the time doesn't run until the resume")
+    {
+        table->reconnectTimeout = 1s;
+        setPause(true);
+        disconnectSeat(test, *table, boris);
+        REQUIRE(timeLeft() == 1);
+        REQUIRE_FALSE(waitUntil(test, isGameOver, 1500ms));
+        setPause(false);
+        REQUIRE_FALSE(isGameOver());
+        REQUIRE(waitUntil(test, isGameOver));
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "clara"}));
+    }
+
+    SECTION("a player who comes back while the wait is held keeps the seat")
+    {
+        table->reconnectTimeout = 1s;
+        setPause(true);
+        disconnectSeat(test, *table, boris);
+        test.auth("boris");
+        REQUIRE_FALSE(received<PlayerConnectionChanged>(clara).back().disconnected());
+        setPause(false);
+        REQUIRE_FALSE(waitUntil(test, isGameOver, 1500ms));
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+    }
+
+    SECTION("a game that ends during the pause lets the held wait go on")
+    {
+        table->reconnectTimeout = 1s;
+        setPause(true);
+        disconnectSeat(test, *table, boris);
+        auto logout = makeFrom<Logout>(anna.id);
+        logout.set_auth_token(anna.authToken);
+        test.send(anna, logout);
+        REQUIRE(isGameOver());
+        REQUIRE(waitUntil(test, [&] { return seatedIds(*table) == idsOf({"clara"}); }));
+    }
+}
+
+// A pause holds the wait between the deals and keeps what was left of it; the next deal doesn't start during the pause
+TEST_CASE("the pause holds the wait between the deals")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.dealPause = 600ms;
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients[0];
+    auto& boris = *clients[1];
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    test.playSixOfSpades(*table);
+
+    const auto sumOfHands = [&] {
+        auto result = std::size_t{};
+        for (const auto& [id, player] : table->players) { result += std::size(player.hand); }
+        return result;
+    };
+    // the cards but the last go one by one; the step of the last one is over at once, the wait for the next deal
+    // doesn't hold the connection of the player who played it
+    while (sumOfHands() > 1) { test.playCard(*table); }
+    auto& last = test.clientOf(table->whoseTurnId());
+    const auto lastCard = *std::begin(table->player(last.id).hand);
+    test.send(last, makePlayCard(last.id, lastCard));
+    for (auto i = 0; i < 2000 and not table->isDealDelayed; ++i) { std::this_thread::sleep_for(1ms); }
+    REQUIRE(table->isDealDelayed);
+    REQUIRE(table->dealId == 1);
+
+    // the last player can pause, as anyone, and do the other things around the game, while the deal is waited for
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(last, pause);
+    REQUIRE(table->isPaused());
+    REQUIRE(table->pause.by == last.id);
+    const auto& other = anna.id == last.id ? boris : anna;
+    const auto bubbles = std::size(received<SpeechBubble>(other));
+    test.send(last, makeFrom<SpeechBubble>(last.id));
+    REQUIRE(std::size(received<SpeechBubble>(other)) == bubbles + 1);
+    const auto left = table->dealDelayLeft.load();
+    REQUIRE(left > 0ms);
+    REQUIRE(left <= 600ms);
+
+    // longer than the wait: the deal is held, and the rest of the wait is kept
+    std::this_thread::sleep_for(900ms);
+    REQUIRE(table->dealDelayLeft.load() == left);
+    REQUIRE(table->isDealDelayed);
+    REQUIRE(table->dealId == 1);
+    for (auto* client : clients) {
+        TestServer::drain(*client);
+        REQUIRE(std::size(received<DealCards>(*client)) == 1);
+    }
+    test.send(last, makeFrom<SpeechBubble>(last.id)); // still, after the time of the wait has passed
+
+    // a resume gives the rest of the wait back, and then the deal comes, without anyone's input
+    auto resume = GamePauseRequest{};
+    resume.set_pause(false);
+    resume.set_pause_id(table->pause.id);
+    test.send(last, resume);
+    stdx::sync_wait(server.deals.on_empty());
+    REQUIRE_FALSE(table->isPaused());
+    REQUIRE(table->dealId == 2);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    for (auto* client : clients) {
+        TestServer::drain(*client);
+        REQUIRE(std::size(received<DealCards>(*client)) == 2);
+        REQUIRE(received<PlayerTurn>(*client).back().stage() == GameStage::BIDDING);
+    }
+    REQUIRE(boris.session.tableId == table->id);
+}
+
+// A wait between the deals that starts during a pause (the pause came while the deal was being recorded) is held, and a
+// resume with another pause handled before the wait wakes must keep what was left of the wait, not the sentinel's
+// expiry
+TEST_CASE("a pause, a resume and a pause again hold the wait between the deals")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.dealPause = 300ms;
+    auto elapsed = std::atomic<std::int64_t>{}; // ms
+    const auto start = std::chrono::steady_clock::now();
+    server.pauseRules.now = [&] { return start + std::chrono::milliseconds{elapsed.load()}; };
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients[0];
+    auto& boris = *clients[1];
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    const auto gameId = table->gameId;
+
+    // anna's pause is in place when the wait starts, as if it had come while the deal was recorded
+    table->pause.count = 1;
+    table->pause.used[anna.id] = 1;
+    table->pause.id = (static_cast<std::uint64_t>(gameId) << 32) | 1;
+    table->pause.by = anna.id;
+    table->pause.opponentsMayResumeAt = server.pauseRules.now() + server.pauseRules.lockout;
+    const auto firstPause = table->pause.id;
+    auto isDone = std::atomic<bool>{};
+    auto isGameOn = std::atomic<bool>{};
+    auto scope = ex::async_scope{};
+    const auto wait = [&]() -> task<> {
+        isGameOn = co_await waitBetweenDeals(*table, gameId);
+        isDone = true;
+    };
+    scope.spawn(stdx::starts_on(table->sch, wait()));
+    for (auto i = 0; i < 2000 and not table->isDealDelayed; ++i) { std::this_thread::sleep_for(1ms); }
+    REQUIRE(table->isDealDelayed);
+    std::this_thread::sleep_for(50ms); // the wait is on its sentinel
+    REQUIRE(table->dealDelayLeft.load() == 300ms);
+
+    auto request = [](const bool pause, const std::uint64_t id = 0) {
+        auto result = GamePauseRequest{};
+        result.set_pause(pause);
+        result.set_pause_id(id);
+        return result;
+    };
+    // the resume and the next pause of another player are on the strand together: the wait wakes after both
+    test.run(test.dispatch(anna, request(false, firstPause)), test.dispatch(boris, request(true)));
+    REQUIRE(table->isPaused());
+    REQUIRE(table->pause.by == boris.id);
+    REQUIRE(table->pause.id != firstPause);
+    // what is left is the 300 ms, not the distance to the sentinel
+    REQUIRE(table->dealDelayLeft.load() == 300ms);
+
+    std::this_thread::sleep_for(500ms);
+    REQUIRE_FALSE(isDone); // held: longer than the wait has passed
+    REQUIRE(table->dealDelayLeft.load() == 300ms);
+
+    test.send(boris, request(false, table->pause.id));
+    stdx::sync_wait(scope.on_empty());
+    REQUIRE(isDone);
+    REQUIRE(isGameOn);
+    REQUIRE_FALSE(table->isPaused());
+}
+
+// A wait between the deals that doesn't start in a game that is on is not waited for
+TEST_CASE("the wait between the deals is not started for a game that is gone")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.dealPause = 300ms;
+    const auto clients = test.party({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    const auto gameId = table->gameId;
+    auto result = std::atomic<int>{-1};
+    const auto wait = [&](const std::int32_t id) -> task<> { result = co_await waitBetweenDeals(*table, id) ? 1 : 0; };
+    SECTION("another game's")
+    {
+        stdx::sync_wait(stdx::starts_on(table->sch, wait(gameId + 1)));
+        REQUIRE(result == 0);
+    }
+    SECTION("a closed table")
+    {
+        table->isClosed = true;
+        stdx::sync_wait(stdx::starts_on(table->sch, wait(gameId)));
+        REQUIRE(result == 0);
+        table->isClosed = false;
+    }
+    REQUIRE_FALSE(table->isDealDelayed);
+    REQUIRE_FALSE(table->dealTimer.has_value()); // the timer wasn't touched
+}
+
+// The pause comes while the last card of a deal is being recorded, before the wait for the next deal begins (the wait
+// between the deals is zero here, so the branch decides: a game that is paused has its next deal held, one that is
+// not gets it at once). The last player's connection is free, and the deal follows the resume.
+TEST_CASE("a pause that lands while the last deal is recorded holds the next deal")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    REQUIRE(server.dealPause == 0ms);
+    auto elapsed = std::atomic<std::int64_t>{}; // ms
+    const auto start = std::chrono::steady_clock::now();
+    server.pauseRules.now = [&] { return start + std::chrono::milliseconds{elapsed.load()}; };
+    const auto clients = test.party({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    test.playSixOfSpades(*table);
+    const auto sumOfHands = [&] {
+        auto result = std::size_t{};
+        for (const auto& [id, player] : table->players) { result += std::size(player.hand); }
+        return result;
+    };
+    while (sumOfHands() > 1) { test.playCard(*table); }
+    auto& last = test.clientOf(table->whoseTurnId());
+    auto& pauser = **rng::find_if(clients, [&](const Client* client) { return client != &last; });
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    // The step of the last card is stopped where the card is sent to the players: the channel of the last one (clara,
+    // they are served in the order of their IDs) is full, so the step waits for her to read, after the card is taken
+    // and sent to the first ones. The pause comes in then, which is while the deal is being recorded, and the step goes
+    // on to the branch of `finishDeal` only when clara's channel is read: the order is the one of the steps, not of
+    // the threads.
+    auto& clara = *clients[2];
+    auto& observer = *clients[0]; // served before clara
+    REQUIRE(clara.name == "clara");
+    const auto filler = makeMessage(PingPong{}).SerializeAsString();
+    while (clara.ch->try_send(sys::error_code{}, filler)) { }
+    const auto cardsSeen = std::size(received<PlayCard>(observer));
+    auto scope = ex::async_scope{};
+    scope.spawn(
+        stdx::starts_on(
+            test.pool.get_scheduler(),
+            test.dispatch(last, makePlayCard(last.id, *std::begin(table->player(last.id).hand)))));
+    for (auto i = 0; i < 5000 and std::size(received<PlayCard>(observer)) == cardsSeen; ++i) {
+        TestServer::drain(observer);
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(std::size(received<PlayCard>(observer)) == cardsSeen + 1); // taken, and waiting for clara
+    REQUIRE(std::size(received<DealFinished>(observer)) == 0);
+    test.send(pauser, pause); // the run reads clara's channel when the pause is in
+    stdx::sync_wait(scope.on_empty()); // the step of the card is over, without the deal being waited for
+    REQUIRE(table->isPaused());
+    REQUIRE(table->pause.by == pauser.id);
+    // the wait is held on its sentinel: the deal was not dealt, though the wait is zero
+    for (auto i = 0; i < 2000 and not table->isDealDelayed; ++i) { std::this_thread::sleep_for(1ms); }
+    REQUIRE(table->isDealDelayed);
+    std::this_thread::sleep_for(100ms);
+    REQUIRE(table->dealId == 1);
+    for (auto* client : clients) {
+        TestServer::drain(*client);
+        REQUIRE(std::size(received<DealCards>(*client)) == 1);
+        REQUIRE(std::size(received<DealFinished>(*client)) == 1);
+    }
+
+    // the last player, whose card it was, is not held: they hear from the table, and the early resume is refused
+    const auto bubbles = std::size(received<SpeechBubble>(pauser));
+    test.send(last, makeFrom<SpeechBubble>(last.id));
+    REQUIRE(std::size(received<SpeechBubble>(pauser)) == bubbles + 1);
+    auto resume = GamePauseRequest{};
+    resume.set_pause(false);
+    resume.set_pause_id(table->pause.id);
+    test.send(last, resume);
+    REQUIRE(table->isPaused());
+    REQUIRE(received<GamePauseState>(last).back().resume_after_ms() > 0);
+    REQUIRE(table->dealId == 1);
+
+    // after the lockout they resume, and the next deal follows with no more input
+    elapsed = server.pauseRules.lockout.count();
+    test.send(last, resume);
+    stdx::sync_wait(server.deals.on_empty());
+    REQUIRE_FALSE(table->isPaused());
+    REQUIRE(table->dealId == 2);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    for (auto* client : clients) {
+        TestServer::drain(*client);
+        REQUIRE(std::size(received<DealCards>(*client)) == 2);
+        REQUIRE(received<PlayerTurn>(*client).back().stage() == GameStage::BIDDING);
+        REQUIRE(received<GamePauseState>(*client).back().pause_id() == 0);
+    }
+}
+
+// The game ends while a pause holds the wait between the deals (a player logs out), or right after its resume (the wait
+// for the seat of one whose connection is gone, held by the pause too, runs out): the held wait between the deals is
+// over with the game, the pause and the quota go with it, and the friends play another game at the same table, whose
+// next deal is dealt.
+TEST_CASE("a game that ends during a pause between the deals")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.dealPause = 300ms;
+    const auto clients = test.party({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    const auto firstGameId = table->gameId;
+    test.playSixOfSpades(*table);
+    const auto sumOfHands = [&] {
+        auto result = std::size_t{};
+        for (const auto& [id, player] : table->players) { result += std::size(player.hand); }
+        return result;
+    };
+    while (sumOfHands() > 1) { test.playCard(*table); }
+    auto& last = test.clientOf(table->whoseTurnId());
+    test.send(last, makePlayCard(last.id, *std::begin(table->player(last.id).hand)));
+    for (auto i = 0; i < 2000 and not table->isDealDelayed; ++i) { std::this_thread::sleep_for(1ms); }
+    REQUIRE(table->isDealDelayed);
+    // the last player pauses, and the wait is held (what is left of it is kept)
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(last, pause);
+    REQUIRE(table->isPaused());
+    std::this_thread::sleep_for(450ms);
+    REQUIRE(table->isDealDelayed);
+    REQUIRE(table->dealId == 1);
+
+    auto& leaver = **rng::find_if(clients, [&](const Client* client) { return client != &last; });
+    SECTION("a player logs out")
+    {
+        auto logout = makeFrom<Logout>(leaver.id);
+        logout.set_auth_token(leaver.authToken);
+        test.send(leaver, logout);
+    }
+    SECTION("the wait for the seat of a player whose connection is gone runs out after the resume")
+    {
+        table->reconnectTimeout = 0s;
+        disconnectSeat(test, *table, leaver);
+        // the pause holds the seat's wait, even one with nothing left
+        REQUIRE_FALSE(waitUntil(test, [&] { return table->phase() != TablePhase::Game; }, 100ms));
+        REQUIRE(table->isPaused());
+        auto resume = GamePauseRequest{};
+        resume.set_pause(false);
+        resume.set_pause_id(table->pause.id);
+        test.send(last, resume); // the one who paused: at once
+        REQUIRE(waitUntil(test, [&] { return std::size(table->players) == 2; }));
+    }
+    stdx::sync_wait(server.deals.on_empty()); // the held wait is over
+    REQUIRE(table->phase() == TablePhase::Lobby);
+    REQUIRE(std::size(table->players) == 2);
+    REQUIRE_FALSE(table->isPaused());
+    REQUIRE(table->pause.id == 0);
+    REQUIRE(std::empty(table->pause.used));
+    REQUIRE_FALSE(table->isDealDelayed);
+    REQUIRE(table->dealId == 0);
+    for (auto* client : clients) {
+        if (client == &leaver) { continue; }
+        TestServer::drain(*client);
+        REQUIRE(std::size(received<DealCards>(*client)) == 1); // no deal was dealt to them after the deal that ended
+    }
+
+    // the player comes back and the friends play on, at the same table
+    auto& again = test.auth(leaver.name);
+    auto& stayer = last;
+    test.join(stayer, again);
+    REQUIRE(test.tableOf(stayer.name) == table);
+    REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+    auto* const bystander
+        = *rng::find_if(clients, [&](const Client* client) { return client != &stayer and client != &leaver; });
+    const auto second = std::vector<Client*>{&stayer, &again, bystander};
+    test.readyCheck(second);
+    REQUIRE(table->phase() == TablePhase::Game);
+    REQUIRE(table->gameId != firstGameId);
+    REQUIRE_FALSE(table->isPaused());
+    REQUIRE(std::empty(table->pause.used));
+    for (const auto* client : second) {
+        REQUIRE(received<GamePauseState>(*client).back().pause_id() == 0);
+        REQUIRE(received<GamePauseState>(*client).back().pauses_left() == 3);
+    }
+    // a pause of the new game has the whole quota, and its resume lets the game go on
+    test.send(stayer, pause);
+    REQUIRE(table->isPaused());
+    REQUIRE(received<GamePauseState>(stayer).back().pauses_left() == 2);
+    auto resume = GamePauseRequest{};
+    resume.set_pause(false);
+    resume.set_pause_id(table->pause.id);
+    test.send(stayer, resume);
+    REQUIRE_FALSE(table->isPaused());
+    // its first deal is played to the end (the 30 cards, none read after the last send), through the real 300 ms wait,
+    // and its next deal is dealt once the wait has finished
+    test.playSixOfSpades(*table);
+    auto dealsBefore = std::vector<std::size_t>{};
+    for (const auto* client : second) { dealsBefore.push_back(std::size(received<DealCards>(*client))); }
+    for (auto i = 0; i < 30; ++i) { test.playCard(*table); }
+    stdx::sync_wait(server.deals.on_empty());
+    REQUIRE_FALSE(table->isDealDelayed);
+    REQUIRE_FALSE(table->isPaused());
+    REQUIRE(table->dealId == 2);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    // what the continuation sent after the last step is collected now: each player was dealt the next deal
+    for (auto i = std::size_t{}; i < std::size(second); ++i) {
+        auto& client = *second[i];
+        TestServer::drain(client);
+        REQUIRE(std::size(received<DealCards>(client)) == dealsBefore[i] + 1);
+        REQUIRE(received<PlayerTurn>(client).back().stage() == GameStage::BIDDING);
+    }
+}
+
+// The server stops while a pause holds the wait between the deals: nothing is left waiting
+TEST_CASE("the server stops during a pause between the deals")
+{
+    auto test = TestServer{};
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.dealPause = 300ms;
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients[0];
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    test.playSixOfSpades(*table);
+    auto hands = std::size_t{};
+    const auto sumOfHands = [&] {
+        hands = 0;
+        for (const auto& [id, player] : table->players) { hands += std::size(player.hand); }
+        return hands;
+    };
+    while (sumOfHands() > 1) { test.playCard(*table); }
+    auto& last = test.clientOf(table->whoseTurnId());
+    test.send(last, makePlayCard(last.id, *std::begin(table->player(last.id).hand)));
+    for (auto i = 0; i < 2000 and not table->isDealDelayed; ++i) { std::this_thread::sleep_for(1ms); }
+    REQUIRE(table->isDealDelayed);
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    REQUIRE(table->isPaused());
+    std::this_thread::sleep_for(450ms); // the wait is on its sentinel
+
+    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+    stdx::sync_wait(server.deals.on_empty());
+    REQUIRE_FALSE(table->isDealDelayed);
+    REQUIRE(table->dealId == 1); // no deal was dealt
 }
 
 #ifndef PREF_SSL

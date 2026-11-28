@@ -423,6 +423,8 @@ auto reconnectPlayer(
     // the player may have left or come back with one more connection while the shared state was asked
     if (not table.isSeated(session) or table.stage == GameStage::UNKNOWN) { co_return; }
     const auto& player = table.player(playerId);
+    // before the turn: the client knows the game is paused when it learns whose move it is
+    notifyGamePauseToOne(table, ch, playerId);
     co_await sendTableOrderToOne(table, ch);
     co_await sendDealCardsFor(table, ch, playerId, player.hand | rng::to<Hand>);
     co_await sendForehand(table);
@@ -538,6 +540,13 @@ auto clearGameState(Table& table) -> void
     table.isGameFinishing = false;
     table.gameDuration = {};
     table.dealId = {};
+    // the pause goes with the game, and a wait between the deals that is held by it is woken to find the game gone
+    table.pause = {};
+    table.dealDelayLeft = 0ms;
+    table.dealDelayHeld = false;
+    if (table.dealTimer) { table.dealTimer->cancel(); }
+    // and the waits for the players who are gone, which it held, go on
+    for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
 }
 
 // The seat of the player is given up in the shared state: the player is gone from the table, with the game of the
@@ -639,8 +648,9 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     co_return moved;
 }
 
-// Waits for the player to come back and removes them otherwise. The others at the table and the friends of the player
-// are told that the connection is gone, and told again if they come back.
+// Waits for the player to come back and removes them otherwise; the time of a pause of the game doesn't count. The
+// others at the table and the friends of the player are told that the connection is gone, and told again if they come
+// back.
 // The table is held: it may be closed in the meantime.
 auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<>
 {
@@ -677,17 +687,26 @@ auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<
     if (not player.conn.reconnectTimer) { player.conn.reconnectTimer.emplace(table.ex); }
     // Nothing is waited for from here to the wait for the timer, so a connection that comes back can't be missed: it
     // finds the timer armed and the player marked, and cancels the one and clears the other.
-    player.conn.reconnectTimer->expires_after(table.reconnectTimeout);
+    player.conn.armReconnectTimer(table.reconnectTimeout, table.isPaused());
     if (holdsSeat) {
         player.conn.disconnectedAt = localTimeSinceEpochInSec();
         notifyConnectionChanged(table, playerId, true);
     }
-    if (const auto [error] = co_await player.conn.reconnectTimer->async_wait(); error) {
-        if (error != net::error::operation_aborted) { PREF_DW(table.id, error); }
-        co_return;
+    // A pause and a resume wake the wait too, as they arm the timer again: it goes on until the time has run out
+    for (;;) {
+        // looked up each time: the player may be gone after a wait
+        const auto [error] = co_await table.player(playerId).conn.reconnectTimer->async_wait();
+        // the server stops
+        if ((co_await stdx::get_stop_token()).stop_requested()) { co_return; }
+        if (error and error != net::error::operation_aborted) {
+            PREF_DW(table.id, error);
+            co_return;
+        }
+        // the player may have come back or left meanwhile
+        if (not table.isSeated(session)) { co_return; }
+        // a timer that a pause holds expires at the end of time
+        if (table.player(playerId).conn.reconnectTimer->expiry() <= std::chrono::steady_clock::now()) { break; }
     }
-    // the player may have come back or left while the timer was firing
-    if (not table.isSeated(session)) { co_return; }
     co_await removePlayer(table, playerId, session.id, true);
 }
 
@@ -974,6 +993,7 @@ auto startGame(Table& table) -> task<>
     table.gameStarted = gameStarted;
     table.gameId = gameId;
     table.dealId = 0;
+    table.pause = {}; // the quota of the pauses is of a game
     PREF_I(
         "{}, gameId: {} started: {} {}",
         PREF_V(table.id),
@@ -991,6 +1011,8 @@ auto startGame(Table& table) -> task<>
     if (not isGameOn()) { co_return; }
     co_await sendForehand(table);
     if (not isGameOn()) { co_return; }
+    // the state of the pause (running, the whole quota) before anyone can act, with nothing suspended up to the turn
+    notifyGamePause(table);
     table.stage = GameStage::BIDDING;
     co_await sendPlayerTurn(table, decidePlayerTurn(table));
 }
@@ -1419,6 +1441,76 @@ auto handlePingPong(const Message& msg, const ChannelPtr& ch) -> task<>
     co_await sendPingPong(msg, ch);
 }
 
+} // namespace
+
+// Waits `Table::dealPause` before the next deal, as long as the game isn't paused: a pause holds what is left of the
+// wait (the pause handler stores it, at the moment of the pause) and a resume gives it back, so the deal never starts
+// during a pause. Returns whether the game is still on (a player may have left, or the table is closed); a game that
+// isn't on at the start is not waited for, and the timer of the table is left alone.
+auto waitBetweenDeals(Table& table, const std::int32_t gameId) -> task<bool>
+{
+    const auto isGameOn
+        = [&] { return not table.isClosed and table.stage != GameStage::UNKNOWN and table.gameId == gameId; };
+    // a detached wait may start after the game is gone: the timer may be another game's by now
+    if (not isGameOn()) { co_return false; }
+    if (not table.dealTimer) { table.dealTimer.emplace(table.ex); }
+    table.dealDelayLeft = table.dealPause;
+    table.dealDelayHeld = false;
+    table.isDealDelayed = true;
+    auto _ = ex::scope_guard{[&] noexcept { table.isDealDelayed = false; }};
+    for (;;) {
+        auto& timer = *table.dealTimer;
+        if (table.isPaused()) {
+            // Held before the timer is armed with the sentinel: a resume and another pause may be handled before this
+            // wait wakes, and the pause handler must not take the sentinel's expiry for what is left of the wait
+            table.dealDelayHeld = true;
+            // woken by the resume (or by the end of the game)
+            timer.expires_at(std::chrono::steady_clock::time_point::max());
+            co_await timer.async_wait();
+            if (not isGameOn()) { co_return false; }
+            continue;
+        }
+        table.dealDelayHeld = false;
+        timer.expires_after(table.dealDelayLeft.load());
+        const auto [error] = co_await timer.async_wait();
+        if (not isGameOn()) { co_return false; }
+        // woken by a pause, or by a pause and its resume, which left what remained in `dealDelayLeft`: wait on
+        if (not error and not table.isPaused()) { co_return true; }
+    }
+}
+
+namespace {
+
+// Deals the next deal of the game `gameId`, unless the game is gone: a detached step may meet a table that has been
+// closed, or whose player has left (the game is over then), at each wait
+auto startNextDeal(Table& table, const std::int32_t gameId) -> task<>
+{
+    const auto isGameOn = [&] {
+        return not table.isClosed
+            and table.stage != GameStage::UNKNOWN
+            and table.gameId == gameId
+            and std::size(table.players) == NumberOfPlayers
+            and std::size(table.tableOrder) == NumberOfPlayers;
+    };
+    if (not isGameOn()) { co_return; }
+    co_await dealCards(table);
+    if (not isGameOn()) { co_return; }
+    setNextDealTurn(table);
+    co_await sendForehand(table);
+    if (not isGameOn()) { co_return; }
+    table.stage = GameStage::BIDDING;
+    co_await sendPlayerTurn(table, decidePlayerTurn(table));
+}
+
+// On the strand of the table, held by `tablePtr`: waits for the next deal as long as the game is on, and deals
+auto nextDealAfterWait(const TablePtr tablePtr, const std::int32_t gameId) -> task<>
+{
+    auto& table = *tablePtr;
+    // a player may have left during the wait: that game is over
+    if (not co_await waitBetweenDeals(table, gameId)) { co_return; }
+    co_await startNextDeal(table, gameId);
+}
+
 auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
 {
     const auto gameId = table.gameId;
@@ -1431,14 +1523,17 @@ auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
         if (table.isMatchPlayed) { co_await sendLeaveMatch(table); }
         co_return;
     }
-    co_await sleepFor(table.dealPause, table.ex);
-    // a player may have left during the pause: that game is over
-    if (table.stage == GameStage::UNKNOWN or table.gameId != gameId) { co_return; }
-    co_await dealCards(table);
-    setNextDealTurn(table);
-    co_await sendForehand(table);
-    table.stage = GameStage::BIDDING;
-    co_await sendPlayerTurn(table, decidePlayerTurn(table));
+    // The wait before the next deal doesn't belong to the connection of the player who played the last card: that one
+    // reads its next message only when this step is over, so they couldn't pause, resume or do anything else meanwhile.
+    // Without a wait to hold (none is set and no pause is on), the deal follows at once, in this step.
+    if (table.dealScope == nullptr or (table.dealPause == 0ms and not table.isPaused())) {
+        if (table.dealPause != 0ms and not co_await waitBetweenDeals(table, gameId)) { co_return; }
+        co_await startNextDeal(table, gameId);
+        co_return;
+    }
+    table.dealScope->spawn(
+        stdx::starts_on(table.sch, nextDealAfterWait(table.shared_from_this(), gameId))
+        | stdx::upon_error(Detached("nextDealAfterWait")));
 }
 
 auto updateDeclarerTakenTricks(Table& table) -> void
@@ -1692,6 +1787,76 @@ auto handlePlayCard(Table& table, const Message& msg) -> task<>
     }
     table.stage = GameStage::PLAYING;
     co_await sendPlayerTurn(table, decidePlayerTurn(table));
+}
+
+// Whether the message moves the game forward: a player's decision, which a pause refuses
+[[nodiscard]] auto isGameplayMethod(const std::string_view method) -> bool
+{
+    return rng::contains(
+        std::array<std::string_view, 6>{"Bidding", "DiscardTalon", "Whisting", "HowToPlay", "MakeOffer", "PlayCard"},
+        method);
+}
+
+// A player pauses the game or resumes it, at once, on the strand of the table. A request that is refused changes
+// nothing and is answered with the state of the pause as it is.
+auto handleGamePause(Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeMethod<GamePauseRequest>(msg);
+    if (not request) { co_return; }
+    const auto& playerId = session.playerId;
+    const auto& ch = table.player(playerId).conn.ch;
+    const auto refuse = [&](const std::string_view why) {
+        PREF_D("{}, {}, pause request refused: {}", PREF_V(table.id), PREF_V(playerId), why);
+        notifyGamePauseToOne(table, ch, playerId);
+    };
+    const auto& rules = table.pauseRules;
+    const auto holdWait = [&] {
+        // what is left of the wait between the deals is kept, once, until the wait takes it up again
+        // (never from the sentinel of a wait that is held already)
+        if (table.isDealDelayed
+            and table.dealTimer
+            and not table.dealDelayHeld
+            and table.dealTimer->expiry() != std::chrono::steady_clock::time_point::max()) {
+            table.dealDelayHeld = true;
+            table.dealDelayLeft = std::max(
+                0ms,
+                std::chrono::ceil<std::chrono::milliseconds>(
+                    table.dealTimer->expiry() - std::chrono::steady_clock::now()));
+        }
+        if (table.dealTimer) { table.dealTimer->cancel(); }
+    };
+    if (request->pause()) {
+        if (table.stage == GameStage::UNKNOWN or table.isGameStarting or table.isGameFinishing) {
+            co_return refuse("no game to pause");
+        }
+        if (table.isPaused()) { co_return refuse("already paused"); }
+        auto& used = table.pause.used[playerId];
+        if (used >= rules.pausesPerGame) { co_return refuse("no pauses left"); }
+        ++used;
+        ++table.pause.count;
+        // never zero, and never the ID of a pause of another game
+        table.pause.id = (static_cast<std::uint64_t>(table.gameId) << 32) | table.pause.count;
+        table.pause.by = playerId;
+        table.pause.opponentsMayResumeAt = rules.now() + rules.lockout;
+        holdWait();
+        for (auto& [_, player] : table.players) { player.conn.holdReconnectTimer(); }
+        PREF_DI(table.id, playerId, table.pause.id, used);
+        notifyGamePause(table);
+        notifyReconnectTimes(table);
+        co_return;
+    }
+    if (not table.isPaused()) { co_return refuse("not paused"); }
+    if (request->pause_id() != table.pause.id) { co_return refuse("not the current pause"); }
+    if (table.pause.by != playerId and rules.now() < table.pause.opponentsMayResumeAt) {
+        co_return refuse("locked out");
+    }
+    PREF_DI(table.id, playerId, table.pause.id);
+    table.pause.id = 0;
+    table.pause.by.clear();
+    if (table.dealTimer) { table.dealTimer->cancel(); } // the wait goes on with what it has left
+    for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
+    notifyGamePause(table);
+    notifyReconnectTimes(table);
 }
 
 auto handleLog(const PlayerSession& session, const Message& msg) -> void
@@ -2220,6 +2385,14 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     }
     if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
     if (method == "ReadyCheck") { co_return co_await handleReadyCheck(table, msg); }
+    if (method == "GamePauseRequest") { co_await handleGamePause(table, session, msg); co_return false; }
+    // Nothing that moves the game forward is accepted during a pause, and none of it is kept for later: the sender is
+    // told which request was refused, with the state of the pause. Checked before any handler changes the table.
+    if (table.isPaused() and isGameplayMethod(method)) {
+        PREF_D("{}, {}, refused while the game is paused: {}", PREF_V(table.id), PREF_V(session.playerId), PREF_V(method));
+        notifyGamePauseToOne(table, table.player(session.playerId).conn.ch, session.playerId, method);
+        co_return false;
+    }
     if (method == "Bidding") { co_await handleBidding(table, msg); co_return false; }
     if (method == "DiscardTalon") { co_await handleDiscardTalon(table, msg); co_return false; }
     if (method == "Whisting") { co_await handleWhisting(table, msg); co_return false; }
@@ -2232,10 +2405,19 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     co_return false;
 } // clang-format on
 
+// The server stops: the wait of the table between the deals ends, on its strand
+auto stopDealing(const TablePtr table) -> task<>
+{
+    table->isClosed = true;
+    if (table->dealTimer) { table->dealTimer->cancel(); }
+    co_return;
+}
+
 // The server stops: the table is closed, on its strand
 auto closeTable(const TablePtr table) -> task<>
 {
     table->isClosed = true;
+    if (table->dealTimer) { table->dealTimer->cancel(); }
     table->players.clear(); // the connections and the timers go while their executor is alive
     co_return;
 }
@@ -2389,7 +2571,8 @@ Server::Server(
 {
     // the settings are the ones of the time the table is opened at
     shared.makeTable = [this](const TableId tableId) {
-        return std::make_shared<Table>(tableId, makeStrand(ex), shared, dealPause, reconnectTimeout);
+        return std::make_shared<Table>(
+            tableId, makeStrand(ex), shared, dealPause, reconnectTimeout, pauseRules, &deals);
     };
 }
 
@@ -2402,6 +2585,12 @@ auto Server::shutdown() -> task<>
     reconnects.request_stop();
     co_await reconnects.on_empty();
     const auto closing = co_await shared.stop();
+    // The waits between the deals end first, the tables are closed after they have: a deal doesn't start in a closed
+    // one
+    for (const auto& table : closing | rv::values) { co_await stdx::starts_on(table->sch, stopDealing(table)); }
+    // and a deal that is on its way, blocked sending to a connection that is gone, is asked to stop
+    deals.request_stop();
+    co_await deals.on_empty();
     for (const auto& [_, table] : closing) { co_await stdx::starts_on(table->sch, closeTable(table)); }
     std::ignore = co_await shared.recordEvent(makeEvent(event_kind::ServerStop));
     co_await shared.flush();
@@ -2718,7 +2907,6 @@ auto refreshStandingsAtTable(const TablePtr tablePtr) -> task<>
 auto describeTable(const TablePtr tablePtr) -> task<TableInfo>
 {
     const auto& table = *tablePtr;
-    const auto now = localTimeSinceEpochInSec();
     auto result = TableInfo{};
     result.set_table_id(table.id);
     result.set_kind(table.kind);
@@ -2745,9 +2933,8 @@ auto describeTable(const TablePtr tablePtr) -> task<TableInfo>
         seat.set_connected(player.conn.disconnectedAt == 0);
         seat.set_seated_since(player.seatedSince);
         seat.set_disconnected_at(player.conn.disconnectedAt);
-        if (player.conn.disconnectedAt != 0) {
-            const auto left = table.reconnectTimeout.count() - (now - player.conn.disconnectedAt);
-            seat.set_reconnect_left_sec(static_cast<std::int32_t>(std::max<std::int64_t>(0, left)));
+        if (const auto left = reconnectLeftSec(player)) {
+            seat.set_reconnect_left_sec(static_cast<std::int32_t>(*left));
         }
         seat.set_ready_check(player.readyCheckState);
         seat.set_is_turn(table.stage != GameStage::UNKNOWN and table.whoseTurnPlayerId == playerId);

@@ -414,7 +414,7 @@ struct Player {
     SeasonAwards awards; // of the finished seasons
     bool subscription{}; // talks to the other players who have one (voice chat); not shown
     bool disconnected{}; // temporarily gone, but still seated
-    std::optional<double> reconnectDeadline; // in the local window's clock
+    std::optional<double> reconnectDeadline; // in the local clock used by the reconnect countdown
     AvatarVersion avatarVersion{}; // of the picture of the player, 0 without one
     ReadyCheckState readyCheckState = ReadyCheckState::NOT_REQUESTED;
     Offer offer = Offer::NO_OFFER;
@@ -1308,6 +1308,32 @@ struct OfferStatusMessage {
     }
 };
 
+// The quota and the current pause belong to the game, not to a deal.
+struct GamePause {
+    std::uint64_t id{};
+    PlayerId pausedBy;
+    std::uint32_t pausesLeft{};
+    double resumeAt{}; // when this player may resume
+    double lockoutEndsAt{}; // when the opponents of the one who paused may resume: the countdown of the mark
+    std::optional<double> reconnectHeldAt;
+    bool hasState{};
+    bool needsSnapshot{};
+    bool suppressActionRelease{};
+    std::optional<std::uint64_t> pressedId;
+};
+
+struct GameInput {
+    struct CardPlay {
+        PlayerId playerId;
+        CardNameView card;
+    };
+    std::optional<CardPlay> cardPlay;
+    std::optional<std::vector<CardNameView>> downThree;
+    // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
+    std::map<std::string_view, std::function<void()>, std::less<>> undo;
+    std::uint64_t offerRevision{};
+};
+
 // The windows of the client, which are stacked (`WindowStack`) and drawn over the scene from one table
 // (`windowTable`)
 enum class WindowId : std::uint8_t {
@@ -1563,6 +1589,8 @@ struct Context {
     OfferButton offerButton;
     OfferPopUp offerPopUp;
     OfferStatusMessage offerStatusMessage;
+    GamePause gamePause;
+    GameInput gameInput;
     WindowStack windows;
     Ping ping;
     std::string url;
@@ -1637,6 +1665,7 @@ struct Context {
         offerPopUp.isVisible = false;
         offerPopUp.requesterId.clear();
         offerStatusMessage.clear();
+        gameInput = {};
         talonDiscardPopUp.isVisible = false;
         talonDiscardPopUp.isDownThreeTricks = false;
         for (auto& p : players | rv::values) { p.clear(); }
@@ -1715,6 +1744,19 @@ auto raiseWindow(const WindowId id) -> void
 
 [[nodiscard]] auto sceneOwnsMouse() -> bool
 { return mouseTargets(std::nullopt); }
+
+[[nodiscard]] auto gameActionBlocked() -> bool
+{
+    const auto& pause = ctx().gamePause;
+    return pause.id != 0
+        or pause.needsSnapshot
+        or not ctx().ws
+        or ctx().isDealFinished
+        or ctx().gameInput.downThree.has_value();
+}
+
+[[nodiscard]] auto gameActionReleaseBlocked() -> bool
+{ return gameActionBlocked() or (ctx().gamePause.suppressActionRelease and ctx().windows.isLeftGestureActive); }
 
 // The keys are for this window (typing, Enter, Tab, the arrows): it is the topmost open window that takes them.
 // Escape is not among them: it closes one window, see `beginWindowFrame`.
@@ -2790,29 +2832,6 @@ auto startMyHandReflowAnimation(
         animation.positions.insert_or_assign(card->name, std::pair{fromIt->second, toIt->second});
     }
     ctx().myHandReflowAnimation = std::move(animation);
-}
-
-auto startVisibleHandReflowAnimation(
-    const PlayerId& playerId, const std::list<const Card*>& futureHand, const double durationMs) -> void
-{
-    if (playerId == ctx().myPlayerId) {
-        startMyHandReflowAnimation(futureHand, durationMs);
-        return;
-    }
-    auto animation = HandReflowAnimation{};
-    animation.startedAt = emscripten_get_now();
-    animation.durationMs = durationMs;
-    animation.currentCardCount = std::ssize(ctx().player(playerId).hand);
-    animation.futureCardCount = std::ssize(futureHand);
-    const auto currentPositions = visibleHandCardPositions(playerId, ctx().player(playerId).hand);
-    const auto futurePositions = visibleHandCardPositions(playerId, futureHand);
-    for (const auto& card : ctx().player(playerId).hand) {
-        const auto fromIt = currentPositions.find(card->name);
-        const auto toIt = futurePositions.find(card->name);
-        if (fromIt == currentPositions.end() || toIt == futurePositions.end()) { continue; }
-        animation.positions.insert_or_assign(card->name, std::pair{fromIt->second, toIt->second});
-    }
-    ctx().visibleHandReflowAnimations.insert_or_assign(playerId, std::move(animation));
 }
 
 auto startVisibleHandReflowAnimation(
@@ -3947,41 +3966,34 @@ auto sendLeaveParty() -> void
     sendMessage(ctx().ws, makeMessage(request));
 }
 
-auto sendBidding(const std::string& bid) -> void
-{ sendMessage(ctx().ws, makeMessage(makeBidding(ctx().myPlayerId, bid))); }
+auto sendBidding(const std::string& bid) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeBidding(ctx().myPlayerId, bid))); }
 
-auto sendDiscardTalon(const std::string& bid) -> void
-{ sendMessage(ctx().ws, makeMessage(makeDiscardTalon(ctx().myPlayerId, bid, ctx().discardedTalon))); }
+auto sendDiscardTalon(const std::string& bid) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeDiscardTalon(ctx().myPlayerId, bid, ctx().discardedTalon))); }
 
-auto sendWhisting(const std::string& choice) -> void
-{ sendMessage(ctx().ws, makeMessage(makeWhisting(ctx().myPlayerId, choice))); }
+auto sendWhisting(const std::string& choice) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeWhisting(ctx().myPlayerId, choice))); }
 
-auto sendHowToPlay(const std::string& choice) -> void
-{ sendMessage(ctx().ws, makeMessage(makeHowToPlay(ctx().myPlayerId, choice))); }
+auto sendHowToPlay(const std::string& choice) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeHowToPlay(ctx().myPlayerId, choice))); }
 
-auto sendMakeOffer(const Offer offer, const int tricks = 0) -> void
-{ sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks))); }
+auto sendMakeOffer(const Offer offer, const int tricks = 0) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks))); }
 
 auto sendPlayCard(const PlayerId& playerId, const CardNameView cardName) -> void
-{ sendMessage(ctx().ws, makeMessage(makePlayCard(playerId, cardName))); }
-
-auto startMyPlayHandReflowAnimation(const CardNameView cardName, const r::Vector2& from) -> void
 {
-    const auto to = playedCardPosition(ctx().myPlayerId);
-    if (not to) { return; }
-    auto futureHand = ctx().myPlayer().hand;
-    futureHand.remove_if([&](const Card* card) { return card->name == cardName; });
-    startMyHandReflowAnimation(futureHand, cardMotionDurationMs(from, *to));
+    if (sendMessage(ctx().ws, makeMessage(makePlayCard(playerId, cardName)))) {
+        ctx().gameInput.cardPlay = GameInput::CardPlay{playerId, cardName};
+    }
 }
 
-auto startVisiblePlayHandReflowAnimation(const PlayerId& playerId, const CardNameView cardName, const r::Vector2& from)
-    -> void
+auto sendGamePauseRequest(const std::uint64_t id) -> void
 {
-    const auto to = playedCardPosition(playerId);
-    if (not to) { return; }
-    auto futureHand = ctx().player(playerId).hand;
-    futureHand.remove_if([&](const Card* card) { return card->name == cardName; });
-    startVisibleHandReflowAnimation(playerId, futureHand, cardMotionDurationMs(from, *to));
+    auto request = GamePauseRequest{};
+    request.set_pause(id == 0);
+    request.set_pause_id(id);
+    sendMessage(ctx().ws, makeMessage(request));
 }
 
 [[maybe_unused]] auto sendLog(const std::string& text) -> void
@@ -4039,12 +4051,36 @@ auto repeatPingPong() -> void
     shedulePingPong();
 }
 
+[[nodiscard]] auto reconnectClock() -> double
+{ return ctx().gamePause.reconnectHeldAt.value_or(ctx().window.GetTime()); }
+
+// Only the reconnect countdown freezes: the pause's resume lockout keeps using the window clock.
+auto holdReconnectCountdowns(const bool hold) -> void
+{
+    auto& heldAt = ctx().gamePause.reconnectHeldAt;
+    const auto now = ctx().window.GetTime();
+    if (hold) {
+        if (not heldAt) { heldAt = now; }
+    } else if (heldAt) {
+        for (auto& player : players()) {
+            if (player.reconnectDeadline) { *player.reconnectDeadline += now - *heldAt; }
+        }
+        heldAt.reset();
+    }
+}
+
+auto clearGamePause() -> void
+{
+    holdReconnectCountdowns(false);
+    ctx().gamePause = {};
+}
+
 auto setPlayerConnection(Player& player, const auto& state) -> void
 {
     player.disconnected = state.disconnected();
     player.reconnectDeadline.reset();
     if (player.disconnected and state.has_reconnect_left_sec()) {
-        player.reconnectDeadline = ctx().window.GetTime() + state.reconnect_left_sec();
+        player.reconnectDeadline = reconnectClock() + state.reconnect_left_sec();
     }
 }
 
@@ -4126,7 +4162,11 @@ auto handleLoginResponse(const Message& msg) -> void
     ctx().loginError = GameText::None;
     ctx().loginNotice = GameText::None;
     ctx().stage = loginResponse->stage();
-    if (ctx().stage != GameStage::UNKNOWN) { ctx().isGameStarted = true; }
+    if (ctx().stage != GameStage::UNKNOWN) {
+        ctx().isGameStarted = true;
+    } else {
+        clearGamePause();
+    }
     PREF_D("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(ctx().stage));
     ctx().myPlayerId = std::string{loginResponse->player_id()};
     ctx().authToken = std::string{loginResponse->auth_token()};
@@ -4536,7 +4576,11 @@ auto handleAuthResponse(const Message& msg) -> void
         return;
     }
     ctx().stage = authResponse->stage();
-    if (ctx().stage != GameStage::UNKNOWN) { ctx().isGameStarted = true; }
+    if (ctx().stage != GameStage::UNKNOWN) {
+        ctx().isGameStarted = true;
+    } else {
+        clearGamePause();
+    }
     ctx().myPlayerName = std::string{authResponse->player_name()};
     PREF_D("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(ctx().stage));
     saveToLocalStoragePlayerName();
@@ -4579,6 +4623,8 @@ auto handlePlayerLeft(const Message& msg) -> void
 {
     const auto playerLeft = makeMethod<PlayerLeft>(msg);
     if (not playerLeft) { return; }
+    clearGamePause();
+    ctx().gameInput = {};
     const auto playerId = std::string{playerLeft->player_id()};
     PREF_DD(playerId);
     if (ctx().isGameStarted) {
@@ -4855,6 +4901,8 @@ auto handlePartyState(const Message& msg) -> void
         return;
     }
     ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
+    clearGamePause();
+    ctx().gameInput = {};
     ctx().leavesMatch = false;
     PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
     // Friends at our old table become visible as another party as soon as setParty runs. Update the cached
@@ -5152,6 +5200,7 @@ auto handleMakeOffer(const Message& msg) -> void
         Offer_Name(ctx().player(playerId).offer),
         ctx().player(playerId).offerTricks);
     if (offer == Offer::OFFER_REQUESTED) {
+        ++ctx().gameInput.offerRevision;
         ctx().offerPopUp.requesterId = playerId;
         ctx().offerButton.isPossible = false;
         ctx().offerButton.isVisible = false;
@@ -5159,6 +5208,7 @@ auto handleMakeOffer(const Message& msg) -> void
         return;
     }
     if (offer == Offer::OFFER_DECLINED) {
+        ++ctx().gameInput.offerRevision;
         ctx().offerStatusMessage.text
             = fmt::format("{}: {}", ctx().player(playerId).name, ctx().localizeText(GameText::OfferDeclined));
         ctx().offerStatusMessage.visibleUntil = ctx().window.GetTime() + 1.5;
@@ -5179,6 +5229,12 @@ auto handlePlayCard(const Message& msg) -> void
     auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
+    const auto& pending = ctx().gameInput.cardPlay;
+    const auto isLocalPlay = pending and pending->playerId == playerId and pending->card == cardName;
+    if (isLocalPlay) {
+        ctx().gameInput.cardPlay.reset();
+        playSound(ctx().sound.placeCard);
+    }
     PREF_DD(playerId, cardName);
     const auto revealFromBack = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand);
     const auto visibleHandBeforePlay = ctx().player(playerId).hand;
@@ -5217,7 +5273,33 @@ auto handlePlayCard(const Message& msg) -> void
             startHiddenHandReflowAnimation(
                 playerId, hiddenCardCountBeforePlay, hiddenCardCountBeforePlay - 1, durationMs);
         }
-        startCardMove(playerId, card, fromHint, revealFromBack, true);
+        startCardMove(playerId, card, fromHint, revealFromBack, not isLocalPlay);
+    }
+}
+
+auto handleGamePauseState(const Message& msg) -> void
+{
+    const auto state = makeMethod<GamePauseState>(msg);
+    if (not state) { return; }
+    auto& pause = ctx().gamePause;
+    if (pause.id != state->pause_id() or pause.needsSnapshot) {
+        pause.suppressActionRelease = true;
+        pause.pressedId.reset();
+    }
+    holdReconnectCountdowns(state->pause_id() != 0);
+    pause.id = state->pause_id();
+    pause.pausedBy = state->paused_by();
+    pause.pausesLeft = state->pauses_left();
+    pause.resumeAt = ctx().window.GetTime() + static_cast<double>(state->resume_after_ms()) / 1000.0;
+    pause.lockoutEndsAt = ctx().window.GetTime() + static_cast<double>(state->lockout_left_ms()) / 1000.0;
+    pause.hasState = true;
+    pause.needsSnapshot = false;
+    const auto& method = state->blocked_method();
+    if (method == "PlayCard") { ctx().gameInput.cardPlay.reset(); }
+    if (method == "DiscardTalon") { ctx().gameInput.downThree.reset(); }
+    if (const auto it = ctx().gameInput.undo.find(method); it != ctx().gameInput.undo.end()) {
+        it->second();
+        ctx().gameInput.undo.erase(it);
     }
 }
 
@@ -5306,9 +5388,18 @@ auto handleDealFinished(const Message& msg) -> void
 {
     const auto dealFinished = makeMethod<DealFinished>(msg);
     if (not dealFinished) { return; }
+    if (const auto cards = std::exchange(ctx().gameInput.downThree, std::nullopt)) {
+        startMyTalonDiscardAnimation(*cards);
+        removeCardsFromHand(ctx().myPlayer(), *cards);
+        ctx().myPlayer().bid = PREF_PASS;
+        ctx().talonDiscardPopUp.isVisible = false;
+        ctx().talonDiscardPopUp.isDownThreeTricks = false;
+    }
     ctx().isDealFinished = true;
+    ctx().gameInput = {};
     ctx().offerButton.beenClicked = false;
     ctx().isGameOver = dealFinished->is_game_over();
+    if (ctx().isGameOver) { clearGamePause(); }
     PREF_DD(ctx().isGameOver);
     ctx().scoreSheet.score = dealFinished->score_sheet() // clang-format off
         | rv::transform(unpair([](const auto& playerId, const auto& score) {
@@ -5581,6 +5672,7 @@ auto updateWindowSize() -> void
     PREF_X(FriendRequestResponse) \
     PREF_X(Friends) \
     PREF_X(FriendsRequest) \
+    PREF_X(GamePauseState) \
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
@@ -5675,6 +5767,11 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     PREF_I("wasClean: {}, code: {}, reason: {}", e->wasClean, getCloseReason(e->code), e->reason);
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
+    auto& pause = ctx().gamePause;
+    pause.needsSnapshot = pause.hasState;
+    pause.suppressActionRelease = true;
+    pause.pressedId.reset();
+    ctx().gameInput = {};
     // no answer will come: the server is down or can't be reached
     if (ctx().signUp.isPending) { failSignUp(GameText::ServerIsUnavailable); }
     // a login that waits for the terms of use: the server closes the connection after asking for them
@@ -5689,6 +5786,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
         ctx().logoutMessage.isVisible = false;
+        clearGamePause();
         ++ctx().gameEpoch; // the seat is lost: nothing of its game is waited for anymore
         return EM_TRUE;
     }
@@ -7524,6 +7622,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
     ++ctx().gameEpoch; // what waits for a game to start, to be played or to end isn't of the next login
+    clearGamePause();
     ctx().leavesMatch = false;
     ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
     ctx().sound.stopAllMusic();
@@ -8129,39 +8228,55 @@ auto drawAnnouncementWindow() -> void
 
 auto drawTalonDiscardPopUp() -> void
 {
-    if (not ctx().talonDiscardPopUp.isVisible) { return; }
+    auto& popUp = ctx().talonDiscardPopUp;
+    if (not popUp.isVisible) { return; }
     const auto title = ctx().localizeText(GameText::ConfirmTitle);
-    const auto message = ctx().talonDiscardPopUp.isDownThreeTricks ? ctx().localizeText(GameText::GoDownThreeTricks)
-                                                                   : ctx().localizeText(GameText::DiscardSelectedCards);
-    const auto buttons = std::format(
-        "{};{}", //
-        ctx().localizeText(GameText::Yes),
-        ctx().localizeText(GameText::No));
+    const auto message
+        = ctx().localizeText(popUp.isDownThreeTricks ? GameText::GoDownThreeTricks : GameText::DiscardSelectedCards);
+    const auto yes = ctx().localizeText(GameText::Yes);
+    const auto no = ctx().localizeText(GameText::No);
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        return GuiMessageBox(talonDiscardPopUpRect(), title.c_str(), message.c_str(), buttons.c_str());
+        // The same layout as GuiMessageBox, with independent control of the two buttons.
+        constexpr auto pad = static_cast<float>(RAYGUI_MESSAGEBOX_BUTTON_PADDING);
+        constexpr auto buttonH = static_cast<float>(RAYGUI_MESSAGEBOX_BUTTON_HEIGHT);
+        const auto box = talonDiscardPopUpRect();
+        const auto closed = GuiWindowBox(box, title.c_str()) != 0;
+        const auto label = r::Rectangle{
+            box.x + pad,
+            box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad,
+            box.width - 2.f * pad,
+            box.height - RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT - 3.f * pad - buttonH};
+        withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(label, message.c_str()); });
+        auto button
+            = r::Rectangle{box.x + pad, box.y + box.height - buttonH - pad, (box.width - 3.f * pad) * 0.5f, buttonH};
+        return withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
+            const auto confirmed = withGuiState(
+                STATE_DISABLED, gameActionReleaseBlocked(), [&] { return GuiButton(button, yes.c_str()) != 0; });
+            button.x += button.width + pad;
+            const auto canceled = GuiButton(button, no.c_str()) != 0;
+            return confirmed ? PREF_OK_CLICK : (closed or canceled) ? 0 : PREF_NO_CLICK;
+        });
     });
     if (clicked == PREF_NO_CLICK) { return; }
     if (clicked == PREF_OK_CLICK) {
-        if (ctx().talonDiscardPopUp.isDownThreeTricks) {
-            startMyTalonDiscardAnimation(ctx().discardedTalon);
-            removeCardsFromHand(ctx().myPlayer(), ctx().discardedTalon);
-            ctx().myPlayer().bid = PREF_PASS;
-            sendDiscardTalon(PREF_PASS);
-        } else {
-            startMyTalonDiscardAnimation(ctx().discardedTalon);
-            removeCardsFromHand(ctx().myPlayer(), ctx().discardedTalon);
-            if (const auto isSixSpade = ctx().bidding.rank == 0; isSixSpade) {
-                ctx().bidding.rank = AllRanks;
-            } else if (const auto isNotAllPassed = ctx().bidding.rank != AllRanks; isNotAllPassed) {
-                --ctx().bidding.rank;
-            }
-            ctx().bidding.isVisible = true;
+        if (popUp.isDownThreeTricks) {
+            // Only DealFinished confirms this action. A pause can reject it without touching the hand or bid.
+            if (sendDiscardTalon(PREF_PASS)) { ctx().gameInput.downThree = ctx().discardedTalon; }
+            return;
         }
+        startMyTalonDiscardAnimation(ctx().discardedTalon);
+        removeCardsFromHand(ctx().myPlayer(), ctx().discardedTalon);
+        if (const auto isSixSpade = ctx().bidding.rank == 0; isSixSpade) {
+            ctx().bidding.rank = AllRanks;
+        } else if (const auto isNotAllPassed = ctx().bidding.rank != AllRanks; isNotAllPassed) {
+            --ctx().bidding.rank;
+        }
+        ctx().bidding.isVisible = true;
     } else {
-        if (not ctx().talonDiscardPopUp.isDownThreeTricks) { ctx().discardedTalon.clear(); }
+        if (not popUp.isDownThreeTricks) { ctx().discardedTalon.clear(); }
     }
-    ctx().talonDiscardPopUp.isVisible = false;
-    ctx().talonDiscardPopUp.isDownThreeTricks = false;
+    popUp.isVisible = false;
+    popUp.isDownThreeTricks = false;
 }
 
 [[maybe_unused]] auto drawMessageBox(
@@ -8370,7 +8485,7 @@ inline constexpr auto ConnectionBadgePadX = 8.f;
 {
     if (not player.reconnectDeadline) { return ctx().localizeText(GameText::Connecting); }
     const auto left
-        = static_cast<std::uint32_t>(std::ceil(std::max(0.0, *player.reconnectDeadline - ctx().window.GetTime())));
+        = static_cast<std::uint32_t>(std::ceil(std::max(0.0, *player.reconnectDeadline - reconnectClock())));
     return fmt::format(fmt::runtime(ctx().localizeText(GameText::ConnectingCountdown)), left / 60, left % 60);
 }
 
@@ -9350,10 +9465,11 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
     const auto isTheirHand = ctx().myPlayer().playsOnBehalfOf == player.id;
     const auto isRightTurn = (isMyHand and isMyTurn() and not isSomeonePlayingOnMyBehalf())
         or (isTheirHand and isMyTurnOnBehalfOfSomeone());
+    const auto canInteract = not ctx().isGameFreezed and not gameActionBlocked() and not ctx().gameInput.cardPlay;
     if (isRightTurn
         and ctx().stage == GameStage::PLAYING
         and not std::empty(player.hand)
-        and not ctx().isGameFreezed
+        and canInteract
         and not ctx().bidding.isVisible
         and not ctx().cardsOnTable.contains(player.id)) {
         const auto handSize = static_cast<float>(std::size(player.hand));
@@ -9386,7 +9502,7 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
             and isTalonPicking
             and ctx().talonDiscardPopUp.isVisible
             and (std::size(ctx().discardedTalon) == 2);
-        const auto isHovered = (not ctx().isGameFreezed and isRightTurn)
+        const auto isHovered = (canInteract and isRightTurn)
             and not isOfferPending()
             and not isTalonRevealPending
             and (ctx().stage == GameStage::PLAYING or ctx().stage == GameStage::TALON_PICKING)
@@ -9398,8 +9514,10 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
         const auto offset = (isHovered or isSelectedForTalon) ? (hasShift(shift, Positive) ? Offset : -Offset) : 0.f;
         const auto cardPosition = toPos(i, offset);
         ctx().cardPositions[card->name] = cardPosition;
-        const auto shouldTintForPlayability
-            = isRightTurn and ctx().stage == GameStage::PLAYING and not ctx().cardsOnTable.contains(player.id);
+        const auto shouldTintForPlayability = canInteract
+            and isRightTurn
+            and ctx().stage == GameStage::PLAYING
+            and not ctx().cardsOnTable.contains(player.id);
         const auto useWhiteTint = isTalonSelectionLocked ? isSelectedForTalon
             : shouldTintForPlayability                   ? isCardPlayable
                                                          : true;
@@ -9457,6 +9575,51 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 [[nodiscard]] constexpr auto playerRingOuterRadius(const float radius) -> float
 { return radius + radius * PlayerRingThickness * PlayerRingOutside; }
 
+// The mark of the player who paused the game: a pill on the bottom edge of their circle with the pause sign, and the
+// seconds until their opponents may resume while the lockout lasts (to everyone, the one who paused too), white on red.
+// Hovering it tells who paused.
+auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius) -> void
+{
+    const auto& pause = ctx().gamePause;
+    if (pause.id == 0 or pause.pausedBy != player.id or ctx().isGameOver) { return; }
+    const auto isPauser = player.id == ctx().myPlayerId;
+    // the same for everyone: the one who paused sees when the others may resume
+    const auto seconds = static_cast<int>(std::ceil(std::max(0.0, pause.lockoutEndsAt - ctx().window.GetTime())));
+    const auto label = seconds != 0 ? fmt::format("{}", seconds) : std::string{};
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    const auto textW = label.empty() ? 0.f : font.MeasureText(label, size, FontSpacing).x;
+    const auto height = size + 6.f;
+    const auto barH = height * 0.44f;
+    const auto barW = barH * 0.3f;
+    const auto barGap = barW * 0.9f;
+    const auto signW = barW * 2.f + barGap;
+    const auto padX = (height - signW) * 0.5f;
+    const auto innerGap = label.empty() ? 0.f : padX * 0.6f;
+    const auto width = std::max(height, padX * 2.f + signW + innerGap + textW);
+    // on the bottom edge of the circle, centered under it, so that the seconds don't reach the name
+    const auto box = r::Rectangle{center.x - width * 0.5f, center.y + radius - height * 0.5f, width, height};
+    const auto fill = redColor();
+    const auto mark = r::Color::White();
+    // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
+    static constexpr auto rim = 3.f;
+    smooth::fillRoundedRectangle(
+        {box.x - rim, box.y - rim, box.width + rim * 2.f, box.height + rim * 2.f}, 1.f, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillRoundedRectangle(box, 1.f, fill);
+    const auto barY = box.y + (height - barH) * 0.5f;
+    const auto signX = box.x + padX;
+    r::Rectangle{signX, barY, barW, barH}.Draw(mark);
+    r::Rectangle{signX + barW + barGap, barY, barW, barH}.Draw(mark);
+    if (not label.empty()) {
+        const auto textH = font.MeasureText(label, size, FontSpacing).y;
+        font.DrawText(label, {signX + signW + innerGap, box.y + (height - textH) * 0.5f}, size, FontSpacing, mark);
+    }
+    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(box)) {
+        ctx().tooltip = isPauser ? std::string{ctx().localizeText(GameText::PausedByYou)}
+                                 : fmt::format(fmt::runtime(ctx().localizeText(GameText::PausedBy)), player.name);
+    }
+}
+
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
 // (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
@@ -9488,10 +9651,12 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
         if (player.id == ctx().forehandId) { return yellowColor(); }
         return std::nullopt;
     });
-    if (not color) { return; }
-    // over the edge, as the ring of the answer to the ready check
-    const auto thick = radius * PlayerRingThickness;
-    smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
+    if (color) {
+        // over the edge, as the ring of the answer to the ready check
+        const auto thick = radius * PlayerRingThickness;
+        smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
+    }
+    drawPauseMark(player, center, radius);
 }
 
 struct PlayerNameLayout {
@@ -9681,6 +9846,36 @@ template<typename... Args>
     return fmt::format("{}: {}", ctx().localizeText(offerOrReveal), offerTarget);
 }
 
+// Keep a peer's newer offer/decline if it was delivered before the rejection of our own click.
+auto saveOfferUndo() -> void
+{
+    const auto& context = ctx();
+    const auto& player = context.myPlayer();
+    const auto& requesterId = context.offerPopUp.requesterId;
+    const auto requester = context.players.find(requesterId);
+    const auto requesterOffer = requester != context.players.end() and requesterId != player.id
+        ? std::optional{requester->second.offer}
+        : std::nullopt;
+    ctx().gameInput.undo.insert_or_assign(
+        "MakeOffer",
+        [offer = player.offer,
+         tricks = player.offerTricks,
+         button = context.offerButton,
+         popUp = context.offerPopUp,
+         requesterOffer,
+         revision = context.gameInput.offerRevision] {
+            const auto sameOffer = revision == ctx().gameInput.offerRevision;
+            ctx().myPlayer().offer = not sameOffer and offer == Offer::OFFER_REQUESTED ? Offer::NO_OFFER : offer;
+            ctx().myPlayer().offerTricks = tricks;
+            if (not sameOffer) { return; }
+            ctx().offerButton = button;
+            ctx().offerPopUp = popUp;
+            if (requesterOffer and ctx().players.contains(popUp.requesterId)) {
+                ctx().player(popUp.requesterId).offer = *requesterOffer;
+            }
+        });
+}
+
 auto drawOfferButton() -> void
 {
     const auto& requester = ctx().myPlayer();
@@ -9700,16 +9895,20 @@ auto drawOfferButton() -> void
         assert(not ctx().offerButton.isPossible);
         const auto acceptX = (VirtualW * 0.5f) - (totalW * 0.5f);
         const auto handleOffer = [&](Offer offer) {
+            if (not sendMakeOffer(offer)) { return; }
+            saveOfferUndo();
             ctx().offerPopUp.isVisible = false;
             ctx().myPlayer().offer = offer;
-            sendMakeOffer(offer);
             whenOfferDeclined(ctx().myPlayerId);
         };
-        if (drawRoundedButton({acceptX, buttonY, acceptDeclineW, buttonH}, textAccept.c_str())) {
+        const auto answer = [&](const float x, const std::string& text) {
+            return withGuiState(STATE_DISABLED, gameActionReleaseBlocked(), [&] {
+                return GuiButton({x, buttonY, acceptDeclineW, buttonH}, text.c_str()) != 0;
+            });
+        };
+        if (answer(acceptX, textAccept)) {
             handleOffer(Offer::OFFER_ACCEPTED);
-        } else if (
-            drawRoundedButton(
-                {acceptX + pad + acceptDeclineW, buttonY, acceptDeclineW, buttonH}, textDecline.c_str())) {
+        } else if (answer(acceptX + pad + acceptDeclineW, textDecline)) {
             handleOffer(Offer::OFFER_DECLINED);
         }
         return;
@@ -9758,11 +9957,16 @@ auto drawOfferButton() -> void
                 &toggleIndex);
             ctx().offerButton.selectedTricks = std::clamp(toggleIndex, 0, maxTricks);
         }
-        if (drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str())) {
-            ctx().myPlayer().offerTricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
+        const auto sent = withGuiState(STATE_DISABLED, gameActionReleaseBlocked(), [&] {
+            return GuiButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str()) != 0;
+        });
+        if (sent) {
+            const auto tricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
+            if (not sendMakeOffer(Offer::OFFER_REQUESTED, tricks)) { return; }
+            saveOfferUndo();
+            ctx().myPlayer().offerTricks = tricks;
             ctx().myPlayer().offer = Offer::OFFER_REQUESTED;
             ctx().offerPopUp.requesterId = ctx().myPlayerId;
-            sendMakeOffer(Offer::OFFER_REQUESTED, ctx().myPlayer().offerTricks);
             ctx().offerButton.beenClicked = true;
             ctx().offerButton.isPossible = false;
             ctx().offerButton.isVisible = false;
@@ -9787,6 +9991,7 @@ auto drawOfferButton() -> void
     const auto textY = (pos.y + BidOriginY + BidMenuH - textSize.y) * 0.5f;
     if (isOfferPending() or isOfferUiVisible() or isInitialDealAnimating()) { return textY; };
     if (ctx().isGameFreezed
+        or gameActionBlocked()
         or ((not isPlayerTurn(playerId) or isSomeonePlayingOnBehalfOf(playerId))
             and not isPlayerTurnOnBehalfOfSomeone)) {
         return textY;
@@ -10143,6 +10348,16 @@ auto drawRankAndSuitText(
 
 auto sendBid(const std::string& bid, const bool finalBid, const std::size_t rank) -> void
 {
+    if (not(finalBid ? sendDiscardTalon(bid) : sendBidding(bid))) { return; }
+    ctx().gameInput.undo.insert_or_assign(
+        finalBid ? "DiscardTalon" : "Bidding", [before = ctx().bidding, ownBid = ctx().myPlayer().bid] {
+            auto& menu = ctx().bidding;
+            menu.isVisible = before.isVisible;
+            menu.bid = before.bid;
+            menu.playerId = before.playerId;
+            menu.rank = before.rank;
+            ctx().myPlayer().bid = ownBid;
+        });
     if (bid != PREF_PASS or ctx().bidding.rank == AllRanks) {
         ctx().bidding.bid = bid;
         ctx().bidding.playerId = ctx().myPlayerId;
@@ -10150,23 +10365,19 @@ auto sendBid(const std::string& bid, const bool finalBid, const std::size_t rank
     ctx().myPlayer().bid = bid;
     if (bid != PREF_PASS) { ctx().bidding.rank = rank; }
     ctx().bidding.isVisible = false;
-    if (finalBid) {
-        sendDiscardTalon(bid);
-    } else {
-        sendBidding(bid);
-    }
 }
 
 auto drawBiddingMenu() -> void
 {
     if (not ctx().bidding.isVisible or isInitialDealAnimating()) { return; }
-    const auto isBlockedByOverlay = not sceneOwnsMouse();
+    const auto actionsDisabled = gameActionBlocked();
+    const auto blocksClick = not sceneOwnsMouse() or gameActionReleaseBlocked();
     const auto finalBid = (std::size(ctx().discardedTalon) == 2) or (ctx().stage == WITHOUT_TALON);
     auto enabled = BidTable | rv::join | rv::filter([&](const std::string_view bid) {
                        return not std::empty(bid)
                            and not isBidDisabled(bid, ctx().myPlayer().bid, bidRank(bid), ctx().bidding.rank, finalBid);
                    });
-    if (rng::distance(enabled) == 1U) {
+    if (not actionsDisabled and rng::distance(enabled) == 1U) {
         const auto bid = std::string{rng::back(enabled)};
         sendBid(bid, finalBid, bidRank(bid));
         return;
@@ -10176,7 +10387,7 @@ auto drawBiddingMenu() -> void
             const auto& bid = BidTable[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
             if (std::empty(bid)) { continue; }
             const auto rank = bidRank(bid);
-            auto state = isBidDisabled(bid, ctx().myPlayer().bid, rank, ctx().bidding.rank, finalBid)
+            auto state = actionsDisabled or isBidDisabled(bid, ctx().myPlayer().bid, rank, ctx().bidding.rank, finalBid)
                 ? GuiState{STATE_DISABLED}
                 : GuiState{STATE_NORMAL};
             const auto pos = r::Vector2{
@@ -10184,9 +10395,7 @@ auto drawBiddingMenu() -> void
                 BidOriginY + static_cast<float>(r) * (BidCellH + BidGap)};
             const auto cell = r::Rectangle{pos, {BidCellW, BidCellH}};
             const auto clicked = std::invoke([&] {
-                if (isBlockedByOverlay
-                    or (state == STATE_DISABLED)
-                    or not r::Mouse::GetPosition().CheckCollision(cell)) {
+                if (blocksClick or (state == STATE_DISABLED) or not r::Mouse::GetPosition().CheckCollision(cell)) {
                     return false;
                 }
                 state = r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
@@ -10232,7 +10441,8 @@ auto drawMenu(
     std::invocable<GameText> auto&& filterButton) -> void
 {
     if (not isVisible) { return; }
-    const auto isBlockedByOverlay = not sceneOwnsMouse();
+    const auto actionsDisabled = gameActionBlocked();
+    const auto blocksClick = not sceneOwnsMouse() or gameActionReleaseBlocked();
     static constexpr auto cellW = VirtualW / 6.f;
     static constexpr auto cellH = cellW * 0.5f;
     static constexpr auto gap = cellH / 10.f;
@@ -10242,18 +10452,18 @@ auto drawMenu(
     const auto originX = (VirtualW - menuW) * 0.5f;
     const auto originY = (VirtualH - cellH) * 0.5f;
     for (auto&& [i, buttonName] : buttons | rv::enumerate) {
-        auto state = GuiState{STATE_NORMAL};
+        auto state = actionsDisabled ? STATE_DISABLED : STATE_NORMAL;
         const auto pos = r::Vector2{originX + static_cast<float>(i) * (cellW + gap), originY};
         const auto rect = r::Rectangle{pos, {cellW, cellH}};
         const auto clicked = std::invoke([&] {
-            if (isBlockedByOverlay or not r::Mouse::GetPosition().CheckCollision(rect)) { return false; }
+            if (blocksClick or not r::Mouse::GetPosition().CheckCollision(rect)) { return false; }
             state = r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
             return r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
         });
         const auto borderColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
         const auto bgColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
         const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-        drawRoundedButtonSurface(rect, bgColor, borderColor);
+        drawRectangleWithBorder(rect, bgColor, borderColor);
         const auto text = ctx().localizeText(buttonName);
         const auto textSize = ctx().fontM.MeasureText(text, ctx().fontSizeM(), FontSpacing);
         const auto textX = rect.x + (rect.width - textSize.x) * 0.5f;
@@ -10345,15 +10555,22 @@ auto drawWhistingOrMiserMenu() -> void
         return ctx().whisting.canHalfWhist ? text != GameText::Pass : text != GameText::HalfWhist;
     };
     const auto click = [&](GameText buttonName) {
-        ctx().whisting.isVisible = false;
         const auto choice = localizeText(buttonName, GameLang::English);
-        ctx().whisting.choice = std::invoke([&] {
+        const auto serverChoice = std::invoke([&] {
             if (choice == PREF_TRUST) { return std::string{PREF_PASS}; }
             if (choice == PREF_CATCH or choice == PREF_CHECK) { return std::string{PREF_WHIST}; }
             return std::string{choice};
         });
-        ctx().myPlayer().whistingChoice = ctx().whisting.choice;
-        sendWhisting(ctx().whisting.choice);
+        if (not sendWhisting(serverChoice)) { return; }
+        ctx().gameInput.undo.insert_or_assign(
+            "Whisting", [before = ctx().whisting, ownChoice = ctx().myPlayer().whistingChoice] {
+                ctx().whisting.isVisible = before.isVisible;
+                ctx().whisting.choice = before.choice;
+                ctx().myPlayer().whistingChoice = ownChoice;
+            });
+        ctx().whisting.isVisible = false;
+        ctx().whisting.choice = serverChoice;
+        ctx().myPlayer().whistingChoice = serverChoice;
     };
     if (isMiser()) {
         drawMenu(MiserButtons, ctx().whisting.isVisible, click, checkHalfWhist);
@@ -10416,11 +10633,16 @@ auto drawHowToPlayMenu() -> void
         HowToPlayButtons,
         ctx().howToPlay.isVisible,
         [&](auto buttonName) {
-            ctx().howToPlay.isVisible = false;
             const auto choice = std::string{localizeText(buttonName, GameLang::English)};
+            if (not sendHowToPlay(choice)) { return; }
+            ctx().gameInput.undo.insert_or_assign(
+                "HowToPlay", [before = ctx().howToPlay, ownChoice = ctx().myPlayer().howToPlayChoice] {
+                    ctx().howToPlay = before;
+                    ctx().myPlayer().howToPlayChoice = ownChoice;
+                });
+            ctx().howToPlay.isVisible = false;
             ctx().howToPlay.choice = choice;
             ctx().myPlayer().howToPlayChoice = choice;
-            sendHowToPlay(choice);
         },
         []([[maybe_unused]] const GameText _) { return true; });
 }
@@ -10470,33 +10692,23 @@ auto handleTalonCardClick(std::list<const Card*>& hand) -> void
     }
 }
 
-auto handleCardClick(
-    std::list<const Card*>& hand,
-    std::invocable<const Card&> auto act,
-    std::function<void(const Card&, const r::Vector2&)> beforeErase = {}) -> void
+auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Card&> auto act) -> void
 {
-    if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { return; }
     const auto mousePos = r::Mouse::GetPosition();
     const auto hit = [&](const Card* c) {
-        return r::Rectangle{ctx().cardPositions[c->name], c->faceTexture().GetSize()}.CheckCollision(mousePos);
+        const auto pos = ctx().cardPositions.find(c->name);
+        return pos != ctx().cardPositions.end()
+            and r::Rectangle{pos->second, c->faceTexture().GetSize()}.CheckCollision(mousePos);
     };
     const auto reversed = hand | rv::reverse;
     if (const auto rit = rng::find_if(reversed, hit); rit != rng::cend(reversed)) {
-        const auto it = std::next(rit).base();
-        const auto& cardName = (*it)->name;
+        const auto& card = **rit;
+        const auto& cardName = card.name;
         if (not isCardPlayable(hand, cardName)) {
             PREF_D("Can't play {}", PREF_V(cardName));
             return;
         }
-        const auto posIt = ctx().cardPositions.find(cardName);
-        if (posIt == ctx().cardPositions.end()) { return; }
-        if (beforeErase) { beforeErase(**it, posIt->second); }
-        const auto _ = gsl::finally([&] {
-            ctx().cardPositions.erase(posIt);
-            hand.erase(it);
-            playSound(ctx().sound.placeCard); // on my card click
-        });
-        act(**it);
+        act(card);
     }
 }
 
@@ -10536,6 +10748,7 @@ auto handleCardClick(
         LogoutIcon,
         LeaveGameIcon,
         HandshakeIcon,
+        PauseIcon,
         MicOnIcon,
         MicOffIcon,
         VoiceOnIcon,
@@ -10612,8 +10825,8 @@ auto loadFonts() -> void
     ctx().fontS = LoadFontEx(fontPath.c_str(), FontSizeS, std::data(codepoints), std::ssize(codepoints));
     ctx().fontM = LoadFontEx(fontPath.c_str(), FontSizeM, std::data(codepoints), std::ssize(codepoints));
     ctx().fontL = LoadFontEx(fontPath.c_str(), FontSizeL, std::data(codepointsLarge), std::ssize(codepointsLarge));
-    ctx().fontAwesome = LoadFontEx(
-        fontAwesomePath.c_str(), FontSizeM - 1, std::data(awesomeCodepoints), std::ssize(awesomeCodepoints));
+    // Raylib's atlas can run out of room on the last toolbar glyph and leave its rectangle uninitialized.
+    ctx().fontAwesome = loadIconFont(fontAwesomePath, FontSizeM - 1, awesomeCodepoints);
     ctx().fontAwesomeXL = LoadFontEx(
         fontAwesomePath.c_str(), FontSizeXL, std::data(awesomeLargeCodepoints), std::ssize(awesomeLargeCodepoints));
     SetTextureFilter(ctx().fontS.texture, TEXTURE_FILTER_BILINEAR);
@@ -10708,21 +10921,77 @@ auto toggleMic() -> void
     // clang-format on
 }
 
+inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
+
 auto drawToolbarButton(
     const int indexFromRight, const char* icon, const auto onClick, bool isBottom = true, bool isRight = true) -> void
 {
     assert(indexFromRight >= 1);
-    static constexpr auto gapBetweenButtons = BorderMargin / 5.f;
     const auto i = static_cast<float>(indexFromRight);
     const auto bounds = r::Rectangle{
-        isRight ? VirtualW - ToolbarButtonSize * i - BorderMargin - gapBetweenButtons * (i - 1)
-                : BorderMargin + ToolbarButtonSize * (i - 1) + gapBetweenButtons * (i - 1),
+        isRight ? VirtualW - ToolbarButtonSize * i - BorderMargin - ToolbarButtonGap * (i - 1)
+                : BorderMargin + (ToolbarButtonSize + ToolbarButtonGap) * (i - 1),
         isBottom ? VirtualH - ToolbarButtonSize - BorderMargin : BorderMargin,
         ToolbarButtonSize,
         ToolbarButtonSize};
     withGuiFont(ctx().fontAwesome, [&] {
         if (drawRoundedButton(bounds, icon)) { onClick(); }
     });
+}
+
+// A toolbar button after the upper-left ones (pause, pressed while paused, to resume), with the quota in its tooltip.
+// Who paused and the countdown are on the circle of that player (drawPauseMark).
+auto drawGamePause() -> void
+{
+    auto& pause = ctx().gamePause;
+    if (not pause.hasState or ctx().isGameOver) { return; }
+
+    const auto isPaused = pause.id != 0;
+    if (isPaused) {
+        // Below the cards in the middle of the table, or above them if the offer controls use that space.
+        const auto y = VirtualH * (ctx().offerButton.isVisible and isOpenNonPassGame() ? 0.27f : 0.63f);
+        const auto pauser = ctx().players.find(pause.pausedBy);
+        const auto text = pauser != ctx().players.end() and not pauser->second.name.empty()
+            ? fmt::format(fmt::runtime(ctx().localizeText(GameText::GamePausedBy)), pauser->second.name)
+            : ctx().localizeText(GameText::GamePaused);
+        drawGuiLabelCentered(text, {VirtualW * 0.5f, y});
+    }
+
+    const auto isPauser = isPaused and ctx().myPlayerId == pause.pausedBy;
+    const auto seconds = isPaused and not isPauser
+        ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - ctx().window.GetTime())))
+        : 0;
+    const auto available = ctx().ws and not pause.needsSnapshot and (isPaused ? seconds == 0 : pause.pausesLeft != 0);
+    const auto format = [](const GameText key, const auto& value) {
+        return fmt::format(fmt::runtime(ctx().localizeText(key)), value);
+    };
+    const auto action = not isPaused ? ctx().localizeText(GameText::PauseGame)
+        : seconds != 0               ? format(GameText::ResumeIn, seconds)
+                                     : ctx().localizeText(GameText::ResumeGame);
+    const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
+                                             : format(GameText::PausesLeft, pause.pausesLeft);
+    // after the voice, mic and ladder buttons (the first two with a subscription only)
+    const auto index = ctx().hasSubscription ? 4 : 2;
+    const auto i = static_cast<float>(index);
+    const auto button = r::Rectangle{
+        BorderMargin + (ToolbarButtonSize + ToolbarButtonGap) * (i - 1),
+        BorderMargin,
+        ToolbarButtonSize,
+        ToolbarButtonSize};
+
+    const auto mouse = r::Mouse::GetPosition();
+    const auto pointsAtButton = sceneOwnsMouse() and mouse.CheckCollision(button);
+    if (pointsAtButton) { ctx().tooltip = fmt::format("{}\n{}", action, quota); }
+    if (available and pointsAtButton and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { pause.pressedId = pause.id; }
+    const auto clicked = withGuiState(STATE_DISABLED, not available, [&] {
+        return withGuiState(STATE_PRESSED, isPaused and available, [&] {
+            return withGuiFont(ctx().fontAwesome, [&] { return drawRoundedButton(button, PauseIcon); });
+        });
+    });
+    if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+        const auto pressed = std::exchange(pause.pressedId, std::nullopt);
+        if (clicked and pointsAtButton and pressed == pause.id) { sendGamePauseRequest(pause.id); }
+    }
 }
 
 auto drawMenuButton(auto& menu, const int pos, const char* icon, bool isBottom = true) -> void
@@ -10762,7 +11031,10 @@ auto drawGoDownButton() -> void
     if (ctx().stage != GameStage::TALON_PICKING or not isMyTurn() or isMiser()) { return; }
     withGuiState(
         STATE_DISABLED,
-        std::size(ctx().discardedTalon) == 2U or not std::empty(ctx().pendingTalonReveal) or isTalonTransferAnimating(),
+        gameActionReleaseBlocked()
+            or std::size(ctx().discardedTalon) == 2U
+            or not std::empty(ctx().pendingTalonReveal)
+            or isTalonTransferAnimating(),
         [&] {
             withGuiState(
                 STATE_PRESSED, ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks, [&] {
@@ -12606,31 +12878,16 @@ auto drawVersion() -> void
 
 auto handleMousePress() -> void
 {
-    if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) or ctx().isGameFreezed) { return; }
+    if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) or ctx().isGameFreezed or gameActionBlocked()) { return; }
     if (not sceneOwnsMouse()) { return; } // a window under the mouse has it
     if (ctx().stage == GameStage::PLAYING) {
-        if (isOfferPending()) { return; }
+        if (isOfferPending() or ctx().gameInput.cardPlay) { return; }
         if ((not isMyTurn() or isSomeonePlayingOnMyBehalf()) and not isMyTurnOnBehalfOfSomeone()) { return; }
         const auto& playerId
             = std::invoke([&] { return isMyTurn() ? ctx().myPlayerId : ctx().myPlayer().playsOnBehalfOf; });
-
-        handleCardClick(
-            ctx().player(playerId).hand,
-            [&](const Card& card) {
-                if (std::empty(ctx().cardsOnTable) and not ctx().passGameTalon.exists()) {
-                    ctx().leadSuit = cardSuit(card.name);
-                }
-                ctx().cardsOnTable.insert_or_assign(playerId, &getCard(card.name));
-                sendPlayCard(playerId, card.name);
-            },
-            [&](const Card& card, const r::Vector2& from) {
-                if (playerId == ctx().myPlayerId) {
-                    startMyPlayHandReflowAnimation(card.name, from);
-                } else {
-                    startVisiblePlayHandReflowAnimation(playerId, card.name, from);
-                }
-                startCardMove(playerId, card, from);
-            });
+        if (ctx().cardsOnTable.contains(playerId)) { return; }
+        // The echo, not the click, removes the card and starts its motion. A pause may win the race.
+        handleCardClick(ctx().player(playerId).hand, [&](const Card& card) { sendPlayCard(playerId, card.name); });
         return;
     } else {
         if (not isMyTurn()) { return; }
@@ -12964,6 +13221,8 @@ auto beginWindowFrame() -> void
     const auto isReleased = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     stack.isLeftGestureActive = isPressed or r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) or isReleased;
     if (isPressed) {
+        ctx().gamePause.suppressActionRelease = gameActionBlocked();
+        ctx().gamePause.pressedId.reset();
         stack.leftPressOwner = stack.hovered;
         if (stack.hovered) { raiseWindow(*stack.hovered); }
     }
@@ -13071,6 +13330,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawSpeechBubbleButton();
         drawHandshakeOfferButton();
         drawGoDownButton();
+        drawGamePause();
     } else {
         drawConnectedPlayers();
     }

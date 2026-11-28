@@ -477,6 +477,26 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+[[nodiscard]] inline auto makeGamePauseState(
+    const TableId tableId,
+    const std::uint64_t pauseId,
+    const PlayerIdView pausedBy,
+    const std::uint32_t pausesLeft,
+    const std::uint32_t resumeAfterMs,
+    const std::uint32_t lockoutLeftMs,
+    const std::string_view blockedMethod = {}) -> std::string
+{
+    PREF_DD(tableId, pauseId, pausedBy, pausesLeft, resumeAfterMs, lockoutLeftMs, blockedMethod);
+    auto result = GamePauseState{};
+    result.set_pause_id(pauseId);
+    result.set_paused_by(pausedBy);
+    result.set_pauses_left(pausesLeft);
+    result.set_resume_after_ms(resumeAfterMs);
+    result.set_lockout_left_ms(lockoutLeftMs);
+    result.set_blocked_method(blockedMethod);
+    return makeMessage(result).SerializeAsString();
+}
+
 [[nodiscard]] inline auto makeGameState(
     const TableId tableId,
     const std::span<const CardName> lastTrick,

@@ -52,6 +52,7 @@ inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
 inline constexpr auto KeyboardIcon = "";
 inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
+inline constexpr auto PauseIcon = ""; // pause and resume the game
 inline constexpr auto LeagueIcon = "\uf3ed"; // shield-halved
 inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
 inline constexpr auto ChampionIcon = "\uf521"; // crown
@@ -443,6 +444,15 @@ enum class GameLang : std::size_t {
     PREF_X(PARTY, "PARTY", "ГРУПА", "ГРУППА")                                                                          \
     PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
+    PREF_X(PauseGame, "Pause game", "Пауза", "Пауза")                                                                  \
+    PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \
+    PREF_X(GamePausedBy, "Paused — {}", "Пауза — {}", "Пауза — {}")                                                    \
+    PREF_X(PausedBy, "Paused by {}", "Пауза від {}", "Паузу поставил(а) {}")                                           \
+    PREF_X(PausedByYou, "You paused the game", "Ви призупинили гру", "Вы поставили игру на паузу")                      \
+    PREF_X(PausesLeft, "Pauses left: {}", "Пауз залишилося: {}", "Осталось пауз: {}")                                   \
+    PREF_X(NoPausesLeft, "You’ve used all 3 pauses", "Ви використали всі 3 паузи", "Вы использовали все 3 паузы")       \
+    PREF_X(ResumeGame, "Resume game", "Продовжити гру", "Продолжить игру")                                              \
+    PREF_X(ResumeIn, "Resume in {} s", "Продовжити через {} с", "Продолжить через {} с")                                \
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \

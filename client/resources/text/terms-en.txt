@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 9 of 23 November 2026
+> Version 10 of 24 November 2026
 
 Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
 
@@ -24,6 +24,7 @@ Preferans is a game of memory, calculation and good company. Behave the way you 
 - If somebody breaks these rules, do not answer in kind: report it privately (see section 9).
 
 ## 3. Fair play
+- Each player can pause play up to three times per game. Everyone at the table can see who paused. That player can resume immediately; the others can resume after 30 seconds. The fair-play rules still apply while play is paused.
 - During a game, do not tell anybody, by any means, which cards you hold or how to play, beyond what the rules of Preferans allow.
 - Do not team up with another player against the third one, whether by phone, through another app, with hints in your messages or by sitting in the same room.
 - Do not use bots, scripts or any program that plays for you or advises you during a game.

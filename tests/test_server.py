@@ -85,6 +85,22 @@ async def test_server(server_proc):
         pt2 = await recv_until(ws2, lambda m: m.method == 'PlayerTurn', timeout=5)
         assert pt0.method == pt1.method == pt2.method == 'PlayerTurn'
 
+        async def pause_state(ws, predicate):
+            message = await recv_until(
+                ws, lambda m: m.method == 'GamePauseState'
+                and predicate(pref_pb2.GamePauseState.FromString(m.payload)))
+            return pref_pb2.GamePauseState.FromString(message.payload)
+
+        await send_message(ws0, 'GamePauseRequest', pref_pb2.GamePauseRequest(pause=True))
+        paused = await asyncio.gather(*(
+            pause_state(ws, lambda s: s.pause_id != 0) for ws in (ws0, ws1, ws2)))
+        assert {state.pause_id for state in paused} == {paused[0].pause_id}
+        assert {state.paused_by for state in paused} == {ids[0]}
+        assert [state.pauses_left for state in paused] == [2, 3, 3]
+        assert paused[0].resume_after_ms == 0
+        assert all(0 < state.resume_after_ms <= 30_000 for state in paused[1:])
+        assert all(0 < state.lockout_left_ms <= 30_000 for state in paused)
+
         async def expect_connection(ws, disconnected):
             message = await recv_until(ws, lambda m: m.method in ('PlayerConnectionChanged', 'PlayerLeft'))
             assert message.method == 'PlayerConnectionChanged'
@@ -119,9 +135,22 @@ async def test_server(server_proc):
         assert not any(p.disconnected for p in response.players)
         assert not any(p.HasField('reconnect_left_sec') for p in response.players)
         await asyncio.gather(expect_connection(ws1, False), expect_connection(ws2, False))
-        replay = await recv_until(ws0, lambda m: m.method == 'DealCards')
-        assert set(pref_pb2.DealCards.FromString(replay.payload).cards) == set(
+        replay = {}
+        while len(replay) < 2:
+            message = await recv_until(ws0, lambda m: m.method in ('DealCards', 'GamePauseState'))
+            replay[message.method] = message.payload
+        assert set(pref_pb2.DealCards.FromString(replay['DealCards']).cards) == set(
             pref_pb2.DealCards.FromString(dc0.payload).cards)
+        replayed = pref_pb2.GamePauseState.FromString(replay['GamePauseState'])
+        # the lockout went on meanwhile
+        assert 0 < replayed.lockout_left_ms <= paused[0].lockout_left_ms
+        replayed.lockout_left_ms = paused[0].lockout_left_ms
+        assert replayed == paused[0]
+
+        await send_message(ws0, 'GamePauseRequest', pref_pb2.GamePauseRequest(pause_id=paused[0].pause_id))
+        resumed = await asyncio.gather(*(
+            pause_state(ws, lambda s: s.pause_id == 0) for ws in (ws0, ws1, ws2)))
+        assert [state.pauses_left for state in resumed] == [2, 3, 3]
 
     finally:
         await asyncio.gather(

@@ -292,11 +292,42 @@ struct Connection {
         co_await sendClose(ch, AnotherTabConnected);
     }
 
+    // The wait for the player to come back, for `timeout` from now on; held from the start while the game is paused
+    auto armReconnectTimer(const std::chrono::steady_clock::duration timeout, const bool isHeld) -> void
+    {
+        assert(reconnectTimer);
+        reconnectLeft.reset();
+        if (isHeld) {
+            reconnectLeft = timeout;
+            reconnectTimer->expires_at(std::chrono::steady_clock::time_point::max());
+        } else {
+            reconnectTimer->expires_after(timeout);
+        }
+    }
+
+    // A pause of the game keeps what is left of the wait, and a resume (or the end of the game) gives it back. Both
+    // wake the wait, which sees the new expiry of the timer and goes on.
+    auto holdReconnectTimer() -> void
+    {
+        if (not reconnectTimer or reconnectLeft) { return; }
+        const auto left = reconnectTimer->expiry() - std::chrono::steady_clock::now();
+        // no wait, or its time has run out already
+        if (left <= std::chrono::steady_clock::duration::zero()) { return; }
+        armReconnectTimer(left, true);
+    }
+
+    auto resumeReconnectTimer() -> void
+    {
+        if (reconnectLeft) { armReconnectTimer(*reconnectLeft, false); }
+    }
+
     auto cancelReconnectTimer(const TableId tableId) -> void
     {
         PREF_DD(tableId);
         assert(reconnectTimer);
-        reconnectTimer->cancel();
+        reconnectLeft.reset();
+        // cancels the wait, and leaves nothing for a pause to hold
+        reconnectTimer->expires_at({});
     }
 
     auto replaceChannel(const TableId tableId, const ChannelPtr& channel) -> void
@@ -307,6 +338,8 @@ struct Connection {
 
     ChannelPtr ch;
     std::optional<SteadyTimer> reconnectTimer;
+    // What is left of the wait while a pause holds it: the timer never expires meanwhile
+    std::optional<std::chrono::steady_clock::duration> reconnectLeft;
     std::int64_t disconnectedAt{}; // the clock of the data: since when the seat waits for the player, 0 while connected
 };
 
