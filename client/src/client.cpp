@@ -659,6 +659,7 @@ struct OverallScoreboard {
 };
 
 struct LadderMenu {
+    static constexpr auto ToolbarIndex = 2;
     float windowBoxW{};
     bool isVisible{};
     // The standings of everyone in the current season, asked for when the window opens and after every deal while it
@@ -668,9 +669,11 @@ struct LadderMenu {
     r::Rectangle scrollView{};
     r::Vector2 grabOffset{};
     bool moving{};
-    // TODO: make windowBoxPos.x relative
-    r::Vector2 windowBoxPos{348.f, BorderMargin + 170.f};
+    bool hasBeenGrabbed{};
+    r::Vector2 windowBoxPos{};
     r::Rectangle windowBox{};
+
+    [[nodiscard]] auto placeWindowBox(float width, float height) -> r::Rectangle;
 };
 
 struct MovingCard {
@@ -7931,7 +7934,7 @@ auto drawProfileWindow() -> void
         + pad;
     if (not std::exchange(window.isPlaced, true)) {
         static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
-        // under the first button of the toolbar on the left (the voice, or the ladder), in line with it
+        // in line with the left edge of the toolbar
         window.windowBoxPos = r::Vector2{BorderMargin, std::min(top, VirtualH - height)};
     }
     window.windowBoxW = agreementsWidth(); // as wide as AGREEMENTS, the same in every language
@@ -10898,10 +10901,18 @@ inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
         ToolbarButtonSize};
 }
 
-auto drawToolbarButton(const int index, const char* icon, const auto onClick, bool isBottom = true, bool isRight = true)
-    -> void
+auto drawToolbarButton(
+    const int index,
+    const char* icon,
+    const GameText tooltip,
+    const auto onClick,
+    bool isBottom = true,
+    bool isRight = true) -> void
 {
     const auto bounds = toolbarButtonRect(index, isBottom, isRight);
+    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(bounds)) {
+        ctx().tooltip = ctx().localizeText(tooltip);
+    }
     withGuiFont(ctx().fontAwesome, [&] {
         if (drawRoundedButton(bounds, icon)) { onClick(); }
     });
@@ -10938,8 +10949,8 @@ auto drawGamePause() -> void
                                      : ctx().localizeText(GameText::ResumeGame);
     const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
                                              : format(GameText::PausesLeft, pause.pausesLeft);
-    // after the subscribed voice controls and the ladder
-    const auto index = ctx().hasSubscription ? VoiceToolbarButtons + 2 : 2;
+    // after the subscribed voice controls, or first when they are hidden
+    const auto index = ctx().hasSubscription ? VoiceToolbarButtons + 1 : 1;
     const auto button = toolbarButtonRect(index, false, false);
 
     const auto mouse = r::Mouse::GetPosition();
@@ -10957,37 +10968,40 @@ auto drawGamePause() -> void
     }
 }
 
-auto drawMenuButton(auto& menu, const int pos, const char* icon, bool isBottom = true) -> void
+auto drawMenuButton(auto& menu, const int pos, const char* icon, const GameText tooltip) -> void
 {
     withGuiState(STATE_PRESSED, menu.isVisible, [&] {
-        drawToolbarButton(pos, icon, [&] { menu.isVisible = not menu.isVisible; }, isBottom);
+        drawToolbarButton(pos, icon, tooltip, [&] { menu.isVisible = not menu.isVisible; });
     });
 }
 
 auto drawFullScreenButton() -> void
 {
-    drawToolbarButton(1, ctx().window.IsFullscreen() ? ExitFullScreenIcon : EnterFullScreenIcon, [&] {
-        ctx().window.ToggleFullscreen();
-    });
+    const auto fullscreen = ctx().window.IsFullscreen();
+    drawToolbarButton(
+        1,
+        fullscreen ? ExitFullScreenIcon : EnterFullScreenIcon,
+        fullscreen ? GameText::ToolbarExitFullscreen : GameText::ToolbarEnterFullscreen,
+        [&] { ctx().window.ToggleFullscreen(); });
 }
 
 auto drawSettingsButton() -> void
-{ drawMenuButton(ctx().settingsMenu, 2, SettingsIcon); }
+{ drawMenuButton(ctx().settingsMenu, 2, SettingsIcon, GameText::ToolbarSettings); }
 
 auto drawVirtualKeyboardButton() -> void
 {
     if (ctx().isLoggedIn or ctx().isLoginInProgress) { return; }
-    drawMenuButton(ctx().virtualKeyboard, 3, KeyboardIcon);
+    drawMenuButton(ctx().virtualKeyboard, 3, KeyboardIcon, GameText::ToolbarKeyboard);
 }
 
 auto drawOverallScoreboardButton() -> void
-{ drawMenuButton(ctx().overallScoreboard, 3, OverallScoreboardIcon); }
+{ drawMenuButton(ctx().overallScoreboard, 3, OverallScoreboardIcon, GameText::ToolbarScoreboard); }
 
 auto drawScoreSheetButton() -> void
-{ drawMenuButton(ctx().scoreSheet, 4, ScoreSheetIcon); }
+{ drawMenuButton(ctx().scoreSheet, 4, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
 
 auto drawSpeechBubbleButton() -> void
-{ drawMenuButton(ctx().speechBubbleMenu, 5, SpeechBubbleIcon); }
+{ drawMenuButton(ctx().speechBubbleMenu, 5, SpeechBubbleIcon, GameText::ToolbarPhrasesAndMessages); }
 
 auto drawGoDownButton() -> void
 {
@@ -11001,7 +11015,7 @@ auto drawGoDownButton() -> void
         [&] {
             withGuiState(
                 STATE_PRESSED, ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks, [&] {
-                    drawToolbarButton(6, HandshakeIcon, [&] {
+                    drawToolbarButton(6, HandshakeIcon, GameText::DownThree, [&] {
                         ctx().talonDiscardPopUp.isVisible = true;
                         ctx().talonDiscardPopUp.isDownThreeTricks = true;
                     });
@@ -11019,8 +11033,9 @@ auto drawHandshakeOfferButton() -> void
         and not(isOpenNonPassGame() and player.whistingChoice == PREF_WHIST)) {
         return;
     }
-    withGuiState(
-        STATE_DISABLED, not ctx().offerButton.isPossible, [&] { drawMenuButton(ctx().offerButton, 6, HandshakeIcon); });
+    withGuiState(STATE_DISABLED, not ctx().offerButton.isPossible, [&] {
+        drawMenuButton(ctx().offerButton, 6, HandshakeIcon, GameText::ToolbarMakeOffer);
+    });
 }
 
 // LOG OUT in the lobby, LEAVE GAME (a door) during a game; the confirmation keeps the mode it was opened in
@@ -11033,6 +11048,7 @@ auto drawLogoutButton() -> void
         drawToolbarButton(
             1,
             mode == LogoutMode::LeaveGame ? LeaveGameIcon : LogoutIcon,
+            mode == LogoutMode::LeaveGame ? GameText::ToolbarLeaveGame : GameText::ToolbarLogOut,
             [&] {
                 ctx().settingsMenu.isVisible = false;
                 ctx().logoutMessage.isVisible = true;
@@ -11045,8 +11061,9 @@ auto drawLogoutButton() -> void
 auto drawStatButton() -> void
 {
     drawToolbarButton(
-        2,
+        3,
         StatIcon,
+        GameText::ToolbarStatistics,
         [&] {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
@@ -11111,27 +11128,38 @@ auto toggleVoice() -> void
 
 auto drawVoiceButton() -> void
 {
-    drawToolbarButton(1, ctx().voice.isMuted ? VoiceOffIcon : VoiceOnIcon, [&] { toggleVoice(); }, false, false);
+    const auto muted = ctx().voice.isMuted;
+    drawToolbarButton(
+        1,
+        muted ? VoiceOffIcon : VoiceOnIcon,
+        muted ? GameText::ToolbarUnmuteVoice : GameText::ToolbarMuteVoice,
+        [&] { toggleVoice(); },
+        false,
+        false);
 }
 
 auto drawMicButton() -> void
 {
     withGuiState(STATE_DISABLED, ctx().microphone.isError, [&] {
-        drawToolbarButton(2, ctx().microphone.isMuted ? MicOffIcon : MicOnIcon, [&] { toggleMic(); }, false, false);
+        const auto muted = ctx().microphone.isMuted;
+        drawToolbarButton(
+            2,
+            muted ? MicOffIcon : MicOnIcon,
+            muted ? GameText::ToolbarUnmuteMic : GameText::ToolbarMuteMic,
+            [&] { toggleMic(); },
+            false,
+            false);
     });
 }
 
 auto drawVoiceVolumeButton() -> void
 {
     auto& menu = ctx().voiceVolumeMenu;
-    const auto button = toolbarButtonRect(VoiceToolbarButtons, false, false);
-    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(button)) {
-        ctx().tooltip = ctx().localizeText(GameText::VoiceVolume);
-    }
     withGuiState(STATE_PRESSED, menu.isVisible, [&] {
         drawToolbarButton(
             VoiceToolbarButtons,
             VoiceVolumeIcon,
+            GameText::VoiceVolume,
             [&] {
                 if (menu.isVisible) {
                     menu.hide();
@@ -11247,18 +11275,29 @@ auto drawVoiceVolumeMenu() -> void
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer.reset(); }
 }
 
+auto LadderMenu::placeWindowBox(const float width, const float height) -> r::Rectangle
+{
+    if (moving) { hasBeenGrabbed = true; }
+    if (not hasBeenGrabbed) {
+        const auto button = toolbarButtonRect(ToolbarIndex, false, true);
+        windowBoxPos = r::Vector2{button.x + button.width - width, button.y + button.height + ToolbarButtonGap * 1.5f};
+    }
+    windowBoxW = width;
+    windowBox = r::Rectangle{windowBoxPos.x, windowBoxPos.y, width, height};
+    return windowBox;
+}
+
 auto drawLadderButton() -> void
 {
     withGuiState(STATE_PRESSED, ctx().ladderMenu.isVisible, [&] {
-        // after the voice controls, which are there with a subscription only
         drawToolbarButton(
-            ctx().hasSubscription ? VoiceToolbarButtons + 1 : 1,
+            LadderMenu::ToolbarIndex,
             LadderIcon,
+            GameText::ToolbarLadder,
             [&] {
                 ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible;
                 if (ctx().ladderMenu.isVisible) { sendLeaderboardRequest(); }
             },
-            false,
             false);
     });
 }
@@ -12415,9 +12454,7 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             + captionH
             + rowH * static_cast<float>(std::ssize(table))
             + footerH;
-        menu.windowBoxW = windowW;
-        const auto windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, windowW, windowH};
-        menu.windowBox = windowBox;
+        const auto windowBox = menu.placeWindowBox(windowW, windowH);
         menu.isVisible = not GuiWindowBox(windowBox, title.c_str());
         const auto left = windowBox.x + pad;
         const auto right = windowBox.x + windowBox.width - pad;
@@ -12530,9 +12567,10 @@ auto drawLeaderboard(const Leaderboard& board) -> void
 
 auto drawLadder() -> void
 {
-    if (not ctx().ladderMenu.isVisible) { return; }
-    if (ctx().ladderMenu.leaderboard) {
-        drawLeaderboard(*ctx().ladderMenu.leaderboard);
+    auto& menu = ctx().ladderMenu;
+    if (not menu.isVisible) { return; }
+    if (menu.leaderboard) {
+        drawLeaderboard(*menu.leaderboard);
         return;
     }
     struct RankedPlayer {
@@ -12583,16 +12621,14 @@ auto drawLadder() -> void
         const auto titleW = measureGuiText(title).x + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 2.f;
         static constexpr auto textSlack = 24.f;
         const auto contentW = (leftColW + textSlack) + gap + (mmrColW + textSlack * 0.5f);
-        ctx().ladderMenu.windowBoxW = std::max(titleW + pad * 2.f, contentW + pad + rightPad);
+        const auto windowW = std::max(titleW + pad * 2.f, contentW + pad + rightPad);
         const auto rowCount = static_cast<float>(std::size(rows));
         const auto windowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
-        const auto windowBox = r::Rectangle{
-            ctx().ladderMenu.windowBoxPos.x, ctx().ladderMenu.windowBoxPos.y, ctx().ladderMenu.windowBoxW, windowH};
-        ctx().ladderMenu.windowBox = windowBox;
+        const auto windowBox = menu.placeWindowBox(windowW, windowH);
         const auto lineTop = windowBox.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
         const auto leftColX = windowBox.x + pad;
         const auto mmrColRightX = windowBox.x + windowBox.width - rightPad;
-        ctx().ladderMenu.isVisible = not GuiWindowBox(windowBox, title.c_str());
+        menu.isVisible = not GuiWindowBox(windowBox, title.c_str());
         withGuiStyle(LABEL, TEXT_PADDING, GuiGetStyle(STATUSBAR, TEXT_PADDING), [&] {
             for (auto&& [i, row] : rows | rv::enumerate) {
                 const auto rowTop = lineTop + rowH * static_cast<float>(i);
@@ -13562,9 +13598,9 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawMicButton();
             drawVoiceButton();
             drawVoiceVolumeButton();
+            drawStatButton(); // Prefbuff is for the players with a subscription
         }
         drawLadderButton();
-        if (ctx().hasSubscription) { drawStatButton(); } // Prefbuff is for the players with a subscription
     }
     drawSettingsButton();
     drawVirtualKeyboardButton();

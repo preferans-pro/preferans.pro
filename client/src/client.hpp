@@ -505,6 +505,22 @@ enum class GameLang : std::size_t {
     PREF_X(MyMicrophone, "My microphone", "Мій мікрофон", "Мой микрофон")                                              \
     PREF_X(VoiceVolume, "Voice volume", "Гучність голосу", "Громкость голоса")                                         \
     PREF_X(VoiceVolumeTitle, "VOICE VOLUME", "ГУЧНІСТЬ ГОЛОСУ", "ГРОМКОСТЬ ГОЛОСА")                                    \
+    PREF_X(ToolbarEnterFullscreen, "Enter fullscreen", "На весь екран", "На весь экран") \
+    PREF_X(ToolbarExitFullscreen, "Exit fullscreen", "Вийти з повноекранного режиму", "Выйти из полноэкранного режима") \
+    PREF_X(ToolbarSettings, "Settings", "Налаштування", "Настройки") \
+    PREF_X(ToolbarKeyboard, "On-screen keyboard", "Екранна клавіатура", "Экранная клавиатура") \
+    PREF_X(ToolbarScoreboard, "Scoreboard", "Таблиця результатів", "Таблица результатов") \
+    PREF_X(ToolbarScoreSheet, "Score sheet", "Пулька", "Пулька") \
+    PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази й повідомлення", "Фразы и сообщения") \
+    PREF_X(ToolbarMakeOffer, "Make an offer", "Зробити пропозицію", "Сделать предложение") \
+    PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \
+    PREF_X(ToolbarLeaveGame, "Leave game", "Покинути гру", "Покинуть игру") \
+    PREF_X(ToolbarStatistics, "Statistics", "Статистика", "Статистика") \
+    PREF_X(ToolbarMuteVoice, "Mute voice chat", "Вимкнути звук голосового чату", "Выключить звук голосового чата") \
+    PREF_X(ToolbarUnmuteVoice, "Unmute voice chat", "Увімкнути звук голосового чату", "Включить звук голосового чата") \
+    PREF_X(ToolbarMuteMic, "Mute microphone", "Вимкнути мікрофон", "Выключить микрофон") \
+    PREF_X(ToolbarUnmuteMic, "Unmute microphone", "Увімкнути мікрофон", "Включить микрофон") \
+    PREF_X(ToolbarLadder, "Leaderboard", "Таблиця лідерів", "Таблица лидеров") \
     PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \
     PREF_X(Sochi, "Sochi", "Сочинка", "Сочинка")                                                                       \
