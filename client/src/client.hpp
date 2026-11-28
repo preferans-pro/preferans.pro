@@ -50,6 +50,7 @@ inline constexpr auto MicOnIcon = "";
 inline constexpr auto MicOffIcon = "";
 inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
+inline constexpr auto VoiceVolumeIcon = "\uf1de"; // sliders
 inline constexpr auto KeyboardIcon = "";
 inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto PauseIcon = ""; // pause and resume the game
@@ -501,6 +502,9 @@ enum class GameLang : std::size_t {
     PREF_X(Settings, "SETTINGS", "НАЛАШТУВАННЯ", "НАСТРОЙКИ")                                                          \
     PREF_X(SevenPlayed, "7 (played)", "7 (зіграною)", "7 (сыгранной)")                                                 \
     PREF_X(Music, "Music", "Музика", "Музыка")                                                                          \
+    PREF_X(MyMicrophone, "My microphone", "Мій мікрофон", "Мой микрофон")                                              \
+    PREF_X(VoiceVolume, "Voice volume", "Гучність голосу", "Громкость голоса")                                         \
+    PREF_X(VoiceVolumeTitle, "VOICE VOLUME", "ГУЧНІСТЬ ГОЛОСУ", "ГРОМКОСТЬ ГОЛОСА")                                    \
     PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \
     PREF_X(Sochi, "Sochi", "Сочинка", "Сочинка")                                                                       \

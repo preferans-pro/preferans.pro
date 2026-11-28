@@ -75,6 +75,8 @@ struct Context;
 constexpr auto PlayerIdStorageKey = "player_id";
 constexpr auto PlayerNameStorageKey = "player_name";
 constexpr auto AuthTokenStorageKey = "auth_token";
+constexpr auto MicMutedStorageKey = "mic_muted";
+constexpr auto VoiceMutedStorageKey = "voice_muted";
 
 [[maybe_unused]] [[nodiscard]] auto operator+(const r::Vector2& lhs, const float rhs) -> r::Vector2
 { return Vector2AddValue(lhs, rhs); }
@@ -1344,6 +1346,7 @@ enum class WindowId : std::uint8_t {
     ScoreSheet,
     Scoreboard, // the overall scoreboard
     Ladder,
+    VoiceVolume,
     Phrases,
     Settings,
     Logout, // the confirmation of the logout
@@ -1390,6 +1393,25 @@ struct Mic {
 
 struct Voice {
     bool isMuted = false;
+};
+
+inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
+
+struct VoiceVolumeMenu {
+    bool isVisible{};
+    r::Rectangle box;
+    static constexpr auto windowBoxW = 460.f;
+    bool moving{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{BorderMargin, BorderMargin + ToolbarButtonSize + ToolbarButtonGap};
+    std::optional<PlayerId> draggedPlayer; // the microphone uses our own ID
+
+    auto hide() -> void
+    {
+        isVisible = false;
+        moving = false;
+        draggedPlayer.reset();
+    }
 };
 
 [[nodiscard]] auto makeSound(const std::string_view filename) -> std::optional<r::Sound>
@@ -1508,6 +1530,7 @@ struct Context {
     Sound sound;
     Mic microphone;
     Voice voice;
+    VoiceVolumeMenu voiceVolumeMenu;
     PlayerId myPlayerId;
     PlayerName myPlayerName;
     // Voice chat is for the players with a subscription, with each other: without one there are no mic and voice
@@ -2007,62 +2030,6 @@ auto saveToLocalStoragePlayerName() -> void
 
 auto loadFromLocalStorageAuthToken() -> void
 { ctx().authToken = loadFromLocalStorage(AuthTokenStorageKey); }
-
-auto initMic() -> void
-{
-    // clang-format off
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
-    EM_ASM({
-        (function () {
-            Module.ccall('pref_on_microphone_status', null, ['string', 'number'], ['Requesting access', 0]);
-            const constraints = (window.constraints = { audio: true, video: false });
-            if (window.stream && window.stream.getTracks) {
-                window.stream.getTracks().forEach(track => {
-                    try { track.stop(); } catch (_) {}
-                });
-                window.stream = null;
-            }
-            const audio = new Audio();
-            audio.autoplay = true;
-            audio.controls = false;
-            audio.style.display = 'none';
-            audio.muted = true; // avoid local loopback playback
-            window.prefDesiredMute = false;
-
-            function handleSuccess(stream) {
-                const audioTracks = stream.getAudioTracks();
-                const device = audioTracks[0]?.label || 'unknown device';
-                const mute = !!window.prefDesiredMute;
-                if (audioTracks) {
-                    audioTracks.forEach(track => { track.enabled = !mute; });
-                }
-                Module.ccall('pref_on_microphone_status', null, ['string', 'number'], [ mute ? 'OFF' : 'ON', 0]);
-                stream.oninactive = function () {
-                    Module.ccall('pref_on_microphone_status', null, ['string', 'number'], ['Stream ended', 1]);
-                };
-                window.stream = stream;
-                audio.srcObject = stream;
-                audio.play().catch(() => {});
-            }
-
-            function handleError(error) {
-                const errorMessage =
-                    'navigator.MediaDevices.getUserMedia error: ' + error.message + ' ' + error.name;
-                    Module.ccall('pref_on_microphone_status', null, ['string', 'number'], [errorMessage, 1]);
-            }
-
-            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                handleError(new Error('getUserMedia not supported'));
-                return;
-            }
-
-            navigator.mediaDevices.getUserMedia(constraints).then(handleSuccess).catch(handleError);
-        })();
-    });
-#pragma GCC diagnostic pop
-    // clang-format on
-}
 
 auto saveToLocalStorageAuthToken() -> void
 { saveToLocalStorage(AuthTokenStorageKey, ctx().authToken); }
@@ -4120,10 +4087,7 @@ auto finishLogin(auto& response) -> void
     sendFriendsRequest();
     ctx().friendsPanel.requestedAt = ctx().window.GetTime();
     ctx().isLoginInProgress = false;
-    if (ctx().hasSubscription) {
-        initMic();
-        initAudioEngine();
-    }
+    if (ctx().hasSubscription) { initAudioEngine(); }
     if (ctx().isGameStarted) { playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused); }
 }
 
@@ -5786,6 +5750,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
         ctx().logoutMessage.isVisible = false;
+        teardownAudioEngine();
         clearGamePause();
         ++ctx().gameEpoch; // the seat is lost: nothing of its game is waited for anymore
         return EM_TRUE;
@@ -10753,6 +10718,7 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
         MicOffIcon,
         VoiceOnIcon,
         VoiceOffIcon,
+        VoiceVolumeIcon,
         KeyboardIcon);
 }
 
@@ -10907,33 +10873,35 @@ auto toggleMic() -> void
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
     EM_ASM({
-        const mute = $0 !== 0;
-        window.prefDesiredMute = mute;
-        const stream = window.stream;
-        if (stream && stream.getAudioTracks) {
-            stream.getAudioTracks().forEach(track => {
-                track.enabled = !mute;
-            });
-        }
-        Module.ccall('pref_on_microphone_status', null, ['string', 'number'], [mute ? 'OFF' : 'ON', 0]);
+        Module.prefAudio?.setMicMuted($0 !== 0);
     }, ctx().microphone.isMuted);
 #pragma GCC diagnostic pop
     // clang-format on
+    if (ctx().microphone.isMuted) {
+        saveToLocalStorage(MicMutedStorageKey, "true");
+    } else {
+        removeFromLocalStorage(MicMutedStorageKey);
+    }
 }
 
-inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
+inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
 
-auto drawToolbarButton(
-    const int indexFromRight, const char* icon, const auto onClick, bool isBottom = true, bool isRight = true) -> void
+[[nodiscard]] auto toolbarButtonRect(const int index, const bool isBottom, const bool isRight) -> r::Rectangle
 {
-    assert(indexFromRight >= 1);
-    const auto i = static_cast<float>(indexFromRight);
-    const auto bounds = r::Rectangle{
+    assert(index >= 1);
+    const auto i = static_cast<float>(index);
+    return {
         isRight ? VirtualW - ToolbarButtonSize * i - BorderMargin - ToolbarButtonGap * (i - 1)
                 : BorderMargin + (ToolbarButtonSize + ToolbarButtonGap) * (i - 1),
         isBottom ? VirtualH - ToolbarButtonSize - BorderMargin : BorderMargin,
         ToolbarButtonSize,
         ToolbarButtonSize};
+}
+
+auto drawToolbarButton(const int index, const char* icon, const auto onClick, bool isBottom = true, bool isRight = true)
+    -> void
+{
+    const auto bounds = toolbarButtonRect(index, isBottom, isRight);
     withGuiFont(ctx().fontAwesome, [&] {
         if (drawRoundedButton(bounds, icon)) { onClick(); }
     });
@@ -10970,14 +10938,9 @@ auto drawGamePause() -> void
                                      : ctx().localizeText(GameText::ResumeGame);
     const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
                                              : format(GameText::PausesLeft, pause.pausesLeft);
-    // after the voice, mic and ladder buttons (the first two with a subscription only)
-    const auto index = ctx().hasSubscription ? 4 : 2;
-    const auto i = static_cast<float>(index);
-    const auto button = r::Rectangle{
-        BorderMargin + (ToolbarButtonSize + ToolbarButtonGap) * (i - 1),
-        BorderMargin,
-        ToolbarButtonSize,
-        ToolbarButtonSize};
+    // after the subscribed voice controls and the ladder
+    const auto index = ctx().hasSubscription ? VoiceToolbarButtons + 2 : 2;
+    const auto button = toolbarButtonRect(index, false, false);
 
     const auto mouse = r::Mouse::GetPosition();
     const auto pointsAtButton = sceneOwnsMouse() and mouse.CheckCollision(button);
@@ -11107,6 +11070,27 @@ auto drawStatButton() -> void
         true);
 }
 
+// clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+#pragma GCC diagnostic ignored "-Winvalid-pp-token"
+[[nodiscard]] auto voiceMicVolume() -> int
+{ return EM_ASM_INT({ return Module.prefAudio?.getMicVolume() ?? 100; }); }
+
+[[nodiscard]] auto voicePeerVolume(const std::string& playerId) -> int
+{ return EM_ASM_INT({ return Module.prefAudio?.getPeerVolume(UTF8ToString($0)) ?? 100; }, playerId.c_str()); }
+
+[[nodiscard]] auto voicePeerConnected(const std::string& playerId) -> bool
+{ return EM_ASM_INT({ return Module.prefAudio?.isPeerConnected(UTF8ToString($0)) ? 1 : 0; }, playerId.c_str()) != 0; }
+
+auto setVoiceMicVolume(const int volume) -> void
+{ EM_ASM({ Module.prefAudio?.setMicVolume($0); }, volume); }
+
+auto setVoicePeerVolume(const std::string& playerId, const int volume) -> void
+{ EM_ASM({ Module.prefAudio?.setPeerVolume(UTF8ToString($0), $1); }, playerId.c_str(), volume); }
+#pragma GCC diagnostic pop
+// clang-format on
+
 auto toggleVoice() -> void
 {
     ctx().voice.isMuted = not ctx().voice.isMuted;
@@ -11114,16 +11098,15 @@ auto toggleVoice() -> void
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
     EM_ASM({
-        const mute = $0 !== 0;
-        if (Module.prefAudio && Module.prefAudio.audios) {
-            Module.prefAudio.audios.forEach(function(audio) {
-                audio.muted = mute;
-            });
-        }
-        window.prefVoiceMuted = mute;
+        Module.prefAudio?.setVoiceMuted($0 !== 0);
     }, ctx().voice.isMuted);
 #pragma GCC diagnostic pop
     // clang-format on
+    if (ctx().voice.isMuted) {
+        saveToLocalStorage(VoiceMutedStorageKey, "true");
+    } else {
+        removeFromLocalStorage(VoiceMutedStorageKey);
+    }
 }
 
 auto drawVoiceButton() -> void
@@ -11138,12 +11121,138 @@ auto drawMicButton() -> void
     });
 }
 
+auto drawVoiceVolumeButton() -> void
+{
+    auto& menu = ctx().voiceVolumeMenu;
+    const auto button = toolbarButtonRect(VoiceToolbarButtons, false, false);
+    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(button)) {
+        ctx().tooltip = ctx().localizeText(GameText::VoiceVolume);
+    }
+    withGuiState(STATE_PRESSED, menu.isVisible, [&] {
+        drawToolbarButton(
+            VoiceToolbarButtons,
+            VoiceVolumeIcon,
+            [&] {
+                if (menu.isVisible) {
+                    menu.hide();
+                } else {
+                    menu.isVisible = true;
+                }
+            },
+            false,
+            false);
+    });
+}
+
+[[nodiscard]] auto isVoiceVolumeShown() -> bool
+{ return ctx().isLoggedIn and ctx().hasSubscription and ctx().voiceVolumeMenu.isVisible; }
+
+auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const std::string& label) -> void
+{
+    static constexpr auto thumbRadius = 11.f;
+    static constexpr auto trackH = 7.f;
+    auto& menu = ctx().voiceVolumeMenu;
+    const auto& font = ctx().fontS;
+    const auto fontSize = ctx().fontSizeS();
+    const auto track = r::Rectangle{row.x, row.y + fontSize, row.width, row.height - fontSize};
+    const auto left = track.x + thumbRadius;
+    const auto width = track.width - 2.f * thumbRadius;
+    const auto mouse = r::Mouse::GetPosition();
+    const auto ownsPointer = ownsMouse(WindowId::VoiceVolume);
+    const auto isMic = playerId == ctx().myPlayerId;
+    const auto muted = isMic ? ctx().microphone.isMuted : ctx().voice.isMuted;
+    const auto hovered = not muted and ownsPointer and mouse.CheckCollision(track);
+    if (hovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer = playerId; }
+    const auto& windows = ctx().windows;
+    // A drag stays on its player even if a peer above it disconnects or the pointer leaves the window.
+    const auto dragging = not muted
+        and menu.draggedPlayer == playerId
+        and windows.isLeftGestureActive
+        and windows.leftPressOwner == WindowId::VoiceVolume;
+    // Show the effective level without overwriting the setting restored on unmute.
+    auto value = muted ? 0 : isMic ? voiceMicVolume() : voicePeerVolume(playerId);
+    if (dragging) {
+        const auto nextValue = static_cast<int>(std::lround(std::clamp((mouse.x - left) / width, 0.f, 1.f) * 100.f));
+        if (nextValue != value) {
+            value = nextValue;
+            if (isMic) {
+                setVoiceMicVolume(value);
+            } else {
+                setVoicePeerVolume(playerId, value);
+            }
+        }
+    }
+
+    const auto measure = [&](const std::string& text) { return font.MeasureText(text, fontSize, FontSpacing).x; };
+    const auto labelW = row.width - measure("100%") - 16.f;
+    auto shownLabel = label;
+    for (auto end = std::size(label); end > 0 and measure(shownLabel) > labelW;) {
+        end = previousCharacter(label, end);
+        shownLabel = label.substr(0, end) + Ellipsis;
+    }
+    if (shownLabel != label and ownsPointer and mouse.CheckCollision(r::Rectangle{row.x, row.y, labelW, fontSize})) {
+        ctx().tooltip = label;
+    }
+    const auto valueText = fmt::format("{}%", value);
+    const auto textColor = getGuiColor(LABEL, muted ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
+    font.DrawText(shownLabel, {row.x, row.y}, fontSize, FontSpacing, textColor);
+    font.DrawText(valueText, {row.x + row.width - measure(valueText), row.y}, fontSize, FontSpacing, textColor);
+
+    const auto y = track.y + track.height * 0.5f;
+    const auto knobX = left + width * static_cast<float>(value) * 0.01f;
+    const auto fill = getGuiColor(SLIDER, BORDER_COLOR_FOCUSED);
+    smooth::fillRoundedRectangle({left, y - trackH * 0.5f, width, trackH}, 1.f, textColor.Alpha(0.34f));
+    if (value > 0) { smooth::fillRoundedRectangle({left, y - trackH * 0.5f, knobX - left, trackH}, 1.f, fill); }
+    if (hovered or dragging) { smooth::fillCircle({knobX, y}, thumbRadius + 6.f, fill.Alpha(0.36f)); }
+    smooth::fillCircle({knobX, y}, thumbRadius, textColor);
+}
+
+auto drawVoiceVolumeMenu() -> void
+{
+    auto& menu = ctx().voiceVolumeMenu;
+    if (not isVoiceVolumeShown()) {
+        menu.hide();
+        return;
+    }
+
+    auto peers = std::array<const Player*, NumberOfPlayers - 1>{};
+    auto peerCount = 0uz;
+    for (const auto& [playerId, player] : ctx().players) {
+        if (playerId != ctx().myPlayerId and player.subscription and voicePeerConnected(playerId)) {
+            peers[peerCount++] = &player;
+            if (peerCount == std::size(peers)) { break; }
+        }
+    }
+    static constexpr auto pad = 20.f;
+    static constexpr auto rowH = 78.f;
+    menu.box = r::Rectangle{
+        menu.windowBoxPos.x,
+        menu.windowBoxPos.y,
+        menu.windowBoxW,
+        RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * static_cast<float>(1 + peerCount)};
+    const auto title = ctx().localizeText(GameText::VoiceVolumeTitle);
+    const auto closed = withGuiFont(ctx().fontS, [&] { return GuiWindowBox(menu.box, title.c_str()) != 0; });
+    if (closed and not menu.draggedPlayer) {
+        menu.hide();
+        return;
+    }
+
+    auto row = r::Rectangle{
+        menu.box.x + pad, menu.box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad, menu.box.width - 2.f * pad, rowH};
+    drawVoiceVolumeRow(row, ctx().myPlayerId, ctx().localizeText(GameText::MyMicrophone));
+    for (const auto* peer : std::span{peers}.first(peerCount)) {
+        row.y += rowH;
+        drawVoiceVolumeRow(row, peer->id, peer->name);
+    }
+    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer.reset(); }
+}
+
 auto drawLadderButton() -> void
 {
     withGuiState(STATE_PRESSED, ctx().ladderMenu.isVisible, [&] {
-        // after the voice and mic buttons, which are there with a subscription only
+        // after the voice controls, which are there with a subscription only
         drawToolbarButton(
-            ctx().hasSubscription ? 3 : 1,
+            ctx().hasSubscription ? VoiceToolbarButtons + 1 : 1,
             LadderIcon,
             [&] {
                 ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible;
@@ -12644,12 +12753,9 @@ auto teardownAudioEngine() -> void
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
 #pragma GCC diagnostic ignored "-Winvalid-pp-token"
     EM_ASM({
-        if (Module.prefAudio) { Module.prefAudio.setPeers([]); Module.prefAudio.setSelf(''); }
-        if (window.stream && window.stream.getTracks) {
-            window.stream.getTracks().forEach(track => { try { track.stop(); } catch (_) {} });
-        }
-        window.stream = null;
-        if (Module.prefAudio && Module.prefAudio.stopLocalStream) { Module.prefAudio.stopLocalStream(); }
+        Module.prefAudio?.close();
+        Module.prefAudio = null;
+        Module.prefAudioPendingSignals = [];
     });
 #pragma GCC diagnostic pop
     // clang-format on
@@ -12667,128 +12773,205 @@ auto initAudioEngine() -> void
     EM_ASM({
         Module.prefAudioPendingSignals = Module.prefAudioPendingSignals || [];
         if (!Module.prefAudio) {
-            Module.prefAudio = (function () {
+            Module.prefAudio = (function (selfId, micMuted, voiceMuted) {
                 const peers = new Map();
-                const audios = new Map();
-                let selfId = '';
-                let localStreamPromise = null;
+                const peerVolumes = new Map();
+                let micVolume = 100;
+                let capture = null;
+                let rawMic = null;
+                let gainInput = null;
+                let micGain = null;
+                let adjustedMic = null;
+                let closed = false;
                 let desiredPeers = new Set();
 
                 function log(...args) {
                     console.log('[audio]', ...args);
                 }
 
+                function micStatus(status, error = false) {
+                    Module.ccall('pref_on_microphone_status', null, ['string', 'number'], [status, Number(error)]);
+                }
+
+                let audioContext;
+                try {
+                    const AudioContext = window.AudioContext || window.webkitAudioContext;
+                    if (AudioContext) { audioContext = new AudioContext(); }
+                } catch (error) {
+                    log('Cannot initialize microphone gain', error);
+                }
+
+                // The default voice path doesn't need Web Audio. Unlock it for mic attenuation on a gesture.
+                function resumeMicGain() {
+                    if (!closed && audioContext && audioContext.state !== 'running') {
+                        audioContext.resume().catch(error => { if (!closed) { log('Cannot resume voice audio', error); } });
+                    }
+                }
+                function playPeer(remoteId, entry) {
+                    entry.audio.play().catch(error => {
+                        if (peers.get(remoteId) === entry) { log('Cannot play peer audio', error); }
+                    });
+                }
+                function onAudioGesture() {
+                    resumeMicGain();
+                    peers.forEach((entry, id) => {
+                        if (entry.audio?.paused) { playPeer(id, entry); }
+                    });
+                }
+                const gestureEvents = ['pointerdown', 'pointerup', 'touchend', 'keydown'];
+                gestureEvents.forEach(event => window.addEventListener(event, onAudioGesture, true));
+                resumeMicGain();
+
                 function send(to, kind, data) {
                     Module.ccall('pref_on_audio_signal', null, [ 'string', 'string', 'string' ], [ to, kind, data ]);
                 }
 
-                async function getLocalStream() {
-                    if (window.stream) { return window.stream; }
-                    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                        Module.ccall(
-                            'pref_on_microphone_status',
-                            null,
-                            [ 'string', 'number' ],
-                            [ 'getUserMedia not available', 1 ]);
-                        throw new Error('getUserMedia not available');
+                function makeAdjustedMic() {
+                    if (!audioContext || !rawMic || adjustedMic) { return; }
+                    try {
+                        // Mute the direct track during sender switches without starving the gain input.
+                        gainInput = rawMic.clone();
+                        const source = audioContext.createMediaStreamSource(new MediaStream([gainInput]));
+                        micGain = audioContext.createGain();
+                        const outgoing = audioContext.createMediaStreamDestination();
+                        outgoing.channelCount = 1;
+                        source.connect(micGain).connect(outgoing);
+                        adjustedMic = outgoing.stream.getAudioTracks()[0];
+                    } catch (error) {
+                        gainInput?.stop();
+                        gainInput = null;
+                        log('Cannot set up microphone gain', error);
                     }
-                    if (!localStreamPromise) {
-                        localStreamPromise = navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-                            .then(stream => {
-                                const mute = !!window.prefDesiredMute;
-                                stream.getTracks().forEach(track => { track.enabled = !mute; });
-                                window.stream = stream;
-                                return stream;
-                            })
-                            .catch(error => {
-                                Module.ccall(
-                                    'pref_on_microphone_status',
-                                    null,
-                                    [ 'string', 'number' ],
-                                    [ 'navigator.MediaDevices.getUserMedia error: ' + error.message + ' ' + error.name, 1 ]);
-                                localStreamPromise = null;
-                                throw error;
-                            });
-                    }
-                    window.stream = await localStreamPromise;
-                    return window.stream;
                 }
 
-                function shouldInitiate(remoteId) {
-                    return selfId && remoteId && selfId < remoteId;
+                function sendingTrack() {
+                    return micVolume > 0 && micVolume < 100 && adjustedMic ? adjustedMic : rawMic;
                 }
+
+                function updateMic() {
+                    if (!rawMic) { return; }
+                    const attenuated = micVolume > 0 && micVolume < 100;
+                    if (attenuated) { makeAdjustedMic(); }
+                    rawMic.enabled = !micMuted && micVolume === 100;
+                    if (gainInput) { gainInput.enabled = !micMuted && attenuated; }
+                    if (micGain) { micGain.gain.value = micMuted ? 0 : micVolume / 100; }
+
+                    const track = sendingTrack();
+                    peers.forEach(entry => {
+                        if (!entry.sender || entry.targetTrack === track) { return; }
+                        entry.targetTrack = track;
+                        entry.sender.replaceTrack(track).catch(error => {
+                            if (!closed) { log('Cannot switch microphone track', error); }
+                        });
+                    });
+                }
+
+                function updateMicMute() {
+                    updateMic();
+                    if (rawMic) { micStatus(micMuted ? 'OFF' : 'ON'); }
+                }
+
+                async function openMic() {
+                    micStatus('Requesting access');
+                    try {
+                        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                        if (closed) {
+                            stream.getTracks().forEach(track => track.stop());
+                            return null;
+                        }
+                        capture = stream;
+                        rawMic = stream.getAudioTracks()[0];
+                        if (!rawMic) { throw new Error('No microphone track'); }
+                        rawMic.onended = () => { if (!closed) { micStatus('Stream ended', true); } };
+                        updateMicMute();
+                        return stream;
+                    } catch (error) {
+                        capture?.getTracks().forEach(track => track.stop());
+                        capture = null;
+                        if (!closed) { micStatus('Cannot open microphone: ' + error.message, true); }
+                        return null;
+                    }
+                }
+                const localStream = openMic();
 
                 function closePeer(remoteId) {
                     const entry = peers.get(remoteId);
+                    if (!entry) { return; }
                     peers.delete(remoteId);
-                    if (entry) {
-                        Promise.resolve(entry).then(pc => {
-                            if (!pc) { return; }
-                            pc.getSenders().forEach(sender => {
-                                try {
-                                    pc.removeTrack(sender);
-                                } catch (_) {}
-                            });
-                            pc.close();
-                        }).catch(() => {});
+                    if (entry.audio) {
+                        entry.audio.srcObject = null;
+                        entry.audio.remove();
                     }
-                    const audio = audios.get(remoteId);
-                    if (audio) {
-                        audio.srcObject = null;
-                        audio.remove();
-                        audios.delete(remoteId);
+                    entry.pc.close();
+                }
+
+                function getPeerVolume(remoteId) {
+                    return peerVolumes.get(remoteId) ?? 100;
+                }
+
+                function updatePeer(remoteId, entry) {
+                    if (entry?.audio) {
+                        entry.audio.volume = getPeerVolume(remoteId) / 100;
+                        entry.audio.muted = voiceMuted || getPeerVolume(remoteId) === 0;
                     }
                 }
 
                 async function ensurePeer(remoteId) {
-                    if (!remoteId || remoteId === selfId) { return null; }
-                    if (peers.has(remoteId)) { return peers.get(remoteId); }
-                    // Store a Promise so concurrent callers (e.g. handleSignal arriving
-                    // while getLocalStream is still pending) await the fully-initialized
-                    // PC — with tracks added — before proceeding to createAnswer().
-                    const promise = (async () => {
-                        const pc = new RTCPeerConnection({
-                            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-                        });
+                    if (closed || !remoteId || remoteId === selfId) { return null; }
+                    if (peers.has(remoteId)) { return peers.get(remoteId).ready; }
+                    let entry;
+                    try {
+                        const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+                        entry = {pc};
+                        peers.set(remoteId, entry);
+                        const isCurrent = () => peers.get(remoteId) === entry;
                         pc.onicecandidate = ev => {
-                            if (ev.candidate) {
-                                send(remoteId, 'candidate', JSON.stringify(ev.candidate));
-                            }
+                            if (isCurrent() && ev.candidate) { send(remoteId, 'candidate', JSON.stringify(ev.candidate)); }
                         };
                         pc.ontrack = ev => {
-                            const remoteStream = ev.streams[0];
-                            let audio = audios.get(remoteId);
-                            if (!audio) {
-                                audio = new Audio();
-                                audio.autoplay = true;
-                                audio.controls = false;
-                                audio.style.display = 'none';
-                                if (window.prefVoiceMuted) { audio.muted = true; }
-                                audios.set(remoteId, audio);
-                                document.body.appendChild(audio);
-                            }
-                            audio.srcObject = remoteStream;
-                            audio.play().catch(() => {});
+                            if (!isCurrent() || ev.track.kind !== 'audio' || entry.audio) { return; }
+                            const audio = new Audio();
+                            audio.autoplay = true;
+                            audio.style.display = 'none';
+                            entry.audio = audio;
+                            updatePeer(remoteId, entry);
+                            document.body.appendChild(audio);
+                            audio.srcObject = ev.streams[0] ?? new MediaStream([ev.track]);
+                            playPeer(remoteId, entry);
                         };
                         pc.onconnectionstatechange = () => {
-                            if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) {
-                                closePeer(remoteId);
-                                if (desiredPeers.has(remoteId)) {
-                                    setTimeout(() => { if (desiredPeers.has(remoteId)) { void ensurePeer(remoteId); } }, 1000);
-                                }
-                            }
+                            if (!isCurrent() || !['failed', 'closed', 'disconnected'].includes(pc.connectionState)) { return; }
+                            closePeer(remoteId);
+                            setTimeout(() => { if (desiredPeers.has(remoteId)) { void ensurePeer(remoteId); } }, 1000);
                         };
-                        const stream = await getLocalStream();
-                        stream.getTracks().forEach(track => pc.addTrack(track, stream));
-                        if (shouldInitiate(remoteId)) {
-                            const offer = await pc.createOffer();
-                            await pc.setLocalDescription(offer);
-                            send(remoteId, 'offer', JSON.stringify(offer));
-                        }
-                        return pc;
-                    })();
-                    peers.set(remoteId, promise);
-                    return promise;
+                        // Signals wait for the same connection and its outgoing track.
+                        entry.ready = (async () => {
+                            const stream = await localStream;
+                            if (!isCurrent()) { return null; }
+                            if (!stream) {
+                                closePeer(remoteId);
+                                return null;
+                            }
+                            entry.targetTrack = sendingTrack();
+                            entry.sender = pc.addTrack(entry.targetTrack, stream);
+                            if (selfId < remoteId) {
+                                const offer = await pc.createOffer();
+                                await pc.setLocalDescription(offer);
+                                if (isCurrent()) { send(remoteId, 'offer', JSON.stringify(offer)); }
+                            }
+                            return isCurrent() ? pc : null;
+                        })().catch(error => {
+                            if (isCurrent()) {
+                                closePeer(remoteId);
+                                log('Cannot start voice connection', error);
+                            }
+                            return null;
+                        });
+                        return entry.ready;
+                    } catch (error) {
+                        log('Cannot create voice connection', error);
+                        return null;
+                    }
                 }
 
                 async function handleSignal(from, kind, data) {
@@ -12816,28 +12999,57 @@ auto initAudioEngine() -> void
                     }
                 }
 
-                function setSelf(id) {
-                    selfId = id;
-                }
-
                 function setPeers(ids) {
                     desiredPeers = new Set(ids);
                     desiredPeers.forEach(id => { void ensurePeer(id); });
                     for (const id of peers.keys()) { if (!desiredPeers.has(id)) { closePeer(id); } }
                 }
 
-                function stopLocalStream() {
-                    if (localStreamPromise) { localStreamPromise = null; }
-                    if (window.stream && window.stream.getTracks) {
-                        window.stream.getTracks().forEach(track => { try { track.stop(); } catch (_) {} });
+                function close() {
+                    closed = true;
+                    setPeers([]);
+                    gestureEvents.forEach(event => window.removeEventListener(event, onAudioGesture, true));
+                    if (audioContext) {
+                        audioContext.close().catch(error => log('Cannot close voice audio', error));
                     }
-                    window.stream = null;
+                    capture?.getTracks().forEach(track => track.stop());
+                    gainInput?.stop();
+                    adjustedMic?.stop();
                 }
 
-                return { setSelf, setPeers, handleSignal, ensurePeer, closePeer, stopLocalStream, audios};
-            })();
+                return {
+                    setPeers,
+                    handleSignal: (from, kind, data) => {
+                        handleSignal(from, kind, data).catch(error => { if (!closed) { log('Voice signal failed', error); } });
+                    },
+                    close,
+                    getMicVolume: () => micVolume,
+                    setMicVolume: volume => {
+                        const attenuated = volume > 0 && volume < 100;
+                        if (attenuated) {
+                            if (!audioContext) { return; }
+                            makeAdjustedMic();
+                            if (rawMic && !adjustedMic) { return; }
+                            resumeMicGain();
+                        }
+                        micVolume = volume;
+                        updateMic();
+                    },
+                    setMicMuted: mute => { micMuted = mute; updateMicMute(); },
+                    getPeerVolume,
+                    setPeerVolume: (id, volume) => { peerVolumes.set(id, volume); updatePeer(id, peers.get(id)); },
+                    setVoiceMuted: mute => {
+                        voiceMuted = mute;
+                        peers.forEach((entry, id) => updatePeer(id, entry));
+                    },
+                    isPeerConnected: id => {
+                        const entry = peers.get(id);
+                        return !!entry?.audio && entry.pc.connectionState === 'connected';
+                    },
+                };
+            })(UTF8ToString($0), $2 !== 0, $3 !== 0);
         }
-        Module.prefAudio.setSelf(UTF8ToString($0));
+        if (!Module.prefAudio) { return; }
         Module.prefAudio.setPeers(JSON.parse(UTF8ToString($1)));
         if (Module.prefAudioPendingSignals.length) {
             const pendingSignals = Module.prefAudioPendingSignals;
@@ -12846,9 +13058,9 @@ auto initAudioEngine() -> void
                 Module.prefAudio.handleSignal(signal.from, signal.kind, signal.data);
             });
         }
-    }, ctx().myPlayerId.c_str(), peersJson.c_str());
+    }, ctx().myPlayerId.c_str(), peersJson.c_str(), ctx().microphone.isMuted, ctx().voice.isMuted);
 #pragma GCC diagnostic pop
-    // clang-format on
+// clang-format on
 }
 
 auto drawPingAndFps() -> void
@@ -13019,6 +13231,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().ladderMenu); }},
+    {.id = WindowId::VoiceVolume,
+     .isOpen = isVoiceVolumeShown,
+     .draw = [](float) { drawVoiceVolumeMenu(); },
+     .rect = [] { return ctx().voiceVolumeMenu.box; },
+     .close =
+         [] {
+             ctx().voiceVolumeMenu.hide();
+             return true;
+         },
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().voiceVolumeMenu); }},
     {.id = WindowId::Phrases,
      .isOpen = [] { return isTableShown() and ctx().speechBubbleMenu.isVisible; },
      .draw =
@@ -13339,6 +13561,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         if (ctx().hasSubscription) {
             drawMicButton();
             drawVoiceButton();
+            drawVoiceVolumeButton();
         }
         drawLadderButton();
         if (ctx().hasSubscription) { drawStatButton(); } // Prefbuff is for the players with a subscription
@@ -13444,6 +13667,8 @@ int main(const int argc, const char* const argv[])
     pref::loadFromLocalStoragePlayerId();
     pref::loadFromLocalStorageAuthToken();
     pref::loadFromLocalStoragePlayerName();
+    ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) == "true";
+    ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) == "true";
     ctx.settingsMenu.showPingAndFps = not std::empty(pref::loadFromLocalStorage("show_ping_and_fps"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
     ctx.settingsMenu.soundEffects = std::empty(pref::loadFromLocalStorage("sound_effects"));
