@@ -9,6 +9,6 @@
 
 namespace pref {
 
-inline constexpr auto ClientVersion = "@PREF_CLIENT_VERSION@"sv;
+inline constexpr auto ClientVersion = "@PREF_VERSION@"sv;
 
 } // namespace pref

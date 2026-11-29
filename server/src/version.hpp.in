@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Oleksandr Kozlov
+
+#pragma once
+
+#include <string_view>
+
+namespace pref {
+
+// the commit the server is built of (cmake/git_version.cmake)
+inline constexpr auto ServerVersion = std::string_view{"@PREF_VERSION@"};
+
+} // namespace pref

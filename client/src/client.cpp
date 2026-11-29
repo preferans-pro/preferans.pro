@@ -10631,13 +10631,14 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     return withCircleMarkRim(box);
 }
 
-// The mark of the forehand (the first after the dealer): a round badge in the middle of the lower edge of their circle
-// (as the time is on the upper one), with two fanned cards, in the colors of the buttons of the scheme. Hovering it
-// tells what it is.
+// The mark of the forehand (the first after the dealer): a round badge under their circle and its ring, off the picture
+// (as the time and the pause are above it, circleMarkBox), with two fanned cards, in the colors of the buttons of the
+// scheme. Hovering it tells what it is.
 auto drawForehandMark(const r::Vector2 center, const float radius) -> void
 {
-    const auto at = r::Vector2{center.x, center.y + radius};
     const auto markRadius = std::max(radius * 0.4f, 10.f);
+    // the gap between the ring and the mark of circleMarkBox
+    const auto at = r::Vector2{center.x, center.y + playerRingOuterRadius(radius) + CircleMarkRim * 2.f + markRadius};
     const auto rim = std::max(markRadius * 0.12f, 2.f);
     const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto ink = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);

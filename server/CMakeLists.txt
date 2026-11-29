@@ -112,8 +112,22 @@ endif()
 target_include_directories(serverlib PUBLIC ${PROJECT_SOURCE_DIR}/..)
 target_include_directories(serverlib PUBLIC ${PROJECT_SOURCE_DIR}/src)
 
+# The version of the server, the commit it is built of: written at configure time and again at every build
+set(PREF_SERVER_VERSION_ARGS
+    -DSOURCE_DIR=${PROJECT_SOURCE_DIR}/..
+    -DINPUT=${PROJECT_SOURCE_DIR}/src/version.hpp.in
+    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/server_version.hpp)
+execute_process(COMMAND ${CMAKE_COMMAND} ${PREF_SERVER_VERSION_ARGS} -P ${PROJECT_SOURCE_DIR}/../cmake/git_version.cmake)
+add_custom_target(server_version
+    COMMAND ${CMAKE_COMMAND} ${PREF_SERVER_VERSION_ARGS} -P ${PROJECT_SOURCE_DIR}/../cmake/git_version.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/server_version.hpp
+    COMMENT "Checking the version of the server")
+
 add_executable(server src/main.cpp)
 target_link_libraries(server serverlib)
+# for main.cpp, which is in the library and the server both
+target_include_directories(serverlib PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_dependencies(serverlib server_version)
 
 add_executable(pref-cli src/pref_cli.cpp)
 target_link_libraries(pref-cli serverlib)

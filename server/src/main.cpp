@@ -6,6 +6,7 @@
 #include "common/proto.hpp"
 #include "game_data.hpp"
 #include "server.hpp"
+#include "server_version.hpp"
 #include "transport.hpp"
 
 #include <boost/asio.hpp>
@@ -216,7 +217,14 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
 #else // PREF_SSL
         constexpr auto Ssl = "off";
 #endif // PREF_SSL
-        configure(fmt::format("listens on {}:{}, SSL: {}, build: {}", address.to_string(), port, Ssl, BuildType));
+        configure(
+            fmt::format(
+                "listens on {}:{}, SSL: {}, build: {}, version: {}",
+                address.to_string(),
+                port,
+                Ssl,
+                BuildType,
+                ServerVersion));
         configure(
             fmt::format(
                 "data: {}",

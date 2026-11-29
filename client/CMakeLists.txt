@@ -57,23 +57,17 @@ suppress_protobuf_deprecated_pragma(deps/protobuf)
 
 include(flags)
 
-find_package(Git QUIET)
-set(PREF_CLIENT_GIT_HASH "unknown")
-if(GIT_FOUND)
-    execute_process(
-        COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/..
-        OUTPUT_VARIABLE PREF_CLIENT_GIT_HASH
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-endif()
-if(PREF_CLIENT_GIT_HASH STREQUAL "")
-    set(PREF_CLIENT_GIT_HASH "unknown")
-endif()
-
-set(PREF_CLIENT_VERSION "${PROJECT_VERSION}+${PREF_CLIENT_GIT_HASH}")
-configure_file(src/version.hpp.in generated/version.hpp @ONLY)
+# The version of the client names the commit it is built of: written at configure time and again at every build
+set(PREF_CLIENT_VERSION_ARGS
+    -DSOURCE_DIR=${PROJECT_SOURCE_DIR}/..
+    -DVERSION=${PROJECT_VERSION}
+    -DINPUT=${PROJECT_SOURCE_DIR}/src/version.hpp.in
+    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/version.hpp)
+execute_process(COMMAND ${CMAKE_COMMAND} ${PREF_CLIENT_VERSION_ARGS} -P ${PROJECT_SOURCE_DIR}/../cmake/git_version.cmake)
+add_custom_target(client_version
+    COMMAND ${CMAKE_COMMAND} ${PREF_CLIENT_VERSION_ARGS} -P ${PROJECT_SOURCE_DIR}/../cmake/git_version.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/version.hpp
+    COMMENT "Checking the version of the client")
 
 add_executable(client src/client.cpp ../proto/pref.pb.cc)
 # The generated code isn't ours to fix: build it without warnings.
@@ -151,6 +145,7 @@ target_include_directories(client SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/deps/gsl/inc
 target_include_directories(client SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/deps/docopt.cpp)
 target_include_directories(client SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/deps/date/include)
 target_include_directories(client PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_dependencies(client client_version)
 target_include_directories(client PRIVATE ${PROJECT_SOURCE_DIR}/..)
 
 set_target_properties(client PROPERTIES SUFFIX ".html")
