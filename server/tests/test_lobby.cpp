@@ -462,6 +462,66 @@ TEST_CASE("lobbies")
             REQUIRE(seatedIds(*borissTable) == idsOf({"boris"}));
         }
 
+        SECTION("a direct invitation can be withdrawn")
+        {
+            test.invite(anna, boris);
+            auto cancel = CancelPartyInvite{};
+            cancel.set_from_player_id(anna.id);
+            cancel.set_to_player_id(boris.id);
+            test.send(boris, cancel); // another player cannot withdraw it
+            REQUIRE(std::empty(received<CancelPartyInvite>(boris)));
+            test.send(anna, cancel);
+            const auto withdrawals = received<CancelPartyInvite>(boris);
+            REQUIRE(std::size(withdrawals) == 1);
+            REQUIRE(withdrawals.front().from_player_id() == anna.id);
+            REQUIRE(withdrawals.front().to_player_id() == boris.id);
+            test.send(anna, cancel);
+            REQUIRE(std::size(received<CancelPartyInvite>(boris)) == 1);
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(errorOf(boris) == InvitationExpired);
+            REQUIRE(test.tableOf("boris") == borissTable);
+        }
+
+        SECTION("a join acceptance is not withdrawn as a direct invitation")
+        {
+            test.send(boris, makePartyInvite(boris.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+            test.send(anna, makePartyInvite(anna.id, boris.id, PartyInviteKind::JOIN_ACCEPTED));
+            auto cancel = CancelPartyInvite{};
+            cancel.set_from_player_id(anna.id);
+            cancel.set_to_player_id(boris.id);
+            test.send(anna, cancel);
+            REQUIRE(std::empty(received<CancelPartyInvite>(boris)));
+            test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(test.tableOf("boris") == annasTable);
+        }
+
+        SECTION("withdrawing one invitation preserves another from the same party")
+        {
+            befriend(data, {"anna", "clara"});
+            auto& clara = test.auth("clara");
+            test.join(anna, boris);
+            test.invite(anna, clara);
+            test.invite(boris, clara);
+            auto cancel = CancelPartyInvite{};
+            cancel.set_from_player_id(anna.id);
+            cancel.set_to_player_id(clara.id);
+            test.send(anna, cancel);
+            REQUIRE(std::size(received<CancelPartyInvite>(clara)) == 1);
+            test.answer(boris, clara, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(test.tableOf("clara") == annasTable);
+        }
+
+        SECTION("an accepted invitation cannot be withdrawn")
+        {
+            test.join(anna, boris);
+            auto cancel = CancelPartyInvite{};
+            cancel.set_from_player_id(anna.id);
+            cancel.set_to_player_id(boris.id);
+            test.send(anna, cancel);
+            REQUIRE(std::empty(received<CancelPartyInvite>(boris)));
+            REQUIRE(test.tableOf("boris") == annasTable);
+        }
+
         SECTION("the friend accepts and is in the party")
         {
             test.join(anna, boris);
@@ -727,6 +787,11 @@ TEST_CASE("lobbies")
             }
             return result;
         };
+        const auto partyErrorOf = [&](const Client& client) {
+            const auto states = received<PartyState>(client);
+            REQUIRE_FALSE(std::empty(states));
+            return std::string{states.back().error()};
+        };
 
         SECTION("who sees that the friend is in a party, with whomever")
         {
@@ -833,6 +898,65 @@ TEST_CASE("lobbies")
             REQUIRE(received<PlayerJoined>(clara).back().player_id() == dmitri.id);
         }
 
+        SECTION("a join request is withdrawn and an old acceptance cannot answer a new one")
+        {
+            const auto request = [&](const std::uint64_t id) {
+                auto message = makePartyInvite(dmitri.id, boris.id, PartyInviteKind::JOIN_REQUEST);
+                message.set_join_request_id(id);
+                test.send(dmitri, message);
+            };
+            const auto accept = [&](const std::uint64_t id) {
+                auto message = makePartyInvite(boris.id, dmitri.id, PartyInviteKind::JOIN_ACCEPTED);
+                message.set_join_request_id(id);
+                test.send(boris, message);
+            };
+            auto cancel = CancelPartyInvite{};
+            cancel.set_from_player_id(dmitri.id);
+            cancel.set_to_player_id(boris.id);
+            cancel.set_kind(PartyInviteKind::JOIN_REQUEST);
+            cancel.set_join_request_id(11);
+            request(11);
+            REQUIRE(received<PartyInvite>(boris).back().join_request_id() == 11);
+            test.send(boris, cancel); // not the sender
+            REQUIRE(std::empty(received<CancelPartyInvite>(boris)));
+            auto wrong = cancel;
+            wrong.set_join_request_id(12);
+            test.send(dmitri, wrong);
+            REQUIRE(std::empty(received<CancelPartyInvite>(boris)));
+            test.send(dmitri, cancel);
+            REQUIRE(received<CancelPartyInvite>(boris).size() == 1);
+            REQUIRE(received<CancelPartyInvite>(boris).back().kind() == PartyInviteKind::JOIN_REQUEST);
+            accept(11);
+            REQUIRE(partyErrorOf(boris) == InvitationExpired);
+            request(12);
+            accept(11);
+            REQUIRE(partyErrorOf(boris) == InvitationExpired);
+            test.send(dmitri, cancel);
+            REQUIRE(received<CancelPartyInvite>(boris).size() == 1);
+            accept(12);
+            REQUIRE(received<PartyInvite>(dmitri).back().join_request_id() == 12);
+            test.answer(boris, dmitri, PartyInviteState::INVITE_ACCEPTED);
+            REQUIRE(seatedIds(*table) == idsOf({"boris", "clara", "dmitri"}));
+        }
+
+        SECTION("a decline only consumes the matching join request")
+        {
+            auto request = makePartyInvite(dmitri.id, boris.id, PartyInviteKind::JOIN_REQUEST);
+            request.set_join_request_id(42);
+            test.send(dmitri, request);
+            auto decline = makePartyInviteReply(dmitri.id, boris.id, PartyInviteState::INVITE_DECLINED);
+            decline.set_join_request_id(41);
+            test.send(boris, decline);
+            REQUIRE(std::empty(received<PartyInviteReply>(dmitri)));
+            decline.set_join_request_id(42);
+            test.send(boris, decline);
+            REQUIRE(received<PartyInviteReply>(dmitri).back().join_request_id() == 42);
+            auto acceptance = makePartyInvite(boris.id, dmitri.id, PartyInviteKind::JOIN_ACCEPTED);
+            acceptance.set_join_request_id(42);
+            test.send(boris, acceptance);
+            REQUIRE(partyErrorOf(boris) == InvitationExpired);
+        }
+
         SECTION("any friend in the party is asked, and any of them invites as well")
         {
             ask(anna, clara);
@@ -844,7 +968,7 @@ TEST_CASE("lobbies")
             // the party is full by the time the friend who was asked answers
             const auto size = std::size(anna.inbox);
             letIn(clara, anna);
-            REQUIRE(failureOf(clara) == PartyIsFull);
+            REQUIRE(partyErrorOf(clara) == InvitationExpired);
             REQUIRE(std::size(anna.inbox) == size);
         }
 

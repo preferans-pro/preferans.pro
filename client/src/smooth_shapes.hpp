@@ -164,29 +164,56 @@ inline auto fillConvexPolygon(const std::span<const Vector2> points, const Color
     }
 }
 
-// A closed outline, `thick` wide, centered on the points
-inline auto strokeClosed(const std::span<const Vector2> points, const float thick, const Color color) -> void
+namespace detail {
+
+template<typename ColorAt>
+inline auto strokeClosed(const std::span<const Vector2> points, const float thick, const ColorAt& colorAt) -> void
 {
-    using namespace detail;
     const auto n = std::size(points);
-    if (n < 3 or thick <= 0.f or color.a == 0) { return; }
-    // a line thinner than the soft edge is as wide as it, and fainter
-    const auto shown = thick < Feather ? faded(color, thick / Feather) : color;
+    if (n < 3 or thick <= 0.f) { return; }
     const auto core = std::max(0.f, (thick - Feather) * 0.5f); // half of the part in the full color
-    const auto clear = transparent(color);
     const auto miters = outwardMiters(points);
     const auto at = [&](const std::size_t i, const float offset) { return add(points[i], mul(miters[i], offset)); };
     const auto triangles = Triangles{static_cast<int>(n * (core > 0.f ? 6 : 4))};
     for (auto i = 0uz; i < n; ++i) {
         const auto j = (i + 1) % n;
-        const auto strip = [&](const float from, const Color fromColor, const float to, const Color toColor) {
-            triangles.add(at(i, from), fromColor, at(j, from), fromColor, at(j, to), toColor);
-            triangles.add(at(i, from), fromColor, at(j, to), toColor, at(i, to), toColor);
+        const auto colorI = colorAt(i);
+        const auto colorJ = colorAt(j);
+        // A line thinner than the soft edge is as wide as it, and fainter.
+        const auto shownI = thick < Feather ? faded(colorI, thick / Feather) : colorI;
+        const auto shownJ = thick < Feather ? faded(colorJ, thick / Feather) : colorJ;
+        const auto clearI = transparent(colorI);
+        const auto clearJ = transparent(colorJ);
+        const auto strip = [&](const float from,
+                               const Color fromI,
+                               const Color fromJ,
+                               const float to,
+                               const Color toI,
+                               const Color toJ) {
+            triangles.add(at(i, from), fromI, at(j, from), fromJ, at(j, to), toJ);
+            triangles.add(at(i, from), fromI, at(j, to), toJ, at(i, to), toI);
         };
-        if (core > 0.f) { strip(-core, shown, core, shown); }
-        strip(core, shown, core + Feather, clear);
-        strip(-core, shown, -core - Feather, clear);
+        if (core > 0.f) { strip(-core, shownI, shownJ, core, shownI, shownJ); }
+        strip(core, shownI, shownJ, core + Feather, clearI, clearJ);
+        strip(-core, shownI, shownJ, -core - Feather, clearI, clearJ);
     }
+}
+
+} // namespace detail
+
+// A closed outline, `thick` wide, centered on the points
+inline auto strokeClosed(const std::span<const Vector2> points, const float thick, const Color color) -> void
+{
+    if (color.a == 0) { return; }
+    detail::strokeClosed(points, thick, [color](std::size_t) { return color; });
+}
+
+// One color per point, interpolated along each edge (including the closing edge)
+inline auto strokeClosed(const std::span<const Vector2> points, const float thick, const std::span<const Color> colors)
+    -> void
+{
+    if (std::size(colors) != std::size(points)) { return; }
+    detail::strokeClosed(points, thick, [&](const std::size_t i) { return colors[i]; });
 }
 
 // A filled triangle
@@ -208,6 +235,50 @@ inline auto line(const Vector2 from, const Vector2 to, const float thick, const 
     const auto normal = Vector2{-d.y / length * width * 0.5f, d.x / length * width * 0.5f};
     const auto points = std::array{add(from, normal), add(to, normal), sub(to, normal), sub(from, normal)};
     fillConvexPolygon(points, thick < Feather ? faded(color, thick / Feather) : color);
+}
+
+// A plus rotated clockwise by `angle` radians, with one soft edge around its silhouette.
+inline auto cross(const Vector2 center, const float arm, const float thick, const float angle, const Color color)
+    -> void
+{
+    using namespace detail;
+    if (arm <= 0.f or thick <= 0.f or color.a == 0) { return; }
+    const auto half = std::min(std::max(thick, Feather) * 0.5f, arm);
+    const auto shown = thick < Feather ? faded(color, thick / Feather) : color;
+    const auto clear = transparent(color);
+    const auto cosine = std::cos(angle);
+    const auto sine = std::sin(angle);
+    const auto outline = [&](const float tip, const float side) {
+        auto points = std::array<Vector2, 12>{
+            {{-side, -tip},
+             {side, -tip},
+             {side, -side},
+             {tip, -side},
+             {tip, side},
+             {side, side},
+             {side, tip},
+             {-side, tip},
+             {-side, side},
+             {-tip, side},
+             {-tip, -side},
+             {-side, -side}}};
+        for (auto& [x, y] : points) {
+            const auto rotated = Vector2{cosine * x - sine * y, sine * x + cosine * y};
+            x = center.x + rotated.x;
+            y = center.y + rotated.y;
+        }
+        return points;
+    };
+    const auto soft = Feather * 0.5f;
+    const auto inner = outline(std::max(0.f, arm - soft), std::max(0.f, half - soft));
+    const auto outer = outline(arm + soft, half + soft);
+    const auto triangles = Triangles{static_cast<int>(inner.size() * 3)};
+    for (auto i = 0uz; i < inner.size(); ++i) {
+        const auto j = (i + 1) % inner.size();
+        triangles.add(center, shown, inner[i], shown, inner[j], shown);
+        triangles.add(inner[i], shown, inner[j], shown, outer[j], clear);
+        triangles.add(inner[i], shown, outer[j], clear, outer[i], clear);
+    }
 }
 
 // The points of a circle: about one every 2 pixels

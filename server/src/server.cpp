@@ -2271,24 +2271,62 @@ auto handlePartyInvite(Server& server, const ChannelPtr& ch, const PlayerSession
     PREF_DD(session.tableId, fromId, toId);
     const auto kind = invite->kind();
     // a player asks to be let into the party of the friend, or calls the friend to theirs
-    auto table = kind == PartyInviteKind::JOIN_REQUEST
-        ? co_await server.shared.requestJoin(session.tableId, fromId, session.id, toId)
-        : co_await server.shared.invite(session.tableId, fromId, session.id, toId);
+    auto generation = std::uint64_t{};
+    auto table = std::expected<TablePtr, std::string>{std::unexpected{std::string{}}};
+    if (kind == PartyInviteKind::JOIN_REQUEST) {
+        auto request
+            = co_await server.shared.requestJoin(session.tableId, fromId, session.id, toId, invite->join_request_id());
+        if (request) {
+            generation = request->second;
+            table = std::move(request->first);
+        } else {
+            table = std::unexpected{std::move(request.error())};
+        }
+    } else {
+        table
+            = co_await server.shared.invite(session.tableId, fromId, session.id, toId, kind, invite->join_request_id());
+    }
     auto error = std::string{};
     if (table) {
         const auto sch = (*table)->sch;
         const auto isDelivered = co_await stdx::starts_on(
             sch,
             deliverPartyInvite(
-                std::move(*table), toId, makePartyInvite(session.tableId, fromId, session.playerName, toId, kind)));
+                std::move(*table),
+                toId,
+                makePartyInvite(session.tableId, fromId, session.playerName, toId, kind, invite->join_request_id())));
         if (isDelivered) { co_return; }
-        if (kind != PartyInviteKind::JOIN_REQUEST) { std::ignore = co_await server.shared.dropInvite(fromId, toId); }
+        if (kind == PartyInviteKind::JOIN_REQUEST) {
+            co_await server.shared.dropFailedJoinRequest(fromId, toId, generation);
+        } else {
+            std::ignore = co_await server.shared.dropInvite(fromId, toId);
+        }
         error = PlayerIsBusy;
     } else {
         error = std::move(table.error());
     }
     PREF_I("{}, {}, {}, error: {}", PREF_V(session.tableId), PREF_V(fromId), PREF_V(toId), error);
-    co_await sendToOne(ch, makePartyInviteReply(session.tableId, fromId, toId, PartyInviteState::INVITE_FAILED, error));
+    if (kind == PartyInviteKind::JOIN_ACCEPTED) {
+        co_await sendToOne(ch, makePartyError(session.tableId, std::move(error)));
+        co_return;
+    }
+    co_await sendToOne(
+        ch,
+        makePartyInviteReply(
+            session.tableId, fromId, toId, PartyInviteState::INVITE_FAILED, error, invite->join_request_id()));
+}
+
+auto handleCancelPartyInvite(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto cancel = makeSessionMethod<CancelPartyInvite>(session, msg, &CancelPartyInvite::from_player_id);
+    if (not cancel) { co_return; }
+    const auto toId = PlayerId{cancel->to_player_id()};
+    auto table = co_await server.shared.cancelPartyInvite(
+        session.tableId, session.playerId, session.id, toId, cancel->kind(), cancel->join_request_id());
+    if (not table) { co_return; }
+    const auto sch = table->sch;
+    co_await stdx::starts_on(
+        sch, deliverPartyInviteReply(std::move(table), toId, makeMessage(*cancel).SerializeAsString()));
 }
 
 auto handlePartyInviteReply(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
@@ -2306,10 +2344,14 @@ auto handlePartyInviteReply(Server& server, const ChannelPtr& ch, PlayerSession&
         co_await changeTable(server, ch, session, ToParty{.inviterId = std::move(fromId)});
         co_return;
     }
-    auto table = co_await server.shared.dropInvite(fromId, session.playerId);
+    auto table = reply->join_request_id() != 0
+        ? co_await server.shared.declineJoinRequest(
+              session.tableId, session.playerId, session.id, fromId, reply->join_request_id())
+        : co_await server.shared.dropInvite(fromId, session.playerId);
     if (not table) { co_return; }
     const auto sch = table->sch;
-    auto declined = makePartyInviteReply(session.tableId, fromId, session.playerId, PartyInviteState::INVITE_DECLINED);
+    auto declined = makePartyInviteReply(
+        session.tableId, fromId, session.playerId, PartyInviteState::INVITE_DECLINED, {}, reply->join_request_id());
     co_await stdx::starts_on(sch, deliverPartyInviteReply(std::move(table), std::move(fromId), std::move(declined)));
 }
 
@@ -3186,6 +3228,7 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     if (method == "CancelFriendRequest") { co_await handleCancelFriendRequest(server, session, *msg); co_return; }
     if (method == "RemoveFriend") { co_await handleRemoveFriend(server, session, *msg); co_return; }
     if (method == "PartyInvite") { co_await handlePartyInvite(server, ch, session, *msg); co_return; }
+    if (method == "CancelPartyInvite") { co_await handleCancelPartyInvite(server, session, *msg); co_return; }
     if (method == "PartyInviteReply") { co_await handlePartyInviteReply(server, ch, session, *msg); co_return; }
     if (method == "FindMatch") { co_await handleFindMatch(server, ch, session, *msg); co_return; }
     if (method == "LeaveParty") { co_await handleLeaveParty(server, ch, session, *msg); co_return; }

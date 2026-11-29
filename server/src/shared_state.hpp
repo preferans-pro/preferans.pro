@@ -289,6 +289,7 @@ struct SharedState {
         const auto& incoming = store.incomingFriendRequests(playerId);
         related.insert(std::end(related), std::begin(incoming), std::end(incoming));
         dropInvitesOf(playerId);
+        dropJoinRequestsOf(playerId);
         friendSubscribers.erase(playerId);
         if (not store.removeUser(playerId)) { co_return false; }
         // of nobody, or of the administrator: what the player did to their account went with it, this stays (without
@@ -786,6 +787,7 @@ struct SharedState {
         disconnectedPlayers.erase(playerId);
         friendSubscribers.erase(playerId);
         dropInvitesOf(playerId);
+        dropJoinRequestsOf(playerId);
         const auto closed = leaveLobby(tableId, playerId);
         if (oldLobby) { notifyFriends(*oldLobby); }
         co_return closed ? Unseated::Closed : Unseated::Left;
@@ -801,6 +803,7 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (not holdsSeat(tableId, playerId, sessionId)) { co_return false; }
+        dropJoinRequestsOf(playerId);
         if (disconnectedPlayers.emplace(playerId).second) { notifyFriendsOf(playerId); }
         co_return true;
     }
@@ -817,6 +820,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         auto moved = moveSeat(tableId, playerId, sessionId, target);
         if (moved) {
+            dropJoinRequestsOf(playerId);
             userByPlayerId(std::as_const(store), playerId) | OnValue([&](const User& user) {
                 moved->playerName = PlayerName{user.player_name()};
                 moved->subscription = user.subscription();
@@ -954,6 +958,7 @@ struct SharedState {
         for (const auto& [invitedId, inviterId] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
             while (takeInvite(invitedId, inviterId)) { }
             if (const auto partyId = lobbies->findByPlayer(inviterId)) { eraseInvite(invitedId, *partyId); }
+            joinRequests.erase({PlayerId{invitedId}, PlayerId{inviterId}});
         }
         notifyPlayers({playerId, friendId});
         co_return true;
@@ -963,13 +968,28 @@ struct SharedState {
     // friend, where the invitation is passed on to them. Whoever is in the party invites their own friends: the
     // invited one doesn't have to be a friend of the others.
     [[nodiscard]] auto invite(
-        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const PlayerIdView friendId)
-        -> task<std::expected<TablePtr, std::string>>
+        const TableId tableId,
+        const PlayerIdView playerId,
+        const SessionId sessionId,
+        const PlayerIdView friendId,
+        const PartyInviteKind kind = PartyInviteKind::INVITE,
+        const std::uint64_t joinRequestId = 0) -> task<std::expected<TablePtr, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return error(NotSeated); }
+        if (kind == PartyInviteKind::JOIN_ACCEPTED) {
+            const auto request = joinRequests.find({PlayerId{friendId}, PlayerId{playerId}});
+            const auto requesterTable = lobbies->findByPlayer(friendId);
+            if (request == std::end(joinRequests)
+                or not requesterTable
+                or request->second.requesterTable != *requesterTable
+                or request->second.recipientTable != tableId
+                or request->second.id != joinRequestId) {
+                co_return error(InvitationExpired);
+            }
+        }
         // NOLINTNEXTLINE(readability-suspicious-call-argument)
         if (not areFriends(store, playerId, friendId) or not areFriends(store, friendId, playerId)) {
             co_return error(NotFriends);
@@ -981,17 +1001,25 @@ struct SharedState {
         // a friend whose connection is gone can't answer, and nothing would remind them when they come back
         if (not table or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
         if (friendTableId == tableId) { co_return error(PlayerIsBusy); } // is in the party already
-        invites[PlayerId{friendId}][tableId].insert(PlayerId{playerId});
+        if (kind == PartyInviteKind::JOIN_ACCEPTED) {
+            const auto request = joinRequests.find({PlayerId{friendId}, PlayerId{playerId}});
+            joinRequests.erase(request);
+        } else if (kind != PartyInviteKind::INVITE) {
+            co_return error(InvitationExpired);
+        }
+        invites[PlayerId{friendId}][tableId][PlayerId{playerId}] = kind;
         invitesByTable[tableId].insert(PlayerId{friendId});
         co_return table;
     }
 
     // The player, who sits alone at the table with that session, asks a friend to be let into the party of the
-    // friend. Returns the table of the friend, where they are asked. Nothing is kept: the friend lets the player in
-    // by inviting them.
+    // friend. Returns the table of the friend and a generation for delivery failure cleanup.
     [[nodiscard]] auto requestJoin(
-        const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const PlayerIdView friendId)
-        -> task<std::expected<TablePtr, std::string>>
+        const TableId tableId,
+        const PlayerIdView playerId,
+        const SessionId sessionId,
+        const PlayerIdView friendId,
+        const std::uint64_t joinRequestId) -> task<std::expected<std::pair<TablePtr, std::uint64_t>, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
@@ -1011,16 +1039,80 @@ struct SharedState {
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         auto table = tableById(*partyId);
         if (not table) { co_return error(PlayerIsOffline); }
-        co_return table;
+        const auto generation = ++lastJoinRequest;
+        joinRequests.insert_or_assign(
+            std::pair{PlayerId{playerId}, PlayerId{friendId}},
+            JoinRequest{tableId, *partyId, generation, joinRequestId});
+        co_return std::pair{std::move(table), generation};
     }
 
-    // The invitation of the player into the party of the one who invited them is no more: it is declined, or didn't
-    // reach them. So is declined a request of the one named as who invited to be let into the party of the player,
-    // of which nothing is kept. Returns the table of the one who invited or asked, to tell them, if the invitation
-    // was there or the two are friends.
+    [[nodiscard]] auto cancelPartyInvite(
+        const TableId tableId,
+        const PlayerIdView playerId,
+        const SessionId sessionId,
+        const PlayerIdView friendId,
+        const PartyInviteKind kind,
+        const std::uint64_t joinRequestId) -> task<TablePtr>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not holdsSeat(tableId, playerId, sessionId)) { co_return nullptr; }
+        if (kind == PartyInviteKind::JOIN_REQUEST) {
+            const auto it = joinRequests.find({PlayerId{playerId}, PlayerId{friendId}});
+            if (it == std::end(joinRequests)
+                or it->second.requesterTable != tableId
+                or it->second.id != joinRequestId) {
+                co_return nullptr;
+            }
+            joinRequests.erase(it);
+            const auto target = lobbies->findByPlayer(friendId);
+            co_return target ? tableById(*target) : nullptr;
+        }
+        if (kind != PartyInviteKind::INVITE) { co_return nullptr; }
+        const auto it = invites.find(friendId);
+        if (it == std::end(invites)) { co_return nullptr; }
+        const auto party = it->second.find(tableId);
+        if (party == std::end(it->second)) { co_return nullptr; }
+        const auto sender = party->second.find(playerId);
+        if (sender == std::end(party->second) or sender->second != PartyInviteKind::INVITE) { co_return nullptr; }
+        party->second.erase(sender);
+        if (party->second.empty()) { eraseInvite(friendId, tableId); }
+        const auto target = lobbies->findByPlayer(friendId);
+        co_return target ? tableById(*target) : nullptr;
+    }
+
+    auto dropFailedJoinRequest(const PlayerIdView playerId, const PlayerIdView friendId, const std::uint64_t generation)
+        -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto it = joinRequests.find({PlayerId{playerId}, PlayerId{friendId}});
+        if (it != std::end(joinRequests) and it->second.generation == generation) { joinRequests.erase(it); }
+    }
+
+    [[nodiscard]] auto declineJoinRequest(
+        const TableId tableId,
+        const PlayerIdView recipientId,
+        const SessionId sessionId,
+        const PlayerIdView requesterId,
+        const std::uint64_t id) -> task<TablePtr>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not holdsSeat(tableId, recipientId, sessionId)) { co_return nullptr; }
+        const auto it = joinRequests.find({PlayerId{requesterId}, PlayerId{recipientId}});
+        if (it == std::end(joinRequests) or it->second.recipientTable != tableId or it->second.id != id) {
+            co_return nullptr;
+        }
+        joinRequests.erase(it);
+        const auto target = lobbies->findByPlayer(requesterId);
+        co_return target ? tableById(*target) : nullptr;
+    }
+
+    // Drop an invitation after a decline or failed delivery. Legacy declines have no join request ID, so
+    // also clear any zero-ID join request for the same pair. Returns the table of the one who invited or asked.
     [[nodiscard]] auto dropInvite(const PlayerIdView inviterId, const PlayerIdView playerId) -> task<TablePtr>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        const auto request = joinRequests.find({PlayerId{inviterId}, PlayerId{playerId}});
+        if (request != std::end(joinRequests) and request->second.id == 0) { joinRequests.erase(request); }
         // the invitation is gone wherever the one who invited is now, and they are told where they are
         const auto wasInvited = takeInvite(playerId, inviterId).has_value();
         const auto inviterTableId = lobbies->findByPlayer(inviterId);
@@ -1191,6 +1283,7 @@ struct SharedState {
         disconnectedPlayers.clear();
         invites.clear();
         invitesByTable.clear();
+        joinRequests.clear();
         co_return closing;
     }
 
@@ -1221,10 +1314,19 @@ struct SharedState {
     GameStore store;
     std::unique_ptr<LobbyDirectory> lobbies;
     // The parties a player is invited to, with who invited them, and who is invited to a party. An invitation is to
-    // the party, whoever of it invited: it lasts until it is answered, the party is no more, or the invited player is
-    // gone. The answer names who invited, who may have left the party meanwhile: it finds the party by them.
-    std::map<PlayerId, std::map<TableId, std::set<PlayerId, std::less<>>>, std::less<>> invites;
+    // the party, whoever of it invited: it lasts until it is answered, all inviters withdraw, the party is no more,
+    // or the invited player is gone. The answer names who invited, who may have left the party meanwhile: it finds
+    // the party by them.
+    std::map<PlayerId, std::map<TableId, std::map<PlayerId, PartyInviteKind, std::less<>>>, std::less<>> invites;
     std::map<TableId, std::set<PlayerId>> invitesByTable;
+    struct JoinRequest {
+        TableId requesterTable;
+        TableId recipientTable;
+        std::uint64_t generation;
+        std::uint64_t id;
+    };
+    std::map<std::pair<PlayerId, PlayerId>, JoinRequest> joinRequests;
+    std::uint64_t lastJoinRequest{};
     std::map<TableId, TablePtr> tables;
     std::function<TablePtr(TableId)> makeTable; // the shared state doesn't know what a table is made of
     std::size_t maxTables = DefaultMaxTables;
@@ -1251,6 +1353,12 @@ struct SharedState {
     exec::async_scope saves;
 
 private:
+    auto dropJoinRequestsOf(const PlayerIdView playerId) -> void
+    {
+        std::erase_if(joinRequests, [&](const auto& entry) {
+            return entry.first.first == playerId or entry.first.second == playerId;
+        });
+    }
     // See `move`: the seat changes, the player is filled in by the caller
     [[nodiscard]] auto moveSeat(
         const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const MoveTarget& target)

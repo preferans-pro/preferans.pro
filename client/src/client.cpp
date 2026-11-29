@@ -65,6 +65,7 @@ void prefDrawTextEx(Font font, const char* text, Vector2 position, float fontSiz
 #include <mdspan>
 #include <numbers>
 #include <numeric>
+#include <random>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -1600,9 +1601,52 @@ struct FriendsPanel {
     std::vector<PendingFriendRequest> outgoing; // whom the player has asked
     bool hasSnapshot{}; // the server has told who the friends are since the login
     std::uint64_t viewerTableId{};
-    static constexpr auto AnswerTimeout = 30.0; // seconds
     std::size_t firstRow{}; // the row the shown rows start with
-    std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
+    struct PartyAction {
+        PartyInviteKind kind{};
+        std::uint64_t joinRequestId{};
+
+        auto operator==(const PartyAction&) const -> bool = default;
+    };
+    std::map<PlayerId, PartyAction> invited;
+
+    struct InviteTween {
+        float from{};
+        bool to{};
+        std::optional<double> startedAt;
+
+        [[nodiscard]] auto value(const double now, const double duration) const -> float
+        {
+            const auto end = to ? 1.f : 0.f;
+            if (not startedAt) { return end; }
+            const auto t = static_cast<float>(std::clamp((now - *startedAt) / duration, 0.0, 1.0));
+            return std::lerp(from, end, t * t * (3.f - 2.f * t));
+        }
+
+        auto aim(const bool target, const double now, const double duration, const float minimum = 0.f) -> void
+        {
+            if (to == target) { return; }
+            from = std::max(minimum, value(now, duration));
+            to = target;
+            startedAt = now;
+        }
+    };
+    struct InviteMotion {
+        InviteTween reveal;
+        InviteTween pending;
+        InviteTween cancel;
+        bool isDrawn{};
+    };
+    std::map<PlayerId, InviteMotion> inviteMotion;
+    struct InvitePress {
+        PlayerId id;
+        PartyAction action;
+        bool isCancel{};
+        bool isArmed{};
+    };
+    std::optional<InvitePress> invitePress;
+    bool pointsAtInvite{};
+
     std::optional<PlayerId> friendToRemove;
     // the confirmation of the removal, moved by its title bar (see `windowTable`); placed when it is opened
     struct RemoveConfirmation {
@@ -1621,6 +1665,9 @@ struct FriendsPanel {
         hasSnapshot = false;
         viewerTableId = 0;
         invited.clear();
+        inviteMotion.clear();
+        invitePress.reset();
+        pointsAtInvite = false;
         friendToRemove.reset();
         requestedAt = -RefreshPeriod;
     }
@@ -1675,12 +1722,21 @@ struct FindFriendsWindow {
 struct PartyInvitation {
     PlayerId fromId;
     PlayerName fromName;
-    bool isJoinRequest{}; // the friend asks to be let into the party of the player
+    PartyInviteKind kind{};
+    std::uint64_t joinRequestId{};
 };
 
 // The invitations to the parties of the friends, the oldest is shown
 struct PartyInvitePopUp {
     std::deque<PartyInvitation> invitations;
+    bool dismissedBeforeRedraw{};
+    bool dismissedDuringPress{}; // the release must not answer the next item shown in the same window
+
+    auto dismissIf(const auto& shouldDismiss) -> void
+    {
+        if (not invitations.empty() and shouldDismiss(invitations.front())) { dismissedBeforeRedraw = true; }
+        std::erase_if(invitations, shouldDismiss);
+    }
 };
 
 // A short message about the party or the match, or about the friends, shown for a while
@@ -2384,6 +2440,7 @@ auto raiseWindow(const WindowId id) -> void
     const auto& windows = ctx().windows;
     return not windows.isDragging
         and windows.hovered == id
+        and (id != WindowId::PartyPopUp or not ctx().partyInvitePopUp.dismissedDuringPress)
         and (not windows.isLeftGestureActive or windows.leftPressOwner == id);
 }
 
@@ -4480,23 +4537,49 @@ auto sendRemoveFriend(const PlayerId& friendId) -> void
     ctx().friendsPanel.invited.erase(friendId);
 }
 
+// Separate tabs and reloads start from different seeds, and reconnecting does not reset this counter.
+auto nextJoinRequestId() -> std::uint64_t
+{
+    static auto lastId = [] {
+        auto random = std::random_device{};
+        const auto high = std::uint64_t{random()};
+        const auto low = std::uint64_t{random()};
+        return ((high << 32) | low) >> 1;
+    }();
+    return ++lastId;
+}
+
 // Invites the friend to the party of the player, asks the friend to let the player into theirs, or lets in the
 // friend who has asked
-auto sendPartyInvite(const PlayerId& friendId, const PartyInviteKind kind = PartyInviteKind::INVITE) -> void
+auto sendPartyInvite(const PlayerId& friendId, const PartyInviteKind kind, const std::uint64_t joinRequestId) -> bool
 {
     auto invite = PartyInvite{};
     invite.set_kind(kind);
+    invite.set_join_request_id(joinRequestId);
     invite.set_from_player_id(ctx().myPlayerId);
     invite.set_to_player_id(friendId);
-    sendMessage(ctx().ws, makeMessage(invite));
+    return sendMessage(ctx().ws, makeMessage(invite));
 }
 
-auto sendPartyInviteReply(const PlayerId& fromId, const PartyInviteState state) -> void
+auto sendCancelPartyInvite(const PlayerId& friendId, const PartyInviteKind kind, const std::uint64_t joinRequestId)
+    -> bool
+{
+    auto cancel = CancelPartyInvite{};
+    cancel.set_from_player_id(ctx().myPlayerId);
+    cancel.set_to_player_id(friendId);
+    cancel.set_kind(kind);
+    cancel.set_join_request_id(joinRequestId);
+    return sendMessage(ctx().ws, makeMessage(cancel));
+}
+
+auto sendPartyInviteReply(const PlayerId& fromId, const PartyInviteState state, const std::uint64_t joinRequestId)
+    -> void
 {
     auto reply = PartyInviteReply{};
     reply.set_from_player_id(fromId);
     reply.set_to_player_id(ctx().myPlayerId);
     reply.set_state(state);
+    reply.set_join_request_id(joinRequestId);
     sendMessage(ctx().ws, makeMessage(reply));
 }
 
@@ -4669,7 +4752,7 @@ auto finishLogin(auto& response) -> void
     updateScoreboardTable();
     ctx().friendsPanel.clear();
     ctx().findFriendsWindow.hide();
-    ctx().partyInvitePopUp.invitations.clear();
+    ctx().partyInvitePopUp = {};
     ctx().partyNotice.clear();
     repeatPingPong();
     ctx().isLoggedIn = true;
@@ -5343,7 +5426,7 @@ auto handleFriends(const Message& msg) -> void
     rng::sort(panel.incoming, byName);
     rng::sort(panel.outgoing, byName);
     panel.viewerTableId = friends->viewer_table_id();
-    panel.friends.clear();
+    const auto oldFriends = std::exchange(panel.friends, {});
     for (const auto& f : friends->friends()) {
         panel.friends.push_back(
             {.id = PlayerId{f.player_id()},
@@ -5373,12 +5456,20 @@ auto handleFriends(const Message& msg) -> void
         }
         return std::tuple{not f.isOnline(), std::string_view{f.name}, std::uint64_t{0}};
     });
-    // a friend who has gone doesn't answer, nor does one who has taken too long
-    const auto now = ctx().window.GetTime();
+    // The server drops join requests when either side disconnects. Direct invitations wait until the friend is offline.
     std::erase_if(panel.invited, [&](const auto& entry) {
-        const auto& [id, askedAt] = entry;
-        return now - askedAt >= FriendsPanel::AnswerTimeout
-            or not rng::any_of(panel.friends, [&](const FriendEntry& f) { return f.id == id and f.isOnline(); });
+        const auto f = rng::find(panel.friends, entry.first, &FriendEntry::id);
+        return f == std::end(panel.friends)
+            or f->status == FriendStatus::OFFLINE
+            or (f->status == FriendStatus::DISCONNECTED and entry.second.kind == PartyInviteKind::JOIN_REQUEST);
+    });
+    ctx().partyInvitePopUp.dismissIf([&](const PartyInvitation& item) {
+        if (item.kind != PartyInviteKind::JOIN_REQUEST) { return false; }
+        const auto before = rng::find(oldFriends, item.fromId, &FriendEntry::id);
+        const auto after = rng::find(panel.friends, item.fromId, &FriendEntry::id);
+        return before != std::end(oldFriends)
+            and before->isOnline()
+            and (after == std::end(panel.friends) or not after->isOnline());
     });
     if (hadSnapshot and not ctx().isGameStarted) { noticeFriendRequests(oldIncoming, oldOutgoing); }
 }
@@ -5458,19 +5549,54 @@ auto handlePartyInvite(const Message& msg) -> void
 {
     const auto invite = makeMethod<PartyInvite>(msg);
     if (not invite) { return; }
-    auto& invitations = ctx().partyInvitePopUp.invitations;
+    auto& popUp = ctx().partyInvitePopUp;
     const auto fromId = PlayerId{invite->from_player_id()};
+    const auto kind = invite->kind();
+    const auto joinRequestId = invite->join_request_id();
     PREF_DD(fromId);
     // the friend lets the player into their party, as the player has asked: nothing to ask the player about
-    if (invite->kind() == PartyInviteKind::JOIN_ACCEPTED and ctx().friendsPanel.invited.contains(fromId)) {
-        sendPartyInviteReply(fromId, PartyInviteState::INVITE_ACCEPTED);
+    if (kind == PartyInviteKind::JOIN_ACCEPTED) {
+        auto& pending = ctx().friendsPanel.invited;
+        if (const auto it = pending.find(fromId); it != std::end(pending)
+            and it->second == FriendsPanel::PartyAction{PartyInviteKind::JOIN_REQUEST, joinRequestId}) {
+            sendPartyInviteReply(fromId, PartyInviteState::INVITE_ACCEPTED, joinRequestId);
+            pending.erase(it);
+            return;
+        }
+        // A non-legacy acceptance may have crossed a withdrawal. It is not a new invitation.
+        if (joinRequestId != 0) { return; }
+    }
+    auto item = PartyInvitation{
+        .fromId = fromId,
+        .fromName = PlayerName{invite->from_player_name()},
+        .kind = kind,
+        .joinRequestId = joinRequestId};
+    auto& invitations = popUp.invitations;
+    if (const auto it = rng::find_if(
+            invitations,
+            [&](const PartyInvitation& pending) { return pending.fromId == fromId and pending.kind == kind; });
+        it != std::end(invitations)) {
+        // The server keeps only the latest request from a friend. Don't let a press on the old one answer the new one.
+        if (kind == PartyInviteKind::JOIN_REQUEST and it->joinRequestId != joinRequestId) {
+            if (it == std::begin(invitations)) { popUp.dismissedBeforeRedraw = true; }
+            *it = std::move(item);
+        }
         return;
     }
-    if (rng::contains(invitations, fromId, &PartyInvitation::fromId)) { return; }
-    invitations.push_back(
-        {.fromId = fromId,
-         .fromName = PlayerName{invite->from_player_name()},
-         .isJoinRequest = invite->kind() == PartyInviteKind::JOIN_REQUEST});
+    invitations.push_back(std::move(item));
+}
+
+auto handleCancelPartyInvite(const Message& msg) -> void
+{
+    const auto cancel = makeMethod<CancelPartyInvite>(msg);
+    if (not cancel or cancel->to_player_id() != ctx().myPlayerId) { return; }
+    const auto kind = cancel->kind();
+    if (kind != PartyInviteKind::INVITE and kind != PartyInviteKind::JOIN_REQUEST) { return; }
+    ctx().partyInvitePopUp.dismissIf([&](const PartyInvitation& item) {
+        return item.fromId == cancel->from_player_id()
+            and item.kind == kind
+            and (kind != PartyInviteKind::JOIN_REQUEST or item.joinRequestId == cancel->join_request_id());
+    });
 }
 
 // The friend has declined the invitation, or it hasn't reached them
@@ -5481,7 +5607,16 @@ auto handlePartyInviteReply(const Message& msg) -> void
     const auto friendId = PlayerId{reply->to_player_id()};
     PREF_D("{}, state: {}, error: {}", PREF_V(friendId), PartyInviteState_Name(reply->state()), reply->error());
     auto& panel = ctx().friendsPanel;
-    panel.invited.erase(friendId);
+    const auto joinRequestId = reply->join_request_id();
+    const auto pending = panel.invited.find(friendId);
+    if (pending == std::end(panel.invited)) {
+        if (joinRequestId != 0) { return; }
+    } else {
+        const auto action = FriendsPanel::PartyAction{
+            joinRequestId == 0 ? PartyInviteKind::INVITE : PartyInviteKind::JOIN_REQUEST, joinRequestId};
+        if (pending->second != action) { return; }
+        panel.invited.erase(pending);
+    }
     if (reply->state() == PartyInviteState::INVITE_DECLINED) {
         const auto it = rng::find(panel.friends, friendId, &FriendEntry::id);
         const auto name = it != std::end(panel.friends) ? it->name : PlayerName{};
@@ -6414,6 +6549,7 @@ auto updateWindowSize() -> void
     PREF_X(OpenTalon) \
     PREF_X(OpenWhistPlay) \
     PREF_X(PartyInvite) \
+    PREF_X(CancelPartyInvite) \
     PREF_X(PartyInviteReply) \
     PREF_X(PartyState) \
     PREF_X(PingPong) \
@@ -6498,6 +6634,11 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     PREF_I("wasClean: {}, code: {}, reason: {}", e->wasClean, getCloseReason(e->code), e->reason);
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
+    std::erase_if(ctx().friendsPanel.invited, [](const auto& entry) {
+        return entry.second.kind == PartyInviteKind::JOIN_REQUEST;
+    });
+    ctx().partyInvitePopUp.dismissIf(
+        [](const PartyInvitation& item) { return item.kind == PartyInviteKind::JOIN_REQUEST; });
     auto& pause = ctx().gamePause;
     pause.needsSnapshot = pause.hasState;
     pause.suppressActionRelease = true;
@@ -10013,7 +10154,7 @@ enum class FriendsRowKind : std::uint8_t {
     IncomingHeading, // over the requests the player has got, with how many there are
     Incoming, // a request the player has got: ✓ accepts it, ✗ declines it
     NoFriends,
-    Friend, // `+` invites the friend, ✗ on the hovered row removes them
+    Friend, // `+` invites the friend or asks to join their party; ✗ on the hovered row removes them
     OutgoingHeading,
     Outgoing, // a request the player has sent, which waits for the answer: ✗ withdraws it
 };
@@ -10052,6 +10193,166 @@ auto drawRowButton(
     return isClicked and isEnabled;
 }
 
+// Walk the rounded outline by distance, not angle, so the highlight doesn't speed up on the straight edges.
+auto drawPartyInviteTrail(
+    const r::Rectangle& bounds, const float radius, const float width, const Color color, const double now) -> void
+{
+    const auto path = smooth::roundedRectanglePoints(bounds - width, radius - width * 0.5f);
+    auto distance = std::vector<float>{0.f};
+    distance.reserve(path.size() + 1);
+    for (auto i = 0uz; i < path.size(); ++i) {
+        distance.push_back(distance.back() + Vector2Distance(path[i], path[(i + 1) % path.size()]));
+    }
+    constexpr auto lapTime = 1.55; // seconds clockwise around the button
+    constexpr auto headFade = 0.08f; // short fade from the head into the tail
+    constexpr auto minOpacity = 0.20f; // the dimmest part is still visible
+    const auto head = static_cast<float>(std::fmod(now, lapTime) / lapTime);
+    const auto pointAt = [&](const float phase) {
+        const auto offset = (phase - std::floor(phase)) * distance.back();
+        const auto next = std::upper_bound(distance.begin(), distance.end(), offset);
+        const auto i = std::min(static_cast<std::size_t>(next - distance.begin() - 1), path.size() - 1);
+        const auto t = (offset - distance[i]) / (distance[i + 1] - distance[i]);
+        return Vector2Lerp(path[i], path[(i + 1) % path.size()], t);
+    };
+    // Sample the color ramp along the loop, retaining the original corner vertices.
+    constexpr auto samples = 48;
+    auto phases = std::vector<float>{0.f, headFade};
+    phases.reserve(samples + path.size() + 2);
+    for (auto i = 1; i < samples; ++i) { phases.push_back(static_cast<float>(i) / static_cast<float>(samples)); }
+    for (auto i = 0uz; i < path.size(); ++i) {
+        const auto offset = distance[i] / distance.back() - head;
+        const auto phase = offset - std::floor(offset);
+        if (phase > 0.0001f and phase < 0.9999f) { phases.push_back(phase); }
+    }
+    rng::sort(phases);
+    auto points = std::vector<Vector2>{};
+    auto colors = std::vector<Color>{};
+    points.reserve(phases.size());
+    colors.reserve(phases.size());
+    auto previous = -1.f;
+    for (const auto phase : phases) {
+        if (phase - previous < 0.0001f) { continue; }
+        previous = phase;
+        const auto fade = phase < headFade ? 1.f - phase / headFade : (phase - headFade) / (1.f - headFade);
+        const auto opacity = fade * fade * (3.f - 2.f * fade);
+        points.push_back(pointAt(head + phase));
+        auto ink = color;
+        ink.a = static_cast<unsigned char>(std::lround(color.a * std::lerp(minOpacity, 1.f, opacity)));
+        colors.push_back(ink);
+    }
+    smooth::strokeClosed(points, width, colors);
+}
+
+auto drawPartyInviteButton(
+    const r::Rectangle& button,
+    const Color rowFill,
+    const PlayerId& id,
+    const FriendsPanel::PartyAction action,
+    const double now,
+    const bool isRowHovered,
+    const bool isShownOnHover,
+    const bool canSend,
+    const bool isPending) -> void
+{
+    auto& panel = ctx().friendsPanel;
+    const auto isInvite = action.kind == PartyInviteKind::INVITE;
+    const auto isRevealedByHover = isRowHovered and isShownOnHover;
+    const auto pointsAtButton = isRevealedByHover and r::Mouse::GetPosition().CheckCollision(button);
+    const auto isActionHovered = pointsAtButton and ctx().ws != 0 and (isPending or canSend);
+    auto pending = isPending;
+    if (isActionHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        panel.invitePress
+            = FriendsPanel::InvitePress{.id = id, .action = action, .isCancel = isPending, .isArmed = true};
+    }
+    auto& press = panel.invitePress;
+    if (press and press->id == id) {
+        press->isArmed
+            = press->isArmed and isActionHovered and press->action == action and press->isCancel == isPending;
+        if (press->isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+            auto captured = press->action;
+            if (press->isCancel) {
+                if (sendCancelPartyInvite(id, captured.kind, captured.joinRequestId)) {
+                    panel.invited.erase(id);
+                    pending = false;
+                }
+            } else {
+                if (captured.kind == PartyInviteKind::JOIN_REQUEST) { captured.joinRequestId = nextJoinRequestId(); }
+                if (sendPartyInvite(id, captured.kind, captured.joinRequestId)) {
+                    panel.invited.insert_or_assign(id, captured);
+                    pending = true;
+                }
+            }
+        }
+    }
+    // After withdrawing, the row can still be here even though a new invitation is unavailable.
+    const auto isEnabled = (canSend or pending) and ctx().ws != 0;
+    if (pointsAtButton and isEnabled) {
+        panel.pointsAtInvite = true;
+        const auto tooltip = isInvite ? (pending ? GameText::PartyInvitePending : GameText::InviteToParty)
+                                      : (pending ? GameText::PartyJoinRequestPending : GameText::AskToJoinParty);
+        ctx().tooltip = ctx().localizeText(tooltip);
+    }
+
+    const auto isVisible = isRevealedByHover or pending;
+    auto it = panel.inviteMotion.find(id);
+    if (not isVisible and it == panel.inviteMotion.end()) { return; }
+    if (it == panel.inviteMotion.end()) {
+        it = panel.inviteMotion.try_emplace(id).first;
+        // A pending button returns fully visible when its row scrolls back into view.
+        it->second.reveal.to = isPending;
+        it->second.pending.to = isPending;
+    }
+    auto& motion = it->second;
+    motion.isDrawn = true;
+    constexpr auto revealDuration = 0.15;
+    constexpr auto morphDuration = 0.18;
+    const auto wasHidden = motion.reveal.value(now, revealDuration) <= 0.f;
+    motion.reveal.aim(isVisible, now, revealDuration, isVisible and wasHidden ? 0.5f : 0.f);
+    motion.pending.aim(pending, now, morphDuration);
+    motion.cancel.aim(pending and isActionHovered, now, morphDuration);
+    const auto alpha = motion.reveal.value(now, revealDuration);
+    if (alpha <= 0.f) {
+        panel.inviteMotion.erase(it);
+        return;
+    }
+    const auto scale = std::max(alpha, 0.5f);
+    constexpr auto visualSize = 40.f;
+    const auto box = button - (button.width - visualSize * scale);
+    const auto pendingMix = motion.pending.value(now, morphDuration);
+    const auto cancelMix = motion.cancel.value(now, morphDuration);
+    const auto green = greenColor();
+    // Soften the scheme's green without making the idle button much darker.
+    const auto gray
+        = static_cast<unsigned char>(std::lround(0.2126f * green.r + 0.7152f * green.g + 0.0722f * green.b));
+    const auto idleGreen = ColorLerp(green, Color{gray, gray, gray, green.a}, 0.30f);
+    auto fill = ColorLerp(readableTextToward(idleGreen, BLACK, luminance(WHITE)), idleGreen, 0.16f);
+    if (isActionHovered and isEnabled and not pending) {
+        const auto isHeld = press and press->isArmed and press->id == id and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
+        fill = ColorLerp(fill, BLACK, isHeld ? 0.22f : 0.10f);
+    }
+    if (not isEnabled) { fill = getGuiColor(BUTTON, BASE_COLOR_DISABLED); }
+    constexpr auto borderWidth = 1.5f;
+    const auto radius = 4.5f * scale;
+    roundedWindowUi::surface(
+        box,
+        radius,
+        Fade(ColorLerp(fill, rowFill, pendingMix), alpha),
+        Fade(ColorLerp(ColorLerp(fill, BLACK, 0.16f), rowFill, pendingMix), alpha),
+        borderWidth * scale);
+    if (pendingMix > 0.f) { drawPartyInviteTrail(box, radius, 3.f * scale, Fade(green, pendingMix * alpha), now); }
+
+    const auto idleInk = isEnabled ? WHITE : static_cast<Color>(getGuiColor(BUTTON, TEXT_COLOR_DISABLED));
+    const auto pendingInk = fieldTextColor(ColorLerp(green, rowFill, 0.15f), rowFill);
+    const auto cancelInk = redColor();
+    const auto greenMix = std::max(0.f, pendingMix - cancelMix) / std::max(1.f - cancelMix, 0.001f);
+    const auto ink = Fade(ColorLerp(ColorLerp(idleInk, pendingInk, greenMix), cancelInk, cancelMix), alpha);
+    const auto center = Vector2{button.x + button.width * 0.5f, button.y + button.height * 0.5f};
+    const auto angle = cancelMix * 135.f * DEG2RAD;
+    const auto arm = 9.f * scale;
+    const auto stroke = 5.5f * scale;
+    smooth::cross(center, arm, stroke, angle, ink);
+}
+
 [[nodiscard]] auto formatFriendLastSeen(const std::int64_t seconds) -> std::string
 {
     const auto format = [](const GameText text, const std::int64_t count) {
@@ -10067,17 +10368,23 @@ auto drawRowButton(
 }
 
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
-// player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend to
-// the party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
+// player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend or
+// asks to join their party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
 // player has sent (✗ withdraws one). ADD FRIEND under them opens the window of FIND FRIENDS.
 auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
 {
-    if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
     auto& panel = ctx().friendsPanel;
-    if (const auto now = ctx().window.GetTime(); now - panel.requestedAt >= FriendsPanel::RefreshPeriod) {
+    if (not ctx().isLoggedIn or ctx().isGameStarted) {
+        panel.inviteMotion.clear();
+        panel.invitePress.reset();
+        return;
+    }
+    const auto now = ctx().window.GetTime();
+    if (now - panel.requestedAt >= FriendsPanel::RefreshPeriod) {
         panel.requestedAt = now;
         sendFriendsRequest();
     }
+    for (auto& [id, motion] : panel.inviteMotion) { motion.isDrawn = false; }
     static constexpr auto rowH = layout::ControlH;
     static constexpr auto pad = layout::Pad;
     static constexpr auto dotR = 7.92f;
@@ -10111,6 +10418,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         }
         const auto mousePos = r::Mouse::GetPosition();
         const auto isMouse = sceneOwnsMouse();
+        auto isScrolling = false;
+        auto rowHitRight = bounds.x + panelW;
         if (maxFirstRow > 0) {
             const auto trackH = rowH * rowCount;
             // as wide as the other scroll bars of the game, at the right edge inside the border
@@ -10119,12 +10428,18 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             const auto thumbH = trackH * rowCount / static_cast<float>(std::size(rows));
             // the bar is grabbed a little beside it as well, between the buttons and the edge of the panel
             const auto grab = r::Rectangle{track.x - pad * 0.3f, track.y, track.width + pad * 0.3f, trackH};
-            if (isMouse and r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) and mousePos.CheckCollision(grab)) {
+            rowHitRight = grab.x;
+            if (isMouse
+                and not panel.invitePress
+                and r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT)
+                and mousePos.CheckCollision(grab)) {
+                isScrolling = true;
                 const auto part = std::clamp((mousePos.y - track.y - thumbH * 0.5f) / (trackH - thumbH), 0.f, 1.f);
                 panel.firstRow = static_cast<std::size_t>(std::lround(part * static_cast<float>(maxFirstRow)));
             } else if (
                 const auto wheel = r::Mouse::GetWheelMove();
                 isMouse and wheel != 0.f and mousePos.CheckCollision(bounds)) {
+                isScrolling = true;
                 const auto row = static_cast<std::ptrdiff_t>(panel.firstRow) - (wheel > 0.f ? 1 : -1);
                 panel.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
             }
@@ -10266,6 +10581,26 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             case Friend: {
                 const auto f = panel.friends[row.index];
+                // Use the entire row except the scroll rail. The highlight is immediate and stays behind the
+                // avatar, text, party outline and both actions.
+                const auto isHovered = isMouse
+                    and not isScrolling
+                    and mousePos.y >= rowTop
+                    and mousePos.y < rowTop + rowH
+                    and mousePos.x >= bounds.x
+                    and mousePos.x < rowHitRight;
+                const auto panelFill = getGuiColor(BACKGROUND_COLOR);
+                const auto rowFill = isHovered ? ColorLerp(panelFill, getGuiColor(TEXT_COLOR_NORMAL), 0.09f)
+                                               : static_cast<Color>(panelFill);
+                if (isHovered) {
+                    constexpr auto inset = 2.f;
+                    const auto stripe = r::Rectangle{
+                        outlineLeft + inset,
+                        rowTop + inset,
+                        outlineRight - outlineLeft - 2.f * inset,
+                        rowH - 2.f * inset};
+                    roundedWindowUi::surface(stripe, 9.f, rowFill);
+                }
                 const auto isOnline = f.isOnline();
                 const auto isDisconnected = f.status == FriendStatus::DISCONNECTED;
                 const auto dot = r::Vector2{bounds.x + pad + dotR, centerY};
@@ -10327,7 +10662,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOnline); }
                     GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str());
                 }
-                const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
                 if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
                     panel.friendToRemove = f.id;
                     const auto popUp = lobbyPopUpRect();
@@ -10335,25 +10669,32 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     raiseWindow(WindowId::RemoveFriend);
                     break;
                 }
-                if (not isOnline or ctx().players.contains(f.id)) { break; }
-                if (panel.invited.contains(f.id)) {
-                    withGuiState(STATE_DISABLED, true, [&] { GuiLabel(button, "..."); });
-                    break;
-                }
-                // `+` invites a solo friend to the party of the player at once, and asks a friend who has a party to
-                // let the player, who is solo, into it
-                const auto canAct
-                    = isInParty ? (isSolo and f.partySize < static_cast<int>(NumberOfPlayers)) : canInvite;
-                if (drawRowButton(
-                        button, "+", isInParty ? GameText::AskToJoinParty : GameText::InviteToParty, isMouse, canAct)) {
-                    sendPartyInvite(f.id, isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE);
-                    panel.invited.insert_or_assign(f.id, ctx().window.GetTime());
+                const auto pending = panel.invited.find(f.id);
+                const auto isPending = pending != std::end(panel.invited);
+                const auto isReachable = isOnline and not ctx().players.contains(f.id);
+                const auto showsAction = isPending or isReachable;
+                if (showsAction or panel.inviteMotion.contains(f.id)) {
+                    // Pending uses its original direction even if the friend moves into or out of a party.
+                    const auto newKind = isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
+                    const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
+                    const auto canSend = isReachable
+                        and action.kind == newKind
+                        and (isInParty ? isSolo and f.partySize < static_cast<int>(NumberOfPlayers) : canInvite);
+                    const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
+                    drawPartyInviteButton(
+                        button, rowFill, f.id, action, now, pointsAtRow, showsAction, canSend, isPending);
                 }
                 break;
             }
             }
         }
     });
+    // A row that scrolled out is gone, not an animation on whatever now occupies its screen position.
+    std::erase_if(panel.inviteMotion, [](const auto& entry) { return not entry.second.isDrawn; });
+    if (panel.invitePress and not panel.inviteMotion.contains(panel.invitePress->id)) {
+        panel.invitePress->isArmed = false;
+    }
+    if (not IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { panel.invitePress.reset(); }
 }
 
 // Where the confirmation of REMOVE FRIEND is: opened where the lobby's pop-ups are (`lobbyPopUpRect`, as tall), then
@@ -10577,7 +10918,8 @@ auto drawPartyInvitePopUp() -> void
     }
     // not during a game: the server doesn't pass invitations on then, and the ones that came before wait
     if (std::empty(invitations) or ctx().isGameStarted) { return; }
-    const auto& [fromId, fromName, isJoinRequest] = invitations.front();
+    const auto& [fromId, fromName, kind, joinRequestId] = invitations.front();
+    const auto isJoinRequest = kind == PartyInviteKind::JOIN_REQUEST;
     const auto message = fmt::format(
         "{} {}", fromName, ctx().localizeText(isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty));
     const auto buttons
@@ -10588,16 +10930,10 @@ auto drawPartyInvitePopUp() -> void
     const auto isAccepted = clicked == PREF_OK_CLICK;
     if (isJoinRequest and isAccepted) {
         // the friend who has asked is let in by an invitation, which their side accepts by itself
-        sendPartyInvite(fromId, PartyInviteKind::JOIN_ACCEPTED);
-    } else if (isJoinRequest) {
-        auto reply = PartyInviteReply{}; // of the one who was asked to the one who asked
-        reply.set_from_player_id(fromId);
-        reply.set_to_player_id(ctx().myPlayerId);
-        reply.set_state(PartyInviteState::INVITE_DECLINED);
-        sendMessage(ctx().ws, makeMessage(reply));
+        sendPartyInvite(fromId, PartyInviteKind::JOIN_ACCEPTED, joinRequestId);
     } else {
         sendPartyInviteReply(
-            fromId, isAccepted ? PartyInviteState::INVITE_ACCEPTED : PartyInviteState::INVITE_DECLINED);
+            fromId, isAccepted ? PartyInviteState::INVITE_ACCEPTED : PartyInviteState::INVITE_DECLINED, joinRequestId);
     }
     invitations.pop_front();
 }
@@ -16440,19 +16776,30 @@ auto beginWindowFrame() -> void
             if (const auto& window = windowEntry(id); window.close and window.isOpen() and window.close()) { break; }
         }
     }
+    const auto mouse = r::Mouse::GetPosition();
+    auto& partyPopUp = ctx().partyInvitePopUp;
+    const auto wasDismissed = std::exchange(partyPopUp.dismissedBeforeRedraw, false);
+    // The old invitation can still be on screen when the network withdrawal and the next press arrive together.
+    const auto pointsAtDismissed = wasDismissed and windowUnderMouse(mouse) == WindowId::PartyPopUp;
     updateOpenWindows();
 
-    const auto mouse = r::Mouse::GetPosition();
     stack.isMouseActive = isMouseUsed();
     stack.hovered = windowUnderMouse(mouse);
     const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
     const auto isReleased = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     stack.isLeftGestureActive = isPressed or r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) or isReleased;
+    if (isPressed or not stack.isLeftGestureActive) {
+        partyPopUp.dismissedDuringPress = false;
+        ctx().friendsPanel.invitePress.reset();
+    }
     if (isPressed) {
         ctx().gamePause.suppressActionRelease = gameActionBlocked();
         ctx().gamePause.pressedId.reset();
-        stack.leftPressOwner = stack.hovered;
-        if (stack.hovered) { raiseWindow(*stack.hovered); }
+        stack.leftPressOwner = pointsAtDismissed ? std::optional{WindowId::PartyPopUp} : stack.hovered;
+        if (stack.leftPressOwner) { raiseWindow(*stack.leftPressOwner); }
+    }
+    if (wasDismissed and stack.isLeftGestureActive and stack.leftPressOwner == WindowId::PartyPopUp) {
+        partyPopUp.dismissedDuringPress = true;
     }
     // a window that is closed is not moved anymore
     auto wasDragging = false;
@@ -16573,6 +16920,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateTimeControl();
     const auto waitingForCards = isTableShown() and not cardPackReady(isAtlasDeck());
     auto tableDrawn = false;
+    ctx().friendsPanel.pointsAtInvite = false;
     if (not waitingForCards) {
         beginWindowFrame();
         handleMousePress();
@@ -16585,7 +16933,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     BeginMode2D(Camera2D{.offset = {0.f, 0.f}, .target = {0.f, 0.f}, .rotation = 0.f, .zoom = ctx().scale});
     if (not waitingForCards) {
         // The scene: the table or the lobby, and the toolbar, under the windows
-        setGuiMouseTarget(sceneOwnsMouse());
+        // A gesture begun on the custom invite control is not a raygui click on whatever it ends over.
+        setGuiMouseTarget(sceneOwnsMouse() and not ctx().friendsPanel.invitePress);
         const auto reservedTop = drawWelcomeScreen();
         drawLogoutButton();
         if (isTableShown()) {
@@ -16642,6 +16991,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawPendingTooltip();
         requestAvatars(); // of the players drawn in this frame
     }
+    SetMouseCursor(ctx().friendsPanel.pointsAtInvite ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     EndMode2D();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();

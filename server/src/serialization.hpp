@@ -257,11 +257,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const PlayerIdView fromId,
     const PlayerNameView fromName,
     const PlayerIdView toId,
-    const PartyInviteKind kind) -> std::string
+    const PartyInviteKind kind,
+    const std::uint64_t joinRequestId = 0) -> std::string
 {
     PREF_D("{}, {}, {}, kind: {}", PREF_V(tableId), PREF_V(fromId), PREF_V(toId), PartyInviteKind_Name(kind));
     auto result = PartyInvite{};
     result.set_kind(kind);
+    result.set_join_request_id(joinRequestId);
     result.set_from_player_id(fromId);
     result.set_from_player_name(fromName);
     result.set_to_player_id(toId);
@@ -273,7 +275,8 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const PlayerIdView fromId,
     const PlayerIdView toId,
     const PartyInviteState state,
-    const std::string_view error = {}) -> std::string
+    const std::string_view error = {},
+    const std::uint64_t joinRequestId = 0) -> std::string
 {
     PREF_D(
         "{}, {}, {}, state: {}, {}",
@@ -287,6 +290,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_to_player_id(toId);
     result.set_state(state);
     result.set_error(error);
+    result.set_join_request_id(joinRequestId);
     return makeMessage(result).SerializeAsString();
 }
 

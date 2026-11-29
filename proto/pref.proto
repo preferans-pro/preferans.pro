@@ -402,6 +402,15 @@ message PartyInvite {
   string from_player_name = 2;
   string to_player_id = 3;
   PartyInviteKind kind = 4;
+  uint64 join_request_id = 5; // echoed when accepting a join request
+}
+
+// The initiator withdraws an outstanding direct invitation or join request.
+message CancelPartyInvite {
+  string from_player_id = 1;
+  string to_player_id = 2;
+  PartyInviteKind kind = 3; // INVITE or JOIN_REQUEST
+  uint64 join_request_id = 4;
 }
 
 enum PartyInviteState {
@@ -417,6 +426,7 @@ message PartyInviteReply {
   string to_player_id = 2; // who was invited
   PartyInviteState state = 3;
   string error = 4;
+  uint64 join_request_id = 5; // echoed when declining a join request
 }
 
 // The player leaves the party, or stops looking for a match, and is solo again. The server sends it, empty, to the

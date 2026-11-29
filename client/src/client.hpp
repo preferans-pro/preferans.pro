@@ -447,7 +447,7 @@ enum class GameLang : std::size_t {
     PREF_X(HaveAccountLogIn, "Already have an account? Press Log In.", "Вже є акаунт? Натисніть «Логін».", "Уже есть аккаунт? Нажмите «Логин».")\
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
     PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
-    PREF_X(InviteToParty, "Invite to Party", "Запросити до групи", "Пригласить в группу")                              \
+    PREF_X(InviteToParty, "Invite to party", "Запросити до групи", "Пригласить в группу")                              \
     PREF_X(InvitesYouToParty, "invites you to a party.", "запрошує вас до групи.", "приглашает вас в группу.")         \
     PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \
     PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
@@ -455,7 +455,13 @@ enum class GameLang : std::size_t {
     PREF_X(NoFriends, "No friends yet", "Друзів ще немає", "Друзей пока нет")                                          \
     PREF_X(PLAY, "PLAY", "ГРАТИ", "ИГРАТЬ")                                                                            \
     PREF_X(PARTY, "PARTY", "ГРУПА", "ГРУППА")                                                                          \
+    PREF_X(PartyInvitePending, "Party invite pending\nClick to cancel invite", \
+          "Запрошення до групи очікує відповіді\nНатисніть, щоб скасувати запрошення", \
+          "Приглашение в группу ожидает ответа\nНажмите, чтобы отменить приглашение") \
     PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
+    PREF_X(PartyJoinRequestPending, "Join request pending\nClick to cancel request", \
+          "Запит на вступ очікує відповіді\nНатисніть, щоб скасувати запит", \
+          "Запрос на вступление ожидает ответа\nНажмите, чтобы отменить запрос") \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PauseGame, "Pause game", "Пауза", "Пауза")                                                                  \
     PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \
