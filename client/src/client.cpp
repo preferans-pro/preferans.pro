@@ -38,10 +38,20 @@ bool guiOwnsMouse = true;
 #define RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT 36
 #define RAYGUI_IMPLEMENTATION
 #define GetMousePosition guiMousePosition
+// The text, raygui's and raylib-cpp's too, drawn on whole pixels of the screen (`prefDrawTextCodepoint`)
+void prefDrawTextCodepoint(Font font, int codepoint, Vector2 position, float fontSize, Color tint);
+void prefDrawTextEx(Font font, const char* text, Vector2 position, float fontSize, float spacing, Color tint);
+#define DrawTextCodepoint(...) prefDrawTextCodepoint(__VA_ARGS__)
+#define DrawTextEx(...) prefDrawTextEx(__VA_ARGS__)
 #include <raygui.h>
 #undef GetMousePosition
 #include <raylib-cpp.hpp>
 #include <spdlog/spdlog.h>
+// The glyphs rasterized with hinting and between pixels (`rasterizeGlyphs`)
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_GLYPH_H
+#include FT_TRUETYPE_TABLES_H
 
 #include <algorithm>
 #include <cassert>
@@ -262,13 +272,248 @@ template<typename... Args>
     return resources("cards", "simple", languageDir, fmt::format("{}.png", name));
 }
 
-[[nodiscard]] auto loadCardTexture(const std::string& path) -> r::Texture
+// The scale the cards are made in: of the window, not above 1 (the art is of the size of the virtual screen)
+[[nodiscard]] auto cardScale() -> float;
+
+// The pixels the pictures of `loadScaledTexture` are made of, by their textures (which say they are of their sizes in
+// the virtual screen): what `drawScaledTexture` draws them in
+[[nodiscard]] auto scaledTexturePixels() -> std::map<unsigned int, r::Vector2>&
 {
-    auto image = r::Image{path};
-    if (image.width != static_cast<int>(CardWidth) or image.height != static_cast<int>(CardHeight)) {
-        image.Resize(static_cast<int>(CardWidth), static_cast<int>(CardHeight));
+    static auto pixels = std::map<unsigned int, r::Vector2>{};
+    return pixels;
+}
+
+// The picture made smaller, each pixel the average of the ones it covers (weighted by their alpha, so that the
+// transparent corners of a card don't darken its edge): as sharp as a smaller picture can be, without the blur of the
+// softer filters of stb_image_resize, raylib's
+auto shrinkByArea(r::Image& image, const int width, const int height) -> void
+{
+    image.Format(PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const auto sourceW = image.width;
+    const auto sourceH = image.height;
+    const auto* const source = static_cast<const unsigned char*>(image.data);
+    // the source pixels a pixel covers along an axis, with how much of each: from `first`, `weights`
+    struct Span {
+        int first{};
+        int count{};
+        int at{}; // of its weights in `weights`
+        float sum{};
+    };
+    const auto spans = [](const int count, const int limit, std::vector<float>& weights) {
+        const auto step = static_cast<float>(limit) / static_cast<float>(count);
+        auto result = std::vector<Span>(static_cast<std::size_t>(count));
+        for (auto i = 0; i < count; ++i) {
+            const auto from = static_cast<float>(i) * step;
+            const auto to = std::min(from + step, static_cast<float>(limit));
+            auto& span = result[static_cast<std::size_t>(i)];
+            span.first = static_cast<int>(from);
+            span.at = static_cast<int>(std::ssize(weights));
+            for (auto j = span.first; static_cast<float>(j) < to and j < limit; ++j) {
+                const auto weight
+                    = std::max(0.f, std::min(to, static_cast<float>(j + 1)) - std::max(from, static_cast<float>(j)));
+                weights.push_back(weight);
+                span.sum += weight;
+                ++span.count;
+            }
+        }
+        return result;
+    };
+    auto columnWeights = std::vector<float>{};
+    auto rowWeights = std::vector<float>{};
+    const auto columns = spans(width, sourceW, columnWeights);
+    const auto rows = spans(height, sourceH, rowWeights);
+    // The average is the same along one axis, then the other: the columns first, of each source row. Red, green and
+    // blue by alpha, and alpha, so that the transparent corners of a card don't darken its edge.
+    auto narrow = std::vector<std::array<float, 4>>(static_cast<std::size_t>(width * sourceH));
+    for (auto sy = 0; sy < sourceH; ++sy) {
+        const auto* const row = source + static_cast<std::ptrdiff_t>(sy) * sourceW * 4;
+        for (auto x = 0; x < width; ++x) {
+            const auto& span = columns[static_cast<std::size_t>(x)];
+            auto sum = std::array{0.f, 0.f, 0.f, 0.f};
+            for (auto k = 0; k < span.count; ++k) {
+                const auto* const pixel = row + static_cast<std::ptrdiff_t>(span.first + k) * 4;
+                const auto alpha = static_cast<float>(pixel[3]) * columnWeights[static_cast<std::size_t>(span.at + k)];
+                sum[0] += static_cast<float>(pixel[0]) * alpha;
+                sum[1] += static_cast<float>(pixel[1]) * alpha;
+                sum[2] += static_cast<float>(pixel[2]) * alpha;
+                sum[3] += alpha;
+            }
+            narrow[static_cast<std::size_t>(sy * width + x)] = sum;
+        }
     }
-    return image.LoadTexture();
+    auto pixels = static_cast<unsigned char*>(MemAlloc(static_cast<unsigned>(width * height * 4)));
+    for (auto y = 0; y < height; ++y) {
+        const auto& span = rows[static_cast<std::size_t>(y)];
+        for (auto x = 0; x < width; ++x) {
+            auto sum = std::array{0.f, 0.f, 0.f, 0.f};
+            for (auto k = 0; k < span.count; ++k) {
+                const auto& part = narrow[static_cast<std::size_t>((span.first + k) * width + x)];
+                const auto weight = rowWeights[static_cast<std::size_t>(span.at + k)];
+                for (auto c = 0uz; c < 4; ++c) { sum[c] += part[c] * weight; }
+            }
+            const auto area = span.sum * columns[static_cast<std::size_t>(x)].sum;
+            auto* const out = pixels + (static_cast<std::ptrdiff_t>(y) * width + x) * 4;
+            for (auto c = 0uz; c < 3; ++c) {
+                out[c] = sum[3] > 0.f ? static_cast<unsigned char>(std::lround(sum[c] / sum[3])) : 0;
+            }
+            out[3] = area > 0.f ? static_cast<unsigned char>(std::lround(sum[3] / area)) : 0;
+        }
+    }
+    MemFree(image.data);
+    image.data = pixels;
+    image.width = width;
+    image.height = height;
+    image.mipmaps = 1;
+}
+
+// The pictures last decoded, kept to be made again at another scale without decoding them again, which would take
+// most of the time of a frame of a resize: the latest, about all the cards drawn at once (each one 200x290, 230 KB)
+[[nodiscard]] auto decodedImage(const std::string& path) -> const r::Image&
+{
+    static constexpr auto Kept = 64uz;
+    static auto images = std::list<std::pair<std::string, r::Image>>{}; // the latest first
+    if (const auto it = std::ranges::find(images, path, &std::pair<std::string, r::Image>::first);
+        it != std::end(images)) {
+        images.splice(std::begin(images), images, it);
+        return images.front().second;
+    }
+    images.emplace_front(path, r::Image{path});
+    images.front().second.Format(PIXELFORMAT_UNCOMPRESSED_R8G8B8A8); // as it is made smaller (`shrinkByArea`)
+    if (std::size(images) > Kept) { images.pop_back(); }
+    return images.front().second;
+}
+
+// A picture made in the pixels it is drawn in on the screen (`scale` of its size in the virtual screen), made smaller
+// once rather than squeezed as it is drawn, which skips pixels. It says it is of its size in the virtual screen
+// (width, height): it is drawn, measured and hit there, and raylib maps all of it onto whatever it is drawn in.
+[[nodiscard]] auto loadScaledTexture(const std::string& path, const r::Vector2 size, const float scale) -> r::Texture
+{
+    auto image = r::Image{decodedImage(path)}; // a copy, made smaller
+    const auto width = std::max(1, static_cast<int>(std::lround(size.x * scale)));
+    const auto height = std::max(1, static_cast<int>(std::lround(size.y * scale)));
+    if (width < image.width and height < image.height) {
+        shrinkByArea(image, width, height);
+    } else if (image.width != width or image.height != height) {
+        image.Resize(width, height);
+    }
+    auto texture = image.LoadTexture();
+    SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
+    scaledTexturePixels().insert_or_assign(
+        texture.id, r::Vector2{static_cast<float>(texture.width), static_cast<float>(texture.height)});
+    texture.width = static_cast<int>(size.x);
+    texture.height = static_cast<int>(size.y);
+    return texture;
+}
+
+[[nodiscard]] auto frameScale() -> float;
+
+// The scales of the window lately, the latest first (`noteWindowScale`): what is made for them, the cards and the
+// glyphs of the fonts, is kept, so that a window going back to a size it had (as a tiling window manager switches
+// between a few) draws its first frame without making them again, which takes tens of milliseconds
+inline constexpr auto KeptScales = 3uz;
+
+[[nodiscard]] auto recentScales() -> std::deque<float>&
+{
+    static auto scales = std::deque<float>{};
+    return scales;
+}
+
+[[nodiscard]] auto isRecentScale(const float scale) -> bool
+{
+    return std::ranges::any_of(recentScales(), [&](const float recent) { return std::abs(recent - scale) < 1e-4f; });
+}
+
+// The pictures made for the scales of the window (`loadScaledTexture`), by file and size in pixels, with the scale of
+// the window they were last drawn at: those of a scale no longer recent go at the start of a frame
+// (`forgetOldScaledTextures`), never during one, so a texture handed out stays good through the frame
+struct ScaledTexture {
+    r::Texture texture;
+    float windowScale{};
+};
+
+[[nodiscard]] auto scaledTextures() -> std::map<std::tuple<std::string, int, int>, ScaledTexture>&
+{
+    static auto textures = std::map<std::tuple<std::string, int, int>, ScaledTexture>{};
+    return textures;
+}
+
+[[nodiscard]] auto scaledTextureKey(const std::string& path, const r::Vector2 size, const float scale)
+    -> std::tuple<std::string, int, int>
+{
+    return {
+        path,
+        std::max(1, static_cast<int>(std::lround(size.x * scale))),
+        std::max(1, static_cast<int>(std::lround(size.y * scale)))};
+}
+
+// The picture is made for this size in the virtual screen at this scale: one that isn't is made when it is drawn, at
+// once, not drawn resampled meanwhile
+[[nodiscard]] auto isScaledTextureMade(const std::string& path, const r::Vector2 size, const float scale) -> bool
+{ return scaledTextures().contains(scaledTextureKey(path, size, scale)); }
+
+[[nodiscard]] auto isResizing() -> bool;
+
+// The picture made for this size at this scale, made when it isn't. While the window is being resized (dragged,
+// `isResizing`), the one made for the nearest size is drawn instead, if there is one: made for every size the window
+// passes through, the frames would take tens of milliseconds each.
+[[nodiscard]] auto scaledTexture(const std::string& path, const r::Vector2 size, const float scale) -> const r::Texture&
+{
+    auto& textures = scaledTextures();
+    const auto key = scaledTextureKey(path, size, scale);
+    if (isResizing() and not textures.contains(key)) {
+        auto nearest = std::end(textures);
+        for (auto it = textures.lower_bound({path, 0, 0}); it != std::end(textures) and std::get<0>(it->first) == path;
+             ++it) {
+            if (nearest == std::end(textures)
+                or std::abs(std::get<1>(it->first) - std::get<1>(key))
+                    < std::abs(std::get<1>(nearest->first) - std::get<1>(key))) {
+                nearest = it;
+            }
+        }
+        if (nearest != std::end(textures)) { return nearest->second.texture; }
+    }
+    auto [it, isNew] = textures.try_emplace(key);
+    if (isNew) { it->second.texture = loadScaledTexture(path, size, scale); }
+    it->second.windowScale = frameScale();
+    return it->second.texture;
+}
+
+auto forgetOldScaledTextures() -> void
+{
+    std::erase_if(scaledTextures(), [](const auto& entry) {
+        const auto& [key, made] = entry;
+        if (isRecentScale(made.windowScale)) { return false; }
+        scaledTexturePixels().erase(made.texture.id);
+        return true;
+    });
+}
+
+// A picture of `loadScaledTexture`, drawn in the rectangle of the virtual screen. At the size it was made for, it is
+// drawn on whole pixels of the frame, a pixel of it to a pixel of the screen: copied, not resampled, sharp. Otherwise
+// (squeezed as a card turns over, or larger than it was made) it is filtered.
+auto drawScaledTexture(const r::Texture& texture, const r::Rectangle& dest, const Color tint = WHITE) -> void
+{
+    auto shown = ::Rectangle{dest};
+    const auto scale = frameScale();
+    if (const auto it = scaledTexturePixels().find(texture.id); it != std::end(scaledTexturePixels())) {
+        const auto pixels = it->second;
+        if (std::abs(dest.width * scale - pixels.x) < 1.f and std::abs(dest.height * scale - pixels.y) < 1.f) {
+            shown = ::Rectangle{
+                std::round(dest.x * scale) / scale,
+                std::round(dest.y * scale) / scale,
+                pixels.x / scale,
+                pixels.y / scale};
+        }
+    }
+    const auto source = r::Rectangle{0.f, 0.f, static_cast<float>(texture.width), static_cast<float>(texture.height)};
+    DrawTexturePro(texture, source, shown, {0.f, 0.f}, 0.f, tint);
+}
+
+// A face of a card at its place, at its size
+auto drawFace(const r::Texture& texture, const r::Vector2 position, const Color tint = WHITE) -> void
+{
+    drawScaledTexture(
+        texture, {position.x, position.y, static_cast<float>(texture.width), static_cast<float>(texture.height)}, tint);
 }
 
 struct SmallCard;
@@ -281,34 +526,35 @@ struct Card {
     {
     }
 
-    [[nodiscard]] auto faceTexture() const -> const r::Texture&;
-    [[nodiscard]] auto selectedFaceTexture() const -> std::optional<r::Texture>&;
+    [[nodiscard]] auto faceTexture() const -> const r::Texture&
+    { return scaledTexture(facePath(), {CardWidth, CardHeight}, cardScale()); }
+    [[nodiscard]] auto isCurrent() const -> bool
+    { return isScaledTextureMade(facePath(), {CardWidth, CardHeight}, cardScale()); }
+    [[nodiscard]] auto facePath() const -> std::string; // of the deck and the language selected
 
     CardNameView name;
-    mutable std::optional<r::Texture> pokerEnglishTexture;
-    mutable std::optional<r::Texture> pokerAlternativeTexture;
-    mutable std::optional<r::Texture> atlasEnglishTexture;
-    mutable std::optional<r::Texture> atlasAlternativeTexture;
 };
 
+// A card of the last trick or the talon, drawn smaller than a card (`LastTrickOrTalonCardH`): made in the pixels of
+// that size on the screen
 struct SmallCard {
     SmallCard(CardNameView n)
         : name{n}
-        , englishTexture{loadCardTexture(lastTrickCardResourcePath(name, true))}
-        , alternativeTexture{loadCardTexture(lastTrickCardResourcePath(name, false))}
     {
-        GenTextureMipmaps(&englishTexture);
-        GenTextureMipmaps(&alternativeTexture);
-        SetTextureFilter(englishTexture, TEXTURE_FILTER_TRILINEAR);
-        SetTextureFilter(alternativeTexture, TEXTURE_FILTER_TRILINEAR);
     }
 
-    [[nodiscard]] auto faceTexture() const noexcept -> const r::Texture&
-    { return isEnglishCardLanguage() ? englishTexture : alternativeTexture; }
+    static constexpr auto DrawnScale = 1.f / 2.5f; // as large as LastTrickOrTalonCardH is of CardHeight
+
+    [[nodiscard]] static auto scale() -> float
+    { return std::min(cardScale() * DrawnScale, 1.f); }
+    [[nodiscard]] auto faceTexture() const -> const r::Texture&
+    { return scaledTexture(facePath(), {CardWidth, CardHeight}, scale()); }
+    [[nodiscard]] auto isCurrent() const -> bool
+    { return isScaledTextureMade(facePath(), {CardWidth, CardHeight}, scale()); }
+    [[nodiscard]] auto facePath() const -> std::string
+    { return lastTrickCardResourcePath(name, isEnglishCardLanguage()); }
 
     CardNameView name;
-    r::Texture englishTexture{};
-    r::Texture alternativeTexture{};
 };
 
 auto cardPackReady(const bool atlas) -> bool&
@@ -318,24 +564,12 @@ auto cardPackReady(const bool atlas) -> bool&
     return atlas ? atlasReady : pokerReady;
 }
 
-auto Card::selectedFaceTexture() const -> std::optional<r::Texture>&
-{
-    const auto atlas = isAtlasDeck();
-    const auto english = isEnglishCardLanguage() or not usesAlternativeFaceOnNonEnglish(name);
-    return atlas ? (english ? atlasEnglishTexture : atlasAlternativeTexture)
-                 : (english ? pokerEnglishTexture : pokerAlternativeTexture);
-}
-
-auto Card::faceTexture() const -> const r::Texture&
+auto Card::facePath() const -> std::string
 {
     const auto atlas = isAtlasDeck();
     assert(cardPackReady(atlas));
     const auto english = isEnglishCardLanguage() or not usesAlternativeFaceOnNonEnglish(name);
-    auto& texture = selectedFaceTexture();
-    if (not texture) {
-        texture.emplace(loadCardTexture(handCardResourcePath(name, atlas ? "atlas" : "poker", english)));
-    }
-    return *texture;
+    return handCardResourcePath(name, atlas ? "atlas" : "poker", english);
 }
 
 struct CardShineShader {
@@ -345,16 +579,6 @@ struct CardShineShader {
     bool isLoaded = false;
     const Card* hoveredCard = nullptr;
     double hoverStartTime = 0.0;
-};
-
-// The frame, drawn at the virtual resolution, made smaller for the window: a sample of the frame per pixel of the
-// window skips what is between the samples, and the edges flicker and are jagged. This one averages a grid of samples
-// over what a pixel covers. Mipmaps would do it too, but WebGL 1 has none for a texture of this size.
-struct ScreenShader {
-    ::Shader shader{};
-    int texelLoc = -1; // the size of a pixel of the frame, in texture coordinates
-    int footprintLoc = -1; // how many pixels of the frame a pixel of the window covers
-    bool isLoaded = false;
 };
 
 [[nodiscard]] auto suitValue(const std::string_view suit) -> int
@@ -658,7 +882,9 @@ auto withGuiState(const int newState, const bool condition, Draw&& draw)
     return None;
 }
 
-[[nodiscard]] auto fontSize(const r::Font& font) noexcept -> float
+// The size of a font in pixels of the virtual screen, which it is drawn and measured at: its glyphs may be rasterized
+// at another (`withRaster`)
+[[nodiscard]] auto fontSize(const ::Font& font) noexcept -> float
 { return static_cast<float>(font.baseSize); }
 
 // The one scale of sizes of the windows and their controls, and the lines the windows are placed on. A window takes
@@ -1218,12 +1444,11 @@ struct Ping {
     double rtt = static_cast<double>(InvalidRtt);
 };
 
-// Cards needed before their turn in the background warmup are loaded on demand. The map keeps a card where it is,
-// so a reference to one stays good.
+// The cards, made when they are first asked for, each with its pictures made when they are first drawn. The map keeps
+// a card where it is, so a reference to one stays good.
 template<typename CardType>
 struct CardTextures {
     std::map<CardNameView, CardType> cards;
-    bool isComplete = false;
 
     [[nodiscard]] auto get(const CardNameView name) -> const CardType&
     {
@@ -1236,21 +1461,6 @@ struct CardTextures {
 #undef PREF_X
         PREF_DE(name);
         std::unreachable();
-    }
-
-    // Loads the next card that isn't loaded yet: false when all are
-    auto loadNext() -> bool
-    {
-        if (isComplete) { return false; }
-#define PREF_X(PREF_CARD_NAME)                                                                                         \
-    if (not cards.contains(PREF_CARD_NAME)) {                                                                          \
-        std::ignore = get(PREF_CARD_NAME);                                                                             \
-        return true;                                                                                                   \
-    }
-        PREF_CARDS
-#undef PREF_X
-        isComplete = true;
-        return false;
     }
 };
 
@@ -1270,33 +1480,35 @@ struct CardTextures {
 { return cardTextures().get(name); }
 
 auto loadCardShineShader() -> void;
-auto loadScreenShader() -> void;
 
 [[nodiscard]] auto getSmallCard(const CardNameView name) -> const SmallCard&
 { return smallCardTextures().get(name); }
 
-// Warm the selected full-size faces first, then the simple faces used by the last trick.
+// The cards are made when they are first drawn, and again when they are drawn for another scale (`isCurrent`);
+// meanwhile a card a frame is made ahead of that: the faces of the selected deck, then the small ones of the last
+// trick. Again when the deck, the language or the scale changes.
 auto loadNextCards() -> void
 {
-    if (not cardPackReady(isAtlasDeck())) { return; }
-    static auto selection = std::optional<std::pair<bool, bool>>{};
+    if (not cardPackReady(isAtlasDeck()) or isResizing()) { return; }
+    static auto selection = std::optional<std::tuple<bool, bool, float>>{};
     static auto complete = false;
-    const auto current = std::pair{isAtlasDeck(), isEnglishCardLanguage()};
+    const auto current = std::tuple{isAtlasDeck(), isEnglishCardLanguage(), cardScale()};
     if (selection != current) {
         selection = current;
         complete = false;
     }
-    if (complete) {
-        std::ignore = smallCardTextures().loadNext();
-        return;
-    }
+    if (complete) { return; }
 #define PREF_X(PREF_CARD_NAME)                                                                                         \
-    {                                                                                                                  \
-        const auto& card = getCard(PREF_CARD_NAME);                                                                    \
-        if (not card.selectedFaceTexture()) {                                                                          \
-            std::ignore = card.faceTexture();                                                                          \
-            return;                                                                                                    \
-        }                                                                                                              \
+    if (const auto& card = getCard(PREF_CARD_NAME); not card.isCurrent()) {                                            \
+        std::ignore = card.faceTexture();                                                                              \
+        return;                                                                                                        \
+    }
+    PREF_CARDS
+#undef PREF_X
+#define PREF_X(PREF_CARD_NAME)                                                                                         \
+    if (const auto& card = getSmallCard(PREF_CARD_NAME); not card.isCurrent()) {                                       \
+        std::ignore = card.faceTexture();                                                                              \
+        return;                                                                                                        \
     }
     PREF_CARDS
 #undef PREF_X
@@ -1865,7 +2077,6 @@ struct Context {
     r::RenderTexture target{static_cast<int>(VirtualW), static_cast<int>(VirtualH)};
     r::AudioDevice audio;
     CardShineShader cardShineShader;
-    ScreenShader screenShader;
     Sound sound;
     Mic microphone;
     Voice voice;
@@ -2086,6 +2297,25 @@ struct Context {
     return ctx;
 }
 
+// How many pixels of the frame a pixel of the virtual screen is
+[[nodiscard]] auto frameScale() -> float
+{ return ctx().scale; }
+
+// Draws only in the rectangle, in the coordinates of the virtual screen (raylib's is in pixels of the frame)
+auto beginClip(const auto x, const auto y, const auto width, const auto height) -> void
+{
+    const auto scale = ctx().scale;
+    const auto [x0, y0] = std::pair{static_cast<float>(x) * scale, static_cast<float>(y) * scale};
+    const auto [x1, y1] = std::pair{x0 + static_cast<float>(width) * scale, y0 + static_cast<float>(height) * scale};
+    const auto left = static_cast<int>(std::floor(x0));
+    const auto top = static_cast<int>(std::floor(y0));
+    BeginScissorMode(
+        left,
+        top,
+        std::max(1, static_cast<int>(std::ceil(x1)) - left),
+        std::max(1, static_cast<int>(std::ceil(y1)) - top));
+}
+
 // The window goes on top of the others
 auto raiseWindow(const WindowId id) -> void
 {
@@ -2161,57 +2391,6 @@ auto loadCardShineShader() -> void
     }
     cardShineShader.timeLoc = GetShaderLocation(cardShineShader.shader, "uTime");
     cardShineShader.cardSizeLoc = GetShaderLocation(cardShineShader.shader, "uCardSize");
-}
-
-auto loadScreenShader() -> void
-{
-    // the same shader for the GLSL of every OpenGL raylib runs on: WebGL 1 (ES 2.0) on the web, 3.3 natively
-    const auto version = rlGetVersion();
-    const auto header = std::invoke([&] -> std::string {
-        if (version == RL_OPENGL_ES_30) { return "#version 300 es\nprecision mediump float;\n"; }
-        if (version == RL_OPENGL_33 or version == RL_OPENGL_43) { return "#version 330\n"; }
-        if (version == RL_OPENGL_21) { return "#version 120\n"; }
-        return "#version 100\nprecision mediump float;\n";
-    });
-    const auto isLegacy = version == RL_OPENGL_21 or version == RL_OPENGL_ES_20;
-    const auto io = std::string{
-        isLegacy ? "varying vec2 fragTexCoord;\n"
-                   "varying vec4 fragColor;\n"
-                   "#define SAMPLE texture2D\n"
-                   "#define OUT gl_FragColor\n"
-                 : "in vec2 fragTexCoord;\n"
-                   "in vec4 fragColor;\n"
-                   "out vec4 finalColor;\n"
-                   "#define SAMPLE texture\n"
-                   "#define OUT finalColor\n"};
-    // 3 by 3 samples, each of them bilinear (of 2 by 2 pixels): enough for a window down to a third of the frame
-    static constexpr auto body = R"(
-uniform sampler2D texture0;
-uniform vec4 colDiffuse;
-uniform vec2 uTexel;
-uniform float uFootprint;
-void main()
-{
-    vec4 sum = vec4(0.0);
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) {
-            vec2 offset = (vec2(float(i), float(j)) - 1.0) / 3.0 * uFootprint;
-            sum += SAMPLE(texture0, fragTexCoord + offset * uTexel);
-        }
-    }
-    OUT = sum / 9.0 * colDiffuse * fragColor;
-}
-)";
-    const auto source = header + io + body;
-    auto& screenShader = ctx().screenShader;
-    screenShader.shader = LoadShaderFromMemory(nullptr, source.c_str());
-    screenShader.isLoaded = IsShaderValid(screenShader.shader);
-    if (not screenShader.isLoaded) {
-        PREF_E("failed to load the shader of the screen");
-        return;
-    }
-    screenShader.texelLoc = GetShaderLocation(screenShader.shader, "uTexel");
-    screenShader.footprintLoc = GetShaderLocation(screenShader.shader, "uFootprint");
 }
 
 auto initAudioEngine() -> void;
@@ -2538,14 +2717,14 @@ inline constexpr auto LastTrickOrTalonCardH = CardHeight / 2.5f;
 inline constexpr auto LastTrickOrTalonCardW = LastTrickOrTalonCardH * CardAspectRatio;
 
 [[nodiscard]] auto lastTrickOrTalonScale() -> float
-{ return LastTrickOrTalonCardH / static_cast<float>(ctx().fontL.baseSize); }
+{ return LastTrickOrTalonCardH / fontSize(ctx().fontL); }
 
 [[nodiscard]] auto lastTrickOrTalonSlotWidth(const CardNameView card) -> float
 {
     static constexpr auto slotCompression = 0.84f;
     const auto glyph = GetGlyphInfo(ctx().fontL, cardNameCodepoint(card));
     const auto advance = glyph.advanceX > 0 ? static_cast<float>(glyph.advanceX) //
-                                            : static_cast<float>(ctx().fontL.baseSize) * 0.5f;
+                                            : fontSize(ctx().fontL) * 0.5f;
     return advance * lastTrickOrTalonScale() * slotCompression;
 }
 
@@ -2589,7 +2768,7 @@ inline constexpr auto PlayerRingOutside = 0.4f;
 {
     const auto& player = ctx().myPlayer();
     const auto& font = ctx().fontM;
-    const auto size = MeasureTextEx(font, player.name.c_str(), static_cast<float>(font.baseSize), FontSpacing);
+    const auto size = MeasureTextEx(font, player.name.c_str(), fontSize(font), FontSpacing);
     const auto circle = PlayerPictureSide * (1.f + PlayerRingThickness * PlayerRingOutside * 0.5f);
     return size.x + size.y * (0.5f + PlayerPictureGap + circle);
 }
@@ -2721,20 +2900,7 @@ auto drawCardFace(const Card& card, const r::Rectangle& dest, const Color tint =
 {
     if (dest.width <= 0.f or dest.height <= 0.f) { return; }
     const auto& texture = card.faceTexture();
-    const auto source = r::Rectangle{0.f, 0.f, static_cast<float>(texture.width), static_cast<float>(texture.height)};
-    // A card is drawn pixel for pixel, sharp. One of another size, squeezed as it turns over, is filtered, or it is
-    // blocky: for that card only, so what was batched before it is drawn with the filter it had.
-    const auto isScaled // the texture is CardWidth by CardHeight, rounded down to whole pixels
-        = std::abs(dest.width - source.width) >= 1.f or std::abs(dest.height - source.height) >= 1.f;
-    if (isScaled) {
-        rlDrawRenderBatchActive();
-        SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
-    }
-    DrawTexturePro(texture, source, dest, {0.f, 0.f}, 0.f, tint);
-    if (isScaled) {
-        rlDrawRenderBatchActive();
-        SetTextureFilter(texture, TEXTURE_FILTER_POINT);
-    }
+    drawScaledTexture(texture, dest, tint); // on whole pixels, or filtered as it turns over
 }
 
 auto drawCardShineEffect(const Card& card, const r::Vector2& cardPosition, const r::Color tint, const float elapsed)
@@ -2743,7 +2909,7 @@ auto drawCardShineEffect(const Card& card, const r::Vector2& cardPosition, const
     auto& cardShineShader = ctx().cardShineShader;
     const auto& texture = card.faceTexture();
     if (not cardShineShader.isLoaded) {
-        texture.Draw(cardPosition, tint);
+        drawFace(texture, cardPosition, tint);
         return;
     }
     const auto loopedElapsed = std::fmod(elapsed, 1000.0f);
@@ -2751,7 +2917,7 @@ auto drawCardShineEffect(const Card& card, const r::Vector2& cardPosition, const
     SetShaderValue(cardShineShader.shader, cardShineShader.timeLoc, &loopedElapsed, SHADER_UNIFORM_FLOAT);
     SetShaderValue(cardShineShader.shader, cardShineShader.cardSizeLoc, cardSize.data(), SHADER_UNIFORM_VEC2);
     BeginShaderMode(cardShineShader.shader);
-    texture.Draw(cardPosition, tint);
+    drawFace(texture, cardPosition, tint);
     EndShaderMode();
 }
 
@@ -2807,7 +2973,7 @@ auto drawMovingCards() -> void
                 drawCardFace(*movingCard.card, dest);
             }
         } else {
-            movingCard.card->faceTexture().Draw(pos);
+            drawFace(movingCard.card->faceTexture(), pos);
         }
         return progress >= 1.0;
     });
@@ -2884,7 +3050,7 @@ auto drawPassGameTalon() -> void
         1.0f);
     const auto easedProgress = easeOutCubic(progress);
     const auto pos = Vector2Lerp(from, topSlot, easedProgress);
-    ctx().passGameTalon.get().faceTexture().Draw(pos);
+    drawFace(ctx().passGameTalon.get().faceTexture(), pos);
 }
 
 [[nodiscard]] auto pendingTalonRevealPositions() -> std::vector<r::Vector2>
@@ -3033,7 +3199,7 @@ auto drawInitialDealAnimation(const PlayerId& playerId) -> void
             drawBackCard({pos.x, pos.y, CardWidth, CardHeight});
         } else if (dealt.card != nullptr) {
             ctx().cardPositions[dealt.card->name] = pos;
-            dealt.card->faceTexture().Draw(pos);
+            drawFace(dealt.card->faceTexture(), pos);
         }
         if (progress < 1.0) { isFinished = false; }
     }
@@ -3335,7 +3501,7 @@ auto drawAnimatedMyHandCards(Player& player, const float progress) -> void
             const auto it = positions.find(card->name);
             if (it == positions.end()) { continue; }
             ctx().cardPositions[card->name] = it->second;
-            card->faceTexture().Draw(it->second);
+            drawFace(card->faceTexture(), it->second);
         }
         return;
     }
@@ -3351,13 +3517,13 @@ auto drawAnimatedMyHandCards(Player& player, const float progress) -> void
 
     for (const auto* card : futureHand) {
         if (const auto transferIt = transferPositions.find(card->name); transferIt != transferPositions.end()) {
-            card->faceTexture().Draw(transferIt->second);
+            drawFace(card->faceTexture(), transferIt->second);
             continue;
         }
         const auto it = positions.find(card->name);
         if (it == positions.end()) { continue; }
         ctx().cardPositions[card->name] = it->second;
-        card->faceTexture().Draw(it->second);
+        drawFace(card->faceTexture(), it->second);
     }
 }
 
@@ -3369,7 +3535,7 @@ auto drawAnimatedVisibleHandCards(Player& player, const float progress) -> void
         const auto it = positions.find(card->name);
         if (it == positions.end()) { continue; }
         ctx().cardPositions[card->name] = it->second;
-        card->faceTexture().Draw(it->second);
+        drawFace(card->faceTexture(), it->second);
     }
 }
 
@@ -3431,12 +3597,12 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
     }
     for (const auto cardName : ctx().myHandDiscardAnimation->drawOrder) {
         if (const auto discardIt = discardPositions.find(cardName); discardIt != discardPositions.end()) {
-            getCard(cardName).faceTexture().Draw(discardIt->second);
+            drawFace(getCard(cardName).faceTexture(), discardIt->second);
             continue;
         }
         if (const auto remainingIt = remainingPositions.find(cardName); remainingIt != remainingPositions.end()) {
             ctx().cardPositions[cardName] = remainingIt->second;
-            getCard(cardName).faceTexture().Draw(remainingIt->second);
+            drawFace(getCard(cardName).faceTexture(), remainingIt->second);
         }
     }
 }
@@ -3625,7 +3791,7 @@ auto drawTrickCollections() -> void
         const auto toOffset = Vector2Subtract(card.to, card.groupToCenter);
         const auto offset = Vector2Lerp(fromOffset, toOffset, motionProgress);
         const auto pos = Vector2Add(center, offset);
-        card.card->faceTexture().Draw(pos);
+        drawFace(card.card->faceTexture(), pos);
         return progress >= 1.0;
     });
     finalizeTrickCollection();
@@ -6063,6 +6229,14 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void
         .durationMs = LastTrickOrTalonFlipDurationMs};
 }
 
+// The size of the frame in whole pixels of the window: of the virtual screen at its scale
+[[nodiscard]] auto frameSize() -> std::pair<int, int>
+{
+    return {
+        std::max(1, static_cast<int>(std::lround(VirtualW * ctx().scale))),
+        std::max(1, static_cast<int>(std::lround(VirtualH * ctx().scale)))};
+}
+
 auto updateWindowSize() -> void
 {
     EmscriptenFullscreenChangeEvent f;
@@ -6078,8 +6252,11 @@ auto updateWindowSize() -> void
     const auto windowW = static_cast<float>(ctx().windowWidth);
     const auto windowH = static_cast<float>(ctx().windowHeight);
     ctx().scale = std::fminf(windowW / VirtualW, windowH / VirtualH);
-    ctx().offsetX = (windowW - VirtualW * ctx().scale) * 0.5f;
-    ctx().offsetY = (windowH - VirtualH * ctx().scale) * 0.5f;
+    // the frame in whole pixels of the window, where it is shown: drawn at its size (`frameSize`, `updateDrawFrame`)
+    const auto [frameW, frameH] = frameSize();
+    ctx().offsetX = std::floor((windowW - static_cast<float>(frameW)) * 0.5f);
+    ctx().offsetY = std::floor((windowH - static_cast<float>(frameH)) * 0.5f);
+    smooth::Feather = 1.f / ctx().scale; // the soft edge of the shapes: a pixel of the window
     r::Mouse::SetOffset(static_cast<int>(-ctx().offsetX), static_cast<int>(-ctx().offsetY));
     r::Mouse::SetScale(1.f / ctx().scale, 1.f / ctx().scale);
 }
@@ -6260,7 +6437,7 @@ auto setupWebsocket() -> void
 auto setFont(const r::Font& font) -> void
 {
     GuiSetFont(font);
-    GuiSetStyle(DEFAULT, TEXT_SIZE, font.baseSize);
+    GuiSetStyle(DEFAULT, TEXT_SIZE, static_cast<int>(fontSize(font)));
 }
 
 auto setDefaultFont() -> void
@@ -6378,7 +6555,7 @@ auto drawGameTextAnimatedScale(
     const auto visibleHeight = bounds.height * clampedScaleY;
     const auto scissorX = bounds.x + (bounds.width - visibleWidth) * 0.5f;
     const auto scissorY = bounds.y + (bounds.height - visibleHeight) * 0.5f;
-    BeginScissorMode(
+    beginClip(
         static_cast<int>(std::floor(scissorX)),
         static_cast<int>(std::floor(scissorY)),
         std::max(1, static_cast<int>(std::ceil(visibleWidth))),
@@ -7883,7 +8060,7 @@ enum class TermsAnswer : std::uint8_t {
     // the text, cut at the frame, which fades at an edge where there is more of it
     const auto textX = frame.x + TermsTextInsetX;
     const auto textY = frame.y + TermsTextInsetY - terms.scroll;
-    BeginScissorMode(
+    beginClip(
         static_cast<int>(frame.x),
         static_cast<int>(frame.y),
         static_cast<int>(frame.width),
@@ -9219,7 +9396,7 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     if (league != LEAGUE_CHAMPION and titles > 0) { result.crown = ChampionIcon; }
     if (titles > 1) { result.count = fmt::format("×{}", titles); }
     result.fontSize = nameFontSize * 0.8f;
-    const auto iconSize = static_cast<float>(iconFont.baseSize);
+    const auto iconSize = fontSize(iconFont);
     const auto measureIcon = [&](const std::string_view icon) {
         return std::empty(icon) ? 0.f : MeasureTextEx(iconFont, std::string{icon}.c_str(), iconSize, FontSpacing).x;
     };
@@ -9294,7 +9471,7 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
         + (std::empty(badge.crown) ? 0.f : badge.gap + badge.crownW)
         + (std::empty(badge.count) ? 0.f : badge.gap * 0.5f + badge.countW);
     auto x = std::round(pos.x + (badge.size.x - contentW) * 0.5f);
-    const auto iconSize = static_cast<float>(badge.iconFont->baseSize);
+    const auto iconSize = fontSize(*badge.iconFont);
     const auto drawIcon = [&](const std::string_view icon, const float width, const r::Color iconColor) {
         const auto y = std::round(centerY - iconSize * 0.5f);
         ::DrawTextEx(*badge.iconFont, std::string{icon}.c_str(), {x, y}, iconSize, FontSpacing, iconColor);
@@ -10271,7 +10448,7 @@ auto drawCardShineEffect(const Card& card, const bool isHovered, const r::Vector
     auto& cardShineShader = ctx().cardShineShader;
     if (not isHovered or not cardShineShader.isLoaded) {
         if (cardShineShader.hoveredCard == &card) { cardShineShader.hoveredCard = nullptr; }
-        card.faceTexture().Draw(cardPosition, tint);
+        drawFace(card.faceTexture(), cardPosition, tint);
         return;
     }
     const auto now = ctx().window.GetTime();
@@ -10595,7 +10772,7 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
     const auto& font = ctx().fontS;
     const auto size = ctx().fontSizeS();
     const auto& icons = ctx().fontTimeIcons;
-    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto iconSize = fontSize(icons);
     const auto icon = hasNoBonus ? HourglassEndIcon : HourglassIcon;
     const auto turnText = clockText(look.turn);
     const auto bonusText = clockText(hasNoBonus ? 0.0 : look.bonus);
@@ -10698,7 +10875,7 @@ auto drawTimeNotice() -> void
     const auto& textFont = ctx().fontS;
     const auto textSize = ctx().fontSizeS();
     const auto& icons = ctx().fontAwesome;
-    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto iconSize = fontSize(icons);
     const auto icon = notice.isWarning ? HourglassEndIcon : HourglassIcon;
     const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
     const auto titleExtent = titleFont.MeasureText(title, titleSize, FontSpacing);
@@ -11460,13 +11637,13 @@ auto drawPlayedCards() -> void
     drawMovingCards();
     if (std::empty(ctx().cardsOnTable)) { return; }
     if (ctx().cardsOnTable.contains(leftOpponentId) and not isCardMoving(leftOpponentId)) {
-        ctx().cardsOnTable.at(leftOpponentId)->faceTexture().Draw(slots.left);
+        drawFace(ctx().cardsOnTable.at(leftOpponentId)->faceTexture(), slots.left);
     }
     if (ctx().cardsOnTable.contains(rightOpponentId) and not isCardMoving(rightOpponentId)) {
-        ctx().cardsOnTable.at(rightOpponentId)->faceTexture().Draw(slots.right);
+        drawFace(ctx().cardsOnTable.at(rightOpponentId)->faceTexture(), slots.right);
     }
     if (ctx().cardsOnTable.contains(ctx().myPlayerId) and not isCardMoving(ctx().myPlayerId)) {
-        ctx().cardsOnTable.at(ctx().myPlayerId)->faceTexture().Draw(slots.bottom);
+        drawFace(ctx().cardsOnTable.at(ctx().myPlayerId)->faceTexture(), slots.bottom);
     }
 }
 
@@ -12117,6 +12294,18 @@ static_assert(firstNotIn(textGlyphList(), loadedText()) == 0, "glyphs/text.txt h
 static_assert(firstNotIn(loadedIcons(), iconGlyphList()) == 0, "an icon font loads a glyph glyphs/icons.txt lacks");
 static_assert(firstNotIn(iconGlyphList(), loadedIcons()) == 0, "glyphs/icons.txt has a glyph no icon font loads");
 
+// An image of gray and alpha, transparent: the atlas of a font. Made in its format, not converted to it: raylib's
+// conversion holds the image as floats meanwhile (16 bytes a pixel), more than the fixed memory has for a large atlas.
+[[nodiscard]] auto grayAlphaImage(const int width, const int height) -> r::Image
+{
+    return r::Image{::Image{
+        .data = MemAlloc(static_cast<unsigned>(width * height * 2)), // zeroed
+        .width = width,
+        .height = height,
+        .mipmaps = 1,
+        .format = PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA}};
+}
+
 // A font of a few icons, its glyphs in one row of the atlas. raylib guesses the size of an atlas by the area of the
 // glyphs, and an icon is wider than a letter: of the shield, the gem and the crown in the size of a badge, the crown
 // didn't fit and was dropped ("Failed to package character").
@@ -12143,8 +12332,7 @@ static_assert(firstNotIn(iconGlyphList(), loadedIcons()) == 0, "glyphs/icons.txt
         height = std::max(height, glyph.image.height + 2 * Padding);
     }
     // gray and alpha: white, the coverage of the glyph as the alpha, as raylib makes it
-    auto atlas = r::Image{std::max(width, 1), std::max(height, 1), BLANK};
-    atlas.Format(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA);
+    auto atlas = grayAlphaImage(std::max(width, 1), std::max(height, 1));
     auto* const pixels = static_cast<unsigned char*>(atlas.data);
     font.recs = static_cast<::Rectangle*>(MemAlloc(static_cast<unsigned>(font.glyphCount) * sizeof(::Rectangle)));
     auto x = Padding;
@@ -12168,6 +12356,381 @@ static_assert(firstNotIn(iconGlyphList(), loadedIcons()) == 0, "glyphs/icons.txt
     return font;
 }
 
+// The glyphs of the fonts are rasterized at the scale of the window (`FontSource::rasterSize`), so that a glyph is
+// drawn a pixel of its atlas to a pixel of the screen (`prefDrawTextCodepoint`), neither squeezed nor stretched; not
+// above this one: the atlases of a larger one would take too much of the memory, which is fixed.
+inline constexpr auto MaxFontScale = 1.5f;
+
+// A glyph of a small font is rasterized in phases, shifted by a fraction of a pixel each, and drawn in the one of the
+// fraction of the pixel its pen is at (`prefDrawTextCodepoint`): put on whole pixels without them, the glyphs move by
+// up to half a pixel each, and the gaps between them are uneven. A browser does the same (subpixel positioning).
+inline constexpr auto SubpixelPhases = 4;
+inline constexpr auto MaxPhasedSize = 32; // pixels: above, the half pixel is a small part of a glyph
+
+// The glyphs of a font rasterized for the screen (`rasterizeGlyphs`): in `atlas`, gray and alpha (white, the coverage
+// as the alpha, as raylib makes it); by glyph and phase (`index * phases + phase`) where each one is in it, and its
+// place from the pen, at the whole pixel before it, in pixels
+struct GlyphRaster {
+    int size{}; // in pixels of the screen
+    int phases{};
+    r::Image atlas;
+    std::vector<::Rectangle> recs;
+    std::vector<r::Vector2> offsets;
+};
+
+// The glyphs of a font as rasterized for the screen (`withRaster`), by the texture of the font: by glyph and phase,
+// where each is in its atlas (in the units of the font's texture), and its size and its place from the pen in pixels
+// of the screen
+struct FontRaster {
+    int size{}; // in pixels of the screen
+    int phases{};
+    bool isDrawn{}; // in the frame (`prefDrawTextCodepoint`): rasterized again for a new scale before the next one
+    std::vector<::Rectangle> sources;
+    std::vector<r::Vector2> sizes;
+    std::vector<r::Vector2> offsets;
+};
+
+[[nodiscard]] auto fontRasters() -> std::map<unsigned int, FontRaster>&
+{
+    static auto rasters = std::map<unsigned int, FontRaster>{};
+    return rasters;
+}
+
+[[nodiscard]] auto cardScale() -> float
+{ return std::min(ctx().scale, 1.f); }
+
+// The coverage of the glyphs of a font rasterized small, darker: glyphs of a few pixels are thin and pale, where a
+// browser darkens its small text (stem darkening). Raised to a power, 0.7 at 12 pixels and below, 1 (unchanged) from
+// 24 pixels.
+[[nodiscard]] auto darkening(const int size) -> std::array<unsigned char, 256>
+{
+    const auto strength = std::clamp((24.f - static_cast<float>(size)) / 12.f, 0.f, 1.f);
+    const auto exponent = 1.f - 0.3f * strength;
+    auto curve = std::array<unsigned char, 256>{};
+    for (auto i = 0uz; i < std::size(curve); ++i) {
+        curve[i] = static_cast<unsigned char>(std::lround(255.f * std::pow(static_cast<float>(i) / 255.f, exponent)));
+    }
+    return curve;
+}
+
+// A font file opened by FreeType, kept: its data, which the face reads from
+struct FreeTypeFace {
+    std::vector<unsigned char> data;
+    FT_Face face{};
+    bool isFailed{}; // not opened, said once
+};
+
+[[nodiscard]] auto freeTypeFace(const std::string& path) -> FT_Face
+{
+    static auto library = [] {
+        auto result = FT_Library{};
+        if (const auto error = FT_Init_FreeType(&result); error != 0) {
+            PREF_E("FreeType doesn't start (error {}): the text is drawn as raylib rasterizes it", error);
+            return FT_Library{};
+        }
+        return result;
+    }();
+    static auto faces = std::map<std::string, FreeTypeFace>{};
+    if (library == nullptr) { return nullptr; }
+    auto& face = faces[path];
+    if (face.face == nullptr and not face.isFailed) {
+        auto dataSize = 0;
+        auto* const data = LoadFileData(path.c_str(), &dataSize);
+        if (data != nullptr) {
+            face.data.assign(data, data + dataSize);
+            UnloadFileData(data);
+        }
+        const auto error = data == nullptr
+            ? FT_Err_Cannot_Open_Resource
+            : FT_New_Memory_Face(
+                  library, std::data(face.data), static_cast<FT_Long>(std::ssize(face.data)), 0, &face.face);
+        if (error != 0) {
+            PREF_E("FreeType can't open {} (error {}): its text is drawn as raylib rasterizes it", path, error);
+            face.face = nullptr;
+            face.isFailed = true;
+        }
+    }
+    return face.face;
+}
+
+// The glyphs of the font of the file at `size` pixels, the height from its ascent to its descent (stb_truetype's
+// pixel height, raylib's), in phases up to `MaxPhasedSize`, darkened (`darkening`), each apart in an atlas of rows.
+// FreeType rasterizes them with light hinting: their heights fit the pixels, so the baseline, the x-height and the
+// strokes across are sharp; their widths stay (fully hinted, they would no longer match the metrics, and the gaps
+// would be uneven). Their places are raylib's: the box of the glyph, below the ascent. No atlas when the file isn't a
+// font.
+[[nodiscard]] auto rasterizeGlyphs(const std::string& path, const int size, const std::span<const int> codepoints)
+    -> GlyphRaster
+{
+    static constexpr auto Padding = 2; // pixels apart: filtered when drawn at another size, they don't bleed
+    const auto face = freeTypeFace(path);
+    if (face == nullptr) { return {}; }
+    const auto* const header = static_cast<const TT_HoriHeader*>(FT_Get_Sfnt_Table(face, FT_SFNT_HHEA));
+    if (header == nullptr or header->Ascender <= header->Descender) {
+        PREF_E("{} has no ascent and descent (the hhea table): not rasterized", path);
+        return {};
+    }
+    const auto height = static_cast<float>(header->Ascender - header->Descender); // in the units of the font
+    const auto em = static_cast<float>(size) * static_cast<float>(face->units_per_EM) / height;
+    if (const auto error = FT_Set_Char_Size(face, 0, static_cast<FT_F26Dot6>(std::lround(em * 64.f)), 72, 72);
+        error != 0) {
+        PREF_E("FreeType can't size {} at {} pixels (error {}): not rasterized", path, size, error);
+        return {};
+    }
+    const auto baseline = static_cast<int>(static_cast<float>(header->Ascender) * static_cast<float>(size) / height);
+    const auto phases = size <= MaxPhasedSize ? SubpixelPhases : 1;
+    const auto curve = darkening(size);
+    struct Bitmap {
+        int width{};
+        int height{};
+        std::vector<unsigned char> coverage;
+    };
+    auto bitmaps = std::vector<Bitmap>{};
+    auto result = GlyphRaster{.size = size, .phases = phases, .atlas = {}, .recs = {}, .offsets = {}};
+    auto area = 0;
+    auto widest = 1;
+    auto missing = 0; // glyphs the font lacks or FreeType can't load: blank
+    for (const auto codepoint : codepoints) {
+        // hinted once, rendered in each phase
+        const auto index = FT_Get_Char_Index(face, static_cast<FT_ULong>(codepoint));
+        auto hinted = FT_Glyph{};
+        if (index != 0
+            and FT_Load_Glyph(face, index, FT_LOAD_TARGET_LIGHT) == 0
+            and face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+            if (FT_Get_Glyph(face->glyph, &hinted) != 0) { hinted = nullptr; }
+        }
+        if (hinted == nullptr) { ++missing; }
+        for (auto phase = 0; phase < phases; ++phase) {
+            auto& bitmap = bitmaps.emplace_back();
+            auto offset = r::Vector2{0.f, 0.f};
+            auto rendered = hinted;
+            auto shift = FT_Vector{phase * 64 / phases, 0}; // in 1/64 of a pixel
+            if (hinted != nullptr and FT_Glyph_To_Bitmap(&rendered, FT_RENDER_MODE_LIGHT, &shift, false) == 0) {
+                const auto* const glyph = reinterpret_cast<FT_BitmapGlyph>(rendered);
+                const auto& pixels = glyph->bitmap;
+                bitmap.width = static_cast<int>(pixels.width);
+                bitmap.height = static_cast<int>(pixels.rows);
+                bitmap.coverage.resize(static_cast<std::size_t>(bitmap.width * bitmap.height));
+                for (auto y = 0; y < bitmap.height; ++y) {
+                    for (auto x = 0; x < bitmap.width; ++x) {
+                        bitmap.coverage[static_cast<std::size_t>(y * bitmap.width + x)]
+                            = curve[pixels.buffer[y * pixels.pitch + x]];
+                    }
+                }
+                offset = r::Vector2{static_cast<float>(glyph->left), static_cast<float>(baseline - glyph->top)};
+                FT_Done_Glyph(rendered);
+            }
+            result.offsets.push_back(offset);
+            area += (bitmap.width + Padding) * (bitmap.height + Padding);
+            widest = std::max(widest, bitmap.width + Padding * 2);
+        }
+        if (hinted != nullptr) { FT_Done_Glyph(hinted); }
+    }
+    if (missing > 0) {
+        PREF_W(
+            "{} of the {} glyphs of {} at {} pixels aren't rasterized: blank",
+            missing,
+            std::size(codepoints),
+            path,
+            size);
+    }
+    // in rows, left to right, as wide as the square of their area
+    const auto width = std::max(widest, static_cast<int>(std::ceil(std::sqrt(static_cast<float>(area)))));
+    auto x = Padding;
+    auto y = Padding;
+    auto rowHeight = 0;
+    for (const auto& bitmap : bitmaps) {
+        if (x + bitmap.width + Padding > width) {
+            x = Padding;
+            y += rowHeight + Padding;
+            rowHeight = 0;
+        }
+        result.recs.push_back(
+            {static_cast<float>(x),
+             static_cast<float>(y),
+             static_cast<float>(bitmap.width),
+             static_cast<float>(bitmap.height)});
+        x += bitmap.width + Padding;
+        rowHeight = std::max(rowHeight, bitmap.height);
+    }
+    result.atlas = grayAlphaImage(width, y + rowHeight + Padding);
+    auto* const pixels = static_cast<unsigned char*>(result.atlas.data);
+    for (auto i = 0; i < result.atlas.width * result.atlas.height; ++i) { pixels[i * 2] = 255; }
+    for (const auto [bitmap, rec] : rv::zip(bitmaps, result.recs)) {
+        for (auto by = 0; by < bitmap.height; ++by) {
+            for (auto bx = 0; bx < bitmap.width; ++bx) {
+                const auto at = (static_cast<int>(rec.y) + by) * width + static_cast<int>(rec.x) + bx;
+                pixels[at * 2 + 1] = bitmap.coverage[static_cast<std::size_t>(by * bitmap.width + bx)];
+            }
+        }
+    }
+    return result;
+}
+
+// The font with the glyphs of `raster`, the same font rasterized for the screen: drawn and measured as the font, with
+// its metrics (the advances, the offsets), so that the text is laid out the same at any scale, and kept for
+// `prefDrawTextCodepoint`, which puts each glyph on whole pixels of the screen. The rectangles of the glyphs (of the
+// first phase, for raylib) and the size of the atlas are scaled alike, which keeps where they are in it.
+[[nodiscard]] auto withRaster(::Font font, const GlyphRaster& raster) -> ::Font
+{
+    const auto count = static_cast<std::size_t>(font.glyphCount);
+    const auto phases = static_cast<std::size_t>(raster.phases);
+    if (raster.atlas.data == nullptr or std::size(raster.recs) != count * phases) { return font; }
+    auto texture = LoadTextureFromImage(raster.atlas);
+    const auto ratio = static_cast<float>(font.baseSize) / static_cast<float>(raster.size);
+    const auto width = std::max(1, static_cast<int>(std::lround(static_cast<float>(texture.width) * ratio)));
+    const auto height = std::max(1, static_cast<int>(std::lround(static_cast<float>(texture.height) * ratio)));
+    const auto scaleX = static_cast<float>(width) / static_cast<float>(texture.width);
+    const auto scaleY = static_cast<float>(height) / static_cast<float>(texture.height);
+    font.texture = texture; // the one before stays: `rasterizeFonts` keeps it
+    font.texture.width = width;
+    font.texture.height = height;
+    auto kept = FontRaster{.size = raster.size, .phases = raster.phases, .sources = {}, .sizes = {}, .offsets = {}};
+    for (const auto& rec : raster.recs) {
+        kept.sources.push_back({rec.x * scaleX, rec.y * scaleY, rec.width * scaleX, rec.height * scaleY});
+        kept.sizes.push_back({rec.width, rec.height});
+    }
+    kept.offsets = raster.offsets;
+    for (auto i = 0uz; i < count; ++i) { font.recs[i] = kept.sources[i * phases]; }
+    font.glyphPadding = 0;
+    fontRasters().insert_or_assign(font.texture.id, std::move(kept));
+    return font;
+}
+
+// The glyphs of a font rasterized for a size (`withRaster`), kept for the recent scales of the window (`KeptScales`):
+// its texture and the rectangles of its glyphs in it
+struct KeptRaster {
+    ::Texture texture{};
+    std::vector<::Rectangle> recs;
+};
+
+// What a font is made of, rasterized again for every scale of the window (`rasterizeFonts`), with the rasters of the
+// recent scales, by size
+struct FontSource {
+    r::Font* font{};
+    std::string path;
+    int size{}; // in pixels of the virtual screen
+    std::vector<int> codepoints;
+    bool isIcons{}; // made by `loadIconFont`
+    std::map<int, KeptRaster> rasters;
+
+    // in pixels of the screen, at a scale of the window
+    [[nodiscard]] auto rasterSize(const float scale) const -> int
+    { return std::max(1, static_cast<int>(std::lround(static_cast<float>(size) * std::min(scale, MaxFontScale)))); }
+};
+
+[[nodiscard]] auto fontSources() -> std::vector<FontSource>&
+{
+    static auto sources = std::vector<FontSource>{};
+    return sources;
+}
+
+// The glyphs of the fonts rasterized at the scale of the window (`FontSource::rasterSize`), at the start of a frame:
+// those that the frame before drew, so that the frame of a new scale draws them as they are made for it (resampled,
+// then put on whole pixels, they would jump), and of the others (rasterizing them all takes tens of milliseconds, too
+// long for a frame of a resize) those that it drew as they were made for another scale, for the frames after. A raster
+// kept for the scale
+// (`KeptScales`) is taken at once. `all` rasterizes every font. The fonts keep their metrics (`loadFonts`), so the text
+// is laid out the same.
+auto rasterizeFonts(const bool all = false) -> void
+{
+    auto& rasters = fontRasters();
+    auto isChanged = false;
+    for (auto& source : fontSources()) {
+        ::Font& font = *source.font; // in place: the font keeps its metrics, and takes the glyphs of the raster
+        const auto size = source.rasterSize(frameScale());
+        const auto it = rasters.find(font.texture.id);
+        if (it == std::end(rasters) ? not all : it->second.size == size) { continue; }
+        const auto count = static_cast<std::size_t>(font.glyphCount);
+        if (const auto kept = source.rasters.find(size); kept != std::end(source.rasters)) {
+            font.texture = kept->second.texture;
+            std::ranges::copy(kept->second.recs, font.recs);
+            isChanged = true;
+            continue;
+        }
+        if (it != std::end(rasters) and not all and (not it->second.isDrawn or isResizing())) { continue; }
+        const auto raster = rasterizeGlyphs(source.path, size, source.codepoints);
+        if (raster.atlas.data == nullptr) { continue; } // not loaded: drawn as it is
+        const auto before = font.texture;
+        font = withRaster(font, raster);
+        if (font.texture.id == before.id) { continue; }
+        if (std::ranges::none_of(
+                source.rasters, [&](const auto& kept) { return kept.second.texture.id == before.id; })) {
+            UnloadTexture(before); // of the font as it is loaded, at its size in the virtual screen
+        }
+        SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR); // drawn at other sizes too
+        source.rasters.insert_or_assign(
+            size, KeptRaster{.texture = font.texture, .recs = std::vector<::Rectangle>(font.recs, font.recs + count)});
+        isChanged = true;
+    }
+    for (auto& [id, raster] : rasters) { raster.isDrawn = false; }
+    if (isChanged) { setDefaultFont(); } // raygui's, with the texture of the font
+}
+
+// The glyphs of a font rasterized for a size it is drawn at other than its own (text made smaller to fit), in the
+// pixels of that size on the screen: made when they are first drawn, kept for the recent scales of the window. The
+// texture is of the size of the atlas, so the sources are in its pixels.
+struct SizedRaster {
+    ::Texture texture{}; // none when the glyphs couldn't be rasterized
+    FontRaster raster;
+    float windowScale{}; // the latest drawn at
+};
+
+[[nodiscard]] auto sizedRasters() -> std::map<std::pair<const FontSource*, int>, SizedRaster>&
+{
+    static auto rasters = std::map<std::pair<const FontSource*, int>, SizedRaster>{};
+    return rasters;
+}
+
+[[nodiscard]] auto sizedRaster(const ::Font& font, const int size) -> const SizedRaster*
+{
+    const auto& sources = fontSources();
+    const auto source = std::ranges::find_if(
+        sources, [&](const FontSource& each) { return each.font->texture.id == font.texture.id; });
+    if (source == std::end(sources)) { return nullptr; }
+    if (isResizing() and not sizedRasters().contains({&*source, size})) { return nullptr; } // resampled meanwhile
+    auto [it, isNew] = sizedRasters().try_emplace({&*source, size});
+    auto& sized = it->second;
+    if (isNew) {
+        const auto glyphs = rasterizeGlyphs(source->path, size, source->codepoints);
+        if (glyphs.atlas.data != nullptr
+            and std::size(glyphs.recs) == std::size(source->codepoints) * static_cast<std::size_t>(glyphs.phases)) {
+            sized.texture = LoadTextureFromImage(glyphs.atlas);
+            SetTextureFilter(sized.texture, TEXTURE_FILTER_BILINEAR);
+            sized.raster = FontRaster{
+                .size = size, .phases = glyphs.phases, .sources = glyphs.recs, .sizes = {}, .offsets = glyphs.offsets};
+            for (const auto& rec : glyphs.recs) { sized.raster.sizes.push_back({rec.width, rec.height}); }
+        }
+    }
+    sized.windowScale = frameScale();
+    return sized.texture.id == 0 ? nullptr : &sized;
+}
+
+// The rasters of the fonts of no recent scale of the window, but the ones drawn
+auto forgetOldFontRasters() -> void
+{
+    std::erase_if(sizedRasters(), [](const auto& entry) {
+        if (isRecentScale(entry.second.windowScale)) { return false; }
+        if (entry.second.texture.id != 0) { UnloadTexture(entry.second.texture); }
+        return true;
+    });
+    for (auto& source : fontSources()) {
+        std::erase_if(source.rasters, [&](const auto& entry) {
+            const auto& [size, kept] = entry;
+            if (kept.texture.id == source.font->texture.id
+                or std::ranges::any_of(
+                    recentScales(), [&](const float scale) { return source.rasterSize(scale) == size; })) {
+                return false;
+            }
+            fontRasters().erase(kept.texture.id);
+            UnloadTexture(kept.texture);
+            return true;
+        });
+    }
+}
+
+// Loads the fonts at their sizes in the virtual screen, once: their metrics, which lay the text out at any scale, with
+// their glyphs rasterized for the window (`rasterizeFonts`)
 auto loadFonts() -> void
 {
     static constexpr auto FontSizeS = static_cast<int>(VirtualH / 54.f);
@@ -12176,44 +12739,47 @@ auto loadFonts() -> void
     static constexpr auto FontSizeXL = static_cast<int>(VirtualH / 6.f);
     static constexpr auto FontSizeEye = static_cast<int>(FontSizeXL * 0.15f); // the size the eye is drawn in
     const auto fontPath = fonts("DejaVuSans.ttf");
-    const auto fontAwesomePath = fonts("icons.otf"); // the subset of Font Awesome (client/CMakeLists.txt)
-    // copies: raylib takes them as `int*`. Only the constants of the glyph lists: the subsets have no other glyph
-    auto codepoints = TextCodepoints;
-    auto codepointsLarge = LargeTextCodepoints;
-    auto awesomeCodepoints = ToolbarIconCodepoints;
-    auto awesomeLargeCodepoints = ArrowIconCodepoints;
-    auto eyeCodepoints = EyeIconCodepoints;
-    auto leagueCodepoints = LeagueIconCodepoints;
-    ctx().fontS = LoadFontEx(fontPath.c_str(), FontSizeS, std::data(codepoints), std::ssize(codepoints));
-    ctx().fontM = LoadFontEx(fontPath.c_str(), FontSizeM, std::data(codepoints), std::ssize(codepoints));
-    ctx().fontL = LoadFontEx(fontPath.c_str(), FontSizeL, std::data(codepointsLarge), std::ssize(codepointsLarge));
-    // Raylib's atlas can run out of room on the last toolbar glyph and leave its rectangle uninitialized.
-    ctx().fontAwesome = loadIconFont(fontAwesomePath, FontSizeM - 1, awesomeCodepoints);
-    ctx().fontAwesomeXL = LoadFontEx(
-        fontAwesomePath.c_str(), FontSizeXL, std::data(awesomeLargeCodepoints), std::ssize(awesomeLargeCodepoints));
-    SetTextureFilter(ctx().fontS.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(ctx().fontM.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(ctx().fontL.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(ctx().fontAwesome.texture, TEXTURE_FILTER_BILINEAR);
-    ctx().fontEye
-        = LoadFontEx(fontAwesomePath.c_str(), FontSizeEye, std::data(eyeCodepoints), std::ssize(eyeCodepoints));
-    SetTextureFilter(ctx().fontAwesomeXL.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(ctx().fontEye.texture, TEXTURE_FILTER_BILINEAR);
+    const auto fontAwesomePath
+        = fonts("icons.ttf"); // the subset of Font Awesome, in TrueType outlines (client/CMakeLists.txt)
+    fontSources().clear();
+    // Only the constants of the glyph lists: the subsets have no other glyph
+    const auto add = [&](r::Font& font, const std::string& path, const int size, const auto& list, const bool isIcons) {
+        auto codepoints = std::vector<int>(std::begin(list), std::end(list));
+        font = isIcons
+            ? loadIconFont(path, size, codepoints)
+            : LoadFontEx(path.c_str(), size, std::data(codepoints), static_cast<int>(std::ssize(codepoints)));
+        fontSources().push_back(
+            {.font = &font,
+             .path = path,
+             .size = size,
+             .codepoints = std::move(codepoints),
+             .isIcons = isIcons,
+             .rasters = {}});
+    };
+    add(ctx().fontS, fontPath, FontSizeS, TextCodepoints, false);
+    add(ctx().fontM, fontPath, FontSizeM, TextCodepoints, false);
+    add(ctx().fontL, fontPath, FontSizeL, LargeTextCodepoints, false);
+    // The icons in atlases of one row (`loadIconFont`): raylib's, sized by the area of the glyphs, can run out of room
+    // for a wide icon (the eye didn't fit) and leave its rectangle uninitialized.
+    add(ctx().fontAwesome, fontAwesomePath, FontSizeM - 1, ToolbarIconCodepoints, true);
+    add(ctx().fontAwesomeXL, fontAwesomePath, FontSizeXL, ArrowIconCodepoints, true);
+    add(ctx().fontEye, fontAwesomePath, FontSizeEye, EyeIconCodepoints, true);
     // the badges are 0.8 of the names they follow
     for (auto&& [font, size] : {std::pair{&ctx().fontLeagueS, FontSizeS}, std::pair{&ctx().fontLeagueM, FontSizeM}}) {
-        const auto badgeSize = static_cast<int>(std::lround(static_cast<float>(size) * 0.8f));
-        *font = loadIconFont(fontAwesomePath, badgeSize, leagueCodepoints);
-        SetTextureFilter(font->texture, TEXTURE_FILTER_BILINEAR);
+        add(*font,
+            fontAwesomePath,
+            static_cast<int>(std::lround(static_cast<float>(size) * 0.8f)),
+            LeagueIconCodepoints,
+            true);
     }
-    auto clockCodepoints = ClockIconCodepoints;
-    ctx().fontClockIcons = loadIconFont(fontAwesomePath, ClockIconSize, clockCodepoints);
-    SetTextureFilter(ctx().fontClockIcons.texture, TEXTURE_FILTER_BILINEAR);
+    add(ctx().fontClockIcons, fontAwesomePath, ClockIconSize, ClockIconCodepoints, true);
     // as the badge of the league, 0.8 of the text beside them
-    auto timeCodepoints = TimeIconCodepoints;
-    const auto timeIconSize = static_cast<int>(std::lround(static_cast<float>(FontSizeS) * 0.8f));
-    ctx().fontTimeIcons = loadIconFont(fontAwesomePath, timeIconSize, timeCodepoints);
-    SetTextureFilter(ctx().fontTimeIcons.texture, TEXTURE_FILTER_BILINEAR);
-    setDefaultFont();
+    add(ctx().fontTimeIcons,
+        fontAwesomePath,
+        static_cast<int>(std::lround(static_cast<float>(FontSizeS) * 0.8f)),
+        TimeIconCodepoints,
+        true);
+    rasterizeFonts(true);
 }
 
 auto loadColorScheme(const std::string_view style) -> void
@@ -12810,7 +13376,7 @@ auto drawTextBox(
         = r::Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
     for (const auto cornerX : {x, x + w - radius}) {
         for (const auto cornerY : {y, y + h - radius}) {
-            BeginScissorMode(cornerX, cornerY, radius, radius);
+            beginClip(cornerX, cornerY, radius, radius);
             raster.Draw(background);
             surface(raster, static_cast<float>(radius), fill, paint.border, width);
             EndScissorMode();
@@ -14242,7 +14808,7 @@ auto drawScoreboard() -> void
                     continue;
                 }
                 if (j == 2) {
-                    BeginScissorMode(
+                    beginClip(
                         static_cast<int>(panelView.x),
                         static_cast<int>(panelView.y),
                         static_cast<int>(panelView.width),
@@ -14403,7 +14969,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
             menu.scrollView = panel;
         }
         const auto clip = menu.scrollView;
-        BeginScissorMode(
+        beginClip(
             static_cast<int>(clip.x),
             static_cast<int>(clip.y),
             static_cast<int>(clip.width),
@@ -14552,7 +15118,7 @@ auto drawLastTrickOrTalonCards(const std::vector<CardNameView>& cards, const flo
         const auto visibleWidth = LastTrickOrTalonCardW * flipScaleX;
         const auto destRec = r::Rectangle{
             imageX + (LastTrickOrTalonCardW - visibleWidth) * 0.5f, y, visibleWidth, LastTrickOrTalonCardH};
-        texture.Draw(sourceRec, destRec, {0.f, 0.f}, 0.f, r::Color::White());
+        drawScaledTexture(texture, destRec); // on whole pixels unless it turns over
         x += slotWidth;
         if ((i + 1) < std::size(cards)) { x += FontSpacing * scale; }
     }
@@ -14611,7 +15177,7 @@ auto drawPing(const r::Vector2& pos, const Font& font, const float fontSize, con
     });
     const auto pingText
         = r::Text{fmt::format("PING {} MS ", ping == 0 ? 1 : ping), fontSize, pingColor, font, fontSpacing};
-    static const auto delimText = r::Text{"|", fontSize, getGuiColor(TEXT_COLOR_NORMAL), font, fontSpacing};
+    const auto delimText = r::Text{"|", fontSize, getGuiColor(TEXT_COLOR_NORMAL), font, fontSpacing};
     const auto delimX = pos.x - delimText.MeasureEx().x;
     const auto pingX = delimX - pingText.MeasureEx().x;
     pingText.Draw({pingX, pos.y});
@@ -15050,7 +15616,7 @@ auto drawClocks() -> void
     const auto& font = ctx().fontM;
     const auto fontSize = ctx().fontSizeM();
     const auto& icons = ctx().fontClockIcons;
-    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto iconSize = pref::fontSize(icons);
     static constexpr auto padX = ToolbarButtonSize * 0.26f;
     static constexpr auto iconGap = ToolbarButtonSize * 0.14f;
     static constexpr auto dividerGap = ToolbarButtonSize * 0.24f;
@@ -15115,13 +15681,14 @@ auto drawVersion() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
     static constexpr auto paddingY = BorderMargin * 0.25f;
-    static const auto versionText = r::Text{
+    const auto versionText = r::Text{
+        // not kept: the font takes other glyphs, in another texture, when the window changes (`rasterizeFonts`)
         fmt::format("v{}", ClientVersion),
-        static_cast<float>(ctx().fontS.baseSize),
+        ctx().fontSizeS(),
         Fade(getGuiColor(TEXT_COLOR_NORMAL), 0.75f),
         ctx().fontS,
         FontSpacing};
-    static const auto size = versionText.MeasureEx();
+    const auto size = versionText.MeasureEx();
     versionText.Draw({VirtualW - BorderMargin - size.x, VirtualH - size.y - paddingY});
 }
 
@@ -15541,8 +16108,53 @@ auto drawWindows(const float reservedTop) -> void
     GuiUnlock();
 }
 
+// When the window is being resized: an event of a resize came soon after another (a drag, not one change of its size)
+// and the last one isn't long ago. Its frames draw the glyphs and the cards made for the sizes they have, resampled,
+// rather than make them for each size it passes through; the first frame after it makes them.
+inline constexpr auto ResizeBurstGap = 0.25; // seconds
+
+[[nodiscard]] auto resizeBurstUntil() -> double&
+{
+    static auto until = 0.0;
+    return until;
+}
+
+auto noteResizeEvent() -> void
+{
+    static auto lastAt = -1.0;
+    const auto now = ctx().window.GetTime();
+    if (lastAt >= 0.0 and now - lastAt < ResizeBurstGap) { resizeBurstUntil() = now + ResizeBurstGap; }
+    lastAt = now;
+}
+
+auto isResizing() -> bool
+{ return ctx().window.GetTime() < resizeBurstUntil(); }
+
+// The scale of the window among the recent ones (`KeptScales`), and what was made for the others forgotten; not the
+// scales a resize passes through (`isResizing`), which would push the others out
+auto noteWindowScale() -> void
+{
+    if (isResizing()) { return; }
+    auto& scales = recentScales();
+    if (not std::empty(scales) and std::abs(scales.front() - ctx().scale) < 1e-4f) { return; }
+    std::erase_if(scales, [](const float scale) { return std::abs(scale - ctx().scale) < 1e-4f; });
+    scales.push_front(ctx().scale);
+    if (std::size(scales) > KeptScales) { scales.pop_back(); }
+    forgetOldScaledTextures();
+    forgetOldFontRasters();
+}
+
 auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 {
+    // the frame of the size of the window: made again when it has changed (`updateWindowSize`)
+    if (const auto [width, height] = frameSize();
+        ctx().target.texture.width != width or ctx().target.texture.height != height) {
+        ctx().target = r::RenderTexture{width, height};
+    }
+    // the glyphs of the fonts and the cards follow the scale of the window at once, in the frame that draws them
+    // (`rasterizeFonts`; the cards as they are drawn, `isCurrent`), as they were made for it when it is a recent one
+    noteWindowScale();
+    rasterizeFonts();
     const auto requestedAtlas = ctx().settingsMenu.loadedDeck == "atlas";
     auto& displayedAtlas = displayedAtlasDeck();
     if (cardPackReady(requestedAtlas) or not cardPackReady(displayedAtlas)) { displayedAtlas = requestedAtlas; }
@@ -15559,6 +16171,9 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 
     ctx().target.BeginMode();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
+    // everything is drawn in the coordinates of the virtual screen (VirtualW x VirtualH), scaled to the pixels of the
+    // frame as it is drawn: sharp at any size of the window, rather than drawn at one size and resampled
+    BeginMode2D(Camera2D{.offset = {0.f, 0.f}, .target = {0.f, 0.f}, .rotation = 0.f, .zoom = ctx().scale});
     if (not waitingForCards) {
         // The scene: the table or the lobby, and the toolbar, under the windows
         setGuiMouseTarget(sceneOwnsMouse());
@@ -15618,29 +16233,15 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawPendingTooltip();
         requestAvatars(); // of the players drawn in this frame
     }
+    EndMode2D();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
-    // a window smaller than the frame averages it (`ScreenShader`); a larger one is as sharp as the filter makes it
-    const auto& screenShader = ctx().screenShader;
-    const auto isAveraged = screenShader.isLoaded and ctx().scale < 1.f;
-    if (isAveraged) {
-        const auto& texture = ctx().target.GetTexture();
-        const auto texel
-            = std::array{1.f / static_cast<float>(texture.width), 1.f / static_cast<float>(texture.height)};
-        const auto footprint = 1.f / ctx().scale;
-        SetShaderValue(screenShader.shader, screenShader.texelLoc, std::data(texel), SHADER_UNIFORM_VEC2);
-        SetShaderValue(screenShader.shader, screenShader.footprintLoc, &footprint, SHADER_UNIFORM_FLOAT);
-        BeginShaderMode(screenShader.shader);
-    }
-    ctx().target.GetTexture().Draw(
-        r::Rectangle{
-            0,
-            0,
-            static_cast<float>(ctx().target.GetTexture().width),
-            -static_cast<float>(ctx().target.GetTexture().height)}, // flip vertically
-        r::Rectangle{ctx().offsetX, ctx().offsetY, VirtualW * ctx().scale, VirtualH * ctx().scale});
-    if (isAveraged) { EndShaderMode(); }
+    // the frame is of the size it is shown in, in whole pixels: copied, not resampled
+    const auto& frame = ctx().target.GetTexture();
+    frame.Draw(
+        r::Rectangle{0.f, 0.f, static_cast<float>(frame.width), -static_cast<float>(frame.height)}, // flip vertically
+        r::Rectangle{ctx().offsetX, ctx().offsetY, static_cast<float>(frame.width), static_cast<float>(frame.height)});
     ctx().window.EndDrawing();
     static auto requestedDeck = std::string{};
     const auto firstFrame = requestedDeck.empty();
@@ -15711,6 +16312,92 @@ auto setMicStatus(std::string status, const bool isError) -> void
 
 } // namespace pref
 
+// A glyph of a font is drawn as it is rasterized for the screen (`withRaster`), or for the size it is drawn at when it
+// isn't the font's (text made smaller to fit, `sizedRaster`): at its place on whole pixels of the screen, a pixel of
+// its atlas to a pixel of the screen, as a browser draws text, rather than resampled between pixels. Before the font is
+// rasterized for a new scale (`rasterizeFonts`), resampled, but still by the place and the size of its raster: raylib's
+// would take the place from the font's metrics, and a glyph whose height the hinting changed (the breve of й) would sit
+// off the line.
+void prefDrawTextCodepoint(
+    const Font font, const int codepoint, const Vector2 position, const float fontSize, const Color tint)
+{
+    const auto scale = pref::frameScale();
+    const auto it = pref::fontRasters().find(font.texture.id);
+    if (it == std::end(pref::fontRasters())) {
+        (DrawTextCodepoint)(font, codepoint, position, fontSize, tint); // raylib's: not rasterized for the screen
+        return;
+    }
+    it->second.isDrawn = true;
+    const auto* raster = &it->second;
+    auto texture = font.texture;
+    const auto index = static_cast<std::size_t>(GetGlyphIndex(font, codepoint));
+    // not above `MaxFontScale`, as the fonts' own (`FontSource::rasterSize`): larger, resampled
+    const auto size = std::max(1, static_cast<int>(std::lround(fontSize * std::min(scale, pref::MaxFontScale))));
+    if (std::abs(fontSize - static_cast<float>(font.baseSize)) > 0.01f and size != raster->size) {
+        if (const auto* const sized = pref::sizedRaster(font, size); sized != nullptr) {
+            raster = &sized->raster;
+            texture = sized->texture;
+        }
+    }
+    if (const auto ratio = fontSize * scale / static_cast<float>(raster->size);
+        std::abs(fontSize * scale - static_cast<float>(raster->size)) > 0.5f) // a raster of another size: resampled
+    {
+        const auto at = index * static_cast<std::size_t>(raster->phases); // the first phase
+        const auto dest = Rectangle{
+            position.x + raster->offsets[at].x * ratio / scale,
+            position.y + raster->offsets[at].y * ratio / scale,
+            raster->sizes[at].x * ratio / scale,
+            raster->sizes[at].y * ratio / scale};
+        DrawTexturePro(texture, raster->sources[at], dest, {0.f, 0.f}, 0.f, tint);
+        return;
+    }
+    // the whole pixel before the pen, and the phase of the fraction after it (`SubpixelPhases`)
+    const auto pen = position.x * scale;
+    auto whole = std::floor(pen);
+    auto phase = static_cast<int>(std::lround((pen - whole) * static_cast<float>(raster->phases)));
+    if (phase == raster->phases) {
+        whole += 1.f;
+        phase = 0;
+    }
+    const auto at = index * static_cast<std::size_t>(raster->phases) + static_cast<std::size_t>(phase);
+    const auto x = whole + raster->offsets[at].x;
+    const auto y = std::round(position.y * scale + raster->offsets[at].y);
+    const auto dest = Rectangle{x / scale, y / scale, raster->sizes[at].x / scale, raster->sizes[at].y / scale};
+    DrawTexturePro(texture, raster->sources[at], dest, {0.f, 0.f}, 0.f, tint);
+}
+
+// raylib's DrawTextEx, drawing its glyphs with `prefDrawTextCodepoint`
+void prefDrawTextEx(
+    Font font,
+    const char* const text,
+    const Vector2 position,
+    const float fontSize,
+    const float spacing,
+    const Color tint)
+{
+    static constexpr auto LineSpacing = 2.f; // raylib's, which the client doesn't change (SetTextLineSpacing)
+    if (font.texture.id == 0) { font = GetFontDefault(); }
+    const auto size = TextLength(text);
+    const auto scaleFactor = fontSize / static_cast<float>(font.baseSize);
+    auto offset = Vector2{0.f, 0.f};
+    for (auto i = 0; std::cmp_less(i, size);) {
+        auto byteCount = 0;
+        const auto codepoint = GetCodepointNext(&text[i], &byteCount);
+        const auto index = GetGlyphIndex(font, codepoint);
+        if (codepoint == '\n') {
+            offset = {0.f, offset.y + fontSize + LineSpacing};
+        } else {
+            if (codepoint != ' ' and codepoint != '\t') {
+                prefDrawTextCodepoint(font, codepoint, {position.x + offset.x, position.y + offset.y}, fontSize, tint);
+            }
+            const auto advance = font.glyphs[index].advanceX == 0 ? font.recs[index].width
+                                                                  : static_cast<float>(font.glyphs[index].advanceX);
+            offset.x += advance * scaleFactor + spacing;
+        }
+        i += byteCount;
+    }
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_card_pack_ready(const int atlas) -> void
 { pref::cardPackReady(atlas != 0) = true; }
 
@@ -15757,7 +16444,6 @@ int main(const int argc, const char* const argv[])
     auto& ctx = pref::ctx();
     pref::updateWindowSize();
     EnableEventWaiting();
-    SetTextureFilter(ctx.target.texture, TEXTURE_FILTER_BILINEAR);
     pref::loadFromLocalStoragePlayerId();
     pref::loadFromLocalStorageAuthToken();
     pref::loadFromLocalStoragePlayerName();
@@ -15778,10 +16464,14 @@ int main(const int argc, const char* const argv[])
     ctx.initialFont = GuiGetFont();
     pref::loadFonts();
     pref::loadCardShineShader();
-    pref::loadScreenShader();
     const auto resize
         = []([[maybe_unused]] const int eventType, [[maybe_unused]] const auto* e, [[maybe_unused]] void* ud) {
+              pref::noteResizeEvent();
               pref::updateWindowSize();
+              // A frame at once, of the new size: a canvas that changes its size is cleared, and the browser would show
+              // it empty until the next frame, or a frame before it resampled, which jumps when the next one comes. It
+              // is a frame like the others (the input it takes is taken once: raylib sees it taken at its end).
+              pref::updateDrawFrame(nullptr);
               return EM_TRUE;
           };
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, resize);

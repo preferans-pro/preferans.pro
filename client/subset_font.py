@@ -5,12 +5,17 @@
 """Subsets a font of the client to the glyphs it loads and checks the result (client/CMakeLists.txt).
 
 subset_font.py <font> <glyph list> <output> [<family>]
+
+An output named .ttf of a font of CFF outlines gets TrueType outlines: the client's FreeType has only the TrueType
+driver (client/freetype/).
 """
 import re
 import sys
 
 from fontTools import subset
-from fontTools.ttLib import TTFont
+from fontTools.pens.cu2quPen import Cu2QuPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import TTFont, newTable
 
 
 def read_glyph_list(path):
@@ -31,6 +36,36 @@ def missing(font, codepoints):
     tables = [t for t in font["cmap"].tables if t.platformID == 0 or (t.platformID == 3 and t.platEncID in (1, 10))]
     found = tables[-1].cmap if tables else {}
     return " ".join(f"U+{cp:04X}" for cp in sorted(codepoints - found.keys()))
+
+
+def to_truetype(font):
+    """The CFF outlines as TrueType ones, their curves within a unit of the font (fontTools' otf2ttf)"""
+    order = font.getGlyphOrder()
+    glyphs = font.getGlyphSet()
+    glyf = newTable("glyf")
+    glyf.glyphOrder = order
+    glyf.glyphs = {}
+    for name in order:
+        pen = TTGlyphPen(glyphs)
+        glyphs[name].draw(Cu2QuPen(pen, 1.0, reverse_direction=True))
+        glyf[name] = pen.glyph()
+        glyf[name].recalcBounds(glyf)
+    font["loca"] = newTable("loca")
+    font["glyf"] = glyf
+    del font["CFF "]
+    if "VORG" in font:
+        del font["VORG"]
+    font["head"].glyphDataFormat = 0
+    maxp = font["maxp"]
+    maxp.tableVersion = 0x00010000
+    maxp.maxZones = 1
+    for field in ("maxTwilightPoints", "maxStorage", "maxFunctionDefs", "maxInstructionDefs", "maxStackElements",
+                  "maxSizeOfInstructions", "maxComponentElements"):
+        setattr(maxp, field, 0)
+    maxp.recalc(font)  # the points and the contours of the glyphs
+    post = font["post"]
+    post.formatType = 3.0  # no glyph names
+    font.sfntVersion = "\0\1\0\0"
 
 
 def main(source, glyph_list, output, family=None):
@@ -60,6 +95,8 @@ def main(source, glyph_list, output, family=None):
             cff = font["CFF "].cff
             cff.fontNames = [postscript]
             cff.topDictIndex[0].FamilyName = cff.topDictIndex[0].FullName = family
+    if output.endswith(".ttf") and "CFF " in font:
+        to_truetype(font)
     subset.save_font(font, output, options)
     if lacks := missing(TTFont(output), codepoints):
         sys.exit(f"{output} lost {lacks}")

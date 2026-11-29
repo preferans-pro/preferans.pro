@@ -28,3 +28,6 @@
 [submodule "client/deps/date"]
 	path = client/deps/date
 	url = git@github.com:HowardHinnant/date.git
+[submodule "client/deps/freetype"]
+	path = client/deps/freetype
+	url = git@github.com:freetype/freetype.git

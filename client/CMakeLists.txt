@@ -33,6 +33,17 @@ add_subdirectory(deps/protobuf)
 add_subdirectory(deps/spdlog)
 add_subdirectory(deps/gsl)
 add_subdirectory(deps/date)
+# FreeType rasterizes the glyphs of the fonts (`rasterizeGlyphs`), with none of the libraries it can use, the options
+# of freetype/freetype-options.h (for the client too: they shape its headers) and the modules of
+# freetype/freetype-modules.h
+foreach(dependency ZLIB BZIP2 PNG HARFBUZZ BROTLI HVF)
+    set(FT_DISABLE_${dependency} TRUE CACHE BOOL "" FORCE)
+endforeach()
+add_subdirectory(deps/freetype EXCLUDE_FROM_ALL)
+target_compile_definitions(freetype PUBLIC "FT_CONFIG_OPTIONS_H=<freetype-options.h>")
+target_compile_definitions(freetype PRIVATE "FT_CONFIG_MODULES_H=<freetype-modules.h>")
+target_include_directories(freetype PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/freetype>)
+target_compile_options(freetype PRIVATE -Wno-unsequenced-volatile)
 
 target_compile_options(fmt PRIVATE -Wno-unused-result)
 target_compile_options(raylib PRIVATE -Wno-deprecated-pragma -Wno-tautological-compare)
@@ -80,7 +91,7 @@ add_custom_command(
                                     $<TARGET_FILE_DIR:client>/../resources
 )
 
-target_link_libraries(client raylib fmt docopt_s)
+target_link_libraries(client raylib fmt docopt_s freetype)
 if(CMAKE_BUILD_TYPE STREQUAL Debug)
     target_link_libraries(client ${CMAKE_BINARY_DIR}/lib/libprotobuf-lited.a)
 else()
@@ -242,7 +253,7 @@ function(pref_font_subset font glyphs packed) # [family: the new name of a font 
     set(PREF_FONT_SUBSETS ${PREF_FONT_SUBSETS} "${subset}" PARENT_SCOPE)
 endfunction()
 pref_font_subset(DejaVuSans.ttf text.txt DejaVuSans.ttf)
-pref_font_subset(Font-Awesome-7-Free-Solid-900.otf icons.txt icons.otf "Preferans Icons")
+pref_font_subset(Font-Awesome-7-Free-Solid-900.otf icons.txt icons.ttf "Preferans Icons")
 add_custom_target(font_subsets DEPENDS ${PREF_FONT_SUBSETS})
 add_dependencies(client font_subsets)
 

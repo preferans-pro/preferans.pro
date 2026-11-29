@@ -23,7 +23,7 @@
 namespace pref::smooth {
 
 // The width of the soft edge, in pixels of the virtual screen
-inline constexpr auto Feather = 1.f;
+inline auto Feather = 1.f; // set to a pixel of the window (`updateWindowSize`)
 
 namespace detail {
 
