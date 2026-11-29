@@ -10670,6 +10670,21 @@ struct PlayerNameLayout {
     // over the own name, or over the middle of the cards of the opponent, even when their name is moved to stay on the
     // screen
     const auto trickAnchor = hasShift(shift, Shift::Horizont) ? anchor : r::Vector2{pos.x, anchor.y};
+    const auto trickY = player.id != ctx().myPlayerId ? (CardHeight * 0.6f) : (CardHeight * 0.15f);
+    // in the large font, a bit smaller
+    const auto withTrickFont = [&](std::invocable auto draw) {
+        return withGuiFont(ctx().fontL, [&] {
+            return withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), draw);
+        });
+    };
+    // where the trick counter is (centered under its position, as drawGameTextAnimatedScale puts it), for the
+    // connection badge to keep off it; none without tricks
+    const auto trickBox = std::invoke([&] {
+        if (std::empty(trick.text)) { return r::Rectangle{}; }
+        const auto size = withTrickFont([&] { return measureGuiText(trick.text); });
+        const auto center = r::Vector2{trickAnchor.x, trickAnchor.y - trickY + size.y};
+        return r::Rectangle{center.x - size.x * 0.5f, center.y - size.y * 0.5f, size.x, size.y};
+    });
     // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
     const auto pictureInnerEdgeX = std::invoke([&] {
@@ -10715,19 +10730,30 @@ struct PlayerNameLayout {
             const auto overMark = circleMark
                 and badgeX + halfSpine + badgeRadius + markGap > circleMark->x
                 and badgeX - halfSpine - badgeRadius - markGap < circleMark->x + circleMark->width;
-            const auto top = overMark
+            const auto belowMark = overMark
                 ? std::min(docked, circleMark->y - markGap - ConnectionBadgeBorder - halfHeight * 2.f)
                 : docked;
+            // above the trick counter when it would cover it
+            const auto badgeBox = r::Rectangle{
+                badgeX - halfWidth - ConnectionBadgeBorder,
+                belowMark - ConnectionBadgeBorder,
+                (halfWidth + ConnectionBadgeBorder) * 2.f,
+                (halfHeight + ConnectionBadgeBorder) * 2.f};
+            const auto overTricks = hasArea(trickBox)
+                and badgeBox.x < trickBox.x + trickBox.width + markGap
+                and badgeBox.x + badgeBox.width + markGap > trickBox.x
+                and badgeBox.y < trickBox.y + trickBox.height + markGap
+                and badgeBox.y + badgeBox.height + markGap > trickBox.y;
+            const auto top = overTricks
+                ? std::min(belowMark, trickBox.y - markGap - ConnectionBadgeBorder - halfHeight * 2.f)
+                : belowMark;
             drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
         }
         return isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
     });
-    withGuiFont(ctx().fontL, [&] {
-        withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), [&] {
-            const auto y = player.id != ctx().myPlayerId ? (CardHeight * 0.6f) : (CardHeight * 0.15f);
-            drawGameTextAnimatedScale(
-                {trickAnchor.x, trickAnchor.y - y}, trick.text, Shift::None, trick.scaleX, trick.scaleY);
-        });
+    withTrickFont([&] {
+        drawGameTextAnimatedScale(
+            {trickAnchor.x, trickAnchor.y - trickY}, trick.text, Shift::None, trick.scaleX, trick.scaleY);
     });
     return {anchor, pictureInnerEdgeX};
 }
