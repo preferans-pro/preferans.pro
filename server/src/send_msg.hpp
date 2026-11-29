@@ -169,9 +169,9 @@ inline auto sendPlayerJoined(const Table& table, const PlayerSession& session) -
 inline auto sendPlayerUpdated(const Table& table, const Player& player) -> task<>
 { return sendToAll(table, makePlayerUpdated(table.id, player.id, player.name, player.avatarVersion)); }
 
-// `penalty`: what the player loses for abandoning the game, which the others are told
-inline auto sendPlayerLeft(const Table& table, Player::Id playerId, const std::int32_t penalty = 0) -> task<>
-{ return sendToAll(table, makePlayerLeft(table.id, std::move(playerId), penalty)); }
+// `penalty`: what the player loses for abandoning the game, and what each of the others gets of it, which they are told
+inline auto sendPlayerLeft(const Table& table, Player::Id playerId, const MmrPenalty penalty = {}) -> task<>
+{ return sendToAll(table, makePlayerLeft(table.id, std::move(playerId), penalty.penalty, penalty.bonus)); }
 
 // The connection of the player is gone, or they are back: the other players at the table are told, without waiting.
 // Nothing is suspended, so the state of the table can't change between what it was told and the caller's next step
@@ -398,13 +398,14 @@ inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> vo
     if (table.clockRules.isOn()) { std::ignore = trySendToOne(ch, makeTurnClock(table)); }
 }
 
-[[nodiscard]] inline auto makeLostOnTime(
-    const TableId tableId, const Player::IdView playerId, const std::int32_t penalty) -> std::string
+[[nodiscard]] inline auto makeLostOnTime(const TableId tableId, const Player::IdView playerId, const MmrPenalty penalty)
+    -> std::string
 {
-    PREF_DD(tableId, playerId, penalty);
+    PREF_DD(tableId, playerId, penalty.penalty, penalty.bonus);
     auto result = LostOnTime{};
     result.set_player_id(playerId);
-    result.set_mmr_penalty(penalty);
+    result.set_mmr_penalty(penalty.penalty);
+    result.set_mmr_bonus(penalty.bonus);
     return makeMessage(result).SerializeAsString();
 }
 

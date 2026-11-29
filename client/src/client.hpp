@@ -489,13 +489,14 @@ enum class GameLang : std::size_t {
         "Ваше время хода и бонусное время истекли.")                                                                   \
     PREF_X(PlayerLostOnTime, "{} lost on time.", "{} програв(ла) за часом.", "{} проиграл(а) по времени.")             \
     PREF_X(MmrPenalty, "−{} MMR", "−{} MMR", "−{} MMR")                                                                \
+    PREF_X(MmrBonus, "+{} MMR", "+{} MMR", "+{} MMR")                                                                  \
     PREF_X(                                                                                                            \
         PenaltyAfterDealsForPlayer,                                                                                    \
         "The game is over with the results of the deals played. On top of them, {} gets:",                            \
         "Гра закінчилася з результатами зіграних роздач. Понад них {} отримує:",                                       \
         "Игра окончена с результатами сыгранных сдач. Сверх них {} получает:")                                         \
     PREF_X(                                                                                                            \
-        PenaltyAfterDealsForMe,                                                                                        \
+        MmrAfterDealsForMe,                                                                                        \
         "The game is over with the results of the deals played. On top of them, you get:",                            \
         "Гра закінчилася з результатами зіграних роздач. Понад них ви отримуєте:",                                     \
         "Игра окончена с результатами сыгранных сдач. Сверх них вы получаете:")                                        \

@@ -129,6 +129,13 @@ struct Authenticated {
 };
 
 // The MMR of the current season and the awards of the finished ones
+// What a player who abandons a game or loses it on time loses on top of its deals, and what each of the others gets of
+// it
+struct MmrPenalty {
+    std::int32_t penalty{}; // positive: what is taken off
+    std::int32_t bonus{}; // the penalty shared out among the others
+};
+
 struct LadderData {
     std::map<PlayerId, std::int32_t> mmr;
     std::map<PlayerId, SeasonAwards> awards;
@@ -1051,19 +1058,37 @@ struct SharedState {
     }
 
     // Apply the penalty to the latest score, after any deal already submitted by the table: for abandoning the game,
-    // or for losing it on time.
+    // or for losing it on time. It is shared out among the other players of the game (`others`), so that the game stays
+    // zero-sum. Returns what is taken and what each of the others gets: nothing when the game isn't of the season.
     auto penalizeAbandonment(
-        const TableId tableId, const PlayerId playerId, const std::int32_t gameId, const std::int32_t penalty) -> task<>
+        const TableId tableId,
+        const PlayerId playerId,
+        const std::int32_t gameId,
+        const std::int32_t penalty,
+        const std::vector<PlayerId> others) -> task<MmrPenalty>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (isStopping) { co_return; }
-        if (const auto* existing = store.currentSeasonGame(playerId, gameId)) {
-            auto game = *existing;
-            game.set_mmr(game.mmr() - penalty);
-            store.recordUserGame(playerId, game);
-            store.save();
-            PREF_I("{}, {}, gameId: {}, penalty: -{} MMR", PREF_V(tableId), PREF_V(playerId), gameId, penalty);
+        if (isStopping) { co_return MmrPenalty{}; }
+        const auto* existing = store.currentSeasonGame(playerId, gameId);
+        if (existing == nullptr) { co_return MmrPenalty{}; }
+        const auto change = [&](const PlayerId& id, UserGame game, const std::int32_t by) {
+            game.set_mmr(game.mmr() + by);
+            store.recordUserGame(id, game);
+        };
+        change(playerId, *existing, -penalty);
+        const auto bonus = std::empty(others) ? 0 : penalty / static_cast<std::int32_t>(std::ssize(others));
+        for (const auto& other : others) {
+            if (const auto* game = store.currentSeasonGame(other, gameId)) { change(other, *game, bonus); }
         }
+        store.save();
+        PREF_I(
+            "{}, {}, gameId: {}, penalty: -{} MMR, to each of the others: +{} MMR",
+            PREF_V(tableId),
+            PREF_V(playerId),
+            gameId,
+            penalty,
+            bonus);
+        co_return MmrPenalty{.penalty = penalty, .bonus = bonus};
     }
 
     [[nodiscard]] auto currentSeasonGames(const PlayerIdView playerId) -> task<UserGames>

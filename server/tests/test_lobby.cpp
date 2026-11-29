@@ -1181,11 +1181,14 @@ TEST_CASE("lobbies")
                     REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
                     REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
                     test.leaveParty(anna);
-                    auto annaExpected = annaBefore;
-                    annaExpected.set_mmr(annaBefore.mmr() - 100);
-                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
-                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
-                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    // the penalty goes to the others, half each: the game stays zero-sum
+                    const auto changed = [](UserGame game, const std::int32_t by) {
+                        game.set_mmr(game.mmr() + by);
+                        return game.SerializeAsString();
+                    };
+                    REQUIRE(gameOf(anna).SerializeAsString() == changed(annaBefore, -AbandonmentPenalty));
+                    REQUIRE(gameOf(boris).SerializeAsString() == changed(borisBefore, AbandonmentPenalty / 2));
+                    REQUIRE(gameOf(clara).SerializeAsString() == changed(claraBefore, AbandonmentPenalty / 2));
                     REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
                     REQUIRE(table->phase() == TablePhase::Lobby);
                     requireSolo(anna);
@@ -1196,6 +1199,7 @@ TEST_CASE("lobbies")
                         REQUIRE_FALSE(std::empty(left));
                         REQUIRE(left.back().player_id() == anna.id);
                         REQUIRE(left.back().mmr_penalty() == AbandonmentPenalty);
+                        REQUIRE(left.back().mmr_bonus() == AbandonmentPenalty / 2);
                     }
                     for (const auto* client : {&boris, &clara}) {
                         REQUIRE(received<DealFinished>(*client).back().is_game_over());
@@ -1221,9 +1225,9 @@ TEST_CASE("lobbies")
                     test.leaveParty(clara);
                     requireSolo(clara);
                     REQUIRE(test.tableOf("clara") == table);
-                    REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
-                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
-                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    REQUIRE(gameOf(anna).SerializeAsString() == changed(annaBefore, -AbandonmentPenalty));
+                    REQUIRE(gameOf(boris).SerializeAsString() == changed(borisBefore, AbandonmentPenalty / 2));
+                    REQUIRE(gameOf(clara).SerializeAsString() == changed(claraBefore, AbandonmentPenalty / 2));
                     // a player who looks for a match again is found as anyone else
                     test.findMatch(clara);
                     REQUIRE(seatedIds(*dmitrisTable) == idsOf({"dmitri", "elena", "clara"}));
@@ -1236,22 +1240,25 @@ TEST_CASE("lobbies")
                         return *server.shared.store.currentSeasonGame(client.id, gameId);
                     };
                     auto annaExpected = gameOf(anna);
-                    const auto borisBefore = gameOf(boris);
-                    const auto claraBefore = gameOf(clara);
-                    annaExpected.set_mmr(annaExpected.mmr() - 100);
+                    auto borisExpected = gameOf(boris);
+                    auto claraExpected = gameOf(clara);
+                    // the others get the penalty, half each
+                    annaExpected.set_mmr(annaExpected.mmr() - AbandonmentPenalty);
+                    borisExpected.set_mmr(borisExpected.mmr() + AbandonmentPenalty / 2);
+                    claraExpected.set_mmr(claraExpected.mmr() + AbandonmentPenalty / 2);
                     table->reconnectTimeout = 0s;
                     test.run(connectionClosed(server, anna.session));
                     stdx::sync_wait(server.reconnects.on_empty());
                     REQUIRE(table->phase() == TablePhase::Lobby);
                     REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
                     REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
-                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
-                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisExpected.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraExpected.SerializeAsString());
                     test.leaveParty(boris);
                     test.leaveParty(clara);
                     REQUIRE(gameOf(anna).SerializeAsString() == annaExpected.SerializeAsString());
-                    REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
-                    REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    REQUIRE(gameOf(boris).SerializeAsString() == borisExpected.SerializeAsString());
+                    REQUIRE(gameOf(clara).SerializeAsString() == claraExpected.SerializeAsString());
                 }
 
                 SECTION("a disconnected player who returns in time is not penalized")
@@ -2520,16 +2527,19 @@ TEST_CASE("the database")
         for (const auto* client : clients) {
             expectedGames.push_back(*server.shared.store.currentSeasonGame(client->id, gameId));
         }
+        expectedGames[0].set_mmr(expectedGames[0].mmr() + 50);
+        expectedGames[1].set_mmr(expectedGames[1].mmr() + 50);
         expectedGames[2].set_mmr(expectedGames[2].mmr() - 100);
         auto logout = makeFrom<Logout>(idOf("clara"));
         logout.set_auth_token(clients[2]->authToken);
         test.send(*clients[2], logout);
-        // the others are told what the one who abandoned the match loses
+        // the others are told what the one who abandoned the match loses, and what they get of it
         for (auto* client : {clients[0], clients[1]}) {
             const auto left = received<PlayerLeft>(*client);
             REQUIRE_FALSE(std::empty(left));
             REQUIRE(left.back().player_id() == idOf("clara"));
             REQUIRE(left.back().mmr_penalty() == AbandonmentPenalty);
+            REQUIRE(left.back().mmr_bonus() == AbandonmentPenalty / 2);
         }
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
 
@@ -6137,6 +6147,7 @@ TEST_CASE("the pause holds the wait for a seat")
         // a party has no penalty for leaving
         REQUIRE(received<PlayerLeft>(clara).back().player_id() == anna.id);
         REQUIRE(received<PlayerLeft>(clara).back().mmr_penalty() == 0);
+        REQUIRE(received<PlayerLeft>(clara).back().mmr_bonus() == 0);
         REQUIRE(waitUntil(test, [&] { return seatedIds(*table) == idsOf({"clara"}); }));
     }
 }
@@ -6233,6 +6244,7 @@ TEST_CASE("the clock of the turn")
             REQUIRE(std::size(lost) == 1);
             REQUIRE(lost[0].player_id() == loser);
             REQUIRE(lost[0].mmr_penalty() == 0);
+            REQUIRE(lost[0].mmr_bonus() == 0);
             const auto finished = received<DealFinished>(*client);
             REQUIRE_FALSE(std::empty(finished));
             REQUIRE(finished.back().is_game_over());
@@ -6327,11 +6339,16 @@ TEST_CASE("a match lost on time")
         REQUIRE(std::size(lost) == 1);
         REQUIRE(lost[0].player_id() == loser);
         REQUIRE(lost[0].mmr_penalty() == 100);
+        REQUIRE(lost[0].mmr_bonus() == 50);
         REQUIRE_FALSE(std::empty(received<LeaveParty>(*client)));
     }
+    // the others share the penalty: the game stays zero-sum
     test.run([&]() -> task<> {
         co_await exec::reschedule_coroutine_on(server.shared.sch);
-        REQUIRE(server.shared.store.currentSeasonGame(loser, gameId)->mmr() == -100);
+        for (const auto* client : clients) {
+            const auto mmr = server.shared.store.currentSeasonGame(client->id, gameId)->mmr();
+            REQUIRE(mmr == (client->id == loser ? -100 : 50));
+        }
     }());
 }
 

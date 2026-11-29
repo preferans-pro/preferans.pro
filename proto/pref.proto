@@ -240,6 +240,7 @@ message PlayerLeft {
   // What the player loses on top of the deals played: in a match whose game they abandoned, the MMR penalty
   // (positive), 0 otherwise
   int32 mmr_penalty = 2;
+  int32 mmr_bonus = 3; // what each of the other players of the game gets of the penalty: the game stays zero-sum
 }
 
 // The connection of a player at the table is gone, or the player has come back: sent to the other players at the
@@ -577,10 +578,12 @@ message TurnClock {
 }
 
 // The player has run out of their turn and their bonus: the game is over for everyone with the deals played so far
-// (DealFinished with `is_game_over` follows), and in a match the player loses `mmr_penalty` MMR more.
+// (DealFinished with `is_game_over` follows), and in a match the player loses `mmr_penalty` MMR more, which the others
+// share (`mmr_bonus` each).
 message LostOnTime {
   string player_id = 1;
   int32 mmr_penalty = 2; // positive: what is taken off; 0 in a party of friends
+  int32 mmr_bonus = 3; // what each of the other players of the game gets of the penalty: the game stays zero-sum
 }
 
 message TrickFinished {

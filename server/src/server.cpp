@@ -640,9 +640,8 @@ auto clearGameState(Table& table) -> void
 
 // The seat of the player is given up in the shared state: the player is gone from the table, with the game of the
 // table, if any, and with the ready check, whose state is dropped at once, before anyone else can act on it
-// Returns the MMR the player loses for it.
-auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bool penalize = false)
-    -> task<std::int32_t>
+// Returns the MMR the player loses for it, and what each of the others gets of it.
+auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bool penalize = false) -> task<MmrPenalty>
 {
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
@@ -653,8 +652,11 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
     table.players.erase(playerId);
     table.isClosed = isClosed;
     clearGameState(table);
-    const auto penalty = penaltyGameId != 0 ? AbandonmentPenalty : 0;
-    if (penalty != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, penaltyGameId, penalty); }
+    // the others of the game are the ones left at the table
+    const auto penalty = penaltyGameId != 0
+        ? co_await table.shared.penalizeAbandonment(
+              table.id, playerId, penaltyGameId, AbandonmentPenalty, table.players | rv::keys | rng::to_vector)
+        : MmrPenalty{};
     co_await sendPlayerLeft(table, std::move(playerId), penalty);
     co_await sendToAll(table, std::move(dealFinished));
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
@@ -669,12 +671,16 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
 auto loseOnTime(Table& table, const Player::Id playerId) -> task<>
 {
     const auto gameId = table.gameId;
-    const auto penalty = table.kind == PartyKind::MATCH ? table.clockRules.penalty : 0;
+    const auto penaltyMmr = table.kind == PartyKind::MATCH ? table.clockRules.penalty : 0;
     PREF_I("{}, {}, gameId: {}, lost on time", PREF_V(table.id), PREF_V(playerId), gameId);
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
     // the game is over before anything is waited for: no move gets in
     clearGameState(table);
-    if (penalty != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, gameId, penalty); }
+    const auto others
+        = table.players | rv::keys | rv::filter([&](const PlayerId& id) { return id != playerId; }) | rng::to_vector;
+    const auto penalty = penaltyMmr != 0
+        ? co_await table.shared.penalizeAbandonment(table.id, playerId, gameId, penaltyMmr, others)
+        : MmrPenalty{};
     co_await sendToAll(table, makeLostOnTime(table.id, playerId, penalty));
     co_await sendUserGames(table);
     co_await sendLadder(table);
@@ -792,7 +798,9 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     const auto isLeavingGame = table.stage != GameStage::UNKNOWN or table.isGameStarting;
     const auto penalty
         = co_await vacateSeat(table, session.playerId, moved->isClosed, std::holds_alternative<ToSolo>(target));
-    if (isLeavingGame) { co_await sendToOne(ch, makePlayerLeft(table.id, session.playerId, penalty)); }
+    if (isLeavingGame) {
+        co_await sendToOne(ch, makePlayerLeft(table.id, session.playerId, penalty.penalty, penalty.bonus));
+    }
     co_await seatOpened(table);
     co_return moved;
 }

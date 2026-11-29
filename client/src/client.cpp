@@ -1540,7 +1540,8 @@ struct GameOverWindow {
     Reason reason = Reason::LostOnTime;
     PlayerId playerId;
     PlayerName playerName;
-    std::int32_t penalty{};
+    std::int32_t penalty{}; // what the player loses
+    std::int32_t bonus{}; // what each of the others gets of it
     r::Rectangle rect; // where it is, see `drawGameOverWindow`
 };
 
@@ -4867,6 +4868,7 @@ auto handlePlayerLeft(const Message& msg) -> void
                .playerId = playerId,
                .playerName = ctx().myPlayer().name,
                .penalty = playerLeft->mmr_penalty(),
+               .bonus = playerLeft->mmr_bonus(),
                .rect = {}};
         return;
     }
@@ -4877,6 +4879,7 @@ auto handlePlayerLeft(const Message& msg) -> void
                .playerId = playerId,
                .playerName = ctx().player(playerId).name,
                .penalty = playerLeft->mmr_penalty(),
+               .bonus = playerLeft->mmr_bonus(),
                .rect = {}};
     }
     // The cached snapshot may still place the departing player at this table.
@@ -5607,7 +5610,7 @@ auto handleLostOnTime(const Message& msg) -> void
     const auto lost = makeMethod<LostOnTime>(msg);
     if (not lost) { return; }
     const auto playerId = PlayerId{lost->player_id()};
-    PREF_D("playerId: {}, penalty: {}", playerId, lost->mmr_penalty());
+    PREF_D("playerId: {}, penalty: {}, bonus: {}", playerId, lost->mmr_penalty(), lost->mmr_bonus());
     auto& control = ctx().timeControl;
     control.hold(ctx().window.GetTime());
     control.bonusLeft.insert_or_assign(playerId, 0.0);
@@ -5620,6 +5623,7 @@ auto handleLostOnTime(const Message& msg) -> void
            .playerId = playerId,
            .playerName = it != std::end(ctx().players) ? it->second.name : PlayerName{},
            .penalty = lost->mmr_penalty(),
+           .bonus = lost->mmr_bonus(),
            .rect = {}};
     // the one who ran out hears it in a match only, where it costs them
     if (playerId == ctx().myPlayerId and lost->mmr_penalty() > 0) { playSound(ctx().sound.noBonusTimeLeft); }
@@ -8158,18 +8162,21 @@ auto drawCenteredLines(
     return y;
 }
 
-// A penalty of MMR as the windows of the end of a game tell it: large, alone on its line (the sign of the window is in
-// its title already)
-[[nodiscard]] auto mmrPenaltyText(const std::int32_t penalty) -> std::string
-{ return fmt::format(fmt::runtime(ctx().localizeText(GameText::MmrPenalty)), penalty); }
+// A change of MMR (a penalty, negative, or a share of one) as the windows of the end of a game tell it: large, alone
+// on its line (the sign of the window is in its title already)
+[[nodiscard]] auto mmrChangeText(const std::int32_t change) -> std::string
+{
+    const auto text = change < 0 ? GameText::MmrPenalty : GameText::MmrBonus;
+    return fmt::format(fmt::runtime(ctx().localizeText(text)), std::abs(change));
+}
 
-[[nodiscard]] auto mmrPenaltyHeight(const std::int32_t penalty) -> float
-{ return ctx().fontM.MeasureText(mmrPenaltyText(penalty), ctx().fontSizeM(), FontSpacing).y; }
+[[nodiscard]] auto mmrChangeHeight(const std::int32_t change) -> float
+{ return ctx().fontM.MeasureText(mmrChangeText(change), ctx().fontSizeM(), FontSpacing).y; }
 
 // Draws it centered in `box` at `y`, in `color` (red for the one who pays it); returns where it ends
-auto drawMmrPenalty(const std::int32_t penalty, const r::Color color, const r::Rectangle& box, const float y) -> float
+auto drawMmrChange(const std::int32_t change, const r::Color color, const r::Rectangle& box, const float y) -> float
 {
-    const auto text = mmrPenaltyText(penalty);
+    const auto text = mmrChangeText(change);
     const auto& font = ctx().fontM;
     const auto size = ctx().fontSizeM();
     const auto extent = font.MeasureText(text, size, FontSpacing);
@@ -8209,7 +8216,7 @@ struct AbandonQuestion {
         + layout::Pad * 2.f
         + lineH * lines
         + Gap * 2.f
-        + (result.penalty > 0 ? Gap * 0.5f + mmrPenaltyHeight(result.penalty) : 0.f)
+        + (result.penalty > 0 ? Gap * 0.5f + mmrChangeHeight(-result.penalty) : 0.f)
         + layout::ControlH;
     return result;
 }
@@ -8345,7 +8352,7 @@ auto drawLogoutMessage() -> void
             y = drawCenteredLines(font, fontSize, question.question, rect, y, lineH) + roundedWindowUi::Gap;
             y = drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
             if (question.penalty > 0) {
-                drawMmrPenalty(question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
+                drawMmrChange(-question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
             }
             return clickedBox;
         }
@@ -8876,10 +8883,14 @@ auto drawGameOverWindow() -> void
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = width - pad * 2.f;
-    // Who ran out or left, and how the game ends: with the deals played, and in a match with the penalty on top of
-    // them, which is said before it and ends the window, large (red for the one who pays
-    // it), so that nothing after it reads as the whole result. The name, wherever it is, in yellow: it is what matters.
+    // Who ran out or left, and how the game ends: with the deals played, and in a match with what it changes on top of
+    // them, which is said before it and ends the window, large: the penalty, red, to the one who pays it; to each of
+    // the others their share of it, green (the game stays zero-sum), so that nothing after it reads as the whole
+    // result. The name, wherever it is, in yellow: it is what matters.
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto hasBonus = not isMine and window.bonus > 0;
+    const auto change = isMine or not hasBonus ? -window.penalty : window.bonus;
+    const auto changeColor = isMine ? redColor() : hasBonus ? greenColor() : color;
     const auto leadFormat = std::invoke([&] {
         if (isMine) { return isAbandoned ? GameText::YouAbandonedTheGame : GameText::YourTimeRanOut; }
         if (isAbandoned) { return GameText::PlayerAbandonedTheGame; }
@@ -8887,7 +8898,7 @@ auto drawGameOverWindow() -> void
     });
     const auto endFormat = std::invoke([&] {
         if (not hasPenalty) { return GameText::GameEndsWithCurrentResults; }
-        return isMine ? GameText::PenaltyAfterDealsForMe : GameText::PenaltyAfterDealsForPlayer;
+        return isMine or hasBonus ? GameText::MmrAfterDealsForMe : GameText::PenaltyAfterDealsForPlayer;
     });
     const auto wrap = [&](const GameText text) {
         return wrapWithName(font, fontSize, ctx().localizeText(text), window.playerName, color, yellowColor(), textW);
@@ -8897,7 +8908,7 @@ auto drawGameOverWindow() -> void
     const auto lines
         = [&](const std::vector<ColoredLine>& part) { return lineH * static_cast<float>(std::size(part)); };
     const auto penaltyGap = layout::Gap * 0.5f;
-    const auto penaltyH = hasPenalty ? penaltyGap + mmrPenaltyHeight(window.penalty) : 0.f;
+    const auto penaltyH = hasPenalty ? penaltyGap + mmrChangeHeight(change) : 0.f;
     const auto height = roundedWindowUi::HeaderH
         + pad * 2.f
         + layout::Gap * 2.f
@@ -8917,10 +8928,7 @@ auto drawGameOverWindow() -> void
     auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
     y = drawCenteredLines(font, fontSize, leadLines, window.rect, y, lineH) + layout::Gap;
     y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH);
-    if (hasPenalty) {
-        // red for the one who pays it; the others lose nothing, and a glance at red would tell them otherwise
-        y = drawMmrPenalty(window.penalty, isMine ? redColor() : color, window.rect, y + penaltyGap);
-    }
+    if (hasPenalty) { y = drawMmrChange(change, changeColor, window.rect, y + penaltyGap); }
     y += layout::Gap;
     static constexpr auto buttonW = layout::ButtonW;
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
