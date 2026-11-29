@@ -287,6 +287,7 @@ struct TestServer {
         , server{pool.get_executor(), GameStore{}, std::move(passwordCheckerEx), std::move(writerEx)}
     {
         server.dealPause = 0ms;
+        server.clockRules.turn = 0ms; // no time control: a test that wants it sets it
         server.shared.standingsRefresh = 0ms; // a deal changes the standings at once
     }
 

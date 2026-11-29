@@ -1050,17 +1050,20 @@ struct SharedState {
         store.save();
     }
 
-    // Apply the penalty to the latest score, after any deal already submitted by the table.
-    auto penalizeAbandonment(const TableId tableId, const PlayerId playerId, const std::int32_t gameId) -> task<>
+    // Apply the penalty to the latest score, after any deal already submitted by the table: for abandoning the game,
+    // or for losing it on time.
+    auto penalizeAbandonment(
+        const TableId tableId, const PlayerId playerId, const std::int32_t gameId, const std::int32_t penalty = 100)
+        -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (isStopping) { co_return; }
         if (const auto* existing = store.currentSeasonGame(playerId, gameId)) {
             auto game = *existing;
-            game.set_mmr(game.mmr() - 100);
+            game.set_mmr(game.mmr() - penalty);
             store.recordUserGame(playerId, game);
             store.save();
-            PREF_I("{}, {}, gameId: {}, abandonment penalty: -100 MMR", PREF_V(tableId), PREF_V(playerId), gameId);
+            PREF_I("{}, {}, gameId: {}, penalty: -{} MMR", PREF_V(tableId), PREF_V(playerId), gameId, penalty);
         }
     }
 

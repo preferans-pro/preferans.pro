@@ -1447,6 +1447,77 @@ struct GameClock {
     }
 };
 
+inline constexpr auto ClockWarningSeconds = 20.0; // the turn is about to end: the clock turns yellow
+inline constexpr auto ClockCriticalSeconds = 10.0; // the game is about to be lost: red, pulsing, ticking
+// Less bonus than that is none: it can't be used for anything, and the bonus is over only with the game (when the turn
+// is over too), so what is left of it after a turn played at its very end counts as nothing left
+inline constexpr auto NoBonusSeconds = 1.0;
+
+// The time control of the game as the server tells it (TurnClock): the turn of `playerId` has `turnLeft` seconds at
+// `since` (the window clock), and every player their bonus, which runs once the turn is over. It counts down from there
+// while it runs, never below 0, and stands still while the game is paused, between the turns and after the game.
+struct TimeControl {
+    // A short notice to the own player during their turn, over the table (drawTimeNotice)
+    struct Notice {
+        GameText title = GameText::None;
+        GameText text = GameText::None; // under the title, None: no line
+        bool isWarning{}; // red, else in the color of the bonus
+        double since{};
+        double until{};
+    };
+
+    PlayerId playerId; // whose clock runs: the one who acts, empty between the turns
+    double turnLeft{};
+    std::map<PlayerId, double> bonusLeft; // of every player, for `playerId` at `since`
+    double turnSeconds{}; // the whole time of a turn
+    double bonusSeconds{}; // the whole bonus of a player in the game
+    double since{};
+    bool isRunning{};
+    bool hasState{};
+    // what the own player has been told in their current turn
+    bool hasToldBonus{};
+    int lastTick{}; // the second of the last tick, 0: none yet
+    Notice notice;
+
+    [[nodiscard]] auto elapsed(const double now) const -> double
+    { return isRunning ? std::max(0.0, now - since) : 0.0; }
+
+    [[nodiscard]] auto turnOf(const PlayerId& id, const double now) const -> double
+    { return id == playerId ? std::max(0.0, turnLeft - elapsed(now)) : 0.0; }
+
+    [[nodiscard]] auto bonusOf(const PlayerId& id, const double now) const -> double
+    {
+        const auto it = bonusLeft.find(id);
+        const auto bonus = it != std::end(bonusLeft) ? it->second : bonusSeconds;
+        if (id != playerId) { return bonus; }
+        return std::max(0.0, bonus - std::max(0.0, elapsed(now) - turnLeft));
+    }
+
+    // The clock stops where it is now
+    auto hold(const double now) -> void
+    {
+        if (not isRunning) { return; }
+        if (not std::empty(playerId)) {
+            bonusLeft.insert_or_assign(playerId, bonusOf(playerId, now));
+            turnLeft = turnOf(playerId, now);
+        }
+        since = now;
+        isRunning = false;
+    }
+
+    auto tell(const GameText title, const GameText text, const bool isWarning, const double now) -> void
+    { notice = {.title = title, .text = text, .isWarning = isWarning, .since = now, .until = now + 4.0}; }
+};
+
+// The player who lost on time, and what it cost them, told to everyone at the table (LostOnTime) until they close it
+struct LostOnTimeWindow {
+    bool isVisible{};
+    PlayerId playerId;
+    PlayerName playerName;
+    std::int32_t penalty{};
+    r::Rectangle rect; // where it is, see `drawLostOnTimeWindow`
+};
+
 struct GameInput {
     struct CardPlay {
         PlayerId playerId;
@@ -1478,6 +1549,7 @@ enum class WindowId : std::uint8_t {
     Profile, // the avatar, the name and the password of the player, opened from the settings
     TalonDiscard, // the confirmation of the discard, or of going down three tricks
     PlayerLeft,
+    LostOnTime, // a player has run out of time: the game is over
     PartyPopUp, // an invitation to a party, or a notice about the party
     Announcement, // of the administrators: to everyone, or a message or a warning to the player
     Count,
@@ -1554,6 +1626,34 @@ struct VoiceVolumeMenu {
     return {};
 }
 
+// A short sound made here rather than loaded: the notes one after another (their pitch in Hz and how long they last
+// in seconds), each one struck and fading out. For the clock of the turn, which has no file of its own.
+[[nodiscard]] auto makeTone(const std::initializer_list<std::pair<float, float>> notes, const float volume)
+    -> std::optional<r::Sound>
+{
+    static constexpr auto SampleRate = 44100;
+    auto samples = std::vector<std::int16_t>{};
+    for (const auto& [pitch, seconds] : notes) {
+        const auto count = static_cast<int>(seconds * SampleRate);
+        for (auto i = 0; i < count; ++i) {
+            const auto t = static_cast<float>(i) / SampleRate;
+            const auto attack = std::min(1.f, t / 0.003f); // no click at the start
+            const auto release = std::min(1.f, (seconds - t) / 0.01f); // nor at the end
+            const auto envelope = attack * release * std::exp(-t * 6.f / seconds);
+            const auto value = volume * envelope * std::sin(2.f * std::numbers::pi_v<float> * pitch * t);
+            samples.push_back(static_cast<std::int16_t>(std::lround(value * 32767.f)));
+        }
+    }
+    if (std::empty(samples)) { return {}; }
+    auto wave = ::Wave{
+        .frameCount = static_cast<unsigned int>(std::size(samples)),
+        .sampleRate = SampleRate,
+        .sampleSize = 16,
+        .channels = 1,
+        .data = std::data(samples)};
+    return r::Sound{wave}; // copies the samples
+}
+
 auto stopSound(std::optional<r::Sound>& sound) -> void;
 auto pauseMusic(std::optional<r::Music>& music, bool& isPaused) -> void;
 auto stopMusic(std::optional<r::Music>& music, bool& isPaused) -> void;
@@ -1572,6 +1672,11 @@ struct Sound {
     std::optional<r::Sound> placeCard = makeSound("place_card.mp3");
     std::optional<r::Sound> collectTrick = makeSound("collect_trick.mp3");
     std::optional<r::Sound> discardCards = makeSound("discard_cards.mp3");
+    // the clock of the own turn: the bonus time has started, no bonus is left at the start of the turn, and a tick a
+    // second in the last seconds of the time
+    std::optional<r::Sound> bonusTimeStarted = makeTone({{660.f, 0.09f}, {880.f, 0.16f}}, 0.35f);
+    std::optional<r::Sound> noBonusTimeLeft = makeTone({{587.f, 0.12f}, {440.f, 0.22f}}, 0.35f);
+    std::optional<r::Sound> clockTick = makeTone({{1320.f, 0.045f}}, 0.3f);
     std::optional<r::Music> soundTrack = makeMusic("sound_track.mp3");
     bool isSoundTrackPaused = false;
 
@@ -1589,6 +1694,9 @@ struct Sound {
         stopSound(placeCard);
         stopSound(collectTrick);
         stopSound(discardCards);
+        stopSound(bonusTimeStarted);
+        stopSound(noBonusTimeLeft);
+        stopSound(clockTick);
     }
 
     auto withoutMusic() -> void
@@ -1636,6 +1744,7 @@ struct Context {
     r::Font fontLeagueS;
     r::Font fontLeagueM;
     r::Font fontClockIcons; // the clock, the stopwatch and the pause of the clocks, of the size they are drawn in
+    r::Font fontTimeIcons; // the hourglasses of the bonus time beside the circles of the players (drawTimeBadge)
     std::map<std::tuple<int, int, int, int>, r::Texture> badgeTextures; // by size and colors
     // The pictures of the players, by their versions (`avatarOf`): the ones drawn that the client doesn't have are
     // asked for in one AvatarRequest a frame, and asked for again only after a while (`AvatarRetryPeriod`)
@@ -1740,6 +1849,8 @@ struct Context {
     OfferStatusMessage offerStatusMessage;
     GamePause gamePause;
     GameClock gameClock;
+    TimeControl timeControl;
+    LostOnTimeWindow lostOnTimeWindow;
     GameInput gameInput;
     WindowStack windows;
     Ping ping;
@@ -4168,6 +4279,7 @@ auto clearGamePause() -> void
     holdReconnectCountdowns(false);
     ctx().gamePause = {};
     ctx().gameClock = {};
+    ctx().timeControl = {};
 }
 
 auto setPlayerConnection(Player& player, const auto& state) -> void
@@ -5067,6 +5179,7 @@ auto handleDealCards(const Message& msg) -> void
         waitFor(3s, [isSameGame] {
             if (not isSameGame()) { return; }
             ctx().isGameStarted = true;
+            ctx().lostOnTimeWindow.isVisible = false; // of the game before
             resetReadyCheck();
             playSound(ctx().sound.gameStarted);
             playSound(ctx().sound.dealCards);
@@ -5383,6 +5496,8 @@ auto handleGamePauseState(const Message& msg) -> void
         pause.pressedId.reset();
     }
     holdReconnectCountdowns(state->pause_id() != 0);
+    // the clock of the turn stops with the pause at once, before the server tells where (TurnClock follows)
+    if (state->pause_id() != 0) { ctx().timeControl.hold(ctx().window.GetTime()); }
     pause.id = state->pause_id();
     pause.pausedBy = state->paused_by();
     pause.pausesLeft = state->pauses_left();
@@ -5399,6 +5514,74 @@ auto handleGamePauseState(const Message& msg) -> void
         it->second();
         ctx().gameInput.undo.erase(it);
     }
+}
+
+[[nodiscard]] constexpr auto clockSeconds(const std::uint32_t ms) noexcept -> double
+{ return static_cast<double>(ms) / 1000.0; }
+
+// The clock of the turn as the server has it now: it counts down from here. A new turn of the own player that starts
+// without any bonus left is told at once: if this turn is over, the game is lost.
+auto handleTurnClock(const Message& msg) -> void
+{
+    const auto clock = makeMethod<TurnClock>(msg);
+    if (not clock) { return; }
+    auto& control = ctx().timeControl;
+    const auto now = ctx().window.GetTime();
+    const auto playerId = PlayerId{clock->player_id()};
+    // a pause, its resume and a reconnection tell the same turn again, with less of it left
+    const auto isNewTurn
+        = not std::empty(playerId) and (playerId != control.playerId or clock->turn_left_ms() == clock->turn_ms());
+    control.playerId = playerId;
+    control.turnLeft = clockSeconds(clock->turn_left_ms());
+    control.bonusLeft.clear();
+    for (const auto& [id, left] : clock->bonus_left_ms()) {
+        control.bonusLeft.insert_or_assign(PlayerId{id}, clockSeconds(left));
+    }
+    control.turnSeconds = clockSeconds(clock->turn_ms());
+    control.bonusSeconds = clockSeconds(clock->bonus_ms());
+    control.since = now;
+    control.isRunning = clock->running() and not std::empty(playerId);
+    control.hasState = true;
+    PREF_D(
+        "playerId: {}, turnLeft: {} ms, running: {}, turns: {}",
+        playerId,
+        clock->turn_left_ms(),
+        clock->running(),
+        isNewTurn ? "new" : "same");
+    if (playerId != ctx().myPlayerId) {
+        control.notice = {}; // of the own turn, which is over
+        return;
+    }
+    if (not isNewTurn) { return; }
+    control.hasToldBonus = false;
+    control.lastTick = 0;
+    control.notice = {};
+    if (control.bonusOf(playerId, now) < NoBonusSeconds) {
+        control.tell(GameText::NoBonusTimeLeft, GameText::LoseOnTimeWarning, true, now);
+        playSound(ctx().sound.noBonusTimeLeft);
+    }
+}
+
+// A player has run out of time: the game is over (DealFinished follows), and everyone is told what it cost them
+auto handleLostOnTime(const Message& msg) -> void
+{
+    const auto lost = makeMethod<LostOnTime>(msg);
+    if (not lost) { return; }
+    const auto playerId = PlayerId{lost->player_id()};
+    PREF_D("playerId: {}, penalty: {}", playerId, lost->mmr_penalty());
+    auto& control = ctx().timeControl;
+    control.hold(ctx().window.GetTime());
+    control.bonusLeft.insert_or_assign(playerId, 0.0);
+    if (control.playerId == playerId) { control.turnLeft = 0.0; }
+    control.notice = {};
+    const auto it = ctx().players.find(playerId);
+    ctx().lostOnTimeWindow
+        = {.isVisible = true,
+           .playerId = playerId,
+           .playerName = it != std::end(ctx().players) ? it->second.name : PlayerName{},
+           .penalty = lost->mmr_penalty(),
+           .rect = {}};
+    if (playerId == ctx().myPlayerId) { playSound(ctx().sound.noBonusTimeLeft); }
 }
 
 auto handleGameState(const Message& msg) -> void
@@ -5502,8 +5685,14 @@ auto handleDealFinished(const Message& msg) -> void
         const auto now = ctx().window.GetTime();
         auto clock = ctx().gameClock;
         if (clock.hasState) { clock.set(clock.seconds(now), false, now); }
+        // and the bonus time that every player had left, nobody's turn running
+        auto timeControl = ctx().timeControl;
+        timeControl.hold(now);
+        timeControl.playerId.clear();
+        timeControl.notice = {};
         clearGamePause();
         ctx().gameClock = clock;
+        ctx().timeControl = timeControl;
     }
     PREF_DD(ctx().isGameOver);
     ctx().scoreSheet.score = dealFinished->score_sheet() // clang-format off
@@ -5536,6 +5725,7 @@ auto handleDealFinished(const Message& msg) -> void
         ctx().sound.stopAllMusic();
         ctx().clear();
         ctx().scoreSheet.clear();
+        ctx().timeControl = {};
         ctx().isGameStarted = false;
         // the players of a match don't play another game together: each one goes back to the lobby alone
         if (std::exchange(ctx().leavesMatch, false)) {
@@ -5789,6 +5979,7 @@ auto updateWindowSize() -> void
     PREF_X(Leaderboard) \
     PREF_X(LeaveParty) \
     PREF_X(LoginResponse) \
+    PREF_X(LostOnTime) \
     PREF_X(MakeOffer) \
     PREF_X(MiserCards) \
     PREF_X(OpenTalon) \
@@ -5811,6 +6002,7 @@ auto updateWindowSize() -> void
     PREF_X(SpeechBubble) \
     PREF_X(TableOrder) \
     PREF_X(TrickFinished) \
+    PREF_X(TurnClock) \
     PREF_X(UserGames) \
     PREF_X(Whisting)
 // clang-format on
@@ -7878,6 +8070,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     clearGamePause();
     ctx().leavesMatch = false;
     ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
+    ctx().lostOnTimeWindow = {};
     ctx().sound.stopAllMusic();
     ctx().clear();
     ctx().scoreSheet.clear();
@@ -8416,6 +8609,85 @@ auto drawPlayerLeftPopUp() -> void
     });
     if (clicked == PREF_NO_CLICK) { return; }
     ctx().playerLeftPopUp.clear();
+}
+
+// Who has lost on time, to everyone at the table: what it costs them in a match (nothing more in a party), and that
+// the game ends with the deals played so far. OK under it; Enter and Escape close it too.
+auto drawLostOnTimeWindow() -> void
+{
+    auto& window = ctx().lostOnTimeWindow;
+    if (hasKeyboard(WindowId::LostOnTime) and r::Keyboard::IsKeyPressed(KEY_ENTER)) { window.isVisible = false; }
+    if (not window.isVisible or not ctx().isLoggedIn) { return; }
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto rowH = layout::ControlH;
+    static constexpr auto width = layout::DialogW;
+    const auto isMine = window.playerId == ctx().myPlayerId;
+    const auto hasPenalty = window.penalty > 0;
+    const auto& font = ctx().fontS;
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto textW = width - pad * 2.f;
+    const auto lead = isMine
+        ? ctx().localizeText(GameText::YourTimeRanOut)
+        : fmt::format(fmt::runtime(ctx().localizeText(GameText::PlayerLostOnTime)), window.playerName);
+    const auto leadLines = wrapText(font, fontSize, lead, textW);
+    const auto endLines = wrapText(font, fontSize, ctx().localizeText(GameText::GameEndsWithCurrentResults), textW);
+    // the penalty in a match: large and red, with the hourglass, what it is on top of under it
+    const auto penaltyText = fmt::format(fmt::runtime(ctx().localizeText(GameText::LostOnTimePenalty)), window.penalty);
+    const auto noteLines = wrapText(font, fontSize, ctx().localizeText(GameText::LostOnTimePenaltyNote), textW);
+    const auto& penaltyFont = ctx().fontM;
+    const auto penaltySize = ctx().fontSizeM();
+    const auto penaltyExtent = penaltyFont.MeasureText(penaltyText, penaltySize, FontSpacing);
+    const auto& icons = ctx().fontAwesome;
+    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto iconExtent = icons.MeasureText(HourglassEndIcon, iconSize, 0.f);
+    const auto iconGap = penaltyExtent.y * 0.3f;
+    const auto lines
+        = [&](const std::vector<std::string>& part) { return lineH * static_cast<float>(std::size(part)); };
+    const auto penaltyH = hasPenalty ? layout::Gap + penaltyExtent.y + lines(noteLines) : 0.f;
+    const auto height = roundedWindowUi::HeaderH
+        + pad * 2.f
+        + layout::Gap * 2.f
+        + lines(leadLines)
+        + lines(endLines)
+        + penaltyH
+        + rowH;
+    window.rect = r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
+    const auto title = isMine ? GameText::YouLostOnTimeTitle : GameText::LostOnTimeTitle;
+    if (roundedWindowUi::drawChrome(WindowId::LostOnTime, window.rect, title, HourglassEndIcon)) {
+        window.isVisible = false;
+        return;
+    }
+    const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
+    const auto drawCentered = [&](const std::vector<std::string>& part, const r::Color lineColor) {
+        for (const auto& line : part) {
+            const auto lineW = font.MeasureText(line, fontSize, FontSpacing).x;
+            font.DrawText(line, {window.rect.x + (width - lineW) * 0.5f, y}, fontSize, FontSpacing, lineColor);
+            y += lineH;
+        }
+    };
+    drawCentered(leadLines, color);
+    if (hasPenalty) {
+        y += layout::Gap;
+        const auto rowW = iconExtent.x + iconGap + penaltyExtent.x;
+        const auto rowX = window.rect.x + (width - rowW) * 0.5f;
+        icons.DrawText(
+            HourglassEndIcon, {rowX, y + (penaltyExtent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, redColor());
+        penaltyFont.DrawText(penaltyText, {rowX + iconExtent.x + iconGap, y}, penaltySize, FontSpacing, redColor());
+        y += penaltyExtent.y;
+        drawCentered(noteLines, Fade(color, 0.75f));
+    }
+    y += layout::Gap;
+    drawCentered(endLines, color);
+    y += layout::Gap;
+    static constexpr auto buttonW = layout::ButtonW;
+    const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
+    const auto isOk = withGuiFont(ctx().fontS, [&] {
+        const auto okText = ctx().localizeText(GameText::Ok);
+        return drawRoundedButton(okButton, okText.c_str());
+    });
+    if (isOk) { window.isVisible = false; }
 }
 
 // The announcement, or the message, of the administrators: its text in lines, OK under it. It is shown during a game
@@ -9821,13 +10093,307 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 [[nodiscard]] constexpr auto playerRingOuterRadius(const float radius) -> float
 { return radius + radius * PlayerRingThickness * PlayerRingOutside; }
 
-// The mark of the player who paused the game: a pill on the bottom edge of their circle with the pause sign, and the
-// seconds until their opponents may resume while the lockout lasts (to everyone, the one who paused too), white on red.
-// Hovering it tells who paused.
-auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius) -> void
+// The time control at the table (TimeControl): the ring of the circle of the one who acts is their clock, which
+// empties as the time goes; on top of the circle of every player a badge tells their bonus time, and the time of the
+// turn beside it while they act.
+
+// The bonus time running: a color of the scheme, apart from the green of the turn, the orange of the forehand and red
+[[nodiscard]] auto bonusColor() -> r::Color
+{
+    const auto& scheme = ctx().settingsMenu.loadedColorScheme;
+    const auto property = std::invoke([&] {
+        if (scheme == "amber") { return TEXT_COLOR_FOCUSED; } // white: the colors of the scheme are orange
+        if (scheme == "bluish") { return BORDER_COLOR_FOCUSED; } // slate blue
+        if (scheme == "cyber") { return BASE_COLOR_FOCUSED; } // cyan, not the orange of the scheme
+        if (scheme == "dracula") { return BORDER_COLOR_NORMAL; } // purple
+        if (scheme == "genesis") { return BORDER_COLOR_FOCUSED; } // light gray-blue, not the red of the scheme
+        if (scheme == "jungle") { return TEXT_COLOR_FOCUSED; } // blue, not the greens of the scheme
+        if (scheme == "lavanda") { return BORDER_COLOR_PRESSED; } // light lilac
+        return BASE_COLOR_PRESSED; // dark: near white, the scheme has no colors
+    });
+    return getGuiColor(property);
+}
+
+// The end of the turn is near
+// Dark text on a light fill, white on a dark one
+[[nodiscard]] auto textColorOn(const r::Color fill) -> r::Color
+{
+    const auto luminance = (0.299f * fill.r + 0.587f * fill.g + 0.114f * fill.b) / 255.f;
+    return luminance > 0.55f ? r::Color{24, 24, 24} : r::Color::White();
+}
+
+// The seconds as the clocks show them, m:ss, rounded up: 0:00 only once the time is over
+[[nodiscard]] auto clockText(const double seconds) -> std::string
+{
+    const auto total = static_cast<long>(std::ceil(std::max(0.0, seconds) - 1e-6));
+    return fmt::format("{}:{:02}", total / 60, total % 60);
+}
+
+// How the clock of a player looks now
+struct ClockLook {
+    bool isActing{}; // their clock runs (or is held by the pause): the ring is theirs
+    bool isBonus{}; // their turn is over, their bonus runs
+    bool hasNoBonus{}; // left (NoBonusSeconds), not running
+    double turn{};
+    double bonus{};
+    float fraction{}; // of the ring: of the turn, or of the bonus once it runs
+    r::Color color;
+    float pulse{}; // 0..1, while the end is near
+    bool isHeld{}; // by the pause
+};
+
+[[nodiscard]] auto clockLook(const PlayerId& playerId) -> ClockLook
+{
+    const auto& control = ctx().timeControl;
+    const auto now = ctx().window.GetTime();
+    auto look = ClockLook{};
+    look.turn = control.turnOf(playerId, now);
+    look.bonus = control.bonusOf(playerId, now);
+    look.isActing = control.playerId == playerId and not ctx().isGameFreezed and not ctx().isGameOver;
+    look.isBonus = look.isActing and look.turn <= 0.0 and look.bonus > 0.0;
+    look.hasNoBonus = not look.isBonus and look.bonus < NoBonusSeconds;
+    look.isHeld = ctx().gamePause.id != 0;
+    // what runs now: the turn, or the bonus once the turn is over
+    const auto phaseLeft = look.isBonus ? look.bonus : look.turn;
+    const auto isEnding = phaseLeft <= ClockCriticalSeconds;
+    if (look.isBonus) {
+        look.fraction = control.bonusSeconds > 0.0
+            ? static_cast<float>(std::clamp(look.bonus / control.bonusSeconds, 0.0, 1.0))
+            : 0.f;
+        look.color = isEnding ? redColor() : bonusColor();
+    } else {
+        look.fraction = control.turnSeconds > 0.0
+            ? static_cast<float>(std::clamp(look.turn / control.turnSeconds, 0.0, 1.0))
+            : 0.f;
+        look.color = isEnding ? redColor() : look.turn <= ClockWarningSeconds ? yellowColor() : greenColor();
+    }
+    // the last seconds of the turn or of the bonus pulse gently, those of the whole time (nothing is left after them)
+    // more
+    const auto isCritical = look.turn + look.bonus <= ClockCriticalSeconds;
+    if (look.isActing and not look.isHeld and isEnding) {
+        const auto wave = 0.5f + 0.5f * std::sin(static_cast<float>(now) * 2.f * std::numbers::pi_v<float> * 1.25f);
+        look.pulse = isCritical ? wave : wave * 0.5f;
+    }
+    if (look.isHeld) { look.color = Fade(look.color, 0.55f); }
+    return look;
+}
+
+// The ring of the one who acts: what is left of their turn, then of their bonus, from the top, clockwise, over the
+// faint whole of it. While the end is near, a glow pulses around it.
+auto drawClockRing(const ClockLook& look, const r::Vector2 center, const float radius, const auto& tint) -> void
+{
+    const auto thick = radius * PlayerRingThickness;
+    const auto inner = radius - thick * (1.f - PlayerRingOutside);
+    const auto outer = playerRingOuterRadius(radius);
+    smooth::ring(center, inner, outer, tint(Fade(look.color, 0.25f)));
+    static constexpr auto top = -std::numbers::pi_v<float> * 0.5f;
+    if (look.fraction > 0.f) {
+        smooth::arc(center, inner, outer, top, top + 2.f * std::numbers::pi_v<float> * look.fraction, tint(look.color));
+    }
+    if (look.pulse > 0.f) {
+        smooth::ring(
+            center, outer, outer + thick * (0.4f + 0.8f * look.pulse), tint(Fade(look.color, 0.45f * look.pulse)));
+    }
+}
+
+// The rim of the background around a mark on the circle of a player, which parts it from the circle under it
+inline constexpr auto CircleMarkRim = 3.f;
+
+// Where a mark on the circle of a player goes (their time, the pause): on the top edge of the circle, centered over
+// it, but not over the middle of the gap to the name beside it (`nameSide`: -1 at the left, 1 at the right), and on the
+// screen. It stays off the cards, which are under the names.
+[[nodiscard]] auto circleMarkBox(
+    const r::Vector2 center, const float radius, const float width, const float height, const float nameSide)
+    -> r::Rectangle
+{
+    const auto reach = radius * (1.f + PlayerPictureGap / PlayerPictureSide);
+    const auto centered = center.x - width * 0.5f;
+    const auto x = nameSide > 0.f ? std::min(centered, center.x + reach - width) : std::max(centered, center.x - reach);
+    const auto margin = BorderMargin * 0.5f;
+    return {std::clamp(x, margin, VirtualW - margin - width), center.y - radius - height * 0.5f, width, height};
+}
+
+[[nodiscard]] constexpr auto withCircleMarkRim(const r::Rectangle& box) noexcept -> r::Rectangle
+{
+    return {
+        box.x - CircleMarkRim,
+        box.y - CircleMarkRim,
+        box.width + CircleMarkRim * 2.f,
+        box.height + CircleMarkRim * 2.f};
+}
+
+// The badge of the time on top of the circle of a player, as the mark of the pause (which takes its place on the
+// circle of the one who paused): their bonus time with the hourglass, dim while it isn't used, in the color of the
+// bonus while it runs, red once there is none. While they act, the time of their turn before it, in the color of the
+// ring. Hovering a part tells what it is. Returns where it is, with its rim.
+auto drawTimeBadge(const Player& player, const r::Vector2 center, const float radius, const float nameSide)
+    -> std::optional<r::Rectangle>
+{
+    const auto& control = ctx().timeControl;
+    if (not control.hasState or not ctx().isGameStarted) { return {}; }
+    if (const auto& pause = ctx().gamePause; pause.id != 0 and pause.pausedBy == player.id and not ctx().isGameOver) {
+        return {};
+    }
+    const auto look = clockLook(player.id);
+    const auto showsTurn = look.isActing and not look.isBonus;
+    const auto hasNoBonus = look.hasNoBonus;
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    const auto& icons = ctx().fontTimeIcons;
+    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto icon = hasNoBonus ? HourglassEndIcon : HourglassIcon;
+    const auto turnText = clockText(look.turn);
+    const auto bonusText = clockText(hasNoBonus ? 0.0 : look.bonus);
+    const auto height = size + 6.f;
+    const auto padX = height * 0.34f;
+    const auto iconGap = height * 0.16f;
+    const auto turnTextSize = font.MeasureText(turnText, size, FontSpacing);
+    const auto bonusTextSize = font.MeasureText(bonusText, size, FontSpacing);
+    const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
+    const auto turnW = showsTurn ? padX * 2.f + turnTextSize.x : 0.f;
+    const auto bonusW = padX * 2.f + iconExtent.x + iconGap + bonusTextSize.x;
+    const auto width = turnW + bonusW;
+    const auto box = circleMarkBox(center, radius, width, height, nameSide);
+    smooth::fillRoundedRectangle(withCircleMarkRim(box), 1.f, getGuiColor(BACKGROUND_COLOR));
+    const auto neutralFill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto neutralText = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
+    const auto bonusFill = look.isBonus ? look.color : neutralFill;
+    smooth::fillRoundedRectangle(box, 1.f, bonusFill);
+    const auto held = [&](const r::Color color) { return look.isHeld ? r::Color{Fade(color, 0.7f)} : color; };
+    const auto bonusTextColor = std::invoke([&] -> r::Color {
+        if (look.isBonus) { return textColorOn(look.color); }
+        if (hasNoBonus) { return redColor(); }
+        return Fade(neutralText, look.isActing ? 0.9f : 0.7f);
+    });
+    const auto iconColor = look.isBonus or hasNoBonus ? bonusTextColor : r::Color{Fade(neutralText, 0.55f)};
+    const auto midY = box.y + height * 0.5f;
+    if (showsTurn) {
+        // the turn: a capsule of its own at the left, in the color of the ring
+        const auto turnBox = r::Rectangle{box.x, box.y, turnW, height};
+        const auto pulse = look.pulse * 0.25f;
+        smooth::fillRoundedRectangle(turnBox, 1.f, ColorBrightness(look.color, pulse));
+        font.DrawText(
+            turnText,
+            {turnBox.x + padX, midY - turnTextSize.y * 0.5f},
+            size,
+            FontSpacing,
+            held(textColorOn(look.color)));
+    }
+    const auto bonusX = box.x + turnW + padX;
+    icons.DrawText(icon, {bonusX, midY - iconExtent.y * 0.5f}, iconSize, 0.f, held(iconColor));
+    font.DrawText(
+        bonusText,
+        {bonusX + iconExtent.x + iconGap, midY - bonusTextSize.y * 0.5f},
+        size,
+        FontSpacing,
+        held(bonusTextColor));
+    // what the parts are, not the times they show
+    if (sceneOwnsMouse()) {
+        const auto mouse = r::Mouse::GetPosition();
+        if (showsTurn and mouse.CheckCollision(r::Rectangle{box.x, box.y, turnW, height})) {
+            ctx().tooltip = ctx().localizeText(GameText::TurnTime);
+        } else if (mouse.CheckCollision(r::Rectangle{box.x + turnW, box.y, bonusW, height})) {
+            ctx().tooltip = ctx().localizeText(
+                hasNoBonus         ? GameText::NoBonusTimeLeft
+                    : look.isBonus ? GameText::BonusTimeRunning
+                                   : GameText::BonusTimeForGame);
+        }
+    }
+    return withCircleMarkRim(box);
+}
+
+// What the clock tells the own player in their turn, as it goes: once, that their turn is over and the bonus runs,
+// and a tick a second in the last seconds of their whole time
+auto updateTimeControl() -> void
+{
+    auto& control = ctx().timeControl;
+    const auto& me = ctx().myPlayerId;
+    if (not control.hasState or not control.isRunning or control.playerId != me or ctx().isGameOver) { return; }
+    const auto now = ctx().window.GetTime();
+    const auto turn = control.turnOf(me, now);
+    const auto bonus = control.bonusOf(me, now);
+    if (turn <= 0.0 and bonus > 0.0 and not control.hasToldBonus) {
+        control.hasToldBonus = true;
+        control.tell(GameText::BonusTimeRunning, GameText::None, false, now);
+        playSound(ctx().sound.bonusTimeStarted);
+    }
+    const auto total = turn + bonus;
+    if (total <= 0.0 or total > ClockCriticalSeconds) { return; }
+    if (const auto second = static_cast<int>(std::ceil(total)); second != control.lastTick) {
+        control.lastTick = second;
+        playSound(ctx().sound.clockTick);
+    }
+}
+
+// The notice of the clock to the own player, over the table for a few seconds: in the color of the bonus when it
+// starts, red when there is none left at the start of the turn
+auto drawTimeNotice() -> void
+{
+    const auto& notice = ctx().timeControl.notice;
+    const auto now = ctx().window.GetTime();
+    if (notice.title == GameText::None or now >= notice.until or ctx().gamePause.id != 0 or ctx().isGameOver) {
+        return;
+    }
+    const auto alpha
+        = static_cast<float>(std::clamp(std::min((now - notice.since) / 0.2, (notice.until - now) / 0.5), 0.0, 1.0));
+    const auto title = ctx().localizeText(notice.title);
+    const auto text = notice.text == GameText::None ? std::string{} : ctx().localizeText(notice.text);
+    const auto& titleFont = ctx().fontM;
+    const auto titleSize = ctx().fontSizeM();
+    const auto& textFont = ctx().fontS;
+    const auto textSize = ctx().fontSizeS();
+    const auto& icons = ctx().fontAwesome;
+    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto icon = notice.isWarning ? HourglassEndIcon : HourglassIcon;
+    const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
+    const auto titleExtent = titleFont.MeasureText(title, titleSize, FontSpacing);
+    const auto textExtent = std::empty(text) ? r::Vector2{} : textFont.MeasureText(text, textSize, FontSpacing);
+    const auto padX = titleExtent.y * 0.6f;
+    const auto padY = titleExtent.y * 0.3f;
+    const auto iconGap = titleExtent.y * 0.35f;
+    const auto lineGap = std::empty(text) ? 0.f : titleExtent.y * 0.1f;
+    const auto headW = iconExtent.x + iconGap + titleExtent.x;
+    const auto width = std::max(headW, textExtent.x) + padX * 2.f;
+    const auto height = padY * 2.f + titleExtent.y + lineGap + textExtent.y;
+    // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer (as the pause is
+    // told, drawGamePause)
+    const auto centerY = VirtualH * (ctx().offerButton.isVisible and isOpenNonPassGame() ? 0.27f : 0.71f);
+    // it comes up a little as it appears
+    const auto rise = (1.f - std::min(1.f, static_cast<float>((now - notice.since) / 0.2))) * titleExtent.y * 0.3f;
+    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, centerY - height * 0.5f + rise, width, height};
+    const auto roundness = std::min(1.f, titleExtent.y * 0.9f / height);
+    const auto fill = notice.isWarning ? redColor() : bonusColor();
+    const auto ink = Fade(textColorOn(fill), alpha);
+    smooth::fillRoundedRectangle(
+        {box.x + 4.f, box.y + 8.f, box.width, box.height}, roundness, Fade(r::Color::Black(), 0.25f * alpha));
+    static constexpr auto rim = 3.f;
+    smooth::fillRoundedRectangle(
+        {box.x - rim, box.y - rim, box.width + rim * 2.f, box.height + rim * 2.f},
+        roundness,
+        Fade(getGuiColor(BACKGROUND_COLOR), alpha));
+    smooth::fillRoundedRectangle(box, roundness, Fade(fill, alpha));
+    const auto headX = box.x + (width - headW) * 0.5f;
+    const auto headY = box.y + padY;
+    icons.DrawText(icon, {headX, headY + (titleExtent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, ink);
+    titleFont.DrawText(title, {headX + iconExtent.x + iconGap, headY}, titleSize, FontSpacing, ink);
+    if (not std::empty(text)) {
+        textFont.DrawText(
+            text,
+            {box.x + (width - textExtent.x) * 0.5f, headY + titleExtent.y + lineGap},
+            textSize,
+            FontSpacing,
+            Fade(textColorOn(fill), 0.9f * alpha));
+    }
+}
+
+// The mark of the player who paused the game: a pill on the top edge of their circle (where their time is otherwise,
+// see `circleMarkBox`) with the pause sign, and the seconds until their opponents may resume while the lockout lasts
+// (to everyone, the one who paused too), white on red. Hovering it tells who paused. Returns where it is, with its rim.
+auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius, const float nameSide)
+    -> std::optional<r::Rectangle>
 {
     const auto& pause = ctx().gamePause;
-    if (pause.id == 0 or pause.pausedBy != player.id or ctx().isGameOver) { return; }
+    if (pause.id == 0 or pause.pausedBy != player.id or ctx().isGameOver) { return {}; }
     const auto isPauser = player.id == ctx().myPlayerId;
     // the same for everyone: the one who paused sees when the others may resume
     const auto seconds = static_cast<int>(std::ceil(std::max(0.0, pause.lockoutEndsAt - ctx().window.GetTime())));
@@ -9843,14 +10409,11 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     const auto padX = (height - signW) * 0.5f;
     const auto innerGap = label.empty() ? 0.f : padX * 0.6f;
     const auto width = std::max(height, padX * 2.f + signW + innerGap + textW);
-    // on the bottom edge of the circle, centered under it, so that the seconds don't reach the name
-    const auto box = r::Rectangle{center.x - width * 0.5f, center.y + radius - height * 0.5f, width, height};
+    const auto box = circleMarkBox(center, radius, width, height, nameSide);
     const auto fill = redColor();
     const auto mark = r::Color::White();
     // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
-    static constexpr auto rim = 3.f;
-    smooth::fillRoundedRectangle(
-        {box.x - rim, box.y - rim, box.width + rim * 2.f, box.height + rim * 2.f}, 1.f, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillRoundedRectangle(withCircleMarkRim(box), 1.f, getGuiColor(BACKGROUND_COLOR));
     smooth::fillRoundedRectangle(box, 1.f, fill);
     const auto barY = box.y + (height - barH) * 0.5f;
     const auto signX = box.x + padX;
@@ -9864,13 +10427,16 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
         ctx().tooltip = isPauser ? std::string{ctx().localizeText(GameText::PausedByYou)}
                                  : fmt::format(fmt::runtime(ctx().localizeText(GameText::PausedBy)), player.name);
     }
+    return withCircleMarkRim(box);
 }
 
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
 // (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
-// name doesn't push the hand aside (myNameWidth).
-auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
+// name doesn't push the hand aside (myNameWidth). On its top edge, the time of the player or the mark of the pause,
+// away from the name (`nameSide`: -1 at the left of the circle, 1 at the right): returns where that is, if anywhere.
+auto drawPlayerCircle(const Player& player, const r::Rectangle& dest, const float nameSide)
+    -> std::optional<r::Rectangle>
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
@@ -9892,17 +10458,28 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> void
             FontSpacing,
             tint(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
     }
+    // with the time control, the ring of the one who acts is their clock (in open whist, of the whister who plays the
+    // cards of the other)
+    const auto clock = ctx().timeControl.hasState ? std::optional{clockLook(player.id)} : std::nullopt;
     const auto color = std::invoke([&] -> std::optional<r::Color> {
-        if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed) { return greenColor(); }
+        if (clock and clock->isActing) { return std::nullopt; }
+        // nobody's turn once the game is over (by a loss on time, say, in the middle of a turn)
+        if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed and not ctx().isGameOver) {
+            return greenColor();
+        }
         if (player.id == ctx().forehandId) { return yellowColor(); }
         return std::nullopt;
     });
-    if (color) {
+    if (clock and clock->isActing) {
+        drawClockRing(*clock, center, radius, tint);
+    } else if (color) {
         // over the edge, as the ring of the answer to the ready check
         const auto thick = radius * PlayerRingThickness;
         smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
     }
-    drawPauseMark(player, center, radius);
+    const auto timeBadge = drawTimeBadge(player, center, radius, nameSide);
+    const auto pauseMark = drawPauseMark(player, center, radius, nameSide);
+    return pauseMark ? pauseMark : timeBadge;
 }
 
 struct PlayerNameLayout {
@@ -9932,7 +10509,7 @@ struct PlayerNameLayout {
         return r::Vector2{std::min(pos.x, VirtualW - BorderMargin - halfW), pos.y};
     });
     // in the color of the turn as long as the ring of the turn is on (drawPlayerCircle)
-    const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed;
+    const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed and not ctx().isGameOver;
     auto anchor = withGuiStyle(
         LABEL, TEXT_COLOR_NORMAL, turnColor, isTurn, [&] { return drawGameText(namePos, player.name, shift).second; });
     // over the own name, or over the middle of the cards of the opponent, even when their name is moved to stay on the
@@ -9949,10 +10526,11 @@ struct PlayerNameLayout {
         const auto radius = picture.width * 0.5f;
         const auto ringRadius = playerRingOuterRadius(radius);
         const auto avatarX = picture.x + radius;
-        drawPlayerCircle(player, picture);
+        const auto circleMark = drawPlayerCircle(player, picture, isAtRight ? -1.f : 1.f);
         if (player.disconnected and hasShift(shift, Shift::Vertical)) {
             // Dock the badge just above the name. Slide it away from the avatar if its rounded end would touch the
-            // ring; only lift it if the screen edge prevents that slide.
+            // ring, and past the mark on top of the circle (which keeps to the other side); only lift it if the screen
+            // edge prevents that slide.
             static constexpr auto padY = 1.f;
             const auto fontSize = ctx().fontSizeS();
             const auto halfHeight = fontSize * 0.5f + padY;
@@ -9966,10 +10544,25 @@ struct PlayerNameLayout {
             const auto halfWidth = textWidth * 0.5f + ConnectionBadgePadX;
             const auto halfSpine = halfWidth - halfHeight;
             const auto inset = halfSpine + arc(dock);
-            const auto targetX = isAtRight ? std::min(anchor.x, avatarX - inset) : std::max(anchor.x, avatarX + inset);
+            static constexpr auto markGap = 4.f;
+            const auto targetX = std::invoke([&] {
+                if (isAtRight) {
+                    const auto x = std::min(anchor.x, avatarX - inset);
+                    return circleMark ? std::min(x, circleMark->x - markGap - badgeRadius - halfSpine) : x;
+                }
+                const auto x = std::max(anchor.x, avatarX + inset);
+                return circleMark ? std::max(x, circleMark->x + circleMark->width + markGap + badgeRadius + halfSpine)
+                                  : x;
+            });
             const auto badgeX = std::clamp(targetX, BorderMargin + halfWidth, VirtualW - BorderMargin - halfWidth);
             const auto dx = std::max(0.f, std::abs(avatarX - badgeX) - halfSpine);
-            const auto top = anchor.y - std::max(dock, arc(dx)) - halfHeight;
+            const auto docked = anchor.y - std::max(dock, arc(dx)) - halfHeight;
+            const auto overMark = circleMark
+                and badgeX + halfSpine + badgeRadius + markGap > circleMark->x
+                and badgeX - halfSpine - badgeRadius - markGap < circleMark->x + circleMark->width;
+            const auto top = overMark
+                ? std::min(docked, circleMark->y - markGap - ConnectionBadgeBorder - halfHeight * 2.f)
+                : docked;
             drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
         }
         return isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
@@ -10974,7 +11567,7 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
     const auto cyrillic = rv::closed_iota(0x0410, 0x044F); // А..я
     const auto extras = makeCodepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
-        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", CheckMark, CrossMark, Ellipsis,
+        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", "−", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
@@ -11018,7 +11611,9 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
         TermsIcon,
         ConfirmIcon,
         AnnouncementIcon,
-        WarningIcon);
+        WarningIcon,
+        HourglassIcon,
+        HourglassEndIcon);
 }
 
 [[nodiscard]] auto makeAwesomeLargeCodepoints()
@@ -11111,6 +11706,11 @@ auto loadFonts() -> void
     auto clockCodepoints = makeCodepoints(ClockIcon, StopwatchIcon, PauseIcon);
     ctx().fontClockIcons = loadIconFont(fontAwesomePath, ClockIconSize, clockCodepoints);
     SetTextureFilter(ctx().fontClockIcons.texture, TEXTURE_FILTER_BILINEAR);
+    // as the badge of the league, 0.8 of the text beside them
+    auto timeCodepoints = makeCodepoints(HourglassIcon, HourglassEndIcon);
+    const auto timeIconSize = static_cast<int>(std::lround(static_cast<float>(FontSizeS) * 0.8f));
+    ctx().fontTimeIcons = loadIconFont(fontAwesomePath, timeIconSize, timeCodepoints);
+    SetTextureFilter(ctx().fontTimeIcons.texture, TEXTURE_FILTER_BILINEAR);
     setDefaultFont();
 }
 
@@ -14240,6 +14840,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .takesKeys = true}, // Enter is OK
+    {.id = WindowId::LostOnTime,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().lostOnTimeWindow.isVisible; },
+     .draw = [](float) { drawLostOnTimeWindow(); },
+     .rect = [] { return ctx().lostOnTimeWindow.rect; },
+     .close =
+         [] {
+             ctx().lostOnTimeWindow.isVisible = false;
+             return true;
+         },
+     .takesKeys = true}, // Enter is OK
     {.id = WindowId::PartyPopUp,
      .isOpen =
          [] {
@@ -14419,6 +15029,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateMusic(ctx().sound.soundTrack);
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
+    updateTimeControl();
     beginWindowFrame();
     handleMousePress();
 
@@ -14455,6 +15066,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawHandshakeOfferButton();
         drawGoDownButton();
         drawGamePause();
+        drawTimeNotice();
     } else {
         drawConnectedPlayers();
     }

@@ -56,6 +56,8 @@ inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last
 inline constexpr auto PauseIcon = ""; // pause and resume the game
 inline constexpr auto ClockIcon = "\uf017"; // clock: the local time
 inline constexpr auto StopwatchIcon = "\uf2f2"; // stopwatch: the time of the game
+inline constexpr auto HourglassIcon = "\uf252"; // hourglass-half: the bonus time of a player
+inline constexpr auto HourglassEndIcon = "\uf253"; // hourglass-end: no bonus time left, lost on time
 inline constexpr auto LeagueIcon = "\uf3ed"; // shield-halved
 inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
 inline constexpr auto ChampionIcon = "\uf521"; // crown
@@ -468,6 +470,38 @@ enum class GameLang : std::size_t {
     PREF_X(NoPausesLeft, "You’ve used all 3 pauses", "Ви використали всі 3 паузи", "Вы использовали все 3 паузы")       \
     PREF_X(ResumeGame, "Resume game", "Продовжити гру", "Продолжить игру")                                              \
     PREF_X(ResumeIn, "Resume in {} s", "Продовжити через {} с", "Продолжить через {} с")                                \
+    PREF_X(TurnTime, "Time for this turn", "Час на цей хід", "Время на этот ход")                                      \
+    PREF_X(BonusTimeForGame, "Bonus time for the whole game", "Бонусний час на всю гру", "Бонусное время на всю игру")\
+    PREF_X(NoBonusTimeLeft, "No bonus time left", "Бонусного часу не залишилося", "Бонусного времени не осталось")     \
+    PREF_X(                                                                                                            \
+        BonusTimeRunning,                                                                                              \
+        "Turn time is over: bonus time is running",                                                                    \
+        "Час ходу вичерпано: іде бонусний час",                                                                        \
+        "Время хода истекло: идёт бонусное время")                                                                     \
+    PREF_X(                                                                                                            \
+        LoseOnTimeWarning,                                                                                             \
+        "If the turn time runs out, you lose on time",                                                                 \
+        "Якщо час ходу вичерпається, ви програєте за часом",                                                           \
+        "Если время хода истечёт, вы проиграете по времени")                                                           \
+    PREF_X(YouLostOnTimeTitle, "YOU LOST ON TIME", "ВИ ПРОГРАЛИ ЗА ЧАСОМ", "ВЫ ПРОИГРАЛИ ПО ВРЕМЕНИ")                  \
+    PREF_X(LostOnTimeTitle, "LOST ON TIME", "ПРОГРАШ ЗА ЧАСОМ", "ПРОИГРЫШ ПО ВРЕМЕНИ")                                 \
+    PREF_X(                                                                                                            \
+        YourTimeRanOut,                                                                                                \
+        "Your turn time and bonus time ran out.",                                                                      \
+        "Ваш час ходу та бонусний час вичерпано.",                                                                     \
+        "Ваше время хода и бонусное время истекли.")                                                                   \
+    PREF_X(PlayerLostOnTime, "{} lost on time.", "{} програв(ла) за часом.", "{} проиграл(а) по времени.")             \
+    PREF_X(LostOnTimePenalty, "−{} MMR", "−{} MMR", "−{} MMR")                                                         \
+    PREF_X(                                                                                                            \
+        LostOnTimePenaltyNote,                                                                                         \
+        "on top of the results of the deals",                                                                          \
+        "на додачу до результатів роздач",                                                                             \
+        "сверх итога сыгранных сдач")                                                                                  \
+    PREF_X(                                                                                                            \
+        GameEndsWithCurrentResults,                                                                                    \
+        "The game ends with the current results.",                                                                     \
+        "Гра закінчується з поточними результатами.",                                                                  \
+        "Игра заканчивается с текущими результатами.")                                                                 \
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \

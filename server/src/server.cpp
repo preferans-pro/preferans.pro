@@ -432,6 +432,8 @@ auto reconnectPlayer(
     co_await sendDealCardsFor(table, ch, playerId, player.hand | rng::to<Hand>);
     co_await sendForehand(table);
     co_await sendPlayerTurn(table, makePlayerTurnData(table));
+    // the clock as it is now (the turn goes on: it isn't started again)
+    notifyTurnClockToOne(table, ch);
     co_await sendPlayedCards(table, ch);
     const auto bids = players
         | rv::filter(rng::not_fn(rng::empty), &Player::bid)
@@ -481,9 +483,90 @@ auto maybeAddTalonToHand(Table& table) -> void
     for (const auto& card : table.talon.cards) { addCardToHand(table, table.whoseTurnId(), card); }
 }
 
+// The one who acts for the turn, whose clock runs: the player whose turn it is, or the active whister for the passive
+// one, whose cards they play when they play openly
+[[nodiscard]] auto clockPlayerId(Table& table) -> Player::Id
+{
+    auto result = Player::Id{table.whoseTurnId()};
+    if (table.stage != GameStage::PLAYING
+        or not rng::any_of(players(table), equalTo(PREF_OPENLY), &Player::howToPlayChoice)) {
+        return result;
+    }
+    const auto hasChoice = [&](const WhistingChoice choice) {
+        const auto it = rng::find_if(players(table), [&](const Player& player) {
+            return not std::empty(player.whistingChoice) and makeWhistingChoice(player.whistingChoice) == choice;
+        });
+        return it != rng::end(players(table)) ? std::optional{(*it).id} : std::nullopt;
+    };
+    const auto passive = hasChoice(WhistingChoice::Pass);
+    const auto active = hasChoice(WhistingChoice::Whist);
+    return passive == result and active ? *active : result;
+}
+
+// The clock of the turn stops: what has run is taken off the turn and the bonus, and the wait of the turn ends
+auto stopTurnClock(Table& table) -> void
+{
+    auto& clock = table.turnClock;
+    clock.settle(std::chrono::steady_clock::now());
+    clock.playerId.clear();
+    clock.turnLeft = 0ms;
+    clock.isHeld = false;
+    clock.isActing = false;
+    ++clock.serial;
+    if (clock.timer) { clock.timer->cancel(); }
+}
+
+auto waitTurnClock(TablePtr tablePtr, std::int32_t gameId, std::uint64_t serial) -> task<>;
+
+// A turn starts: the clock of the one who acts runs from the whole time of a turn, and is held at once while the game
+// is paused. Its wait ends the game when the time is over. Without a scope for it (no wait can outlive the step), the
+// clock is counted and shown, and nobody loses on time. A game without time control has no clock.
+auto startTurnClock(Table& table) -> void
+{
+    if (not table.clockRules.isOn()) { return; }
+    stopTurnClock(table);
+    auto& clock = table.turnClock;
+    clock.playerId = clockPlayerId(table);
+    clock.turnLeft = table.clockRules.turn;
+    clock.since = std::chrono::steady_clock::now();
+    clock.isHeld = table.isPaused();
+    clock.bonusLeft.try_emplace(clock.playerId, table.clockRules.bonus);
+    PREF_D(
+        "{}, {}, clock started, bonus left: {} ms",
+        PREF_V(table.id),
+        PREF_V(clock.playerId),
+        clock.bonusOf(clock.playerId).count());
+    notifyTurnClock(table);
+    if (table.clockScope == nullptr) { return; }
+    table.clockScope->spawn(
+        stdx::starts_on(table.sch, waitTurnClock(table.shared_from_this(), table.gameId, clock.serial))
+        | stdx::upon_error(Detached("waitTurnClock")));
+}
+
+// The pause holds the clock: what has run is taken off, and the wait waits for the resume
+auto holdTurnClock(Table& table) -> void
+{
+    auto& clock = table.turnClock;
+    if (not clock.isRunning()) { return; }
+    clock.settle(std::chrono::steady_clock::now());
+    clock.isHeld = true;
+    if (clock.timer) { clock.timer->cancel(); }
+}
+
+// The resume lets it run again from what it had left
+auto resumeTurnClock(Table& table) -> void
+{
+    auto& clock = table.turnClock;
+    if (std::empty(clock.playerId) or not clock.isHeld) { return; }
+    clock.isHeld = false;
+    clock.since = std::chrono::steady_clock::now();
+    if (clock.timer) { clock.timer->cancel(); }
+}
+
 [[nodiscard]] auto decidePlayerTurn(Table& table) -> PlayerTurnData
 {
     maybeAddTalonToHand(table);
+    startTurnClock(table);
     return makePlayerTurnData(table);
 }
 
@@ -548,6 +631,9 @@ auto clearGameState(Table& table) -> void
     table.dealDelayLeft = 0ms;
     table.dealDelayHeld = false;
     if (table.dealTimer) { table.dealTimer->cancel(); }
+    // the clock goes with the game too, and its wait ends
+    stopTurnClock(table);
+    table.turnClock.bonusLeft.clear();
     // and the waits for the players who are gone, which it held, go on
     for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
 }
@@ -571,6 +657,56 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
     // solo again. After the game they have been told already.
     if (table.isMatchPlayed and isGameOn) { co_await sendLeaveMatch(table); }
+}
+
+// The player has run out of time: the game is over for everyone with the deals played so far, and in a match they lose
+// the penalty on top of them (as one who abandons it does; a party of friends has none). Everyone stays at the table;
+// the players of a match leave it, as after any game of a match.
+auto loseOnTime(Table& table, const Player::Id playerId) -> task<>
+{
+    const auto gameId = table.gameId;
+    const auto penalty = table.kind == PartyKind::MATCH ? table.clockRules.penalty : 0;
+    PREF_I("{}, {}, gameId: {}, lost on time", PREF_V(table.id), PREF_V(playerId), gameId);
+    auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
+    // the game is over before anything is waited for: no move gets in
+    clearGameState(table);
+    if (penalty != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, gameId, penalty); }
+    co_await sendToAll(table, makeLostOnTime(table.id, playerId, penalty));
+    co_await sendUserGames(table);
+    co_await sendLadder(table);
+    co_await sendToAll(table, std::move(dealFinished));
+    if (table.isMatchPlayed) { co_await sendLeaveMatch(table); }
+}
+
+// On the strand of the table, held by `tablePtr`: waits for the time of the turn `serial` of the game `gameId` to run
+// out, and ends the game if it does. Any change of the clock wakes it (`TurnClock::timer`): a pause, which holds it
+// until the resume, and the end of the turn, of the deal and of the game, which change the serial and end the wait.
+auto waitTurnClock(const TablePtr tablePtr, const std::int32_t gameId, const std::uint64_t serial) -> task<>
+{
+    auto& table = *tablePtr;
+    const auto isTurnOn = [&] {
+        return not table.isClosed
+            and table.stage != GameStage::UNKNOWN
+            and table.gameId == gameId
+            and table.turnClock.serial == serial;
+    };
+    if (not isTurnOn()) { co_return; }
+    if (not table.turnClock.timer) { table.turnClock.timer.emplace(table.ex); }
+    for (;;) {
+        auto& clock = table.turnClock;
+        auto& timer = *clock.timer;
+        const auto isWaiting = clock.isHeld or clock.isActing;
+        timer.expires_at(isWaiting ? std::chrono::steady_clock::time_point::max() : clock.deadline());
+        std::ignore = co_await timer.async_wait();
+        if ((co_await stdx::get_stop_token()).stop_requested() or not isTurnOn()) { co_return; }
+        if (table.turnClock.isRunning()
+            and not table.turnClock.isActing
+            and std::chrono::steady_clock::now() >= table.turnClock.deadline()) {
+            break;
+        }
+    }
+    table.turnClock.settle(std::chrono::steady_clock::now());
+    co_await loseOnTime(table, table.turnClock.playerId);
 }
 
 // The players who wait in the match are told that a seat is free in another one: their clients look again
@@ -998,6 +1134,10 @@ auto startGame(Table& table) -> task<>
     table.dealId = 0;
     table.pause = {}; // the quota of the pauses and the time played are of a game
     table.pause.runningSince = table.pauseRules.now();
+    // the whole bonus of every player, for the game
+    stopTurnClock(table);
+    table.turnClock.bonusLeft.clear();
+    for (const auto& id : playerIds) { table.turnClock.bonusLeft.emplace(id, table.clockRules.bonus); }
     PREF_I(
         "{}, gameId: {} started: {} {}",
         PREF_V(table.id),
@@ -1518,6 +1658,9 @@ auto nextDealAfterWait(const TablePtr tablePtr, const std::int32_t gameId) -> ta
 auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
 {
     const auto gameId = table.gameId;
+    // nobody has a turn until the next deal: the clock stops before anything is waited for
+    stopTurnClock(table);
+    notifyTurnClock(table);
     const auto isGameOver = co_await dealFinished(table, isDownThreeTricks);
     if (not isGameOver) { co_return; } // a player has left: that game is over
     PREF_DD(table.id, *isGameOver);
@@ -1844,9 +1987,11 @@ auto handleGamePause(Table& table, const PlayerSession& session, const Message& 
         table.pause.by = playerId;
         table.pause.opponentsMayResumeAt = rules.now() + rules.lockout;
         holdWait();
+        holdTurnClock(table);
         for (auto& [_, player] : table.players) { player.conn.holdReconnectTimer(); }
         PREF_DI(table.id, playerId, table.pause.id, used);
         notifyGamePause(table);
+        notifyTurnClock(table);
         notifyReconnectTimes(table);
         co_return;
     }
@@ -1860,8 +2005,10 @@ auto handleGamePause(Table& table, const PlayerSession& session, const Message& 
     table.pause.by.clear();
     table.pause.runningSince = rules.now();
     if (table.dealTimer) { table.dealTimer->cancel(); } // the wait goes on with what it has left
+    resumeTurnClock(table);
     for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
     notifyGamePause(table);
+    notifyTurnClock(table);
     notifyReconnectTimes(table);
 }
 
@@ -2399,6 +2546,14 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
         notifyGamePauseToOne(table, table.player(session.playerId).conn.ch, session.playerId, method);
         co_return false;
     }
+    // The move of the player whose clock runs: they can't lose on time while it is handled (`TurnClockState::isActing`)
+    auto& clock = table.turnClock;
+    const auto serial = clock.serial;
+    if (isGameplayMethod(method) and clock.isRunning() and clock.playerId == session.playerId) { clock.isActing = true; }
+    const auto _ = ex::scope_guard{[&] noexcept {
+        // the move started no turn: the wait of this one goes on
+        if (clock.serial == serial and std::exchange(clock.isActing, false) and clock.timer) { clock.timer->cancel(); }
+    }};
     if (method == "Bidding") { co_await handleBidding(table, msg); co_return false; }
     if (method == "DiscardTalon") { co_await handleDiscardTalon(table, msg); co_return false; }
     if (method == "Whisting") { co_await handleWhisting(table, msg); co_return false; }
@@ -2416,6 +2571,7 @@ auto stopDealing(const TablePtr table) -> task<>
 {
     table->isClosed = true;
     if (table->dealTimer) { table->dealTimer->cancel(); }
+    if (table->turnClock.timer) { table->turnClock.timer->cancel(); }
     co_return;
 }
 
@@ -2424,6 +2580,7 @@ auto closeTable(const TablePtr table) -> task<>
 {
     table->isClosed = true;
     if (table->dealTimer) { table->dealTimer->cancel(); }
+    if (table->turnClock.timer) { table->turnClock.timer->cancel(); }
     table->players.clear(); // the connections and the timers go while their executor is alive
     co_return;
 }
@@ -2578,7 +2735,7 @@ Server::Server(
     // the settings are the ones of the time the table is opened at
     shared.makeTable = [this](const TableId tableId) {
         return std::make_shared<Table>(
-            tableId, makeStrand(ex), shared, dealPause, reconnectTimeout, pauseRules, &deals);
+            tableId, makeStrand(ex), shared, dealPause, reconnectTimeout, pauseRules, &deals, clockRules, &turnClocks);
     };
 }
 
@@ -2597,6 +2754,9 @@ auto Server::shutdown() -> task<>
     // and a deal that is on its way, blocked sending to a connection that is gone, is asked to stop
     deals.request_stop();
     co_await deals.on_empty();
+    // the waits of the turns, which `stopDealing` has woken to find their tables closed
+    turnClocks.request_stop();
+    co_await turnClocks.on_empty();
     for (const auto& [_, table] : closing) { co_await stdx::starts_on(table->sch, closeTable(table)); }
     std::ignore = co_await shared.recordEvent(makeEvent(event_kind::ServerStop));
     co_await shared.flush();

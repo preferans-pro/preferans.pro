@@ -246,6 +246,12 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
                 formatTime(server->dealPause),
                 formatTime(server->reconnectTimeout),
                 formatTime(server->shared.saveDelay)));
+        configure(
+            fmt::format(
+                "time of a turn: {}, bonus time per game: {}, losing on time: -{} MMR",
+                formatTime(server->clockRules.turn),
+                formatTime(server->clockRules.bonus),
+                server->clockRules.penalty));
         // on the loopback only: the administrators log in with their password, which goes in the clear
         auto adminAcceptor = std::optional<Acceptor>{};
         if (args.at("--admin-port").isString()) {

@@ -353,6 +353,60 @@ inline auto notifyGamePauseToOne(
     -> void
 { std::ignore = trySendToOne(ch, makeGamePauseStateFor(table, playerId, blockedMethod)); }
 
+[[nodiscard]] inline auto toClockMs(const std::chrono::milliseconds value) -> std::uint32_t
+{
+    return static_cast<std::uint32_t>(
+        std::clamp<std::int64_t>(value.count(), 0, std::numeric_limits<std::uint32_t>::max()));
+}
+
+// The time control of the game as it is now, the same for everyone
+[[nodiscard]] inline auto makeTurnClock(const Table& table) -> std::string
+{
+    const auto& clock = table.turnClock;
+    const auto [turnLeft, bonusLeft] = clock.leftAt(std::chrono::steady_clock::now());
+    auto result = TurnClock{};
+    result.set_player_id(clock.playerId);
+    result.set_turn_left_ms(std::empty(clock.playerId) ? 0 : toClockMs(turnLeft));
+    for (const auto& [id, bonus] : clock.bonusLeft) {
+        (*result.mutable_bonus_left_ms())[id] = toClockMs(id == clock.playerId ? bonusLeft : bonus);
+    }
+    result.set_turn_ms(toClockMs(table.clockRules.turn));
+    result.set_bonus_ms(toClockMs(table.clockRules.bonus));
+    result.set_running(clock.isRunning());
+    PREF_T(
+        "{}, clock: {}, turn left: {} ms, bonus left: {} ms{}",
+        PREF_V(table.id),
+        clock.playerId,
+        result.turn_left_ms(),
+        toClockMs(bonusLeft),
+        clock.isRunning() ? "" : " (stopped)");
+    return makeMessage(result).SerializeAsString();
+}
+
+// Everyone at the table is told the clock, without waiting, as for the pause (`notifyGamePause`). Nothing in a game
+// without time control.
+inline auto notifyTurnClock(const Table& table) -> void
+{
+    if (not table.clockRules.isOn()) { return; }
+    const auto message = makeTurnClock(table);
+    for (const auto& player : players(table)) { std::ignore = trySendToOne(player.conn.ch, message); }
+}
+
+inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> void
+{
+    if (table.clockRules.isOn()) { std::ignore = trySendToOne(ch, makeTurnClock(table)); }
+}
+
+[[nodiscard]] inline auto makeLostOnTime(
+    const TableId tableId, const Player::IdView playerId, const std::int32_t penalty) -> std::string
+{
+    PREF_DD(tableId, playerId, penalty);
+    auto result = LostOnTime{};
+    result.set_player_id(playerId);
+    result.set_mmr_penalty(penalty);
+    return makeMessage(result).SerializeAsString();
+}
+
 inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
 {
     const auto playersTakenTricks = players(table)

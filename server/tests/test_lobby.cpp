@@ -6124,6 +6124,200 @@ TEST_CASE("the pause holds the wait for a seat")
     }
 }
 
+namespace {
+
+// What the test reads of a table while its clock runs: the clock may end the game on a game thread at any time, so the
+// table is read on its strand, as the server reads it
+template<typename Read>
+[[nodiscard]] auto onStrand(const TablePtr& table, Read read)
+{
+    auto [value] = *stdx::sync_wait(stdx::starts_on(table->sch, stdx::just() | stdx::then(std::move(read))));
+    return value;
+}
+
+} // namespace
+
+// The time control of a game: a time of its own for every turn, then the bonus of the player for the whole game, and
+// the game is lost on time (for everyone, with a penalty for the one who ran out) when both are over
+TEST_CASE("the clock of the turn")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    server.clockRules = TurnClockRules{.turn = 300ms, .bonus = 600ms, .penalty = 100};
+    const auto clients = test.party({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    REQUIRE(onStrand(table, [&] { return table->stage; }) == GameStage::BIDDING);
+    const auto gameId = table->gameId;
+    const auto lastClock = [&](Client& client) {
+        TestServer::drain(client);
+        const auto clocks = received<TurnClock>(client);
+        REQUIRE_FALSE(std::empty(clocks));
+        return clocks.back();
+    };
+    const auto isGameOver = [&] { return table->stage == GameStage::UNKNOWN; };
+    // the time runs out, and the game is over once its wait is done, with all it tells the players
+    const auto waitForLoss = [&] {
+        stdx::sync_wait(server.turnClocks.on_empty());
+        REQUIRE(isGameOver());
+    };
+
+    SECTION("every turn starts with the whole time of a turn, and every player has the whole bonus")
+    {
+        const auto first = PlayerId{table->whoseTurnId()};
+        for (auto* client : clients) {
+            const auto clock = lastClock(*client);
+            REQUIRE(clock.player_id() == first);
+            REQUIRE(clock.running());
+            REQUIRE(clock.turn_ms() == 300);
+            REQUIRE(clock.bonus_ms() == 600);
+            REQUIRE(clock.turn_left_ms() == 300);
+            REQUIRE(std::size(clock.bonus_left_ms()) == 3);
+            for (const auto& [_, bonus] : clock.bonus_left_ms()) { REQUIRE(bonus == 600); }
+        }
+        // a quick move takes nothing off the bonus; the next player's turn starts from the whole time again
+        test.bid(*table, PREF_SIX PREF_SPADE);
+        const auto clock = lastClock(*clients[0]);
+        REQUIRE(clock.player_id() == table->whoseTurnId());
+        REQUIRE(clock.player_id() != first);
+        REQUIRE(clock.turn_left_ms() == 300);
+        REQUIRE(clock.bonus_left_ms().at(first) == 600);
+    }
+
+    SECTION("the time over the turn comes off the bonus, which isn't refilled")
+    {
+        const auto first = PlayerId{table->whoseTurnId()};
+        std::this_thread::sleep_for(450ms);
+        test.bid(*table, PREF_SIX PREF_SPADE);
+        const auto bonus = lastClock(*clients[0]).bonus_left_ms().at(first);
+        REQUIRE(bonus < 500);
+        REQUIRE(bonus > 300);
+        REQUIRE(table->turnClock.bonusOf(first) == std::chrono::milliseconds{bonus});
+        // the next turns of the player start from what is left
+        while (table->whoseTurnId() != first) { test.bid(*table, PREF_PASS); }
+        REQUIRE(lastClock(*clients[0]).bonus_left_ms().at(first) <= bonus);
+        REQUIRE(lastClock(*clients[0]).turn_left_ms() == 300);
+    }
+
+    SECTION("the player who runs out of time loses the game, without a penalty in a party")
+    {
+        const auto loser = onStrand(table, [&] { return PlayerId{table->whoseTurnId()}; });
+        waitForLoss();
+        // everyone stays at the table, between the games
+        REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+        REQUIRE(table->phase() == TablePhase::Seated);
+        for (auto* client : clients) {
+            TestServer::drain(*client);
+            const auto lost = received<LostOnTime>(*client);
+            REQUIRE(std::size(lost) == 1);
+            REQUIRE(lost[0].player_id() == loser);
+            REQUIRE(lost[0].mmr_penalty() == 0);
+            const auto finished = received<DealFinished>(*client);
+            REQUIRE_FALSE(std::empty(finished));
+            REQUIRE(finished.back().is_game_over());
+            // the penalty comes before the end of the game
+            auto lostAt = std::size_t{};
+            auto overAt = std::size_t{};
+            for (auto i = std::size_t{}; i < std::size(client->inbox); ++i) {
+                if (client->inbox[i].method() == "LostOnTime") { lostAt = i; }
+                if (client->inbox[i].method() == "DealFinished") { overAt = i; }
+            }
+            REQUIRE(lostAt < overAt);
+        }
+        // no deal is over, and a party has no penalty: nobody has anything
+        test.run([&]() -> task<> {
+            co_await exec::reschedule_coroutine_on(server.shared.sch);
+            for (const auto* client : clients) {
+                const auto* game = server.shared.store.currentSeasonGame(client->id, gameId);
+                REQUIRE(game != nullptr);
+                REQUIRE(game->mmr() == 0);
+            }
+        }());
+        // and the next game starts with the whole bonus for everyone
+        test.readyCheck(clients);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        for (const auto& [_, bonus] : lastClock(*clients[0]).bonus_left_ms()) { REQUIRE(bonus == 600); }
+    }
+
+    SECTION("a pause holds the clock, and a resume lets it run from what it had left")
+    {
+        auto& anna = *clients[0];
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(anna, pause);
+        REQUIRE(table->isPaused());
+        const auto held = lastClock(anna);
+        REQUIRE_FALSE(held.running());
+        REQUIRE(held.player_id() == onStrand(table, [&] { return PlayerId{table->whoseTurnId()}; }));
+        // longer than the turn and the bonus together
+        REQUIRE_FALSE(waitUntil(test, isGameOver, 1200ms));
+        REQUIRE(lastClock(anna).turn_left_ms() == held.turn_left_ms());
+        auto resume = GamePauseRequest{};
+        resume.set_pause(false);
+        resume.set_pause_id(table->pause.id);
+        test.send(anna, resume);
+        REQUIRE(lastClock(anna).running());
+        waitForLoss();
+    }
+
+    SECTION("a player who reconnects is told the clock, which isn't started again")
+    {
+        std::this_thread::sleep_for(100ms);
+        auto& again = test.auth("boris");
+        const auto clock = lastClock(again);
+        REQUIRE(clock.player_id() == onStrand(table, [&] { return PlayerId{table->whoseTurnId()}; }));
+        REQUIRE(clock.turn_left_ms() < 300);
+    }
+
+    SECTION("the clock stops between the deals")
+    {
+        test.playSixOfSpades(*table);
+        for (auto i = 0; i < 30 and table->dealId == 1; ++i) { test.playCard(*table); }
+        REQUIRE(table->dealId == 2);
+        // the last turn of the deal was charged, and the next one runs
+        REQUIRE(lastClock(*clients[0]).player_id() == table->whoseTurnId());
+        auto stops = 0;
+        for (const auto& clock : received<TurnClock>(*clients[0])) { stops += clock.player_id().empty() ? 1 : 0; }
+        REQUIRE(stops == 1);
+    }
+}
+
+// Losing on time ends a match too: its players leave it, and the one who ran out has the penalty on top of the deals
+TEST_CASE("a match lost on time")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    server.clockRules = TurnClockRules{.turn = 100ms, .bonus = 100ms, .penalty = 100};
+    const auto clients = test.match({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    REQUIRE(table->kind == PartyKind::MATCH);
+    for (auto* client : clients) { test.send(*client, makeReadyCheck(client->id, ReadyCheckState::ACCEPTED)); }
+    REQUIRE(onStrand(table, [&] { return table->dealId; }) == 1);
+    const auto gameId = table->gameId;
+    const auto loser = onStrand(table, [&] { return PlayerId{table->whoseTurnId()}; });
+    stdx::sync_wait(server.turnClocks.on_empty());
+    REQUIRE(table->stage == GameStage::UNKNOWN);
+    for (auto* client : clients) {
+        TestServer::drain(*client);
+        const auto lost = received<LostOnTime>(*client);
+        REQUIRE(std::size(lost) == 1);
+        REQUIRE(lost[0].player_id() == loser);
+        REQUIRE(lost[0].mmr_penalty() == 100);
+        REQUIRE_FALSE(std::empty(received<LeaveParty>(*client)));
+    }
+    test.run([&]() -> task<> {
+        co_await exec::reschedule_coroutine_on(server.shared.sch);
+        REQUIRE(server.shared.store.currentSeasonGame(loser, gameId)->mmr() == -100);
+    }());
+}
+
 // A pause holds the wait between the deals and keeps what was left of it; the next deal doesn't start during the pause
 TEST_CASE("the pause holds the wait between the deals")
 {

@@ -235,6 +235,74 @@ struct GamePause {
     { return isPaused() ? played : played + (now - runningSince); }
 };
 
+// The time control of a game: every turn has `turn` of its own, and once it is over the bonus of the player runs,
+// `bonus` for the whole game, never refilled. A player whose turn and bonus are both over loses on time: the game ends
+// for everyone with the deals played so far, and in a match they lose `penalty` MMR more. No time of a turn: no time
+// control.
+struct TurnClockRules {
+    std::chrono::milliseconds turn = 60s;
+    std::chrono::milliseconds bonus = 5min;
+    std::int32_t penalty = 100;
+
+    [[nodiscard]] auto isOn() const noexcept -> bool
+    { return turn > std::chrono::milliseconds{}; }
+};
+
+// The clock of the turn of a game: it runs for the player who acts (see `clockPlayerId`), from the turn's start to the
+// next turn or the end of the deal. A pause holds it; the wait between the deals has none.
+struct TurnClockState {
+    Player::Id playerId; // whose clock runs (or is held by a pause), empty between the turns
+    std::uint64_t serial{}; // of the turn: a new one for every turn and for every stop, so an old wait finds it changed
+    std::chrono::milliseconds turnLeft{}; // what was left of the turn at `since`
+    std::map<Player::Id, std::chrono::milliseconds, std::less<>>
+        bonusLeft; // of every player, at `since` for `playerId`
+    std::chrono::steady_clock::time_point since; // since when it runs, while it isn't held
+    bool isHeld{}; // by a pause
+    // A move of the player is being handled: the time still counts, but they don't lose on time while the step that
+    // handles it waits, which would end the game under it. If the move starts no turn (it is refused), the wait goes
+    // on from where it is.
+    bool isActing{};
+    std::optional<SteadyTimer> timer; // wakes the wait of the turn (`waitTurnClock`): cancelled by any change
+
+    [[nodiscard]] auto isRunning() const noexcept -> bool
+    { return not std::empty(playerId) and not isHeld; }
+
+    [[nodiscard]] auto bonusOf(const Player::IdView id) const -> std::chrono::milliseconds
+    {
+        const auto it = bonusLeft.find(id);
+        return it != std::end(bonusLeft) ? it->second : std::chrono::milliseconds{};
+    }
+
+    // The turn and the bonus left of the player whose clock runs, as of `now`
+    [[nodiscard]] auto leftAt(const std::chrono::steady_clock::time_point now) const
+        -> std::pair<std::chrono::milliseconds, std::chrono::milliseconds>
+    {
+        auto turn = turnLeft;
+        auto bonus = bonusOf(playerId);
+        if (not isRunning()) { return {turn, bonus}; }
+        const auto elapsed
+            = std::max(std::chrono::milliseconds{}, std::chrono::floor<std::chrono::milliseconds>(now - since));
+        const auto fromTurn = std::min(elapsed, turn);
+        turn -= fromTurn;
+        bonus = std::max(std::chrono::milliseconds{}, bonus - (elapsed - fromTurn));
+        return {turn, bonus};
+    }
+
+    // When the player runs out of time, while it runs
+    [[nodiscard]] auto deadline() const -> std::chrono::steady_clock::time_point
+    { return since + turnLeft + bonusOf(playerId); }
+
+    // What has run since `since` is taken off the turn, then off the bonus
+    auto settle(const std::chrono::steady_clock::time_point now) -> void
+    {
+        if (not isRunning()) { return; }
+        const auto [turn, bonus] = leftAt(now);
+        turnLeft = turn;
+        bonusLeft[playerId] = bonus;
+        since = now;
+    }
+};
+
 // The state of the table is derived from who sits at it and from its game
 enum class TablePhase {
     Lobby, // waits for the players
@@ -257,7 +325,9 @@ struct Table : std::enable_shared_from_this<Table> {
         const std::chrono::milliseconds pauseBetweenDeals,
         const std::chrono::seconds timeToReconnect,
         PauseRules aPauseRules = {},
-        ex::async_scope* const aDealScope = nullptr)
+        ex::async_scope* const aDealScope = nullptr,
+        TurnClockRules aClockRules = {},
+        ex::async_scope* const aClockScope = nullptr)
         : id{aId}
         , ex{std::move(executor)}
         , sch{ex}
@@ -266,6 +336,8 @@ struct Table : std::enable_shared_from_this<Table> {
         , reconnectTimeout{timeToReconnect}
         , pauseRules{std::move(aPauseRules)}
         , dealScope{aDealScope}
+        , clockRules{aClockRules}
+        , clockScope{aClockScope}
     {
     }
 
@@ -309,6 +381,10 @@ struct Table : std::enable_shared_from_this<Table> {
     // Owns the wait between the deals and the next deal, which go on without the connection of the player who played
     // the last card (`finishDeal`); the server's, awaited at its shutdown. None: they run in that connection's step.
     ex::async_scope* dealScope{};
+    TurnClockRules clockRules;
+    // Owns the wait of the turn (`waitTurnClock`), the server's, awaited at its shutdown. None: nobody loses on time.
+    ex::async_scope* clockScope{};
+    TurnClockState turnClock;
     GamePause pause;
     // Wakes `waitBetweenDeals`: cancelled by a pause, a resume and the end of the game
     std::optional<SteadyTimer> dealTimer;
@@ -379,6 +455,8 @@ struct Server {
     std::chrono::milliseconds dealPause = 3s;
     // The settings of the pauses of the games, the ones of the time the table is opened at
     PauseRules pauseRules;
+    // The time control of the games, the one of the time the table is opened at
+    TurnClockRules clockRules;
     // How long the seat of a player whose connection is gone waits for them: the game ends for everyone when it runs
     // out, so it covers more than a page reload (a laptop that wakes up, a router that restarts, a phone that changes
     // the network). It doesn't run while the game is paused. The others can leave the table sooner.
@@ -388,6 +466,8 @@ struct Server {
     ex::async_scope reconnects;
     // The waits between the deals and the deals after them (`Table::dealScope`): they too outlive their connections.
     ex::async_scope deals;
+    // The waits of the turns (`Table::clockScope`)
+    ex::async_scope turnClocks;
     // The connections the acceptor accepted: `shutdown` waits for them before closing the tables.
     ex::async_scope sessions;
 };

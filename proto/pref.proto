@@ -560,6 +560,26 @@ message GamePauseState {
   uint64 game_time_ms = 7;
 }
 
+// The time control of the running game, the same for everyone: sent when a turn starts or ends, when the game is
+// paused or resumed, and to a player who reconnects. Every turn has `turn_ms` of its own; once it is over, the bonus of
+// the player runs (`bonus_ms` for the whole game, never refilled). When both are over, the player loses on time
+// (`LostOnTime`). The server counts on its own monotonic clock, the client counts down from here while `running`.
+message TurnClock {
+  string player_id = 1; // whose clock runs (the one who acts for the turn), empty between the turns
+  uint32 turn_left_ms = 2; // of the turn of `player_id`
+  map<string, uint32> bonus_left_ms = 3; // of every player
+  uint32 turn_ms = 4; // the time of a turn in this game
+  uint32 bonus_ms = 5; // the bonus of a player in this game
+  bool running = 6; // false while the game is paused and between the turns
+}
+
+// The player has run out of their turn and their bonus: the game is over for everyone with the deals played so far
+// (DealFinished with `is_game_over` follows), and in a match the player loses `mmr_penalty` MMR more.
+message LostOnTime {
+  string player_id = 1;
+  int32 mmr_penalty = 2; // positive: what is taken off; 0 in a party of friends
+}
+
 message TrickFinished {
   repeated Tricks tricks = 1;
 }

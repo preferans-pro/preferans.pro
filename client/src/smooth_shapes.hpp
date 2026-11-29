@@ -236,6 +236,61 @@ inline auto ring(const Vector2 center, const float innerRadius, const float oute
     strokeClosed(circlePoints(center, (innerRadius + outerRadius) * 0.5f), outerRadius - innerRadius, color);
 }
 
+// A part of a ring between the two radii, from the angle `startAngle` to `endAngle` (in radians, clockwise on the
+// screen from the right: -pi/2 is the top), with soft edges at its ends too. A whole turn or more is the whole ring.
+inline auto arc(
+    const Vector2 center,
+    const float innerRadius,
+    const float outerRadius,
+    const float startAngle,
+    const float endAngle,
+    const Color color) -> void
+{
+    using namespace detail;
+    const auto sweep = endAngle - startAngle;
+    if (outerRadius <= innerRadius or sweep == 0.f or color.a == 0) { return; }
+    if (std::abs(sweep) >= 2.f * std::numbers::pi_v<float>) {
+        ring(center, innerRadius, outerRadius, color);
+        return;
+    }
+    const auto thick = outerRadius - innerRadius;
+    // a ring thinner than the soft edge is as wide as it, and fainter
+    const auto shown = thick < Feather ? faded(color, thick / Feather) : color;
+    const auto middle = (innerRadius + outerRadius) * 0.5f;
+    const auto core = std::max(0.f, (thick - Feather) * 0.5f); // half of the part in the full color
+    const auto clear = transparent(color);
+    // about one segment every 2 pixels of the outer edge
+    const auto count = std::clamp(static_cast<int>(std::ceil(std::abs(sweep) * outerRadius * 0.5f)), 2, 256);
+    const auto at = [&](const float angle, const float radius) {
+        return Vector2{center.x + std::cos(angle) * radius, center.y + std::sin(angle) * radius};
+    };
+    const auto triangles = Triangles{count * (core > 0.f ? 6 : 4) + 2 * 6};
+    for (auto i = 0; i < count; ++i) {
+        const auto a0 = startAngle + sweep * static_cast<float>(i) / static_cast<float>(count);
+        const auto a1 = startAngle + sweep * static_cast<float>(i + 1) / static_cast<float>(count);
+        const auto strip = [&](const float from, const Color fromColor, const float to, const Color toColor) {
+            triangles.add(at(a0, from), fromColor, at(a1, from), fromColor, at(a1, to), toColor);
+            triangles.add(at(a0, from), fromColor, at(a1, to), toColor, at(a0, to), toColor);
+        };
+        if (core > 0.f) { strip(middle - core, shown, middle + core, shown); }
+        strip(middle + core, shown, middle + core + Feather, clear);
+        strip(middle - core, shown, middle - core - Feather, clear);
+    }
+    // the ends fade out along the ring, beyond the angles
+    const auto direction = sweep > 0.f ? 1.f : -1.f;
+    for (const auto& [angle, side] : {std::pair{startAngle, -direction}, std::pair{endAngle, direction}}) {
+        const auto tangent = Vector2{-std::sin(angle) * side * Feather, std::cos(angle) * side * Feather};
+        const auto radii = std::array{middle - core - Feather, middle - core, middle + core, middle + core + Feather};
+        const auto colors = std::array{clear, shown, shown, clear};
+        for (auto i = 0uz; i + 1 < std::size(radii); ++i) {
+            const auto p = at(angle, radii[i]);
+            const auto q = at(angle, radii[i + 1]);
+            triangles.add(p, colors[i], q, colors[i + 1], add(q, tangent), clear);
+            triangles.add(p, colors[i], add(q, tangent), clear, add(p, tangent), clear);
+        }
+    }
+}
+
 // The points of a rectangle with corners of the radius
 [[nodiscard]] inline auto roundedRectanglePoints(const Rectangle& rect, const float radius) -> std::vector<Vector2>
 {
