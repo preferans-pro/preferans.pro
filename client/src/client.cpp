@@ -34,13 +34,8 @@ bool guiOwnsMouse = true;
 
 #define RAYGUI_TEXTSPLIT_MAX_ITEMS 128
 #define RAYGUI_TEXTSPLIT_MAX_TEXT_SIZE 8192
+// The bundled scroll panel still derives its minimum height from this legacy value.
 #define RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT 36
-#define RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT 27
-#define RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT 80
-#define RAYGUI_TEXTINPUTBOX_HEIGHT 80
-#define RAYGUI_TEXTINPUTBOX_BUTTON_PADDING 20
-#define RAYGUI_MESSAGEBOX_BUTTON_HEIGHT 80
-#define RAYGUI_MESSAGEBOX_BUTTON_PADDING 40
 #define RAYGUI_IMPLEMENTATION
 #define GetMousePosition guiMousePosition
 #include <raygui.h>
@@ -589,14 +584,101 @@ auto withGuiState(const int newState, const bool condition, Draw&& draw)
 [[nodiscard]] auto fontSize(const r::Font& font) noexcept -> float
 { return static_cast<float>(font.baseSize); }
 
+// The one scale of sizes of the windows and their controls, and the lines the windows are placed on. A window takes
+// its controls' heights, its paddings and its width from here rather than its own numbers, so that a field, a button or
+// a row is as tall in one window as in another.
+namespace layout {
+
+// Heights
+inline constexpr auto PrimaryH
+    = 120.f; // a decision: the main action of a screen (FIND MATCH), whist or pass, an answer
+inline constexpr auto ControlH = 56.f; // a text field, a text button, a choice, a switch, a row with an avatar
+inline constexpr auto CompactH = 44.f; // a square icon button in a row
+inline constexpr auto ListRowH = 40.f; // a row of a list of texts or of a table (phrases, schemes, scoreboard, ladder)
+inline constexpr auto ListRowGap = 4.f; // between the rows of a list
+inline constexpr auto SliderRowH = 78.f; // a slider with its label above it (the voice volume)
+inline constexpr auto HintH = 60.f; // the lines under the fields of a form: what is wrong, what to do next
+inline constexpr auto HeaderH = 74.f; // the title bar of a window
+inline constexpr auto PanelHeadingH = 44.f; // the heading of a panel in a window
+
+// Spacing
+inline constexpr auto Pad = 20.f; // from the edge of a window to its content
+inline constexpr auto Gap = 12.f; // between two controls, two panels, two windows
+inline constexpr auto IconGap = 6.f; // between a field and the eye beside it
+inline constexpr auto LineGap = 8.f; // between two lines of text
+inline constexpr auto PanelPad = 12.f; // from the edge of a panel in a window to its content
+
+// Widths of the windows
+inline constexpr auto NarrowW = 464.f; // a panel at the side (voice volume, friends)
+inline constexpr auto DialogW = 552.f; // a form or a question (login, sign-up, confirmations, settings, phrases)
+inline constexpr auto WideW = 870.f; // a window with more to tell (announcements)
+inline constexpr auto ButtonW = 280.f; // a button that isn't as wide as its window (the terms, an announcement)
+
+// Where the windows are placed: in columns at the left and the right, in line with the ends of the toolbars (`Margin`
+// from the edges of the screen); under the toolbar at the top (`TopY`) and above the one at the bottom (`BottomY`)
+inline constexpr auto Margin = BorderMargin;
+inline constexpr auto LeftX = Margin;
+inline constexpr auto RightX = VirtualW - Margin;
+inline constexpr auto TopY = BorderMargin + ToolbarButtonSize + Gap;
+inline constexpr auto BottomY = VirtualH - BorderMargin - ToolbarButtonSize - Gap;
+
+// A window at the left or the right column, its top under the toolbar at the top
+[[nodiscard]] constexpr auto leftColumn() noexcept -> r::Vector2
+{ return {LeftX, TopY}; }
+
+[[nodiscard]] constexpr auto rightColumn(const float width) noexcept -> r::Vector2
+{ return {RightX - width, TopY}; }
+
+// A window in the middle of the screen, across and between the toolbars
+[[nodiscard]] constexpr auto centered(const float width, const float height) noexcept -> r::Vector2
+{ return {(VirtualW - width) * 0.5f, TopY + std::max(0.f, (BottomY - TopY - height) * 0.5f)}; }
+
+// The middle of a pop-up of the lobby, between the title and the players
+inline constexpr auto LobbyPopUpY = VirtualH * 0.23f;
+
+// A question at the table: where the decisions of the table are (the bids), above what tells whose turn it is and the
+// hand, whose chosen cards are raised
+[[nodiscard]] constexpr auto tableQuestion(const float width, const float height) noexcept -> r::Vector2
+{ return {(VirtualW - width) * 0.5f, std::max(TopY, BidOriginY + (BidMenuH - height) * 0.5f)}; }
+
+} // namespace layout
+
+// The text in capitals, as the labels of the decisions are shown: the letters of English, Ukrainian and Russian (and
+// the accented Latin ones, as in Misère); anything else as it is
+[[nodiscard]] auto upperText(const std::string_view text) -> std::string
+{
+    auto out = std::string{text};
+    for (auto i = 0uz; i < std::size(out); ++i) {
+        auto& c = reinterpret_cast<unsigned char&>(out[i]);
+        if (c >= 'a' and c <= 'z') {
+            c -= 'a' - 'A';
+            continue;
+        }
+        if (i + 1 >= std::size(out)) { break; }
+        auto& next = reinterpret_cast<unsigned char&>(out[i + 1]);
+        if (c == 0xC3 and next >= 0xA0 and next <= 0xBE and next != 0xB7) { // à-þ, without ÷
+            next -= 0x20;
+        } else if (c == 0xD0 and next >= 0xB0 and next <= 0xBF) { // а-п
+            next -= 0x20;
+        } else if (c == 0xD1 and next >= 0x80 and next <= 0x8F) { // р-я
+            c = 0xD0;
+            next += 0x20;
+        } else if (c == 0xD1 and next >= 0x90 and next <= 0x9F) { // ѐ-џ: ё, є, і, ї
+            c = 0xD0;
+            next -= 0x10;
+        } else if (c == 0xD2 and next == 0x91) { // ґ
+            next = 0x90;
+        }
+        if (c >= 0xC0) { ++i; } // the second byte is done
+    }
+    return out;
+}
+
 struct SettingsMenu {
-    static constexpr auto windowBoxW = VirtualW / 5.f;
-    static constexpr auto ButtomY = VirtualH / 1.9f; // approximately
+    static constexpr auto windowBoxW = layout::DialogW;
     int colorSchemeIdScroll = -1;
     int colorSchemeIdSelect = -1;
-    int deckIdScroll = -1;
     int deckIdSelect = -1;
-    int langIdScroll = -1;
     int langIdSelect = -1;
     bool isVisible{};
     std::string loadedColorScheme;
@@ -607,7 +689,7 @@ struct SettingsMenu {
     bool soundEffects = true;
     r::Vector2 grabOffset{};
     bool moving{};
-    r::Vector2 windowBoxPos{MenuX - windowBoxW, BorderMargin};
+    r::Vector2 windowBoxPos = layout::rightColumn(windowBoxW);
     r::Rectangle windowBox{};
 };
 
@@ -630,9 +712,8 @@ struct ScoreSheetMenu {
 };
 
 struct SpeechBubbleMenu {
-    static constexpr auto windowBoxW = VirtualW / 5.f;
-    static constexpr auto Margin = VirtualH / 60.f;
-    static constexpr auto ListViewW = windowBoxW - (Margin * 2.f);
+    static constexpr auto windowBoxW = layout::DialogW;
+    static constexpr auto ListViewW = windowBoxW - (layout::Pad + layout::PanelPad) * 2.f;
     static constexpr auto SendCooldownInSec = 10;
     bool isVisible{};
     bool isSendButtonActive = true;
@@ -640,9 +721,18 @@ struct SpeechBubbleMenu {
     std::map<PlayerId, std::string> text;
     r::Vector2 grabOffset{};
     bool moving{};
-    static constexpr auto VisiblePhrases = 7.f; // the rest scroll: the window fits under the settings
-    // under the settings, which end lower since they have PROFILE and DELETE ACCOUNT
-    r::Vector2 windowBoxPos{MenuX - windowBoxW, SettingsMenu::ButtomY + Margin * 5.25f};
+    static constexpr auto VisiblePhrases = 7.f; // the rest scroll
+    // the list of the phrases, with its border, as many as are shown
+    [[nodiscard]] static constexpr auto listH(const float phrases, const float border) noexcept -> float
+    { return phrases * (layout::ListRowH + layout::ListRowGap) + border * 4.f; }
+    // the text typed, the list (in one panel), SEND under them
+    [[nodiscard]] static constexpr auto windowBoxH(const float listH) noexcept -> float
+    {
+        using namespace layout;
+        return HeaderH + Pad + PanelPad + ControlH + Gap + listH + PanelPad + Gap + ControlH + Pad;
+    }
+    // in the right column, above the toolbar at the bottom: under the settings, which are at the top of it
+    r::Vector2 windowBoxPos{layout::RightX - windowBoxW, layout::BottomY - windowBoxH(listH(VisiblePhrases, 2.f))};
     r::Rectangle windowBox{};
 };
 
@@ -904,13 +994,22 @@ struct SignUp {
 // What the toolbar's last button asks: to log out in the lobby, to leave the game during one
 enum class LogoutMode { LogOut, LeaveGame };
 
+namespace roundedWindowUi {
+
+using layout::HeaderH;
+constexpr auto MessageBoxW = layout::DialogW;
+// the message, up to four lines of it with room around them, and the buttons under it
+constexpr auto MessageBoxH = HeaderH + layout::Pad * 3.f + layout::ControlH + 180.f;
+
+} // namespace roundedWindowUi
+
 struct LogoutMessage {
     bool isVisible{};
     LogoutMode mode{}; // what it was opened for
-    static constexpr auto windowBoxW = VirtualW / 5.f + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
+    static constexpr auto windowBoxW = roundedWindowUi::MessageBoxW;
     r::Vector2 grabOffset{};
     bool moving{};
-    r::Vector2 windowBoxPos{VirtualW - CardBorderMargin - CardWidth - windowBoxW - 20, BorderMargin + 170};
+    r::Vector2 windowBoxPos{}; // placed when it is opened, see `dialogPos`
 };
 
 // The player deletes their account: they type their password again, the server answers with DeleteAccountResponse
@@ -1272,11 +1371,11 @@ struct ReadyCheckPopUp {
 struct TalonDiscardPopUp {
     bool isVisible{};
     bool isDownThreeTricks{};
-    static constexpr auto windowBoxW = VirtualW / 5.f + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
-    static constexpr auto windowBoxH = RAYGUI_TEXTINPUTBOX_HEIGHT * 4.5f;
+    static constexpr auto windowBoxW = roundedWindowUi::MessageBoxW;
+    static constexpr auto windowBoxH = roundedWindowUi::MessageBoxH;
     r::Vector2 grabOffset{};
     bool moving{};
-    r::Vector2 windowBoxPos{(VirtualW - windowBoxW) * 0.5f, VirtualH * 0.45f - windowBoxH * 0.5f};
+    r::Vector2 windowBoxPos = layout::tableQuestion(windowBoxW, windowBoxH);
 };
 
 struct OfferButton {
@@ -1403,10 +1502,10 @@ inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
 struct VoiceVolumeMenu {
     bool isVisible{};
     r::Rectangle box;
-    static constexpr auto windowBoxW = 460.f;
+    static constexpr auto windowBoxW = layout::NarrowW;
     bool moving{};
     r::Vector2 grabOffset{};
-    r::Vector2 windowBoxPos{BorderMargin, BorderMargin + ToolbarButtonSize + ToolbarButtonGap};
+    r::Vector2 windowBoxPos = layout::leftColumn();
     std::optional<PlayerId> draggedPlayer; // the microphone uses our own ID
 
     auto hide() -> void
@@ -1610,6 +1709,7 @@ struct Context {
     PartyInvitePopUp partyInvitePopUp;
     PartyNotice partyNotice;
     float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
+    float titleBottom{}; // where the title of the game (PREFERANS) ends, in the lobby
     float lobbyButtonsTop{}; // where the buttons under the players of the lobby start (FIND MATCH, PLAY), 0 before
     TalonDiscardPopUp talonDiscardPopUp;
     OfferButton offerButton;
@@ -5907,9 +6007,8 @@ auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, cons
     strokeInsetRoundedRectangle(bounds, radius, std::min(getGuiButtonBorderWidth(), 2.f), border);
 }
 
-[[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text) -> bool
+[[nodiscard]] auto guiButtonState(const r::Rectangle& bounds) -> GuiState
 {
-    // Match the bundled GuiButton's state for painting only; raygui still owns the hitbox, text and click.
     auto state = GuiGetState();
     if (state != STATE_DISABLED
         and not GuiIsLocked()
@@ -5917,13 +6016,142 @@ auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, cons
         and CheckCollisionPointRec(guiMousePosition(), bounds)) {
         state = IsMouseButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
     }
+    return static_cast<GuiState>(state);
+}
+
+template<std::invocable Draw>
+auto withRoundedControl(const r::Rectangle& bounds, const int control, const GuiState state, Draw&& draw)
+{
     const auto base = BASE_COLOR_NORMAL + 3 * static_cast<int>(state);
     const auto border = BORDER_COLOR_NORMAL + 3 * static_cast<int>(state);
     drawRoundedButtonSurface(
-        bounds, GuiFade(getGuiColor(BUTTON, base), guiAlpha), GuiFade(getGuiColor(BUTTON, border), guiAlpha));
-    return withGuiStyle(
-        BUTTON, base, 0, [&] { return withGuiStyle(BUTTON, border, 0, [&] { return GuiButton(bounds, text) != 0; }); });
+        bounds, GuiFade(getGuiColor(control, base), guiAlpha), GuiFade(getGuiColor(control, border), guiAlpha));
+    return withGuiStyle(control, base, 0, [&] { return withGuiStyle(control, border, 0, std::forward<Draw>(draw)); });
 }
+
+[[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text) -> bool
+{
+    // Match the bundled GuiButton's state for painting only; raygui still owns the hitbox, text and click.
+    return withRoundedControl(bounds, BUTTON, guiButtonState(bounds), [&] { return GuiButton(bounds, text) != 0; });
+}
+
+auto drawRoundedToggle(const r::Rectangle& bounds, const char* text, bool& active) -> void
+{
+    auto state = guiButtonState(bounds);
+    // GuiToggle paints the returned-to-normal selection on the release frame.
+    const auto released = state == STATE_FOCUSED
+        and not GuiIsLocked()
+        and not guiControlExclusiveMode
+        and CheckCollisionPointRec(guiMousePosition(), bounds)
+        and IsMouseButtonReleased(MOUSE_LEFT_BUTTON);
+    if (released) { state = STATE_NORMAL; }
+    if (state == STATE_NORMAL and (active != released)) { state = STATE_PRESSED; }
+    withRoundedControl(bounds, TOGGLE, state, [&] { GuiToggle(bounds, text, &active); });
+}
+
+namespace roundedWindowUi {
+
+using layout::Gap;
+using layout::Pad;
+using layout::PanelHeadingH;
+using layout::PanelPad;
+
+struct ControlPaint {
+    Color fill;
+    Color border;
+    Color text;
+};
+
+struct Palette {
+    Color background;
+    Color line;
+    Color heading;
+    ControlPaint title;
+};
+
+[[nodiscard]] auto currentPalette() -> Palette;
+[[nodiscard]] auto drawPanel(const r::Rectangle& box, GameText heading, const Palette& palette) -> r::Rectangle;
+
+auto surface(const r::Rectangle& box, float radius, Color fill, Color border = BLANK, float borderWidth = 1.5f) -> void;
+
+auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
+{
+    // Keep the title straddling the top edge, like GuiGroupBox, and keep all the content offsets unchanged.
+    constexpr auto titleInset = 16.f;
+    const auto disabled = GuiGetState() == STATE_DISABLED;
+    const auto color = disabled ? getGuiColor(BORDER_COLOR_DISABLED) : getGuiColor(LINE_COLOR);
+    const auto background = getGuiColor(BACKGROUND_COLOR);
+    surface(box, 15.f, background, color);
+    const auto titleH = getGuiTextSize();
+    const auto titleW = std::min(static_cast<float>(GetTextWidth(title.c_str())) + 2.f, box.width - titleInset * 2.f);
+    const auto titleBox = r::Rectangle{box.x + titleInset, box.y - titleH * 0.5f, titleW, titleH};
+    r::Rectangle{titleBox.x - 4.f, titleBox.y, titleBox.width + 8.f, titleBox.height}.Draw(background);
+    GuiDrawText(title.c_str(), titleBox, TEXT_ALIGN_LEFT, color);
+}
+
+auto drawScrollRail(const r::Rectangle& track, const r::Rectangle& thumb, const GuiState state) -> void
+{
+    const auto radius = std::min(track.width, track.height) * 0.5f;
+    surface(track, radius, getGuiColor(BUTTON, BASE_COLOR_NORMAL));
+    surface(thumb, radius, getGuiColor(SLIDER, BORDER_COLOR_NORMAL + 3 * static_cast<int>(state)));
+}
+
+enum class CloseButton { Enabled, Hidden, Disabled };
+
+auto drawChrome(
+    WindowId id,
+    const r::Rectangle& box,
+    const std::string& title,
+    const char* icon = nullptr,
+    CloseButton close = CloseButton::Enabled,
+    const Palette* colors = nullptr) -> bool;
+
+auto drawChrome(
+    const WindowId id,
+    const r::Rectangle& box,
+    const GameText title,
+    const char* icon = nullptr,
+    const CloseButton close = CloseButton::Enabled,
+    const Palette* colors = nullptr) -> bool
+{ return drawChrome(id, box, ctx().localizeText(title), icon, close, colors); }
+
+[[nodiscard]] auto messageArea(const r::Rectangle& box) -> r::Rectangle
+{
+    constexpr auto pad = layout::Pad;
+    constexpr auto buttonH = layout::ControlH;
+    return {box.x + pad, box.y + HeaderH + pad, box.width - 2.f * pad, box.height - HeaderH - 3.f * pad - buttonH};
+}
+
+// Keep the message body, text rendering and result codes (-1 idle, 0 close, 1 onward for buttons).
+[[nodiscard]] auto drawMessageBox(
+    const WindowId id,
+    const r::Rectangle& box,
+    const GameText title,
+    const std::string& message,
+    const std::string& buttons,
+    const char* icon = nullptr) -> int
+{
+    constexpr auto pad = layout::Pad;
+    constexpr auto buttonH = layout::ControlH;
+    auto clicked = drawChrome(id, box, title, icon) ? 0 : PREF_NO_CLICK;
+    if (clicked == 0) { return clicked; }
+    withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(messageArea(box), message.c_str()); });
+
+    auto count = 0;
+    const auto texts = GuiTextSplit(buttons.c_str(), ';', &count, nullptr);
+    if (count == 0) { return clicked; }
+    const auto buttonW = (box.width - pad * 2.f - Gap * static_cast<float>(count - 1)) / static_cast<float>(count);
+    auto button = r::Rectangle{box.x + pad, box.y + box.height - buttonH - pad, buttonW, buttonH};
+    withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
+        for (auto i = 0; i < count; ++i) {
+            if (drawRoundedButton(button, texts[i])) { clicked = i + 1; }
+            button.x += button.width + Gap;
+        }
+    });
+    return clicked;
+}
+
+} // namespace roundedWindowUi
 
 auto drawRectangleRoundedWithBorder(
     const r::Rectangle& rect,
@@ -6014,7 +6242,8 @@ auto drawWelcomeScreen() -> float
         {underlineEndX, proPos.y + proSize.y + underlineOffsetY - underlineRise},
         underlineThickness,
         Fade(proColor, 0.85f));
-    return y + titleSize.y;
+    ctx().titleBottom = y + titleSize.y;
+    return ctx().titleBottom;
 }
 
 // A tooltip next to the mouse, kept inside the window
@@ -6030,7 +6259,7 @@ auto drawTooltip(const std::string& text, const r::Vector2& mousePos) -> void
         textSize.x + padding * 2.f,
         textSize.y + padding * 2.f,
     };
-    drawRectangleWithBorder(rect, getGuiColor(BASE_COLOR_NORMAL), getGuiColor(BORDER_COLOR_NORMAL));
+    roundedWindowUi::surface(rect, 10.f, getGuiColor(BASE_COLOR_NORMAL), getGuiColor(BORDER_COLOR_NORMAL));
     ctx().fontS.DrawText(
         text,
         {rect.x + padding, rect.y + padding},
@@ -6123,8 +6352,7 @@ auto drawAgreements(const float reservedTop) -> float
         auto isTooltipVisible = false;
         auto hoveredTooltipText = std::string{};
 
-        GuiGroupBox(
-            r::Rectangle{anchor.x + 0, anchor.y + 0, groupBoxWidth, groupBoxHeight}, agreementsGroupBoxText.c_str());
+        roundedWindowUi::drawGroup({anchor.x, anchor.y, groupBoxWidth, groupBoxHeight}, agreementsGroupBoxText);
         for (auto&& [i, agr] : agreements | rv::enumerate) {
             auto&& [name, value, tooltipText] = agr;
             const auto y = anchor.y + pad * static_cast<float>(i + 1);
@@ -6156,7 +6384,7 @@ auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
     const auto state = guiOwnsMouse and r::Mouse::GetPosition().CheckCollision(rec)
         ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
         : GuiState{STATE_NORMAL};
-    rec.Draw(getGuiColor(BUTTON, BASE + state * 3));
+    drawRoundedButtonSurface(rec, getGuiColor(BUTTON, BASE + state * 3), getGuiColor(BUTTON, BORDER + state * 3));
     const auto fSize = fontSize(ctx().fontEye);
     const auto icon = isEye ? EyeIcon : EyeSlashIcon;
     const auto bounds = ctx().fontEye.MeasureText(icon, fSize, FontSpacing);
@@ -6165,9 +6393,9 @@ auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
 }
 
 // Under the window of the login or of the sign-up: goes to the other one
-inline constexpr auto LoginSwitchButtonGap = 8.f;
+inline constexpr auto LoginSwitchButtonGap = layout::Gap;
 // as tall as the button of the window (Enter)
-inline constexpr auto LoginSwitchButtonHeight = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
+inline constexpr auto LoginSwitchButtonHeight = layout::ControlH;
 // the window is moved up by half of what is under it, so that the two together are in the middle of the screen
 inline constexpr auto LoginWindowShiftY = (LoginSwitchButtonGap + LoginSwitchButtonHeight) * 0.5f;
 
@@ -6523,7 +6751,7 @@ auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
     static auto isCapsLockOn = false;
     static auto isShiftOn = false;
     const auto drawKey = [](const float x, const float y, const float w, const char* text) {
-        return GuiButton(r::Rectangle{x, y, w, keyH}, text);
+        return drawRoundedButton(r::Rectangle{x, y, w, keyH}, text);
     };
     const auto drawToggleKey = [&](const float x, const float y, const float w, const char* text, bool& isOn) {
         if (withGuiState(STATE_PRESSED, isOn, [&] { return drawKey(x, y, w, text); })) { isOn = not isOn; }
@@ -6579,15 +6807,14 @@ auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
     addWindowRect(id, {startX, startY, keyboardWidth, y + keyH - startY});
 }
 
-// Under the fields of the login, where the player is told why it didn't work out
-inline constexpr auto LoginHintHeight = 60.f;
 // name, password, the hint and the button (Enter); under the password as much room as under the fields of the sign-up
-inline constexpr auto LoginWindowHeight = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT)
-    + static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING) * 4.f
-    + static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT) * 2.f
-    + LoginHintHeight
-    + static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
-inline constexpr auto LoginWindowWidth = VirtualW / 5.f + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
+inline constexpr auto LoginWindowHeight = roundedWindowUi::HeaderH
+    + layout::Pad * 3.f
+    + layout::ControlH * 2.f
+    + layout::Gap
+    + layout::HintH
+    + layout::ControlH;
+inline constexpr auto LoginWindowWidth = layout::DialogW;
 
 // What is under the fields of a login or a sign-up: an error (why it didn't work out, what is wrong with what is
 // typed) or, when there is none, what the player does next
@@ -6604,7 +6831,7 @@ auto drawLoginHint(
     const GameText other = GameText::None,
     const std::string& detail = {}) -> void
 {
-    static constexpr auto lineGap = 8.f;
+    static constexpr auto lineGap = layout::LineGap;
     const auto fontSize = ctx().fontSizeS();
     const auto drawLine = [&](const GameText line, const float y, const r::Color color) {
         const auto text = ctx().localizeText(line);
@@ -6648,7 +6875,7 @@ auto drawInputField(
     const r::Rectangle& rect, TextField& field, const bool isHidden, const bool isActive, const GameText placeholder)
     -> void
 {
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
+    static constexpr auto pad = layout::Pad;
     static constexpr auto cursorW = 4.f;
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
@@ -6656,8 +6883,10 @@ auto drawInputField(
     const auto mousePos = r::Mouse::GetPosition();
     const auto isHovered = guiOwnsMouse and mousePos.CheckCollision(rect);
     const auto state = isActive ? STATE_PRESSED : (isHovered ? STATE_FOCUSED : STATE_NORMAL);
-    if (isActive) { rect.Draw(getGuiColor(TEXTBOX, BASE_COLOR_PRESSED)); }
-    rect.DrawLines(getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
+    constexpr auto radius = 10.f;
+    const Color fill = isActive ? getGuiColor(TEXTBOX, BASE_COLOR_PRESSED) : r::Color{BLANK};
+    roundedWindowUi::surface(
+        rect, radius, fill, getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
     const auto& text = field.text;
     // where every character starts in the text, and its end
     auto starts = std::vector<std::size_t>{};
@@ -6746,24 +6975,24 @@ auto drawLoginScreen() -> void
         password,
     };
 
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
-    static constexpr auto buttonH = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
-    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
-    static constexpr auto eyeGap = 4.f;
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto fieldH = layout::ControlH;
+    static constexpr auto buttonH = layout::ControlH;
+    static constexpr auto headerH = roundedWindowUi::HeaderH;
+    static constexpr auto eyeGap = layout::IconGap;
     static const auto textInputBox = r::Rectangle{
         (VirtualW - LoginWindowWidth) * 0.5f,
         (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY,
         LoginWindowWidth,
         LoginWindowHeight};
     static const auto loginInputBox
-        = r::Rectangle{textInputBox.x + pad, textInputBox.y + statusBarH + pad, textInputBox.width - pad * 2.f, fieldH};
-    static const auto passwordInputBox
-        = r::Rectangle{loginInputBox.x, loginInputBox.y + fieldH + pad, loginInputBox.width - eyeGap - fieldH, fieldH};
+        = r::Rectangle{textInputBox.x + pad, textInputBox.y + headerH + pad, textInputBox.width - pad * 2.f, fieldH};
+    static const auto passwordInputBox = r::Rectangle{
+        loginInputBox.x, loginInputBox.y + fieldH + layout::Gap, loginInputBox.width - eyeGap - fieldH, fieldH};
     static const auto eye
         = r::Rectangle{passwordInputBox.x + passwordInputBox.width + eyeGap, passwordInputBox.y, fieldH, fieldH};
     static const auto hintArea
-        = r::Rectangle{textInputBox.x, passwordInputBox.y + fieldH, textInputBox.width, LoginHintHeight + pad};
+        = r::Rectangle{textInputBox.x, passwordInputBox.y + fieldH, textInputBox.width, layout::HintH + pad};
     static const auto enterButton = r::Rectangle{
         textInputBox.x + pad,
         textInputBox.y + textInputBox.height - buttonH - pad,
@@ -6842,15 +7071,10 @@ auto drawLoginScreen() -> void
         isEditing = true;
     }
 
-    const auto loginText = ctx().localizeText(GameText::Login);
-    withGuiFont(ctx().fontS, [&] { GuiWindowBox(textInputBox, loginText.c_str()); });
+    roundedWindowUi::drawChrome(
+        WindowId::Login, textInputBox, GameText::Login, LoginIcon, roundedWindowUi::CloseButton::Hidden);
     addWindowRect(WindowId::Login, textInputBox);
     addWindowRect(WindowId::Login, switchButton);
-    // hide x (close) button
-    r::Rectangle{
-        textInputBox.x + textInputBox.width - statusBarH - 2, textInputBox.y + 2, statusBarH - 4, statusBarH - 4}
-        .Draw(getGuiColor(BUTTON, BASE_COLOR_NORMAL));
-
     // the password is typed as in the sign-up: stars unless the eye is pressed
     const auto isActive = [&](const LoginInputField field) { return isEditing and activeField == field; };
     drawInputField(loginInputBox, loginField, false, isActive(LoginInputField::login), GameText::PlayerName);
@@ -6893,11 +7117,12 @@ auto drawLoginScreen() -> void
     const auto isEnterClicked = withGuiFont(ctx().fontS, [&] {
         const auto enterText = ctx().localizeText(GameText::Enter);
         const auto isDisabled = not canLogIn and (not ctx().isLoginPending or isWaitShown(true));
-        return withGuiState(STATE_DISABLED, isDisabled, [&] { return GuiButton(enterButton, enterText.c_str()) != 0; });
+        return withGuiState(
+            STATE_DISABLED, isDisabled, [&] { return drawRoundedButton(enterButton, enterText.c_str()); });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto signUpText = ctx().localizeText(GameText::SignUpButton);
-            return GuiButton(switchButton, signUpText.c_str());
+            return drawRoundedButton(switchButton, signUpText.c_str());
         })) {
         ctx().loginError = GameText::None;
         ctx().loginNotice = GameText::None;
@@ -6948,7 +7173,7 @@ inline constexpr auto TermsTextInsetY = 28.f; // above the text, and under it wh
 inline constexpr auto TermsBarInset = 8.f; // between the scroll bar and the frame
 inline constexpr auto TermsBarGap = 16.f; // between the text and the scroll bar
 inline constexpr auto TermsTextW = TermsWindowW
-    - RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f
+    - layout::Pad * 2.f
     - TermsTextInsetX
     - (TermsBarGap + static_cast<float>(ScrollBarWidth) + TermsBarInset);
 
@@ -7169,10 +7394,10 @@ enum class TermsAnswer : std::uint8_t {
     -> TermsAnswer
 {
     using Drag = TermsWindow::Drag;
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto buttonH = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
-    static constexpr auto buttonW = 280.f;
-    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto buttonH = layout::ControlH;
+    static constexpr auto buttonW = layout::ButtonW;
+    static constexpr auto headerH = roundedWindowUi::HeaderH;
     static constexpr auto barW = static_cast<float>(ScrollBarWidth);
     const auto windowY = reservedTop + BorderMargin * 0.75f;
     const auto window
@@ -7180,9 +7405,9 @@ enum class TermsAnswer : std::uint8_t {
     // the frame of the text, and the buttons under it
     const auto frame = r::Rectangle{
         window.x + pad,
-        window.y + statusBarH + pad,
+        window.y + headerH + pad,
         window.width - pad * 2.f,
-        window.height - statusBarH - pad * 3.f - buttonH};
+        window.height - headerH - pad * 3.f - buttonH};
     const auto& layout = termsLayout();
     const auto textLineH = termsStyle(TermsLine::Kind::Text).lineH;
     const auto maxScroll = std::max(0.f, layout.height + TermsTextInsetY * 2.f - frame.height);
@@ -7252,12 +7477,9 @@ enum class TermsAnswer : std::uint8_t {
     // they can be accepted once they have been seen to the end
     terms.isRead = terms.isRead or terms.scroll >= maxScroll - 1.f;
 
-    const auto isClosed = withGuiFont(ctx().fontS, [&] {
-        const auto titleText = ctx().localizeText(title);
-        return GuiWindowBox(window, titleText.c_str()) != 0;
-    });
+    const auto isClosed = roundedWindowUi::drawChrome(id, window, title, TermsIcon);
+    if (isClosed) { return TermsAnswer::Declined; }
     addWindowRect(id, window);
-    DrawRectangleLinesEx(frame, 1.f, getGuiColor(LINE_COLOR));
     // the text, cut at the frame, which fades at an edge where there is more of it
     const auto textX = frame.x + TermsTextInsetX;
     const auto textY = frame.y + TermsTextInsetY - terms.scroll;
@@ -7305,11 +7527,12 @@ enum class TermsAnswer : std::uint8_t {
         DrawRectangleGradientV(fadeX, fadeY, fadeW, fadeH, Fade(background, 0.f), background);
     }
     EndScissorMode();
+    strokeInsetRoundedRectangle(frame, 12.f, 1.f, getGuiColor(LINE_COLOR));
     if (maxScroll > 0.f) {
-        DrawRectangleRec(track, Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.35f));
-        const auto isThumbActive = terms.drag == Drag::Thumb or (isMouseFree and mousePos.CheckCollision(barArea));
-        DrawRectangleRec(
-            thumbAt(terms.scroll), getGuiColor(isThumbActive ? BORDER_COLOR_FOCUSED : BORDER_COLOR_NORMAL));
+        const auto state = terms.drag == Drag::Thumb           ? STATE_PRESSED
+            : isMouseFree and mousePos.CheckCollision(barArea) ? STATE_FOCUSED
+                                                               : STATE_NORMAL;
+        roundedWindowUi::drawScrollRail(track, thumbAt(terms.scroll), state);
     }
 
     // the buttons at the right, and what to do next in the middle of the room to their left
@@ -7323,12 +7546,12 @@ enum class TermsAnswer : std::uint8_t {
         const auto acceptText = ctx().localizeText(GameText::ACCEPT);
         const auto declineText = ctx().localizeText(GameText::DECLINE);
         const auto isAccepted = withGuiState(
-            STATE_DISABLED, not terms.isRead, [&] { return GuiButton(acceptButton, acceptText.c_str()) != 0; });
-        const auto isDeclined = GuiButton(declineButton, declineText.c_str()) != 0;
+            STATE_DISABLED, not terms.isRead, [&] { return drawRoundedButton(acceptButton, acceptText.c_str()); });
+        const auto isDeclined = drawRoundedButton(declineButton, declineText.c_str());
         // a drag of the text that ends over a button doesn't press it
         return std::pair{isAccepted and not wasDragged, isDeclined and not wasDragged};
     });
-    if (isDeclineClicked or isClosed) { return TermsAnswer::Declined; }
+    if (isDeclineClicked) { return TermsAnswer::Declined; }
     const auto isEnterPressed
         = isKeyboard and (r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER));
     if (terms.isRead and (isAcceptClicked or isEnterPressed)) { return TermsAnswer::Accepted; }
@@ -7353,20 +7576,21 @@ auto drawSignUpScreen(const float reservedTop) -> void
         return;
     }
     using Field = SignUp::Field;
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
-    static constexpr auto buttonH = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_HEIGHT);
-    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
-    static constexpr auto hintH = LoginHintHeight;
-    static constexpr auto eyeGap = 4.f;
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto fieldH = layout::ControlH;
+    static constexpr auto buttonH = layout::ControlH;
+    static constexpr auto headerH = roundedWindowUi::HeaderH;
+    static constexpr auto hintH = layout::HintH;
+    static constexpr auto eyeGap = layout::IconGap;
     // as wide as the window of the login and with the same bottom, taller
     static constexpr auto loginWindowH = LoginWindowHeight;
     static constexpr auto windowW = LoginWindowWidth;
-    static constexpr auto windowH = statusBarH + pad + (fieldH + pad) * 3.f + hintH + buttonH + pad;
+    static constexpr auto windowH = headerH + pad + fieldH * 3.f + layout::Gap * 2.f + pad + hintH + buttonH + pad;
     static const auto window = r::Rectangle{
         (VirtualW - windowW) * 0.5f, (VirtualH + loginWindowH) * 0.5f - LoginWindowShiftY - windowH, windowW, windowH};
     const auto fieldRect = [](const Field field) {
-        const auto y = window.y + statusBarH + pad + (fieldH + pad) * static_cast<float>(std::to_underlying(field));
+        const auto y
+            = window.y + headerH + pad + (fieldH + layout::Gap) * static_cast<float>(std::to_underlying(field));
         // the passwords leave room for the eye
         const auto w = window.width - pad * 2.f - (field == Field::Password ? eyeGap + fieldH : 0.f);
         return r::Rectangle{window.x + pad, y, w, fieldH};
@@ -7425,16 +7649,10 @@ auto drawSignUpScreen(const float reservedTop) -> void
         and not isPasswordTheName(name, password)
         and signUp.confirmation.text == password;
 
-    withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::SignUp);
-        GuiWindowBox(window, title.c_str());
-    });
+    roundedWindowUi::drawChrome(
+        WindowId::SignUp, window, GameText::SignUp, SignUpIcon, roundedWindowUi::CloseButton::Hidden);
     addWindowRect(WindowId::SignUp, window);
     addWindowRect(WindowId::SignUp, switchButton);
-    // hide x (close) button
-    r::Rectangle{window.x + window.width - statusBarH - 2, window.y + 2, statusBarH - 4, statusBarH - 4}.Draw(
-        getGuiColor(BUTTON, BASE_COLOR_NORMAL));
-
     const auto drawField = [&](const Field field, const GameText placeholder) {
         const auto isActive = signUp.activeField == field;
         const auto isSecret = field != Field::Name and not signUp.isPasswordShown;
@@ -7460,11 +7678,11 @@ auto drawSignUpScreen(const float reservedTop) -> void
     const auto isSubmitted = withGuiFont(ctx().fontS, [&] {
         const auto createText = ctx().localizeText(GameText::CreateAccount);
         const auto isDisabled = not canSignUp and (not signUp.isPending or isWaitShown(true));
-        return withGuiState(STATE_DISABLED, isDisabled, [&] { return GuiButton(button, createText.c_str()) != 0; });
+        return withGuiState(STATE_DISABLED, isDisabled, [&] { return drawRoundedButton(button, createText.c_str()); });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto loginText = ctx().localizeText(GameText::LoginButton);
-            return GuiButton(switchButton, loginText.c_str());
+            return drawRoundedButton(switchButton, loginText.c_str());
         })) {
         signUp = {};
         return;
@@ -7512,21 +7730,12 @@ auto drawLoginTerms(const float reservedTop) -> void
 
 [[nodiscard]] constexpr auto makeMessageBoxRect(const r::Vector2 pos) noexcept -> r::Rectangle
 {
-    static constexpr auto boxWidth = VirtualW / 5.f;
-    static constexpr auto boxHeight = RAYGUI_TEXTINPUTBOX_HEIGHT;
-    static constexpr auto messageBoxWidth = boxWidth + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
-    static constexpr auto messageBoxHeight = boxHeight * 4.5f;
-    return {pos.x - messageBoxWidth * 0.5f, pos.y - messageBoxHeight * 0.5f, messageBoxWidth, messageBoxHeight};
+    using namespace roundedWindowUi;
+    return {pos.x - MessageBoxW * 0.5f, pos.y - MessageBoxH * 0.5f, MessageBoxW, MessageBoxH};
 }
 
 [[nodiscard]] constexpr auto makeMessageBoxRectFromTopLeft(const r::Vector2 pos) noexcept -> r::Rectangle
-{
-    static constexpr auto boxWidth = VirtualW / 5.f;
-    static constexpr auto boxHeight = RAYGUI_TEXTINPUTBOX_HEIGHT;
-    static constexpr auto messageBoxWidth = boxWidth + RAYGUI_TEXTINPUTBOX_BUTTON_PADDING * 2.f;
-    static constexpr auto messageBoxHeight = boxHeight * 4.5f;
-    return {pos.x, pos.y, messageBoxWidth, messageBoxHeight};
-}
+{ return {pos.x, pos.y, roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH}; }
 
 [[nodiscard]] auto scoreSheetRect() noexcept -> r::Rectangle
 {
@@ -7554,27 +7763,59 @@ auto drawLoginTerms(const float reservedTop) -> void
 [[nodiscard]] constexpr auto hasArea(const r::Rectangle& rect) noexcept -> bool
 { return rect.width > 0.f and rect.height > 0.f; }
 
-// Lobby pop-ups fit between the game title and the player tiles.
+// The room of the lobby between the title of the game and its players (with their title), where its pop-ups go
+[[nodiscard]] auto lobbyRoom() -> std::pair<float, float>
+{ return {std::max(layout::TopY, ctx().titleBottom + layout::Gap), ctx().lobbyTop - layout::Gap}; }
+
+// A window of `height` in the middle of that room, if it fits there
+[[nodiscard]] auto lobbyRoomY(const float height) -> std::optional<float>
+{
+    const auto [top, bottom] = lobbyRoom();
+    if (height > bottom - top) { return std::nullopt; }
+    return top + (bottom - top - height) * 0.5f;
+}
+
+// Lobby pop-ups fit between the game title and the player tiles: in the middle of that room, shorter if it is short.
 [[nodiscard]] auto lobbyPopUpRect() -> r::Rectangle
 {
-    static constexpr auto top = VirtualH * 0.105f;
-    static constexpr auto gap = VirtualH * 0.01f;
-    static constexpr auto minH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT
-        + RAYGUI_MESSAGEBOX_BUTTON_HEIGHT * 2.f
-        + RAYGUI_MESSAGEBOX_BUTTON_PADDING; // the title, a line of text and the buttons
-    auto rect = makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f});
-    const auto bottom = std::min(rect.y + rect.height, ctx().lobbyTop - gap);
-    rect.y = std::min(rect.y, std::max(top, bottom - rect.height));
-    rect.height = std::max(minH, bottom - rect.y);
+    const auto minH = roundedWindowUi::HeaderH + layout::ControlH + 3.f * layout::Pad + ctx().fontSizeS();
+    auto rect = makeMessageBoxRect({VirtualW * 0.5f, layout::LobbyPopUpY});
+    if (const auto y = lobbyRoomY(rect.height)) {
+        rect.y = *y;
+        return rect;
+    }
+    const auto [top, bottom] = lobbyRoom();
+    rect.y = top;
+    rect.height = std::max(minH, bottom - top);
     return rect;
 }
 
 // where `drawPlayerLeftPopUp` draws it
 [[nodiscard]] auto playerLeftPopUpRect() noexcept -> r::Rectangle
-{ return makeMessageBoxRect({VirtualW * 0.5f, VirtualH * 0.23f}); }
+{
+    return makeMessageBoxRectFromTopLeft(
+        layout::tableQuestion(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH));
+}
 
-[[maybe_unused]] auto drawMessageBox(
-    const r::Vector2& pos, const std::string& title, const std::string& message, const std::string& buttons) -> int;
+// Where a question opens: in the lobby where its pop-ups are, between the title and the players; at the table where its
+// decisions are (`layout::tableQuestion`)
+[[nodiscard]] auto dialogPos(const float width, const float height) -> r::Vector2
+{
+    if (ctx().isGameStarted) { return layout::tableQuestion(width, height); }
+    const auto rect = lobbyPopUpRect();
+    return {(VirtualW - width) * 0.5f, rect.y};
+}
+
+// Where a form opens (the deletion of the account, the search of friends), which may be taller than a question: in the
+// lobby in the middle between the title and the players as the questions, unless it would cover the players; then over
+// them, just above their buttons (FIND MATCH, PLAY), which stay clear. At the table where its decisions are.
+[[nodiscard]] auto formPos(const float width, const float height) -> r::Vector2
+{
+    if (ctx().isGameStarted or ctx().lobbyButtonsTop <= 0.f) { return layout::tableQuestion(width, height); }
+    const auto x = (VirtualW - width) * 0.5f;
+    if (const auto y = lobbyRoomY(height)) { return {x, *y}; }
+    return {x, std::max(layout::TopY, ctx().lobbyButtonsTop - layout::Gap - height)};
+}
 
 // The player is logged out here (a logout, an account deleted): what the client knows of the session is forgotten and
 // the connection is closed, the login window is shown. The token stays when it is still good (`keepsToken`): the server
@@ -7618,14 +7859,15 @@ auto drawLogoutMessage() -> void
     }
     const auto isLeaving = message.mode == LogoutMode::LeaveGame;
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(isLeaving ? GameText::LeaveGameTitle : GameText::LogOut);
+        const auto title = isLeaving ? GameText::LeaveGameTitle : GameText::LogOut;
         const auto leaveText
             = ctx().partyKind == PartyKind::MATCH ? GameText::LeaveMatchConfirm : GameText::LeaveGameConfirm;
         const auto text = ctx().localizeText(isLeaving ? leaveText : GameText::LogOutOfTheAccount);
         const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
         // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
         return withGuiStyle(DEFAULT, TEXT_LINE_SPACING, static_cast<int>(getGuiTextSize() * 1.5f), [&] {
-            return GuiMessageBox(logoutMessageRect(), title.c_str(), text.c_str(), buttons.c_str());
+            return roundedWindowUi::drawMessageBox(
+                WindowId::Logout, logoutMessageRect(), title, text, buttons, isLeaving ? LeaveGameIcon : LogoutIcon);
         });
     });
     if (clicked == PREF_NO_CLICK) { return; }
@@ -7651,8 +7893,8 @@ auto drawDeleteAccountWindow() -> void
     }
     // Escape closes it unless it is pending, see `windowTable`
     const auto isKeyboard = hasKeyboard(WindowId::DeleteAccount);
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto rowH = layout::ControlH;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto lines = std::array{GameText::DeleteAccountWarning, GameText::DeleteAccountConfirm};
@@ -7664,26 +7906,21 @@ auto drawDeleteAccountWindow() -> void
             textW = std::max(textW, ctx().fontS.MeasureText(text, fontSize, FontSpacing).x);
         }
     }
-    const auto width = std::max(LoginWindowWidth, textW + pad * 4.f);
-    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 6.f + lineH * 3.f + rowH * 2.f;
+    static constexpr auto gap = layout::Gap;
+    const auto width = std::max(LoginWindowWidth, textW + pad * 2.f);
+    const auto height = roundedWindowUi::HeaderH + pad * 2.f + gap * 3.f + lineH * 3.f + rowH * 2.f;
     // first over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear; then where
     // the player moves it by its title bar
-    if (not std::exchange(window.isPlaced, true)) {
-        const auto top = ctx().lobbyButtonsTop > 0.f
-            ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
-            : VirtualH * 0.42f - height * 0.5f;
-        window.windowBoxPos = r::Vector2{(VirtualW - width) * 0.5f, top};
-    }
+    if (not std::exchange(window.isPlaced, true)) { window.windowBoxPos = formPos(width, height); }
     window.windowBoxW = width;
     const auto box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, width, height};
     window.windowBox = box;
-    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
-    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
-    const auto isClosed = withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::DeleteAccountTitle);
-        return GuiWindowBox(box, title.c_str()) != 0;
-    });
-    if (isClosed and not window.isPending) {
+    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
+    auto y = box.y + roundedWindowUi::HeaderH + pad;
+    const auto close
+        = window.isPending ? roundedWindowUi::CloseButton::Disabled : roundedWindowUi::CloseButton::Enabled;
+    if (roundedWindowUi::drawChrome(
+            WindowId::DeleteAccount, box, GameText::DeleteAccountTitle, DeleteAccountIcon, close)) {
         window.hide();
         return;
     }
@@ -7698,9 +7935,9 @@ auto drawDeleteAccountWindow() -> void
             getGuiColor(LABEL, TEXT_COLOR_NORMAL));
         y += lineH;
     }
-    y += pad;
+    y += gap;
     // the password, and the eye that shows it, as in the login
-    static constexpr auto eyeGap = 4.f;
+    static constexpr auto eyeGap = layout::IconGap;
     const auto passwordBox = r::Rectangle{inner.x, y, inner.width - eyeGap - rowH, rowH};
     const auto eye = r::Rectangle{passwordBox.x + passwordBox.width + eyeGap, y, rowH, rowH};
     auto isEnterPressed = false;
@@ -7718,21 +7955,21 @@ auto drawDeleteAccountWindow() -> void
         window.isPasswordShown = not window.isPasswordShown;
     }
     drawEyeIcon(eye, window.isPasswordShown);
-    y += rowH + pad;
+    y += rowH + gap;
     // only what the server didn't accept: an answer comes at once, a wait shown for it would flicker
     if (not window.isPending) { drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{window.error, true}); }
-    y += lineH + pad;
-    const auto buttonW = (inner.width - pad) * 0.5f;
+    y += lineH + gap;
+    const auto buttonW = (inner.width - gap) * 0.5f;
     const auto deleteButton = r::Rectangle{inner.x, y, buttonW, rowH};
-    const auto cancelButton = r::Rectangle{inner.x + buttonW + pad, y, buttonW, rowH};
+    const auto cancelButton = r::Rectangle{inner.x + buttonW + gap, y, buttonW, rowH};
     const auto canDelete = not window.isPending and not std::empty(window.password.text) and not ctx().isGameStarted;
     const auto [isDeleteClicked, isCancelClicked] = withGuiFont(ctx().fontS, [&] {
         const auto deleteText = ctx().localizeText(GameText::DeleteButton);
         const auto cancelText = ctx().localizeText(GameText::CancelButton);
         const auto isDelete = withGuiState(
-            STATE_DISABLED, not canDelete, [&] { return GuiButton(deleteButton, deleteText.c_str()) != 0; });
+            STATE_DISABLED, not canDelete, [&] { return drawRoundedButton(deleteButton, deleteText.c_str()); });
         const auto isCancel = withGuiState(
-            STATE_DISABLED, window.isPending, [&] { return GuiButton(cancelButton, cancelText.c_str()) != 0; });
+            STATE_DISABLED, window.isPending, [&] { return drawRoundedButton(cancelButton, cancelText.c_str()); });
         return std::pair{isDelete, isCancel};
     });
     if (isCancelClicked and not window.isPending) {
@@ -7859,6 +8096,7 @@ auto copyPlayerId(const std::string& id) -> void
 // of the account tells.
 auto drawProfileWindow() -> void
 {
+    using namespace roundedWindowUi;
     auto& window = ctx().profileWindow;
     if (not window.isVisible) { return; }
     if (not ctx().isLoggedIn) {
@@ -7870,12 +8108,13 @@ auto drawProfileWindow() -> void
     const auto isKeyboard = hasKeyboard(WindowId::Profile);
     const auto isMouse = ownsMouse(WindowId::Profile);
     using Field = ProfileWindow::Field;
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
-    static constexpr auto statusBarH = static_cast<float>(RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT);
-    static constexpr auto eyeGap = 4.f;
+    static constexpr auto fieldH = layout::ControlH;
+    static constexpr auto actionH = layout::ControlH;
+    static constexpr auto eyeGap = layout::IconGap;
     static constexpr auto avatarS = static_cast<float>(AvatarSize);
-    static constexpr auto avatarButtonH = (avatarS - pad) * 0.5f; // UPLOAD and REMOVE, one above the other
+    static constexpr auto avatarActionGap = Gap;
+    static constexpr auto avatarActionH = actionH; // the ID, UPLOAD and REMOVE beside the picture
+    static constexpr auto avatarBlockH = std::max(avatarS, 3.f * avatarActionH + 2.f * avatarActionGap);
     static constexpr auto maxCurrentPassword = 256uz; // users made with pref-cli aren't held to the rules: only a bound
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
@@ -7917,30 +8156,21 @@ auto drawProfileWindow() -> void
         }
         return {};
     });
-    const auto hintH = [&](const LoginHint& hint) { return hint.text != GameText::None ? lineH + pad : 0.f; };
-    // the title, the fields, the hint if any, the button
-    const auto sectionH = [&](const float fields, const LoginHint& hint) {
-        return lineH + pad + (rowH + pad) * fields + hintH(hint) + rowH + pad;
-    };
-    const auto avatarH = lineH + pad + avatarS + pad + hintH(avatarHint); // the title, the picture, the hint if any
-    const auto height = statusBarH
-        + pad
-        + avatarButtonH
-        + pad
-        + avatarH
-        + sectionH(1.f, nameHint)
-        + sectionH(3.f, passwordHint)
-        + rowH
-        + pad;
+    const auto hintH = [&](const LoginHint& hint) { return hint.text != GameText::None ? lineH + Gap : 0.f; };
+    const auto avatarH = avatarBlockH + hintH(avatarHint);
+    const auto nameH = fieldH + Gap + hintH(nameHint) + actionH;
+    const auto passwordH = 3.f * (fieldH + Gap) + hintH(passwordHint) + actionH;
+    constexpr auto panelOverhead = PanelHeadingH + PanelPad;
+    const auto height = HeaderH + 4.f * Gap + 3.f * panelOverhead + avatarH + nameH + passwordH + actionH + Pad;
     if (not std::exchange(window.isPlaced, true)) {
-        static constexpr auto top = BorderMargin * 2.f + VirtualW / 30.f;
-        // in line with the left edge of the toolbar
-        window.windowBoxPos = r::Vector2{BorderMargin, std::min(top, VirtualH - height)};
+        // In the left column, with room for all three notices to appear without moving the window.
+        const auto maxHeight = height + 3.f * (lineH + Gap) - hintH(avatarHint) - hintH(nameHint) - hintH(passwordHint);
+        const auto top = layout::leftColumn();
+        window.windowBoxPos = r::Vector2{top.x, std::min(top.y, VirtualH - layout::Margin - maxHeight)};
     }
-    window.windowBoxW = agreementsWidth(); // as wide as AGREEMENTS, the same in every language
+    window.windowBoxW = std::max(LoginWindowWidth, agreementsWidth()); // fixed across languages
     window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
     const auto& box = window.box;
-    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
 
     // the keyboard: to the field typed in, unless what it is part of is sent and not answered yet
     const auto isNameField = [](const Field field) { return field == Field::NewName; };
@@ -7982,11 +8212,9 @@ auto drawProfileWindow() -> void
         step(1);
     }
 
-    const auto isClosed = withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::ProfileTitle);
-        return GuiWindowBox(box, title.c_str()) != 0;
-    });
-    if (isClosed and not window.isPending()) {
+    const auto palette = currentPalette();
+    const auto close = window.isPending() ? CloseButton::Disabled : CloseButton::Enabled;
+    if (drawChrome(WindowId::Profile, box, GameText::ProfileTitle, ProfileIcon, close, &palette)) {
         window.hide();
         return;
     }
@@ -7994,14 +8222,9 @@ auto drawProfileWindow() -> void
     const auto isClicked = [&](const r::Rectangle& rect) {
         return isMouse and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and mousePos.CheckCollision(rect);
     };
-    const auto drawSectionTitle = [&](const float y, const GameText title) {
-        withGuiFont(ctx().fontS, [&] {
-            const auto text = ctx().localizeText(title);
-            GuiLine({inner.x, y, inner.width, lineH}, text.c_str());
-        });
+    const auto drawHint = [&](const r::Rectangle& panel, const float y, const LoginHint hint) {
+        drawLoginHint({panel.x, y, panel.width, lineH}, hint);
     };
-    const auto drawHint
-        = [&](const float y, const LoginHint hint) { drawLoginHint({inner.x, y, inner.width, lineH}, hint); };
     const auto drawField = [&](const r::Rectangle& rect, const Field field, const GameText placeholder) {
         if (isClicked(rect)) { window.activeField = field; }
         const auto isSecret = field != Field::NewName and not window.isPasswordShown;
@@ -8010,34 +8233,42 @@ auto drawProfileWindow() -> void
     const auto drawButton = [&](const r::Rectangle& rect, const GameText text, const bool isEnabled) {
         return withGuiFont(ctx().fontS, [&] {
             const auto label = ctx().localizeText(text);
-            return withGuiState(STATE_DISABLED, not isEnabled, [&] { return GuiButton(rect, label.c_str()) != 0; })
+            return withGuiState(STATE_DISABLED, not isEnabled, [&] { return drawRoundedButton(rect, label.c_str()); })
                 and isEnabled;
         });
     };
-    auto y = box.y + statusBarH + pad;
+    const auto panelW = box.width - 2.f * Pad;
+    const auto panelX = box.x + Pad;
+    auto panelY = box.y + HeaderH + Gap;
+    const auto nextPanel = [&](const GameText heading, const float contentH) {
+        const auto panelH = panelOverhead + contentH;
+        const auto content = drawPanel({panelX, panelY, panelW, panelH}, heading, palette);
+        panelY += panelH + Gap;
+        return content;
+    };
 
+    // Identity: an avatar preview with the copied ID and avatar actions beside it.
+    const auto avatar = nextPanel(GameText::AvatarSection, avatarH);
+    const auto preview = r::Rectangle{avatar.x, avatar.y + (avatarBlockH - avatarS) * 0.5f, avatarS, avatarS};
+    const auto avatarButtonX = preview.x + avatarS + Gap;
+    const auto avatarButtonW = avatar.x + avatar.width - avatarButtonX;
     const auto shortId = ctx().myPlayerId.substr(0, ShortPlayerIdLength);
     const auto playerIdLabel = fmt::format("{} {}", ctx().localizeText(GameText::PlayerIdLabel), shortId);
-    const auto playerIdButton = r::Rectangle{inner.x, y, inner.width, avatarButtonH}; // as high as UPLOAD and REMOVE
-    if (withGuiFont(ctx().fontS, [&] { return GuiButton(playerIdButton, playerIdLabel.c_str()) != 0; })) {
+    const auto playerIdButton = r::Rectangle{avatarButtonX, avatar.y, avatarButtonW, avatarActionH};
+    if (withGuiFont(ctx().fontS, [&] { return drawRoundedButton(playerIdButton, playerIdLabel.c_str()); })) {
         copyPlayerId(shortId);
     }
     if (isMouse and mousePos.CheckCollision(playerIdButton)) {
         ctx().tooltip = ctx().localizeText(GameText::CopyPlayerId);
     }
-    y += avatarButtonH + pad;
-
-    // the avatar: the picture, or the first letter of the name in its place
-    drawSectionTitle(y, GameText::AvatarSection);
-    y += lineH + pad;
-    const auto preview = r::Rectangle{inner.x, y, avatarS, avatarS};
     if (const auto* texture = avatarOf(ctx().myPlayerId, myAvatarVersion)) {
         drawAvatar(*texture, preview);
     } else {
         const auto center = r::Vector2{preview.x + avatarS * 0.5f, preview.y + avatarS * 0.5f};
         smooth::fillCircle(center, avatarS * 0.5f, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL));
         smooth::ring(center, avatarS * 0.5f - 1.f, avatarS * 0.5f, getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL));
-        const auto letter = std::string{std::empty(me) ? std::string_view{"?"} : std::string_view{me}.substr(0, 1)};
+        const auto letter = std::string{
+            std::empty(me) ? std::string_view{"?"} : std::string_view{me}.substr(0, nextCharacter(me, 0uz))};
         const auto letterSize = ctx().fontL.MeasureText(letter, ctx().fontSizeL() * 0.8f, FontSpacing);
         ctx().fontL.DrawText(
             letter,
@@ -8046,10 +8277,10 @@ auto drawProfileWindow() -> void
             FontSpacing,
             getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL));
     }
-    const auto avatarButtonX = preview.x + avatarS + pad;
-    const auto avatarButtonW = inner.x + inner.width - avatarButtonX;
-    const auto uploadButton = r::Rectangle{avatarButtonX, y, avatarButtonW, avatarButtonH};
-    const auto removeButton = r::Rectangle{avatarButtonX, y + avatarButtonH + pad, avatarButtonW, avatarButtonH};
+    constexpr auto avatarActionStep = avatarActionH + avatarActionGap;
+    const auto uploadButton = r::Rectangle{avatarButtonX, avatar.y + avatarActionStep, avatarButtonW, avatarActionH};
+    const auto removeButton
+        = r::Rectangle{avatarButtonX, avatar.y + 2.f * avatarActionStep, avatarButtonW, avatarActionH};
     if (drawButton(uploadButton, GameText::UploadButton, not window.isAvatarPending)) {
         window.avatarNotice = {};
         chooseAvatarFile();
@@ -8060,40 +8291,34 @@ auto drawProfileWindow() -> void
             window.avatarNotice = {};
         }
     }
-    y += avatarS + pad;
-    drawHint(y, avatarHint);
-    y += hintH(avatarHint);
+    drawHint(avatar, avatar.y + avatarBlockH + Gap, avatarHint);
 
     // the name: the one the player logs in with too
-    drawSectionTitle(y, GameText::PlayerName);
-    y += lineH + pad;
-    drawField({inner.x, y, inner.width, rowH}, Field::NewName, GameText::NewName);
-    y += rowH + pad;
-    drawHint(y, nameHint);
-    y += hintH(nameHint);
-    const auto isChangeNameClicked
-        = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangeNameButton, canChangeName);
-    y += rowH + pad;
+    const auto name = nextPanel(GameText::PlayerName, nameH);
+    drawField({name.x, name.y, name.width, fieldH}, Field::NewName, GameText::NewName);
+    const auto nameHintY = name.y + fieldH + Gap;
+    drawHint(name, nameHintY, nameHint);
+    const auto isChangeNameClicked = drawButton(
+        {name.x, nameHintY + hintH(nameHint), name.width, actionH}, GameText::ChangeNameButton, canChangeName);
 
     // the password: the current one, the new one twice
-    drawSectionTitle(y, GameText::Password);
-    y += lineH + pad;
-    const auto currentRect = r::Rectangle{inner.x, y, inner.width - eyeGap - rowH, rowH};
+    const auto password = nextPanel(GameText::Password, passwordH);
+    auto y = password.y;
+    const auto currentRect = r::Rectangle{password.x, y, password.width - eyeGap - fieldH, fieldH};
     drawField(currentRect, Field::CurrentPassword, GameText::CurrentPassword);
-    const auto eye = r::Rectangle{currentRect.x + currentRect.width + eyeGap, y, rowH, rowH};
+    const auto eye = r::Rectangle{currentRect.x + currentRect.width + eyeGap, y, fieldH, fieldH};
     if (isClicked(eye)) { window.isPasswordShown = not window.isPasswordShown; }
     drawEyeIcon(eye, window.isPasswordShown);
-    y += rowH + pad;
-    drawField({inner.x, y, inner.width, rowH}, Field::NewPassword, GameText::NewPassword);
-    y += rowH + pad;
-    drawField({inner.x, y, inner.width, rowH}, Field::Confirmation, GameText::ConfirmNewPassword);
-    y += rowH + pad;
-    drawHint(y, passwordHint);
+    y += fieldH + Gap;
+    drawField({password.x, y, password.width, fieldH}, Field::NewPassword, GameText::NewPassword);
+    y += fieldH + Gap;
+    drawField({password.x, y, password.width, fieldH}, Field::Confirmation, GameText::ConfirmNewPassword);
+    y += fieldH + Gap;
+    drawHint(password, y, passwordHint);
     y += hintH(passwordHint);
     const auto isChangePasswordClicked
-        = drawButton({inner.x, y, inner.width, rowH}, GameText::ChangePasswordButton, canChangePassword);
-    y += rowH + pad;
-    if (drawButton({inner.x, y, inner.width, rowH}, GameText::DeleteAccountButton, not isGameOn)) {
+        = drawButton({password.x, y, password.width, actionH}, GameText::ChangePasswordButton, canChangePassword);
+    if (drawButton({panelX, panelY, panelW, actionH}, GameText::DeleteAccountButton, not isGameOn)) {
         if (ctx().deleteAccountWindow.isVisible) {
             raiseWindow(WindowId::DeleteAccount);
         } else {
@@ -8131,13 +8356,18 @@ auto drawPlayerLeftPopUp() -> void
         ctx().playerLeftPopUp.clear();
         return;
     }
-    const auto title = ctx().localizeText(GameText::GameOver);
     const auto message
         = fmt::format("{} {}", ctx().playerLeftPopUp.playerName, ctx().localizeText(GameText::PlayerLeftTheGame));
-    if (PREF_NO_CLICK
-        == drawMessageBox({VirtualW * 0.5f, VirtualH * 0.23f}, title, message, ctx().localizeText(GameText::Ok))) {
-        return;
-    }
+    const auto clicked = withGuiFont(ctx().fontS, [&] {
+        return roundedWindowUi::drawMessageBox(
+            WindowId::PlayerLeft,
+            playerLeftPopUpRect(),
+            GameText::GameOver,
+            message,
+            ctx().localizeText(GameText::Ok),
+            LeaveGameIcon);
+    });
+    if (clicked == PREF_NO_CLICK) { return; }
     ctx().playerLeftPopUp.clear();
 }
 
@@ -8158,71 +8388,74 @@ auto drawAnnouncementWindow() -> void
         dismissAnnouncement();
         return;
     }
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto rowH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
-    static constexpr auto width = VirtualW * 0.34f;
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto rowH = layout::ControlH;
+    static constexpr auto width = layout::WideW;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
-    const auto textW = width - pad * 4.f;
+    const auto textW = width - pad * 2.f;
     const auto lines = wrapText(ctx().fontS, fontSize, window.text, textW);
     const auto height
-        = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 5.f + lineH * static_cast<float>(std::size(lines)) + rowH;
+        = roundedWindowUi::HeaderH + pad * 2.f + layout::Gap + lineH * static_cast<float>(std::size(lines)) + rowH;
     // a notice of the login stays above the login window, over the title if it has to
     static constexpr auto loginTop = (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY;
-    const auto top = window.isLoginNotice ? std::max(pad, loginTop - height - pad * 2.f) : VirtualH * 0.18f;
-    window.rect = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
-    const auto title = ctx().localizeText(std::invoke([&] {
+    window.rect = window.isLoginNotice
+        ? r::Rectangle{(VirtualW - width) * 0.5f, std::max(layout::Margin, loginTop - height - layout::Gap), width, height}
+        : r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
+    const auto title = std::invoke([&] {
         if (window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING) { return GameText::AdminWarningTitle; }
         if (window.kind == AnnouncementKind::ANNOUNCEMENT_MESSAGE) { return GameText::AdminMessageTitle; }
         return GameText::AnnouncementTitle;
-    }));
-    const auto isClosed = withGuiFont(ctx().fontS, [&] { return GuiWindowBox(window.rect, title.c_str()) != 0; });
-    auto y = window.rect.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f;
+    });
+    if (roundedWindowUi::drawChrome(
+            WindowId::Announcement,
+            window.rect,
+            title,
+            window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING ? WarningIcon : AnnouncementIcon)) {
+        dismissAnnouncement();
+        return;
+    }
+    auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
     const auto color
         = window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     for (const auto& line : lines) {
-        ctx().fontS.DrawText(line, {window.rect.x + pad * 2.f, y}, fontSize, FontSpacing, color);
+        ctx().fontS.DrawText(line, {window.rect.x + pad, y}, fontSize, FontSpacing, color);
         y += lineH;
     }
-    y += pad;
-    static constexpr auto buttonW = VirtualW * 0.08f;
+    y += layout::Gap;
+    static constexpr auto buttonW = layout::ButtonW;
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
     const auto isOk = withGuiFont(ctx().fontS, [&] {
         const auto okText = ctx().localizeText(GameText::Ok);
-        return GuiButton(okButton, okText.c_str()) != 0;
+        return drawRoundedButton(okButton, okText.c_str());
     });
-    if (isClosed or isOk) { dismissAnnouncement(); }
+    if (isOk) { dismissAnnouncement(); }
 }
 
 auto drawTalonDiscardPopUp() -> void
 {
     auto& popUp = ctx().talonDiscardPopUp;
     if (not popUp.isVisible) { return; }
-    const auto title = ctx().localizeText(GameText::ConfirmTitle);
     const auto message
         = ctx().localizeText(popUp.isDownThreeTricks ? GameText::GoDownThreeTricks : GameText::DiscardSelectedCards);
     const auto yes = ctx().localizeText(GameText::Yes);
     const auto no = ctx().localizeText(GameText::No);
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        // The same layout as GuiMessageBox, with independent control of the two buttons.
-        constexpr auto pad = static_cast<float>(RAYGUI_MESSAGEBOX_BUTTON_PADDING);
-        constexpr auto buttonH = static_cast<float>(RAYGUI_MESSAGEBOX_BUTTON_HEIGHT);
+        // The message-box layout, with independent control of the two buttons.
+        constexpr auto pad = layout::Pad;
+        constexpr auto buttonH = layout::ControlH;
         const auto box = talonDiscardPopUpRect();
-        const auto closed = GuiWindowBox(box, title.c_str()) != 0;
-        const auto label = r::Rectangle{
-            box.x + pad,
-            box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad,
-            box.width - 2.f * pad,
-            box.height - RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT - 3.f * pad - buttonH};
+        if (roundedWindowUi::drawChrome(WindowId::TalonDiscard, box, GameText::ConfirmTitle, ConfirmIcon)) { return 0; }
+        const auto label = roundedWindowUi::messageArea(box);
         withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(label, message.c_str()); });
-        auto button
-            = r::Rectangle{box.x + pad, box.y + box.height - buttonH - pad, (box.width - 3.f * pad) * 0.5f, buttonH};
+        auto button = r::Rectangle{
+            box.x + pad, box.y + box.height - buttonH - pad, (box.width - 2.f * pad - layout::Gap) * 0.5f, buttonH};
         return withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
             const auto confirmed = withGuiState(
-                STATE_DISABLED, gameActionReleaseBlocked(), [&] { return GuiButton(button, yes.c_str()) != 0; });
-            button.x += button.width + pad;
-            const auto canceled = GuiButton(button, no.c_str()) != 0;
-            return confirmed ? PREF_OK_CLICK : (closed or canceled) ? 0 : PREF_NO_CLICK;
+                STATE_DISABLED, gameActionReleaseBlocked(), [&] { return drawRoundedButton(button, yes.c_str()); });
+            button.x += button.width + layout::Gap;
+            const auto canceled = drawRoundedButton(button, no.c_str());
+            return confirmed ? PREF_OK_CLICK : canceled ? 0 : PREF_NO_CLICK;
         });
     });
     if (clicked == PREF_NO_CLICK) { return; }
@@ -8245,14 +8478,6 @@ auto drawTalonDiscardPopUp() -> void
     }
     popUp.isVisible = false;
     popUp.isDownThreeTricks = false;
-}
-
-[[maybe_unused]] auto drawMessageBox(
-    const r::Vector2& pos, const std::string& title, const std::string& message, const std::string& buttons) -> int
-{
-    const auto rect = makeMessageBoxRect(pos);
-    return withGuiFont(
-        ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
 }
 
 // A pill with the league of the latest finished season the player was ranked in, next to a name: its emblem, and a
@@ -8444,7 +8669,7 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
 }
 
 // The friends panel, at the right of the lobby (drawFriendsPanel)
-inline constexpr auto FriendsPanelW = VirtualW / 5.5f;
+inline constexpr auto FriendsPanelW = layout::NarrowW;
 
 inline constexpr auto ConnectionBadgeBorder = 1.5f;
 inline constexpr auto ConnectionBadgePadX = 8.f;
@@ -8676,37 +8901,43 @@ auto drawConnectedPlayers() -> void
     // The buttons are as wide as three usual tiles, whoever comes or leaves
     const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
         + (fontSpacingX * (static_cast<float>(NumberOfPlayers) - 1.f));
-    const auto buttonH = maxSide * 0.5f;
+    static constexpr auto buttonH = layout::PrimaryH;
     const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
     const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
     ctx().lobbyButtonsTop = buttonY;
 
     const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), buttonY, buttonW, buttonH};
-    const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + fontSpacingX, buttonW, buttonH * 0.6f};
+    const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + layout::Gap, buttonW, layout::ControlH};
     if (not isFull) {
         // Three play: a solo player looks for a match, and stops looking; two invite one more friend
         if (isMatch) {
-            if (GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) { sendLeaveParty(); }
+            if (drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
+                sendLeaveParty();
+            }
         } else if (std::size(ctx().players) == 1) {
-            if (GuiButton(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str())) { sendFindMatch(); }
+            if (drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::FINDMATCH)).c_str())) {
+                sendFindMatch();
+            }
         } else {
             drawGuiLabelCentered(
                 ctx().localizeText(GameText::InviteOneMoreFriend), {centerX, buttonY + buttonH * 0.5f});
-            if (GuiButton(leaveButton, ctx().localizeText(GameText::LEAVEPARTY).c_str())) { sendLeaveParty(); }
+            if (drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str())) {
+                sendLeaveParty();
+            }
         }
         return;
     }
     // Everyone is ready: the game is about to start, nobody leaves it anymore
     if (not isMatch
         and not isReadyCheckSucceeded()
-        and GuiButton(leaveButton, ctx().localizeText(GameText::LEAVEPARTY).c_str())) {
+        and drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str())) {
         sendLeaveParty();
         return;
     }
     // FIXME: After reconnection, startGameButton is incorectly always visible
     if (not isMatch
         and ctx().startGameButton.isVisible
-        and (isSceneKeyPressed(KEY_ENTER) or GuiButton(mainButton, ctx().localizeText(GameText::PLAY).c_str()))) {
+        and (isSceneKeyPressed(KEY_ENTER) or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::PLAY)).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         startReadyCheck(ctx().myPlayerId);
         return;
@@ -8716,7 +8947,8 @@ auto drawConnectedPlayers() -> void
         and not ctx().startGameButton.isVisible
         and isReadyCheckAccepted(ctx().myPlayerId)
         and not isReadyCheckSucceeded()) {
-        if (isSceneKeyPressed(KEY_ESCAPE) or GuiButton(mainButton, ctx().localizeText(GameText::CANCEL).c_str())) {
+        if (isSceneKeyPressed(KEY_ESCAPE)
+            or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
             ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
             sendReadyCheck(ReadyCheckState::DECLINED);
             evaluateReadyCheck(ctx().myPlayerId);
@@ -8725,11 +8957,11 @@ auto drawConnectedPlayers() -> void
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
     const auto isAccepted = isSceneKeyPressed(KEY_ENTER)
-        or GuiButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
-                     ctx().localizeText(GameText::ACCEPT).c_str());
+        or drawRoundedButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
+                             upperText(ctx().localizeText(GameText::ACCEPT)).c_str());
     const auto isDeclined = isSceneKeyPressed(KEY_ESCAPE)
-        or GuiButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
-                     ctx().localizeText(GameText::DECLINE).c_str());
+        or drawRoundedButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
+                             upperText(ctx().localizeText(GameText::DECLINE)).c_str());
     if (not isAccepted and not isDeclined) { return; }
     ctx().readyCheckPopUp.isVisible = false;
     ctx().myPlayer().readyCheckState = (isAccepted) //
@@ -8776,7 +9008,7 @@ auto drawRowButton(
     const bool isMouse,
     const bool isEnabled = true) -> bool
 {
-    const auto isClicked = withGuiState(STATE_DISABLED, not isEnabled, [&] { return GuiButton(button, text) != 0; });
+    const auto isClicked = withGuiState(STATE_DISABLED, not isEnabled, [&] { return drawRoundedButton(button, text); });
     if (isMouse and isEnabled and r::Mouse::GetPosition().CheckCollision(button)) {
         ctx().tooltip = ctx().localizeText(tooltip);
     }
@@ -8809,13 +9041,13 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         panel.requestedAt = now;
         sendFriendsRequest();
     }
-    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
-    static constexpr auto pad = 24.f;
-    static constexpr auto dotR = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 0.22f;
-    static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
-    static constexpr auto buttonGap = pad * 0.4f;
-    static constexpr auto addButtonH = rowH * 0.85f;
-    static constexpr auto addButtonGap = pad * 0.5f;
+    static constexpr auto rowH = layout::ControlH;
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto dotR = 7.92f;
+    static constexpr auto buttonS = layout::CompactH;
+    static constexpr auto buttonGap = layout::IconGap;
+    static constexpr auto addButtonH = layout::ControlH;
+    static constexpr auto addButtonGap = layout::Gap;
     static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
     static constexpr auto panelW = FriendsPanelW;
     // the party is full, or the player looks for a match: nobody is invited
@@ -8833,11 +9065,13 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto panelH = maxFirstRow > 0 ? maxHeight : fixedHeight + rowH * rowCount;
         const auto panelY = reservedTop + (VirtualH - reservedTop - panelH) * 0.5f;
         const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, panelY, panelW, panelH};
-        GuiGroupBox(bounds, ctx().localizeText(GameText::FRIENDS).c_str());
+        roundedWindowUi::drawGroup(bounds, ctx().localizeText(GameText::FRIENDS));
         const auto top = bounds.y + pad;
         const auto addButton
             = r::Rectangle{bounds.x + pad, bounds.y + panelH - pad - addButtonH, panelW - pad * 2.f, addButtonH};
-        if (GuiButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) { ctx().findFriendsWindow.show(); }
+        if (drawRoundedButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) {
+            ctx().findFriendsWindow.show();
+        }
         const auto mousePos = r::Mouse::GetPosition();
         const auto isMouse = sceneOwnsMouse();
         if (maxFirstRow > 0) {
@@ -8860,8 +9094,10 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             panel.firstRow = std::min(panel.firstRow, maxFirstRow);
             const auto thumbY
                 = track.y + (trackH - thumbH) * static_cast<float>(panel.firstRow) / static_cast<float>(maxFirstRow);
-            DrawRectangleRec(track, Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.35f));
-            DrawRectangleRec({track.x, thumbY, track.width, thumbH}, getGuiColor(BORDER_COLOR_NORMAL));
+            const auto state = isMouse and mousePos.CheckCollision(grab)
+                ? (r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT) ? STATE_PRESSED : STATE_FOCUSED)
+                : STATE_NORMAL;
+            roundedWindowUi::drawScrollRail(track, {track.x, thumbY, track.width, thumbH}, state);
         } else {
             panel.firstRow = 0;
         }
@@ -8910,7 +9146,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             : panelW - pad;
         // the pictures of the friends and of the others in the requests, before the names: the names are in line when
         // some have one
-        static constexpr auto avatarS = rowH * 0.8f;
+        static constexpr auto avatarS = layout::CompactH;
         const auto hasAvatar = [](const auto& entries) {
             return rng::any_of(entries, [](const auto& entry) { return entry.avatarVersion != 0; });
         };
@@ -9095,14 +9331,14 @@ auto drawRemoveFriendConfirmation() -> void
     const auto message = fmt::format(fmt::runtime(ctx().localizeText(GameText::ConfirmRemoveFriend)), target->name);
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::RemoveButton), ctx().localizeText(GameText::CancelButton));
-    const auto title = ctx().localizeText(GameText::RemoveFriendTitle);
     const auto rect = lobbyPopUpRect();
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         const auto textWidth = measureGuiText(message).x;
-        const auto availableWidth = rect.width - (RAYGUI_MESSAGEBOX_BUTTON_PADDING + 4.f) * 2.f;
+        const auto availableWidth = rect.width - (layout::Pad + 4.f) * 2.f;
         const auto fontSize = static_cast<int>(getGuiTextSize() * std::min(1.f, availableWidth / textWidth));
         return withGuiStyle(DEFAULT, TEXT_SIZE, std::max(1, fontSize), [&] {
-            return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str());
+            return roundedWindowUi::drawMessageBox(
+                WindowId::RemoveFriend, rect, GameText::RemoveFriendTitle, message, buttons, HandshakeIcon);
         });
     });
     if (clicked == PREF_NO_CLICK) { return; }
@@ -9125,10 +9361,10 @@ auto drawFindFriendsWindow() -> void
     // `windowTable`)
     const auto hasKeys = hasKeyboard(WindowId::FindFriends);
     const auto isMouse = ownsMouse(WindowId::FindFriends);
-    static constexpr auto pad = static_cast<float>(RAYGUI_TEXTINPUTBOX_BUTTON_PADDING);
-    static constexpr auto fieldH = static_cast<float>(RAYGUI_TEXTINPUTBOX_HEIGHT);
-    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.5f;
-    static constexpr auto buttonS = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 1.2f;
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto fieldH = layout::ControlH;
+    static constexpr auto rowH = layout::ControlH;
+    static constexpr auto buttonS = layout::CompactH;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto now = ctx().window.GetTime();
@@ -9172,30 +9408,24 @@ auto drawFindFriendsWindow() -> void
         if (std::empty(*window.results)) { return GameText::NoPlayersFound; }
         return GameText::None;
     });
-    static constexpr auto hintGap = 8.f;
+    static constexpr auto hintGap = layout::LineGap;
     const auto rulesH = lineH * 3.f + hintGap * 2.f;
     const auto listH = rowH * static_cast<float>(FindFriendsWindow::MaxRows);
     // the window is as tall whatever it shows: what is shown is in the middle of the space under the field
     const auto contentH = std::max(rulesH, listH);
-    const auto height = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad + fieldH + pad + contentH + pad;
+    const auto height = roundedWindowUi::HeaderH + pad + fieldH + layout::Gap + contentH + pad;
     // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
     const auto width = LoginWindowWidth;
-    const auto top = ctx().lobbyButtonsTop > 0.f ? std::max(BorderMargin, ctx().lobbyButtonsTop - pad * 2.f - height)
-                                                 : VirtualH * 0.42f - height * 0.5f;
-    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, top, width, height};
+    const auto box = r::Rectangle{formPos(width, height), r::Vector2{width, height}};
     window.windowBox = box;
-    const auto inner = r::Rectangle{box.x + pad * 2.f, box.y, box.width - pad * 4.f, box.height};
-    const auto isClosed = withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::FindFriendsTitle);
-        return GuiWindowBox(box, title.c_str()) != 0;
-    });
-    if (isClosed) {
+    const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
+    if (roundedWindowUi::drawChrome(WindowId::FindFriends, box, GameText::FindFriendsTitle, HandshakeIcon)) {
         window.hide();
         return;
     }
-    auto y = box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
+    auto y = box.y + roundedWindowUi::HeaderH + pad;
     drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::FriendIdLabel);
-    y += fieldH + pad;
+    y += fieldH + layout::Gap;
     if (hint == GameText::SearchRules) {
         y += (contentH - rulesH) * 0.5f;
         drawLoginHint({inner.x, y, inner.width, lineH * 2.f + hintGap}, LoginHint{hint}, GameText::SearchRulesWhere);
@@ -9224,7 +9454,7 @@ auto drawFindFriendsWindow() -> void
     }
     window.firstRow = std::min(window.firstRow, maxFirstRow);
     // the pictures before the names: the names are in line when some have one
-    static constexpr auto avatarS = rowH * 0.8f;
+    static constexpr auto avatarS = layout::CompactH;
     const auto hasAvatars = rng::any_of(results, [](const FoundUserEntry& user) { return user.avatarVersion != 0; });
     const auto nameX = list.x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
     withGuiFont(ctx().fontS, [&] {
@@ -9280,9 +9510,10 @@ auto drawPartyPopUp(const std::string& message, const std::string& buttons, cons
     -> int
 {
     const auto rect = partyPopUpRect();
-    const auto title = ctx().localizeText(titleText);
-    return withGuiFont(
-        ctx().fontS, [&] { return GuiMessageBox(rect, title.c_str(), message.c_str(), buttons.c_str()); });
+    const auto icon = titleText == GameText::LeaveGameTitle ? LeaveGameIcon : HandshakeIcon;
+    return withGuiFont(ctx().fontS, [&] {
+        return roundedWindowUi::drawMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
+    });
 }
 
 // A friend invites the player to their party: the player accepts or declines
@@ -9849,16 +10080,20 @@ auto drawOfferButton() -> void
     const auto& requester = ctx().myPlayer();
     if (requester.whistingChoice == PREF_PASS and requester.bid == PREF_PASS and not isAllPassGame()) { return; }
 
-    static constexpr auto buttonH = VirtualH * 0.06f;
-    static constexpr auto shift = 450.f; // TOOD: make reative or calculate properly
-    static constexpr auto pad = VirtualH * 0.02f;
-    static constexpr auto buttonY = VirtualH - shift;
-    const auto textAccept = ctx().localizeText(GameText::ACCEPT);
-    const auto textDecline = ctx().localizeText(GameText::DECLINE);
-    const auto acceptDeclineW = (pad * 2.f)
-        + std::max(ctx().fontM.MeasureText(textAccept, ctx().fontSizeM(), FontSpacing).x,
-                   ctx().fontM.MeasureText(textDecline, ctx().fontSizeM(), FontSpacing).x);
-    const auto totalW = acceptDeclineW * 2.f + pad;
+    static constexpr auto buttonH = layout::PrimaryH;
+    static constexpr auto bottom = VirtualH - 364.f; // TOOD: make reative or calculate properly: above the hand
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto gap = layout::Gap;
+    static constexpr auto buttonY = bottom - buttonH;
+    const auto textAccept = upperText(ctx().localizeText(GameText::ACCEPT));
+    const auto textDecline = upperText(ctx().localizeText(GameText::DECLINE));
+    const auto acceptDeclineW = std::max(
+        layout::ButtonW,
+        (pad * 2.f)
+            + std::max(
+                ctx().fontM.MeasureText(textAccept, ctx().fontSizeM(), FontSpacing).x,
+                ctx().fontM.MeasureText(textDecline, ctx().fontSizeM(), FontSpacing).x));
+    const auto totalW = acceptDeclineW * 2.f + gap;
     if (ctx().offerPopUp.isVisible) {
         assert(not ctx().offerButton.isPossible);
         const auto acceptX = (VirtualW * 0.5f) - (totalW * 0.5f);
@@ -9871,12 +10106,12 @@ auto drawOfferButton() -> void
         };
         const auto answer = [&](const float x, const std::string& text) {
             return withGuiState(STATE_DISABLED, gameActionReleaseBlocked(), [&] {
-                return GuiButton({x, buttonY, acceptDeclineW, buttonH}, text.c_str()) != 0;
+                return drawRoundedButton({x, buttonY, acceptDeclineW, buttonH}, text.c_str());
             });
         };
         if (answer(acceptX, textAccept)) {
             handleOffer(Offer::OFFER_ACCEPTED);
-        } else if (answer(acceptX + pad + acceptDeclineW, textDecline)) {
+        } else if (answer(acceptX + gap + acceptDeclineW, textDecline)) {
             handleOffer(Offer::OFFER_DECLINED);
         }
         return;
@@ -9895,38 +10130,39 @@ auto drawOfferButton() -> void
             ctx().offerButton.currentTricks = currentTricks;
         }
         const auto extraTricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
-        const auto offerText = currentOfferText(
-            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{extraTricks} : std::nullopt);
-        const auto maxOfferText = currentOfferText(
-            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{maxTricks} : std::nullopt);
+        const auto offerText = upperText(currentOfferText(
+            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{extraTricks} : std::nullopt));
+        const auto maxOfferText = upperText(currentOfferText(
+            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{maxTricks} : std::nullopt));
         if (isSceneKeyPressed(KEY_ESCAPE)) {
             ctx().offerButton.isVisible = false;
             return;
         }
-        const auto offerW
-            = (pad * 2.0f) + ctx().fontM.MeasureText(maxOfferText.c_str(), ctx().fontSizeM(), FontSpacing).x;
+        const auto offerW = std::max(
+            layout::ButtonW,
+            (pad * 2.0f) + ctx().fontM.MeasureText(maxOfferText.c_str(), ctx().fontSizeM(), FontSpacing).x);
         const auto buttonX = (VirtualW * 0.5f) - (offerW * 0.5f);
         if (useToggleGroup) {
             auto toggleIndex = extraTricks;
-            const auto toggleText = rv::iota(0, maxTricks + 1)
-                | rv::transform(static_cast<std::string (*)(int)>(std::to_string))
-                | rv::intersperse(";")
-                | rv::join
-                | ToString;
             const auto toggleItemW = (pad * 1.2f)
                 + ctx().fontM.MeasureText(std::to_string(maxTricks).c_str(), ctx().fontSizeM(), FontSpacing).x;
             const auto togglePad = static_cast<float>(GuiGetStyle(TOGGLE, GROUP_PADDING));
             const auto toggleGroupW
                 = (toggleItemW * static_cast<float>(maxTricks + 1)) + (togglePad * static_cast<float>(maxTricks));
             const auto toggleX = (VirtualW * 0.5f) - (toggleGroupW * 0.5f);
-            GuiToggleGroup(
-                {toggleX, buttonY - buttonH - (pad * 0.5f), toggleItemW, buttonH * 0.7f},
-                toggleText.c_str(),
-                &toggleIndex);
+            auto cell = r::Rectangle{toggleX, buttonY - gap - layout::ControlH, toggleItemW, layout::ControlH};
+            // This single-row group keeps GuiToggle's input and cannot deselect its current choice.
+            for (auto i = 0; i <= maxTricks; ++i) {
+                const auto selected = i == toggleIndex;
+                auto toggled = selected;
+                drawRoundedToggle(cell, std::to_string(i).c_str(), toggled);
+                if (not selected and toggled) { toggleIndex = i; }
+                cell.x += cell.width + togglePad;
+            }
             ctx().offerButton.selectedTricks = std::clamp(toggleIndex, 0, maxTricks);
         }
         const auto sent = withGuiState(STATE_DISABLED, gameActionReleaseBlocked(), [&] {
-            return GuiButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str()) != 0;
+            return drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str());
         });
         if (sent) {
             const auto tricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
@@ -10411,9 +10647,14 @@ auto drawMenu(
     if (not isVisible) { return; }
     const auto actionsDisabled = gameActionBlocked();
     const auto blocksClick = not sceneOwnsMouse() or gameActionReleaseBlocked();
-    static constexpr auto cellW = VirtualW / 6.f;
-    static constexpr auto cellH = cellW * 0.5f;
-    static constexpr auto gap = cellH / 10.f;
+    static constexpr auto cellH = layout::PrimaryH;
+    static constexpr auto gap = layout::Gap;
+    // all as wide as the widest of the choices, a usual button at least
+    auto cellW = layout::ButtonW;
+    for (const GameText name : allButtons) {
+        const auto text = upperText(ctx().localizeText(name));
+        cellW = std::max(cellW, ctx().fontM.MeasureText(text, ctx().fontSizeM(), FontSpacing).x + layout::Pad * 2.f);
+    }
     auto buttons = allButtons | rv::filter(filterButton);
     const auto buttonsCount = rng::distance(buttons);
     const auto menuW = static_cast<float>(buttonsCount) * cellW + static_cast<float>(buttonsCount - 1) * gap;
@@ -10431,8 +10672,8 @@ auto drawMenu(
         const auto borderColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
         const auto bgColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
         const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-        drawRectangleWithBorder(rect, bgColor, borderColor);
-        const auto text = ctx().localizeText(buttonName);
+        drawRoundedButtonSurface(rect, bgColor, borderColor);
+        const auto text = upperText(ctx().localizeText(buttonName));
         const auto textSize = ctx().fontM.MeasureText(text, ctx().fontSizeM(), FontSpacing);
         const auto textX = rect.x + (rect.width - textSize.x) * 0.5f;
         const auto textY = rect.y + (rect.height - textSize.y) * 0.5f;
@@ -10486,7 +10727,7 @@ auto drawMiserCards() -> void
     const auto cards = buildMiserCards(ctx().miserCardsPanel.remaining, ctx().miserCardsPanel.played);
     const auto cardsView
         = std::mdspan{std::data(cards), static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)};
-    drawRectangleWithBorder(panel, getGuiColor(BACKGROUND_COLOR), getGuiColor(BUTTON, BORDER_COLOR_NORMAL));
+    roundedWindowUi::surface(panel, 15.f, getGuiColor(BACKGROUND_COLOR), getGuiColor(BUTTON, BORDER_COLOR_NORMAL));
     for (auto j = 0uz; j < cardsView.extent(0); ++j) {
         for (auto i = 0uz; i < cardsView.extent(1); ++i) {
             const auto pos = r::Vector2{
@@ -10722,7 +10963,15 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
         VoiceOnIcon,
         VoiceOffIcon,
         VoiceVolumeIcon,
-        KeyboardIcon);
+        KeyboardIcon,
+        LoginIcon,
+        SignUpIcon,
+        ProfileIcon,
+        DeleteAccountIcon,
+        TermsIcon,
+        ConfirmIcon,
+        AnnouncementIcon,
+        WarningIcon);
 }
 
 [[nodiscard]] auto makeAwesomeLargeCodepoints()
@@ -10823,7 +11072,10 @@ auto loadColorScheme(const std::string_view style) -> void
         = std::array{"dracula", "genesis", "amber", "dark", "cyber", "jungle", "lavanda", "bluish"};
     const auto stylePath = resources("styles", fmt::format("style_{}.rgs", name));
     GuiLoadStyle(stylePath.c_str());
+    // the sizes are the same in every scheme (see `layout`)
     GuiSetStyle(LISTVIEW, SCROLLBAR_WIDTH, ScrollBarWidth);
+    GuiSetStyle(LISTVIEW, LIST_ITEMS_HEIGHT, static_cast<int>(layout::ListRowH));
+    GuiSetStyle(LISTVIEW, LIST_ITEMS_SPACING, static_cast<int>(layout::ListRowGap));
     ctx().settingsMenu.loadedColorScheme = name;
     ctx().settingsMenu.colorSchemeIdSelect = indexOf(colorSchemes, name);
     saveToLocalStorage("color_scheme", name);
@@ -10835,20 +11087,6 @@ auto loadDeck(const std::string_view deck) -> void
     ctx().settingsMenu.loadedDeck = (name == "poker") ? "poker" : "atlas";
     ctx().settingsMenu.deckIdSelect = ctx().settingsMenu.loadedDeck == "atlas" ? 0 : 1;
     saveToLocalStorage("deck", ctx().settingsMenu.loadedDeck);
-}
-
-[[nodiscard]] constexpr auto textToEnglish(const std::string_view text) noexcept -> std::string_view
-{
-    for (auto i = 0uz; i < std::to_underlying(GameText::Count); ++i) {
-        const auto key = static_cast<GameText>(i);
-        const auto eng = localizeText(key, GameLang::English);
-        if (text == eng
-            or text == localizeText(key, GameLang::Ukrainian)
-            or text == localizeText(key, GameLang::Russian)) {
-            return eng;
-        }
-    }
-    return text;
 }
 
 auto loadLang(const std::string_view lang) -> void
@@ -11053,6 +11291,8 @@ auto drawLogoutButton() -> void
                 ctx().settingsMenu.isVisible = false;
                 ctx().logoutMessage.isVisible = true;
                 ctx().logoutMessage.mode = mode;
+                ctx().logoutMessage.windowBoxPos
+                    = dialogPos(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH);
             },
             false);
     });
@@ -11172,11 +11412,362 @@ auto drawVoiceVolumeButton() -> void
     });
 }
 
+namespace roundedWindowUi {
+
+constexpr auto BadgeSize = 44.f;
+constexpr auto CloseSize = 42.f;
+constexpr auto TitleOffset = Pad + BadgeSize + 16.f;
+constexpr auto TitleEndGap = 12.f;
+constexpr auto TitleScale = 0.75f;
+constexpr auto TitleSpacing = 2.f;
+
+[[nodiscard]] auto luminance(const Color color) -> float
+{
+    const auto linear = [](const unsigned char channel) {
+        const auto value = static_cast<float>(channel) / 255.f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    return 0.2126f * linear(color.r) + 0.7152f * linear(color.g) + 0.0722f * linear(color.b);
+}
+
+[[nodiscard]] auto contrast(const float a, const float b) -> float
+{ return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
+
+[[nodiscard]] auto controlPaint(const int control, const GuiState state) -> ControlPaint
+{
+    const auto offset = static_cast<int>(state) * 3;
+    return {
+        getGuiColor(control, BASE + offset),
+        getGuiColor(control, BORDER + offset),
+        getGuiColor(control, TEXT + offset)};
+}
+
+[[nodiscard]] auto currentPalette() -> Palette
+{
+    // Match the old window and group boxes; only the small headings may need a stronger theme color.
+    const Color background = getGuiColor(BACKGROUND_COLOR);
+    const Color line = getGuiColor(LINE_COLOR);
+    const auto title = controlPaint(STATUSBAR, STATE_NORMAL);
+    const auto level = luminance(background);
+    const Color selectionText = getGuiColor(LISTVIEW, TEXT_COLOR_PRESSED);
+    const auto candidates = std::array{line, title.border, title.text, selectionText};
+    for (const auto color : candidates) {
+        if (contrast(luminance(color), level) >= 4.5f) { return {background, line, color, title}; }
+    }
+    return {background, line, contrast(1.f, level) > contrast(0.f, level) ? WHITE : BLACK, title};
+}
+
+auto surface(const r::Rectangle& box, const float radius, const Color fill, const Color border, const float borderWidth)
+    -> void
+{
+    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(box, radius), fill);
+    strokeInsetRoundedRectangle(box, radius, borderWidth, border);
+}
+
+template<std::invocable Draw>
+auto withoutGuiPaint(Draw&& draw) -> void
+{
+    const auto previousAlpha = guiAlpha;
+    const auto _ = gsl::finally([previousAlpha] { GuiSetAlpha(previousAlpha); });
+    GuiSetAlpha(0.f);
+    std::invoke(std::forward<Draw>(draw));
+}
+
+// Paint the vertical, arrowless bars used by the client over the unchanged raygui input geometry.
+auto paintVerticalScrollBar(const r::Rectangle& bounds, const float requestedThumb, const float fraction) -> void
+{
+    const auto border = getStyle(SCROLLBAR, BORDER_WIDTH);
+    const auto inset = border + getStyle(SCROLLBAR, SCROLL_PADDING);
+    const auto thumbInset = border + getStyle(SCROLLBAR, SCROLL_SLIDER_PADDING);
+    const auto track
+        = r::Rectangle{bounds.x + inset, bounds.y + border, bounds.width - inset * 2.f, bounds.height - border * 2.f};
+    if (track.height <= 2.f or track.width <= 0.f or bounds.width <= thumbInset * 2.f) { return; }
+    const auto thumbH = std::clamp(std::floor(requestedThumb), 1.f, track.height - 2.f);
+    const auto thumbY = track.y + std::floor((track.height - thumbH) * std::clamp(fraction, 0.f, 1.f));
+    auto state = static_cast<GuiState>(GuiGetState());
+    if (state != STATE_DISABLED and not GuiIsLocked()) {
+        if (guiControlExclusiveMode) {
+            // A captured bar keeps its pressed paint even while the mouse is off the thumb.
+            const auto& capture = guiControlExclusiveRec;
+            const auto matches = std::abs(bounds.x - capture.x) < 0.01f
+                and std::abs(bounds.y - capture.y) < 0.01f
+                and std::abs(bounds.width - capture.width) < 0.01f
+                and std::abs(bounds.height - capture.height) < 0.01f;
+            if (matches and IsMouseButtonDown(MOUSE_LEFT_BUTTON)) { state = STATE_PRESSED; }
+        } else if (CheckCollisionPointRec(guiMousePosition(), bounds)) {
+            state = STATE_FOCUSED;
+        }
+    }
+    drawScrollRail(track, {bounds.x + thumbInset, thumbY, bounds.width - thumbInset * 2.f, thumbH}, state);
+}
+
+auto drawScrollPanel(const r::Rectangle& bounds, const r::Rectangle& content, r::Vector2& scroll, r::Rectangle& view)
+    -> void
+{
+    const auto border = getStyle(DEFAULT, BORDER_WIDTH);
+    const auto barW = getStyle(LISTVIEW, SCROLLBAR_WIDTH);
+    constexpr auto rayguiMinPanelH = 2.f * RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
+    const auto height = std::max(bounds.height, rayguiMinPanelH);
+    const auto innerH = height - 2.f * border;
+    const auto hasBar = content.height > innerH;
+    // Keep raygui's own rendering for any future horizontal or arrowed bar; both current panels are vertical.
+    if (content.width > bounds.width - 2.f * border - (hasBar ? barW : 0.f)
+        or GuiGetStyle(SCROLLBAR, ARROWS_VISIBLE) != 0) {
+        GuiScrollPanel(bounds, nullptr, content, &scroll, &view);
+        return;
+    }
+    const auto frame = r::Rectangle{bounds.x, bounds.y, bounds.width, height};
+    auto state = static_cast<GuiState>(GuiGetState());
+    // Unlike buttons, the native scroll panel reflects hover even while its scrollbar owns the mouse.
+    if (state != STATE_DISABLED and not GuiIsLocked() and CheckCollisionPointRec(guiMousePosition(), frame)) {
+        state = IsMouseButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
+    }
+    withoutGuiPaint([&] { GuiScrollPanel(bounds, nullptr, content, &scroll, &view); });
+    surface(
+        frame,
+        12.f,
+        getGuiColor(BACKGROUND_COLOR),
+        controlPaint(LISTVIEW, state).border,
+        getStyle(LISTVIEW, BORDER_WIDTH));
+    if (not hasBar) { return; }
+    const auto barX = GuiGetStyle(LISTVIEW, SCROLLBAR_SIDE) == SCROLLBAR_LEFT_SIDE
+        ? bounds.x + border
+        : bounds.x + bounds.width - barW - border;
+    const auto bar = r::Rectangle{barX, bounds.y + border, barW, std::max(innerH, 40.f)};
+    const auto thumb = innerH / std::floor(content.height) * (std::floor(height) - 2.f * border);
+    const auto maxScroll = std::max(1.f, std::floor(content.height - height + border));
+    paintVerticalScrollBar(bar, thumb, -scroll.y / maxScroll);
+}
+
+auto drawList(const r::Rectangle& box, const std::string& text, int& first, int& active) -> void
+{
+    // Raygui splits an empty string into one item, which can leave an invisible scrollbar under the mouse.
+    if (std::empty(text)) {
+        first = 0;
+        active = -1;
+        return;
+    }
+    const auto rowH = getStyle(LISTVIEW, LIST_ITEMS_HEIGHT);
+    const auto gap = getStyle(LISTVIEW, LIST_ITEMS_SPACING);
+    const auto step = rowH + gap;
+    if (GuiGetStyle(SCROLLBAR, ARROWS_VISIBLE) != 0 or step <= 0.f) {
+        GuiListView(box, text.c_str(), &first, &active);
+        return;
+    }
+    auto count = 0;
+    const auto rows = GuiTextSplit(text.c_str(), ';', &count, nullptr);
+    const auto boxBorder = getStyle(LISTVIEW, BORDER_WIDTH);
+    const auto border = getStyle(DEFAULT, BORDER_WIDTH);
+    const auto scrolls = step * static_cast<float>(count) > box.height;
+    const auto barW = scrolls ? getStyle(LISTVIEW, SCROLLBAR_WIDTH) : 0.f;
+    const auto visible = std::min(count, static_cast<int>(std::floor(box.height) / step));
+    auto focus = -1;
+    withoutGuiPaint([&] { GuiListViewEx(box, nullptr, count, &first, &active, &focus); });
+    const auto state = static_cast<GuiState>(GuiGetState());
+    const auto disabled = state == STATE_DISABLED;
+    const auto frameState = not disabled
+            and not GuiIsLocked()
+            and not guiControlExclusiveMode
+            and CheckCollisionPointRec(guiMousePosition(), box)
+        ? STATE_FOCUSED
+        : state;
+    surface(box, 9.f, getGuiColor(BACKGROUND_COLOR), controlPaint(LISTVIEW, frameState).border, boxBorder);
+    auto row = r::Rectangle{box.x + gap, box.y + gap + border, box.width - gap * 2.f - border - barW, rowH};
+    for (auto i = first; i < first + visible; ++i) {
+        const auto paint = controlPaint(
+            LISTVIEW,
+            disabled          ? STATE_DISABLED
+                : i == active ? STATE_PRESSED
+                : i == focus  ? STATE_FOCUSED
+                              : STATE_NORMAL);
+        const auto w = getStyle(LISTVIEW, LIST_ITEMS_BORDER_WIDTH);
+        if (i == active or (not disabled and i == focus)) {
+            surface(row, 7.f, paint.fill, paint.border, w);
+        } else if (GuiGetStyle(LISTVIEW, LIST_ITEMS_BORDER_NORMAL) != 0) {
+            strokeInsetRoundedRectangle(row, 7.f, w, getGuiColor(LISTVIEW, BORDER_COLOR_NORMAL));
+        }
+        GuiDrawText(rows[i], GetTextBounds(DEFAULT, row), GuiGetStyle(LISTVIEW, TEXT_ALIGNMENT), paint.text);
+        row.y += step;
+    }
+    if (scrolls and count > visible) {
+        const auto bar
+            = r::Rectangle{box.x + box.width - boxBorder - barW, box.y + boxBorder, barW, box.height - 2.f * border};
+        const auto thumb = box.height * static_cast<float>(visible) / static_cast<float>(count);
+        paintVerticalScrollBar(bar, thumb, static_cast<float>(first) / static_cast<float>(count - visible));
+    }
+}
+
+auto drawTextBox(const r::Rectangle& box, char* text, const int size, const bool isEditing) -> void
+{
+    auto state = static_cast<GuiState>(GuiGetState());
+    if (state != STATE_DISABLED
+        and GuiGetStyle(TEXTBOX, TEXT_READONLY) == 0
+        and not GuiIsLocked()
+        and not guiControlExclusiveMode
+        and GuiGetStyle(DEFAULT, TEXT_WRAP_MODE) == TEXT_WRAP_NONE) {
+        if (isEditing) {
+            state = STATE_PRESSED;
+        } else if (CheckCollisionPointRec(guiMousePosition(), box)) {
+            state = STATE_FOCUSED;
+        }
+    }
+    GuiTextBox(box, text, size, isEditing);
+
+    // Only repaint corners outside the text/caret insets. The native editor keeps the exact same drawing and input.
+    const auto textBounds = GetTextBounds(TEXTBOX, box);
+    const auto left = textBounds.x - box.x;
+    const auto right = box.x + box.width - (textBounds.x + textBounds.width);
+    const auto radius
+        = static_cast<int>(std::min({9.f, left - 1.f, right - 1.f, (box.height - getGuiTextSize()) * 0.5f}));
+    const auto width = getStyle(TEXTBOX, BORDER_WIDTH);
+    if (radius < 2 or static_cast<float>(radius) <= width) { return; }
+    const auto paint = controlPaint(TEXTBOX, state);
+    const Color background = getGuiColor(BACKGROUND_COLOR);
+    const auto fill = state == STATE_PRESSED or state == STATE_DISABLED ? paint.fill : background;
+    const auto x = static_cast<int>(box.x);
+    const auto y = static_cast<int>(box.y);
+    const auto w = static_cast<int>(box.width);
+    const auto h = static_cast<int>(box.height);
+    const auto raster
+        = r::Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
+    for (const auto cornerX : {x, x + w - radius}) {
+        for (const auto cornerY : {y, y + h - radius}) {
+            BeginScissorMode(cornerX, cornerY, radius, radius);
+            raster.Draw(background);
+            surface(raster, static_cast<float>(radius), fill, paint.border, width);
+            EndScissorMode();
+        }
+    }
+}
+
+auto panelSurface(const r::Rectangle& box, const Palette& palette) -> void
+{ surface(box, 15.f, palette.background, palette.line); }
+
+auto label(
+    const r::Rectangle& box,
+    const std::string& text,
+    const Color color,
+    const bool centered = false,
+    const r::Font& font = ctx().fontS,
+    const float fontScale = 1.f,
+    const float spacing = FontSpacing) -> void
+{
+    const auto size = fontSize(font) * fontScale;
+    const auto width = font.MeasureText(text, size, spacing).x;
+    const auto fit = std::min(1.f, box.width / std::max(1.f, width));
+    const auto x = centered ? box.x + (box.width - width * fit) * 0.5f : box.x;
+    font.DrawText(text, {x, box.y + (box.height - size * fit) * 0.5f}, size * fit, spacing * fit, color);
+}
+
+[[nodiscard]] auto drawPanel(const r::Rectangle& box, const GameText heading, const Palette& palette) -> r::Rectangle
+{
+    panelSurface(box, palette);
+    label(
+        {box.x + Pad, box.y, box.width - 2.f * Pad, PanelHeadingH},
+        ctx().localizeText(heading),
+        palette.heading,
+        false,
+        ctx().fontS,
+        0.88f);
+    return {box.x + PanelPad, box.y + PanelHeadingH, box.width - 2.f * PanelPad, box.height - PanelHeadingH - PanelPad};
+}
+
+[[nodiscard]] auto hovered(const WindowId id, const r::Rectangle& box) -> bool
+{
+    return ownsMouse(id)
+        and not GuiIsLocked()
+        and not guiControlExclusiveMode
+        and GuiGetState() != STATE_DISABLED
+        and r::Mouse::GetPosition().CheckCollision(box);
+}
+
+// As on a raygui toggle, a current interaction takes precedence over an idle selection.
+[[nodiscard]] auto pointerState(const bool isHovered, const bool isSelected = false) -> GuiState
+{
+    if (not isHovered) { return isSelected ? STATE_PRESSED : STATE_NORMAL; }
+    return r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
+}
+
+[[nodiscard]] auto closeRect(const r::Vector2& pos, const float width) -> r::Rectangle
+{ return {pos.x + width - Pad - CloseSize, pos.y + (HeaderH - CloseSize) * 0.5f, CloseSize, CloseSize}; }
+
+[[nodiscard]] auto titleDragRect(const r::Vector2& pos, const float width) -> r::Rectangle
+{ return {pos.x, pos.y, closeRect(pos, width).x - pos.x, HeaderH}; }
+
+[[nodiscard]] auto preferredHeaderWidth(const std::string& title) -> float
+{
+    const auto width = ctx().fontM.MeasureText(title, ctx().fontSizeM() * TitleScale, TitleSpacing).x;
+    return TitleOffset + width + TitleEndGap + CloseSize + Pad;
+}
+
+auto paintChrome(const r::Rectangle& box, const Palette& palette) -> void
+{
+    surface({box.x - 6.f, box.y + 6.f, box.width + 12.f, box.height + 12.f}, 26.f, {0, 0, 0, 36});
+    surface({box.x - 2.f, box.y + 5.f, box.width + 4.f, box.height + 6.f}, 23.f, {0, 0, 0, 55});
+    constexpr auto radius = 22.f;
+    surface(box, radius, palette.background);
+    surface({box.x, box.y, box.width, HeaderH}, radius, palette.title.fill);
+    r::Rectangle{box.x, box.y + HeaderH - radius, box.width, radius}.Draw(palette.title.fill);
+    strokeInsetRoundedRectangle(box, radius, 1.5f, palette.line);
+    const auto headerLine = r::Rectangle{box.x + Pad, box.y + HeaderH - 1.f, box.width - Pad * 2.f, 2.f};
+    headerLine.Draw(palette.title.border);
+}
+
+auto paintCloseMark(const r::Rectangle& box, const float halfSize, const float thickness, const Color color) -> void
+{
+    const auto x = box.x + box.width * 0.5f;
+    const auto y = box.y + box.height * 0.5f;
+    smooth::line({x - halfSize, y - halfSize}, {x + halfSize, y + halfSize}, thickness, color);
+    smooth::line({x + halfSize, y - halfSize}, {x - halfSize, y + halfSize}, thickness, color);
+}
+
+auto drawChrome(
+    const WindowId id,
+    const r::Rectangle& box,
+    const std::string& title,
+    const char* icon,
+    const CloseButton buttonMode,
+    const Palette* colors) -> bool
+{
+    const auto close = closeRect({box.x, box.y}, box.width);
+    const auto isHovered = buttonMode == CloseButton::Enabled and hovered(id, close);
+    if (isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) { return true; }
+
+    const auto palette = colors ? *colors : currentPalette();
+    paintChrome(box, palette);
+    const auto badge = r::Rectangle{box.x + Pad, box.y + (HeaderH - BadgeSize) * 0.5f, BadgeSize, BadgeSize};
+    surface(badge, 12.f, palette.background, palette.title.border);
+    if (icon) {
+        label(badge, icon, palette.heading, true, ctx().fontAwesome, 0.5f);
+    } else {
+        label(badge, std::string{DiamondSign}, palette.heading, true);
+    }
+    const auto titleX = box.x + TitleOffset;
+    const auto titleEnd = buttonMode == CloseButton::Hidden ? box.x + box.width - Pad : close.x - TitleEndGap;
+    label(
+        {titleX, box.y, titleEnd - titleX, HeaderH},
+        title,
+        palette.title.text,
+        false,
+        ctx().fontM,
+        TitleScale,
+        TitleSpacing);
+    if (buttonMode == CloseButton::Hidden) { return false; }
+    const auto button
+        = controlPaint(BUTTON, buttonMode == CloseButton::Disabled ? STATE_DISABLED : pointerState(isHovered));
+    surface(close, 11.f, button.fill, button.border);
+    paintCloseMark(close, 6.f, 2.5f, button.text);
+    return false;
+}
+
+} // namespace roundedWindowUi
+
 [[nodiscard]] auto isVoiceVolumeShown() -> bool
 { return ctx().isLoggedIn and ctx().hasSubscription and ctx().voiceVolumeMenu.isVisible; }
 
 auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const std::string& label) -> void
 {
+    using namespace roundedWindowUi;
     static constexpr auto thumbRadius = 11.f;
     static constexpr auto trackH = 7.f;
     auto& menu = ctx().voiceVolumeMenu;
@@ -11221,22 +11812,43 @@ auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const
     if (shownLabel != label and ownsPointer and mouse.CheckCollision(r::Rectangle{row.x, row.y, labelW, fontSize})) {
         ctx().tooltip = label;
     }
+    const auto state = muted                 ? STATE_DISABLED
+        : dragging                           ? STATE_PRESSED
+        : hovered and not menu.draggedPlayer ? STATE_FOCUSED
+                                             : STATE_NORMAL;
     const auto valueText = fmt::format("{}%", value);
-    const auto textColor = getGuiColor(LABEL, muted ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
+    const Color textColor = getGuiColor(LABEL, muted ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
     font.DrawText(shownLabel, {row.x, row.y}, fontSize, FontSpacing, textColor);
     font.DrawText(valueText, {row.x + row.width - measure(valueText), row.y}, fontSize, FontSpacing, textColor);
 
     const auto y = track.y + track.height * 0.5f;
     const auto knobX = left + width * static_cast<float>(value) * 0.01f;
-    const auto fill = getGuiColor(SLIDER, BORDER_COLOR_FOCUSED);
-    smooth::fillRoundedRectangle({left, y - trackH * 0.5f, width, trackH}, 1.f, textColor.Alpha(0.34f));
+    const auto slider = controlPaint(SLIDER, state);
+    const auto rail = getGuiColor(SLIDER, muted ? BASE_COLOR_DISABLED : BASE_COLOR_NORMAL);
+    const auto isInteracting = state == STATE_FOCUSED or state == STATE_PRESSED;
+    auto fill = state == STATE_NORMAL ? slider.border : slider.text;
+    if (isInteracting) {
+        const auto railLevel = luminance(rail);
+        const auto panelLevel = luminance(getGuiColor(BACKGROUND_COLOR));
+        const auto normal = controlPaint(SLIDER, STATE_NORMAL);
+        fill = textColor;
+        for (const auto color : {slider.border, slider.text, normal.border, normal.text}) {
+            const auto level = luminance(color);
+            if (contrast(level, railLevel) >= 3.f and contrast(level, panelLevel) >= 3.f) {
+                fill = color;
+                break;
+            }
+        }
+    }
+    surface({left, y - trackH * 0.5f, width, trackH}, trackH * 0.5f, rail, slider.border);
     if (value > 0) { smooth::fillRoundedRectangle({left, y - trackH * 0.5f, knobX - left, trackH}, 1.f, fill); }
-    if (hovered or dragging) { smooth::fillCircle({knobX, y}, thumbRadius + 6.f, fill.Alpha(0.36f)); }
-    smooth::fillCircle({knobX, y}, thumbRadius, textColor);
+    smooth::fillCircle({knobX, y}, thumbRadius, fill);
+    if (isInteracting) { smooth::ring({knobX, y}, thumbRadius + 2.f, thumbRadius + 4.f, fill); }
 }
 
 auto drawVoiceVolumeMenu() -> void
 {
+    using namespace roundedWindowUi;
     auto& menu = ctx().voiceVolumeMenu;
     if (not isVoiceVolumeShown()) {
         menu.hide();
@@ -11251,25 +11863,29 @@ auto drawVoiceVolumeMenu() -> void
             if (peerCount == std::size(peers)) { break; }
         }
     }
-    static constexpr auto pad = 20.f;
-    static constexpr auto rowH = 78.f;
+    static constexpr auto rowH = layout::SliderRowH;
+    const auto rowsH = rowH * static_cast<float>(1 + peerCount);
     menu.box = r::Rectangle{
-        menu.windowBoxPos.x,
-        menu.windowBoxPos.y,
-        menu.windowBoxW,
-        RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * static_cast<float>(1 + peerCount)};
-    const auto title = ctx().localizeText(GameText::VoiceVolumeTitle);
-    const auto closed = withGuiFont(ctx().fontS, [&] { return GuiWindowBox(menu.box, title.c_str()) != 0; });
-    if (closed and not menu.draggedPlayer) {
+        menu.windowBoxPos.x, menu.windowBoxPos.y, menu.windowBoxW, HeaderH + (Pad + PanelPad) * 2.f + rowsH};
+    const auto palette = currentPalette();
+    if (drawChrome(
+            WindowId::VoiceVolume,
+            menu.box,
+            GameText::VoiceVolumeTitle,
+            VoiceVolumeIcon,
+            menu.draggedPlayer ? CloseButton::Disabled : CloseButton::Enabled,
+            &palette)) {
         menu.hide();
         return;
     }
 
-    auto row = r::Rectangle{
-        menu.box.x + pad, menu.box.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad, menu.box.width - 2.f * pad, rowH};
+    static constexpr auto inset = Pad + PanelPad;
+    auto row = r::Rectangle{menu.box.x + inset, menu.box.y + HeaderH + inset, menu.box.width - 2.f * inset, rowH};
+    panelSurface(r::Rectangle{row.x, row.y, row.width, rowsH} + PanelPad, palette);
     drawVoiceVolumeRow(row, ctx().myPlayerId, ctx().localizeText(GameText::MyMicrophone));
     for (const auto* peer : std::span{peers}.first(peerCount)) {
         row.y += rowH;
+        r::Rectangle{row.x, row.y - 5.f, row.width, 1.f}.Draw(palette.line);
         drawVoiceVolumeRow(row, peer->id, peer->name);
     }
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer.reset(); }
@@ -11279,8 +11895,8 @@ auto LadderMenu::placeWindowBox(const float width, const float height) -> r::Rec
 {
     if (moving) { hasBeenGrabbed = true; }
     if (not hasBeenGrabbed) {
-        const auto button = toolbarButtonRect(ToolbarIndex, false, true);
-        windowBoxPos = r::Vector2{button.x + button.width - width, button.y + button.height + ToolbarButtonGap * 1.5f};
+        // in the right column, in line with the last button of the toolbar (LEAVE, LOG OUT)
+        windowBoxPos = layout::rightColumn(width);
     }
     windowBoxW = width;
     windowBox = r::Rectangle{windowBoxPos.x, windowBoxPos.y, width, height};
@@ -11388,51 +12004,56 @@ auto speechBubbleCooldown() -> void
 
 auto drawSpeechBubbleMenu() -> void
 {
-    if (not ctx().speechBubbleMenu.isVisible) { return; }
-    static const auto sendButtonOrInputH = ctx().fontSizeS() * 1.5f;
-    const auto inputPos = r::Vector2{
-        ctx().speechBubbleMenu.windowBoxPos.x + SpeechBubbleMenu::Margin,
-        ctx().speechBubbleMenu.windowBoxPos.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + SpeechBubbleMenu::Margin};
-    const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + sendButtonOrInputH + SpeechBubbleMenu::Margin};
+    using namespace roundedWindowUi;
+    auto& menu = ctx().speechBubbleMenu;
+    if (not menu.isVisible) { return; }
+    static constexpr auto inputH = layout::ControlH;
+    static constexpr auto inset = Pad + PanelPad;
+    const auto inputPos = r::Vector2{menu.windowBoxPos.x + inset, menu.windowBoxPos.y + HeaderH + inset};
+    const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + inputH + Gap};
     static auto input = std::string(32, '\0');
     const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
     const auto phrases = fuzzySearch(origPhrases, std::string_view{input.c_str()});
     const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
     static auto scrollIndex = -1;
     static auto activeIndex = -1;
-    static const auto listViewEntryH = (getStyle(LISTVIEW, LIST_ITEMS_HEIGHT) + getStyle(LISTVIEW, LIST_ITEMS_SPACING));
     const auto phrasesToShow = std::min(SpeechBubbleMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
-    const auto phrasesListViewH = phrasesToShow * listViewEntryH + getStyle(DEFAULT, BORDER_WIDTH) * 4.f;
-    const auto sendButton
-        = r::Vector2{phrasesListView.x, phrasesListView.y + phrasesListViewH + SpeechBubbleMenu::Margin};
+    const auto phrasesListViewH = SpeechBubbleMenu::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
+    // SEND under the panel, as wide as the window's content, as PROFILE in the settings
+    const auto sendButton = r::Rectangle{
+        menu.windowBoxPos.x + Pad,
+        phrasesListView.y + phrasesListViewH + PanelPad + Gap,
+        SpeechBubbleMenu::windowBoxW - Pad * 2.f,
+        layout::ControlH};
+    const auto height = SpeechBubbleMenu::windowBoxH(phrasesListViewH);
+    menu.windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, SpeechBubbleMenu::windowBoxW, height};
+    const auto palette = currentPalette();
+    if (drawChrome(
+            WindowId::Phrases, menu.windowBox, GameText::Phrases, SpeechBubbleIcon, CloseButton::Enabled, &palette)) {
+        menu.isVisible = false;
+        return;
+    }
+
+    // Frame the editor and list together; raygui still owns editing, selection and scrolling.
+    const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
+    panelSurface(r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, panelH} + PanelPad, palette);
     withGuiFont(ctx().fontS, [&] {
-        const auto sendText = ctx().speechBubbleMenu.isSendButtonActive
-            ? ctx().localizeText(GameText::Send)
-            : fmt::format("{}", ctx().speechBubbleMenu.cooldown);
-        const auto phrasesWindowBoxH
-            = (sendButton.y + sendButtonOrInputH + SpeechBubbleMenu::Margin) - ctx().speechBubbleMenu.windowBoxPos.y;
-        const auto phrasesText = ctx().localizeText(GameText::Phrases);
-        ctx().speechBubbleMenu.windowBox = r::Rectangle{
-            ctx().speechBubbleMenu.windowBoxPos.x,
-            ctx().speechBubbleMenu.windowBoxPos.y,
-            SpeechBubbleMenu::windowBoxW,
-            phrasesWindowBoxH};
-        ctx().speechBubbleMenu.isVisible = not GuiWindowBox(ctx().speechBubbleMenu.windowBox, phrasesText.c_str());
+        const auto sendText
+            = menu.isSendButtonActive ? ctx().localizeText(GameText::Send) : fmt::format("{}", menu.cooldown);
         // typed in while the window is the one on top that takes the keys
-        GuiTextBox(
-            r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, sendButtonOrInputH},
+        drawTextBox(
+            r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, inputH},
             std::data(input),
-            std::ssize(input),
+            static_cast<int>(input.size()),
             hasKeyboard(WindowId::Phrases));
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
-            GuiListView(
+            drawList(
                 {phrasesListView.x, phrasesListView.y, SpeechBubbleMenu::ListViewW, phrasesListViewH},
-                joinedPhrases.c_str(),
-                &scrollIndex,
-                &activeIndex);
-            withGuiState(STATE_DISABLED, not ctx().speechBubbleMenu.isSendButtonActive, [&] {
-                const auto sent = GuiButton(
-                    {sendButton.x, sendButton.y, SpeechBubbleMenu::ListViewW, sendButtonOrInputH}, sendText.c_str());
+                joinedPhrases,
+                scrollIndex,
+                activeIndex);
+            withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
+                const auto sent = drawRoundedButton(sendButton, sendText.c_str());
                 if (sent) {
                     auto text = std::string{};
                     if (activeIndex >= 0 and activeIndex < std::ssize(phrases)) {
@@ -11442,8 +12063,8 @@ auto drawSpeechBubbleMenu() -> void
                     }
                     if (not std::empty(text)) {
                         sendSpeechBubble(text);
-                        ctx().speechBubbleMenu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
-                        ctx().speechBubbleMenu.isSendButtonActive = false;
+                        menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
+                        menu.isSendButtonActive = false;
                         speechBubbleCooldown();
                     }
                 }
@@ -11452,162 +12073,230 @@ auto drawSpeechBubbleMenu() -> void
     });
 }
 
+namespace settingsUi {
+
+using namespace roundedWindowUi;
+
+[[nodiscard]] auto hovered(const r::Rectangle& box) -> bool
+{ return roundedWindowUi::hovered(WindowId::Settings, box); }
+
+// Like the previous lists, language and deck choices take effect on the press.
+[[nodiscard]] auto drawChoices(const r::Rectangle& box, const std::span<const GameText> choices, int selected) -> int
+{
+    constexpr auto gap = 6.f;
+    const auto count = static_cast<int>(choices.size());
+    const auto cellW = (box.width - gap * static_cast<float>(count - 1)) / static_cast<float>(count);
+    const auto cellAt = [&](const int i) {
+        return r::Rectangle{box.x + static_cast<float>(i) * (cellW + gap), box.y, cellW, box.height};
+    };
+    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        for (auto i = 0; i < count; ++i) {
+            if (hovered(cellAt(i))) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    for (auto i = 0; i < count; ++i) {
+        const auto cell = cellAt(i);
+        const auto isHovered = hovered(cell);
+        const auto isSelected = i == selected;
+        const auto paint = controlPaint(BUTTON, pointerState(isHovered, isSelected));
+        surface(cell, 10.f, paint.fill, paint.border);
+        label(
+            {cell.x + 8.f, cell.y, cell.width - 16.f, cell.height},
+            ctx().localizeText(choices[static_cast<std::size_t>(i)]),
+            paint.text,
+            true);
+        if (isSelected) {
+            r::Rectangle{cell.x + cell.width * 0.5f - 8.f, cell.y + cell.height - 5.f, 16.f, 2.f}.Draw(paint.text);
+        }
+    }
+    return selected;
+}
+
+// Swatches use the colors of each table scheme, not the skin of the settings.
+constexpr auto Schemes = std::array{
+    std::pair{GameText::Dracula, Color{189, 147, 249, 255}},
+    std::pair{GameText::Genesis, Color{172, 60, 60, 255}},
+    std::pair{GameText::Amber, Color{243, 147, 51, 255}},
+    std::pair{GameText::Dark, Color{135, 135, 135, 255}},
+    std::pair{GameText::Cyber, Color{81, 191, 211, 255}},
+    std::pair{GameText::Jungle, Color{151, 175, 129, 255}},
+    std::pair{GameText::Lavanda, Color{150, 110, 192, 255}},
+    std::pair{GameText::Bluish, Color{180, 232, 243, 255}}};
+constexpr auto SchemeRows = 3;
+constexpr auto SchemeRowH = static_cast<int>(layout::ListRowH);
+constexpr auto SchemeGap = static_cast<int>(layout::ListRowGap);
+constexpr auto SchemeStep = SchemeRowH + SchemeGap;
+constexpr auto SchemeListH = static_cast<float>(SchemeRows * SchemeStep + 2 * SchemeGap);
+
+[[nodiscard]] auto drawSchemeList(const r::Rectangle& box, int& first, const int active, const Palette& palette) -> int
+{
+    constexpr auto count = static_cast<int>(Schemes.size());
+    if (first < 0) { first = std::clamp(active - SchemeRows + 1, 0, count - SchemeRows); }
+    auto selected = active;
+    // Keep raygui's list and scrollbar input. Paint over the same geometry with our own rows, swatches and thumb.
+    withGuiStyles(LISTVIEW, {{BORDER_WIDTH, 0}, {LIST_ITEMS_HEIGHT, SchemeRowH}, {LIST_ITEMS_SPACING, SchemeGap}}, [&] {
+        const auto previousAlpha = guiAlpha;
+        const auto _ = gsl::finally([previousAlpha] { GuiSetAlpha(previousAlpha); });
+        GuiSetAlpha(0.f);
+        GuiListViewEx(box, nullptr, count, &first, &selected, nullptr);
+    });
+    if (selected < 0) { selected = active; } // the running scheme can't be deselected
+    surface(box, 11.f, palette.background);
+    const auto borderW = getStyle(DEFAULT, BORDER_WIDTH);
+    const auto scrollW = getStyle(LISTVIEW, SCROLLBAR_WIDTH);
+    for (auto i = 0; i < SchemeRows; ++i) {
+        const auto row = r::Rectangle{
+            box.x + SchemeGap,
+            box.y + SchemeGap + borderW + static_cast<float>(i * SchemeStep),
+            box.width - 2.f * SchemeGap - borderW - scrollW,
+            SchemeRowH};
+        const auto index = first + i;
+        const auto isSelected = index == selected;
+        const auto isHovered = hovered(row);
+        const auto paint = controlPaint(LISTVIEW, pointerState(isHovered, isSelected));
+        if (isSelected or isHovered) { surface(row, 8.f, paint.fill, paint.border); }
+        const auto& [text, swatch] = Schemes[static_cast<std::size_t>(index)];
+        const auto midY = row.y + row.height * 0.5f;
+        smooth::fillCircle({row.x + 17.f, midY}, 6.f, swatch);
+        label({row.x + 33.f, row.y, row.width - 66.f, row.height}, ctx().localizeText(text), paint.text);
+        if (isSelected) {
+            const auto x = row.x + row.width - 19.f;
+            smooth::line({x - 7.f, midY}, {x - 2.f, midY + 5.f}, 2.5f, paint.text);
+            smooth::line({x - 2.f, midY + 5.f}, {x + 7.f, midY - 5.f}, 2.5f, paint.text);
+        }
+    }
+    constexpr auto railW = 8.f;
+    const auto rail = r::Rectangle{
+        box.x + box.width - (scrollW + railW) * 0.5f, box.y + 3.f, railW, box.height - 2.f * borderW - 6.f};
+    const auto thumbH = rail.height * static_cast<float>(SchemeRows) / static_cast<float>(count);
+    const auto thumbY = rail.y + (rail.height - thumbH) * static_cast<float>(first) / (count - SchemeRows);
+    const auto scrollBounds = r::Rectangle{box.x + box.width - scrollW, box.y, scrollW, box.height - 2.f * borderW};
+    const auto overScroll = ownsMouse(WindowId::Settings) and r::Mouse::GetPosition().CheckCollision(scrollBounds);
+    const auto thumb = controlPaint(SLIDER, pointerState(overScroll)).border;
+    surface(rail, railW * 0.5f, getGuiColor(BUTTON, BASE_COLOR_NORMAL));
+    surface({rail.x, thumbY, railW, thumbH}, railW * 0.5f, thumb);
+    return selected;
+}
+
+[[nodiscard]] auto drawSwitch(const r::Rectangle& row, const GameText text, bool& enabled) -> bool
+{
+    const auto isHovered = hovered(row);
+    const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    if (clicked) { enabled = not enabled; }
+    constexpr auto w = 52.f;
+    constexpr auto h = 28.f;
+    const auto middleY = row.y + row.height * 0.5f;
+    const auto track = r::Rectangle{row.x + row.width - 8.f - w, middleY - h * 0.5f, w, h};
+    const auto toggle = controlPaint(TOGGLE, pointerState(isHovered, enabled));
+    surface(track, h * 0.5f, toggle.fill, toggle.border);
+    smooth::fillCircle({track.x + (enabled ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
+    label(
+        {row.x + 8.f, row.y, track.x - row.x - 20.f, row.height},
+        ctx().localizeText(text),
+        controlPaint(LABEL, pointerState(isHovered)).text);
+    return clicked;
+}
+
+[[nodiscard]] auto drawProfileButton(const r::Rectangle& box, const bool enabled) -> bool
+{
+    const auto isHovered = enabled and hovered(box);
+    const auto button = controlPaint(BUTTON, enabled ? pointerState(isHovered) : STATE_DISABLED);
+    surface(box, 12.f, button.fill, button.border);
+    label(
+        {box.x + 18.f, box.y, box.width - 54.f, box.height}, ctx().localizeText(GameText::ProfileButton), button.text);
+    const auto x = box.x + box.width - 22.f;
+    const auto y = box.y + box.height * 0.5f;
+    smooth::line({x - 4.f, y - 6.f}, {x + 2.f, y}, 2.5f, button.text);
+    smooth::line({x + 2.f, y}, {x - 4.f, y + 6.f}, 2.5f, button.text);
+    return isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+}
+
+} // namespace settingsUi
+
 auto drawSettingsMenu() -> void
 {
-    if (not ctx().settingsMenu.isVisible) { return; }
-    const auto deck = std::vector{
-        ctx().localizeText(GameText::Atlas),
-        ctx().localizeText(GameText::Poker),
+    using namespace settingsUi;
+    auto& menu = ctx().settingsMenu;
+    if (not menu.isVisible) { return; }
+
+    const auto palette = currentPalette();
+    constexpr auto choiceH = layout::ControlH;
+    constexpr auto switchH = layout::ControlH;
+    constexpr auto profileH = layout::ControlH;
+    constexpr auto contentW = SettingsMenu::windowBoxW - Pad * 2.f;
+    const auto pos = menu.windowBoxPos;
+    auto y = pos.y + HeaderH + Gap;
+    const auto nextPanel = [&](const float contentH) {
+        const auto h = PanelHeadingH + contentH + PanelPad;
+        const auto bounds = r::Rectangle{pos.x + Pad, y, contentW, h};
+        y += h + Gap;
+        return bounds;
     };
-    const auto lang = std::vector{
-        ctx().localizeText(GameText::English),
-        ctx().localizeText(GameText::Ukrainian),
-        ctx().localizeText(GameText::Russian),
-    };
-    const auto colorScheme = std::vector{
-        ctx().localizeText(GameText::Dracula),
-        ctx().localizeText(GameText::Genesis),
-        ctx().localizeText(GameText::Amber),
-        ctx().localizeText(GameText::Dark),
-        ctx().localizeText(GameText::Cyber),
-        ctx().localizeText(GameText::Jungle),
-        ctx().localizeText(GameText::Lavanda),
-        ctx().localizeText(GameText::Bluish),
-    };
-    const auto joinedDeck = deck | rv::intersperse(";") | rv::join | ToString;
-    const auto joinedLangs = lang | rv::intersperse(";") | rv::join | ToString;
-    const auto joinedColorScheme = colorScheme | rv::intersperse(";") | rv::join | ToString;
-    static constexpr auto margin = VirtualH / 60.f;
-    static constexpr auto groupBoxW = SettingsMenu::windowBoxW - margin * 2.f;
-    static constexpr auto listViewW = SettingsMenu::windowBoxW - margin * 4.f;
-    static const auto listViewEntryH = (getStyle(LISTVIEW, LIST_ITEMS_HEIGHT) + getStyle(LISTVIEW, LIST_ITEMS_SPACING));
-    static const auto langListViewH
-        = static_cast<float>(std::size(lang)) * listViewEntryH + getStyle(LISTVIEW, BORDER_WIDTH) * 4.f;
-    static const auto langGroupBoxH = langListViewH + margin * 2.f;
-    const auto langGroupBox = r::Vector2{
-        ctx().settingsMenu.windowBoxPos.x + margin,
-        ctx().settingsMenu.windowBoxPos.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + margin * 1.5f};
-    const auto langListView = r::Vector2{langGroupBox.x + margin, langGroupBox.y + margin};
-    static constexpr auto visibleColorSchemeCount = 3uz;
-    static const auto colorSchemeListViewH
-        = static_cast<float>(visibleColorSchemeCount) * listViewEntryH + getStyle(LISTVIEW, BORDER_WIDTH) * 4.f;
-    static const auto colorSchemeGroupBoxH = colorSchemeListViewH + margin * 2.f;
-    const auto colorSchemeGroupBox
-        = r::Vector2{langListView.x - margin, langListView.y + langListViewH + margin * 2.5f};
-    const auto colorSchemeListView = r::Vector2{colorSchemeGroupBox.x + margin, colorSchemeGroupBox.y + margin};
-    static const auto deckListViewH
-        = static_cast<float>(std::size(deck)) * listViewEntryH + getStyle(LISTVIEW, BORDER_WIDTH) * 4.f;
-    static const auto deckGroupBoxH = deckListViewH + margin * 2.f;
-    const auto deckGroupBox
-        = r::Vector2{colorSchemeListView.x - margin, colorSchemeListView.y + colorSchemeListViewH + margin * 2.5f};
-    const auto deckListView = r::Vector2{deckGroupBox.x + margin, deckGroupBox.y + margin};
-    static constexpr auto otherGroupBoxH = margin * 6.5f;
-    const auto otherGroupBox = r::Vector2{deckListView.x - margin, deckListView.y + deckListViewH + margin * 2.5f};
-    const auto fpsCheckbox = r::Vector2{otherGroupBox.x + margin, otherGroupBox.y + margin};
-    const auto soundEffectsCheckbox = r::Vector2{otherGroupBox.x + margin, fpsCheckbox.y + margin * 1.5f};
-    const auto profileButton
-        = r::Rectangle{otherGroupBox.x + margin, soundEffectsCheckbox.y + margin * 1.75f, listViewW, margin * 1.75f};
-    static const auto windowBoxH = (fpsCheckbox.y + otherGroupBoxH) - ctx().settingsMenu.windowBoxPos.y;
-    ctx().settingsMenu.windowBox = r::Rectangle{
-        ctx().settingsMenu.windowBoxPos.x, ctx().settingsMenu.windowBoxPos.y, SettingsMenu::windowBoxW, windowBoxH};
-    withGuiFont(ctx().fontS, [&] {
-        const auto settingsText = ctx().localizeText(GameText::Settings);
-        const auto deckText = ctx().localizeText(GameText::Deck);
-        const auto languageText = ctx().localizeText(GameText::Language);
-        const auto colorSchemeText = ctx().localizeText(GameText::ColorScheme);
-        const auto otherText = ctx().localizeText(GameText::Other);
-        const auto fpsText = ctx().localizeText(GameText::ShowFps);
-        ctx().settingsMenu.isVisible = not GuiWindowBox(ctx().settingsMenu.windowBox, settingsText.c_str());
-        if (ctx().settingsMenu.isVisible) { ctx().logoutMessage.isVisible = false; }
-        GuiGroupBox({langGroupBox.x, langGroupBox.y, groupBoxW, langGroupBoxH}, languageText.c_str());
-        GuiListView(
-            {langListView.x, langListView.y, listViewW, langListViewH},
-            joinedLangs.c_str(),
-            &ctx().settingsMenu.langIdScroll,
-            &ctx().settingsMenu.langIdSelect);
-        if (ctx().settingsMenu.langIdSelect >= 0
-            and ctx().settingsMenu.langIdSelect < std::ssize(lang)
-            and ownsMouse(WindowId::Settings)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (const auto langToLoad = textToEnglish(lang[static_cast<std::size_t>(ctx().settingsMenu.langIdSelect)]);
-                ctx().settingsMenu.loadedLang != langToLoad) {
-                loadLang(langToLoad);
-                updateOverallScoreboardTable();
-            }
+    const auto lang = nextPanel(choiceH);
+    const auto scheme = nextPanel(SchemeListH);
+    const auto deck = nextPanel(choiceH);
+    const auto other = nextPanel(switchH * 2.f + 2.f);
+    const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
+    menu.windowBox = r::Rectangle{pos.x, pos.y, SettingsMenu::windowBoxW, profile.y + profile.height + Pad - pos.y};
+    if (drawChrome(
+            WindowId::Settings, menu.windowBox, GameText::Settings, SettingsIcon, CloseButton::Enabled, &palette)) {
+        menu.isVisible = false;
+        return;
+    }
+    ctx().logoutMessage.isVisible = false;
+
+    constexpr auto langs = std::array{GameText::English, GameText::Ukrainian, GameText::Russian};
+    constexpr auto decks = std::array{GameText::Atlas, GameText::Poker};
+    const auto langChoice = drawChoices(drawPanel(lang, GameText::Language, palette), langs, menu.langIdSelect);
+    const auto schemeChoice = drawSchemeList(
+        drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
+    const auto deckChoice = drawChoices(drawPanel(deck, GameText::Deck, palette), decks, menu.deckIdSelect);
+    const auto toggles = drawPanel(other, GameText::Other, palette);
+    const auto fpsRow = r::Rectangle{toggles.x, toggles.y, toggles.width, switchH};
+    const auto soundRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
+    r::Rectangle{toggles.x + 8.f, toggles.y + switchH, toggles.width - 16.f, 2.f}.Draw(palette.line);
+    if (drawSwitch(fpsRow, GameText::ShowFps, menu.showPingAndFps)) {
+        if (menu.showPingAndFps) {
+            saveToLocalStorage("show_ping_and_fps", "true");
+        } else {
+            removeFromLocalStorage("show_ping_and_fps");
         }
-        GuiGroupBox(
-            {colorSchemeGroupBox.x, colorSchemeGroupBox.y, groupBoxW, colorSchemeGroupBoxH}, colorSchemeText.c_str());
-        GuiListView(
-            {colorSchemeListView.x, colorSchemeListView.y, listViewW, colorSchemeListViewH},
-            joinedColorScheme.c_str(),
-            &ctx().settingsMenu.colorSchemeIdScroll,
-            &ctx().settingsMenu.colorSchemeIdSelect);
-        if (ctx().settingsMenu.colorSchemeIdSelect >= 0
-            and ctx().settingsMenu.colorSchemeIdSelect < std::ssize(colorScheme)
-            and ownsMouse(WindowId::Settings)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (const auto colorSchemeToLoad
-                = textToEnglish(colorScheme[static_cast<std::size_t>(ctx().settingsMenu.colorSchemeIdSelect)]);
-                ctx().settingsMenu.loadedColorScheme != colorSchemeToLoad) {
-                loadColorScheme(colorSchemeToLoad);
-            }
+    }
+    if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects)) {
+        if (menu.soundEffects) {
+            removeFromLocalStorage("sound_effects");
+        } else {
+            saveToLocalStorage("sound_effects", "false");
+            ctx().sound.withoutSoundEffects();
         }
-        GuiGroupBox({deckGroupBox.x, deckGroupBox.y, groupBoxW, deckGroupBoxH}, deckText.c_str());
-        GuiListView(
-            {deckListView.x, deckListView.y, listViewW, deckListViewH},
-            joinedDeck.c_str(),
-            &ctx().settingsMenu.deckIdScroll,
-            &ctx().settingsMenu.deckIdSelect);
-        if (ctx().settingsMenu.deckIdSelect >= 0
-            and ctx().settingsMenu.deckIdSelect < std::ssize(deck)
-            and ownsMouse(WindowId::Settings)
-            and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (const auto deckToLoad = textToEnglish(deck[static_cast<std::size_t>(ctx().settingsMenu.deckIdSelect)]);
-                ctx().settingsMenu.loadedDeck != (deckToLoad | ToLower | ToString)) {
-                loadDeck(deckToLoad);
-            }
+    }
+
+    const auto showProfile = drawProfileButton(profile, ctx().isLoggedIn);
+    // Apply choices once the window has been drawn, so all its labels use the same language for the frame.
+    if (langChoice != menu.langIdSelect) {
+        loadLang(localizeText(langs[static_cast<std::size_t>(langChoice)], GameLang::English));
+        updateOverallScoreboardTable();
+    }
+    if (schemeChoice != menu.colorSchemeIdSelect) {
+        loadColorScheme(localizeText(Schemes[static_cast<std::size_t>(schemeChoice)].first, GameLang::English));
+        setDefaultFont();
+    }
+    if (deckChoice != menu.deckIdSelect) {
+        loadDeck(localizeText(decks[static_cast<std::size_t>(deckChoice)], GameLang::English));
+    }
+
+    // During a game too: only the name isn't changed then.
+    if (showProfile) {
+        menu.isVisible = false;
+        if (ctx().profileWindow.isVisible) {
+            raiseWindow(WindowId::Profile);
+        } else {
+            ctx().profileWindow.show(ctx().myPlayerName);
         }
-        GuiGroupBox({otherGroupBox.x, otherGroupBox.y, groupBoxW, otherGroupBoxH}, otherText.c_str());
-        const auto showPingAndFps = ctx().settingsMenu.showPingAndFps;
-        GuiCheckBox(
-            {fpsCheckbox.x, fpsCheckbox.y, margin, margin}, fpsText.c_str(), &ctx().settingsMenu.showPingAndFps);
-        if (showPingAndFps != ctx().settingsMenu.showPingAndFps) {
-            if (ctx().settingsMenu.showPingAndFps) {
-                saveToLocalStorage("show_ping_and_fps", "true");
-            } else {
-                removeFromLocalStorage("show_ping_and_fps");
-            }
-        }
-        const auto soundEffects = ctx().settingsMenu.soundEffects;
-        const auto soundEffectsText = ctx().localizeText(GameText::SoundEffects);
-        GuiCheckBox(
-            {soundEffectsCheckbox.x, soundEffectsCheckbox.y, margin, margin},
-            soundEffectsText.c_str(),
-            &ctx().settingsMenu.soundEffects);
-        if (soundEffects != ctx().settingsMenu.soundEffects) {
-            if (ctx().settingsMenu.soundEffects) {
-                removeFromLocalStorage("sound_effects");
-            } else {
-                saveToLocalStorage("sound_effects", "false");
-                ctx().sound.withoutSoundEffects();
-            }
-        }
-        // during a game too: only the name isn't changed then
-        const auto profileText = ctx().localizeText(GameText::ProfileButton);
-        if (withGuiState(
-                STATE_DISABLED,
-                not ctx().isLoggedIn,
-                [&] { return GuiButton(profileButton, profileText.c_str()) != 0; })
-            and ctx().isLoggedIn) {
-            ctx().settingsMenu.isVisible = false;
-            ctx().logoutMessage.isVisible = false;
-            if (ctx().profileWindow.isVisible) {
-                raiseWindow(WindowId::Profile);
-            } else {
-                ctx().profileWindow.show(ctx().myPlayerName);
-            }
-        }
-    });
+    }
 }
 
 struct TextLine {
@@ -11888,12 +12577,14 @@ auto drawScoreSheet() -> void
     static const auto d1 = r::Vector2{a1.x, a1.y + rmSize.y};
     static const auto d3 = r::Vector2{center.x, rm.y + rm.height};
     static const auto d5 = r::Vector2{a1.x + rmSize.x, a1.y + rmSize.y};
-    static const auto e0 = r::Vector2{rl.x + thick, rl.y + rl.height - thick};
+    static constexpr auto frameRadius = 22.f;
+    const auto cornerInset = std::max(thick, frameRadius * 0.34f);
+    const auto e0 = r::Vector2{rl.x + cornerInset, rl.y + rl.height - cornerInset};
     static const auto e3 = r::Vector2{center.x, rl.y + rl.height};
-    static const auto e6 = r::Vector2{rl.x + rl.width - thick, rl.y + rl.height - thick};
+    const auto e6 = r::Vector2{rl.x + rl.width - cornerInset, rl.y + rl.height - cornerInset};
 
-    rl.Draw(sheetColor);
-    rl.DrawLines(borderColor, thick);
+    roundedWindowUi::surface(rl, frameRadius, sheetColor);
+    strokeInsetRoundedRectangle(rl, frameRadius, thick, borderColor);
     rs.DrawLines(borderColor, thick);
     rm.DrawLines(borderColor, thick);
     smooth::line(center, e0, thick, borderColor);
@@ -12284,30 +12975,34 @@ auto drawOverallScoreboard() -> void
 {
     if (not ctx().overallScoreboard.isVisible or std::size(ctx().overallScoreboard.table) < 2) { return; }
     static constexpr auto maxVisibleRowCount = 10.f;
-    static const auto cellSize = r::Vector2{VirtualW / 10.f, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
+    static const auto cellSize = r::Vector2{VirtualW / 10.f, layout::ListRowH};
     static auto panelView = r::Rectangle{};
     static auto panelScroll = r::Vector2{};
     const auto rowCount = std::max(2.f, static_cast<float>(std::size(ctx().overallScoreboard.table) - 2));
     const auto panel = cellSize
         * r::Vector2{
             static_cast<float>(std::size(ctx().overallScoreboard.table[0])), std::min(maxVisibleRowCount, rowCount)};
-    const auto windowBoxSize = panel + r::Vector2{cellSize.y * 2.f, cellSize.y * 5.f};
+    const auto windowBoxSize = panel + r::Vector2{cellSize.y * 2.f, roundedWindowUi::HeaderH + cellSize.y * 4.f};
     if (r::Vector2::Zero() == ctx().overallScoreboard.windowBoxPos) {
-        ctx().overallScoreboard.windowBoxPos = (r::Vector2{VirtualW, VirtualH} - windowBoxSize) * 0.5f;
+        ctx().overallScoreboard.windowBoxPos = layout::centered(windowBoxSize.x, windowBoxSize.y);
     }
     const auto windowBox = r::Rectangle{ctx().overallScoreboard.windowBoxPos, windowBoxSize};
     ctx().overallScoreboard.windowBox = windowBox;
-    if (0.f == ctx().overallScoreboard.windowBoxW) { ctx().overallScoreboard.windowBoxW = windowBox.width; }
-    const auto scrollPanel = r::Rectangle{{windowBox.x + cellSize.y, windowBox.y + cellSize.y * 4.f}, panel};
+    ctx().overallScoreboard.windowBoxW = windowBox.width;
+    const auto tableY = windowBox.y + roundedWindowUi::HeaderH + cellSize.y;
+    const auto scrollPanel = r::Rectangle{{windowBox.x + cellSize.y, tableY + cellSize.y * 2.f}, panel};
     const auto content = r::Rectangle{
         scrollPanel.x,
         scrollPanel.y,
         scrollPanel.width - cellSize.y,
         rowCount * cellSize.y - getGuiButtonBorderWidth()};
+    if (roundedWindowUi::drawChrome(
+            WindowId::Scoreboard, windowBox, GameText::OverallScoreboard, OverallScoreboardIcon)) {
+        ctx().overallScoreboard.isVisible = false;
+        return;
+    }
     withGuiFont(ctx().fontS, [&] {
-        const auto title = ctx().localizeText(GameText::OverallScoreboard);
-        ctx().overallScoreboard.isVisible = not GuiWindowBox(windowBox, title.c_str());
-        GuiScrollPanel(scrollPanel, nullptr, content, &panelScroll, &panelView);
+        roundedWindowUi::drawScrollPanel(scrollPanel, content, panelScroll, panelView);
 
         for (auto&& [j, row] : ctx().overallScoreboard.table | rv::enumerate) {
             for (auto&& [i, cell] : row | rv::enumerate) {
@@ -12338,7 +13033,7 @@ auto drawOverallScoreboard() -> void
                 });
                 const auto cellPos = r::Vector2{
                     windowBox.x + cellSize.y + cellSize.x * static_cast<float>(i),
-                    windowBox.y + cellSize.y * (2.f + static_cast<float>(j))};
+                    tableY + cellSize.y * static_cast<float>(j)};
                 if (j == 0 or j == 1) {
                     const auto c = i == 4 and not cell.starts_with('-') ? std::string{" "} + cell : cell;
                     GuiStatusBar(r::Rectangle{cellPos, cellSize}, c.c_str());
@@ -12387,7 +13082,7 @@ auto drawOverallScoreboard() -> void
 // finished seasons, the MMR.
 auto drawLeaderboard(const Leaderboard& board) -> void
 {
-    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
+    static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
     static constexpr auto gap = rowH * 0.8f;
     static constexpr auto maxVisibleRows = 10;
@@ -12444,9 +13139,11 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         }
         const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
         const auto contentW = textW + gap + mmrW;
-        const auto windowW = std::max(measureGuiText(title).x + rowH * 2.f, contentW + pad * 2.f + rowH);
+        // as wide as the settings, in the same column; wider when a name needs it
+        const auto windowW = std::max(
+            {SettingsMenu::windowBoxW, roundedWindowUi::preferredHeaderWidth(title), contentW + pad * 2.f + rowH});
         const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
-        const auto windowH = rowH
+        const auto windowH = roundedWindowUi::HeaderH
             + pad * 2.f
             + captionH
             + rowH * static_cast<float>(visibleTop)
@@ -12455,7 +13152,10 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             + rowH * static_cast<float>(std::ssize(table))
             + footerH;
         const auto windowBox = menu.placeWindowBox(windowW, windowH);
-        menu.isVisible = not GuiWindowBox(windowBox, title.c_str());
+        if (roundedWindowUi::drawChrome(WindowId::Ladder, windowBox, title, LadderIcon)) {
+            menu.isVisible = false;
+            return;
+        }
         const auto left = windowBox.x + pad;
         const auto right = windowBox.x + windowBox.width - pad;
         const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
@@ -12505,14 +13205,15 @@ auto drawLeaderboard(const Leaderboard& board) -> void
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
         // the best of the season, scrolled
-        drawCaption(topCaption, windowBox.y + rowH + pad);
-        const auto topY = windowBox.y + rowH + pad + captionH;
+        const auto captionY = windowBox.y + roundedWindowUi::HeaderH + pad;
+        drawCaption(topCaption, captionY);
+        const auto topY = captionY + captionH;
         const auto panel
             = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
         if (std::ssize(top) > maxVisibleRows) {
             const auto content
                 = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
-            GuiScrollPanel(panel, nullptr, content, &menu.scroll, &menu.scrollView);
+            roundedWindowUi::drawScrollPanel(panel, content, menu.scroll, menu.scrollView);
         } else {
             menu.scroll = r::Vector2{};
             menu.scrollView = panel;
@@ -12586,7 +13287,7 @@ auto drawLadder() -> void
         return lhs.name < rhs.name;
     });
 
-    static constexpr auto rowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT;
+    static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
     static constexpr auto gap = rowH * 0.8f;
     static constexpr auto rightPad = 26.f;
@@ -12618,17 +13319,20 @@ auto drawLadder() -> void
             leftColW = std::max(leftColW, measureGuiText(left).x + leagueBadgeRoom(badge, badgeGap));
             mmrColW = std::max(mmrColW, measureGuiText(mmr).x);
         }
-        const auto titleW = measureGuiText(title).x + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT * 2.f;
+        const auto titleW = roundedWindowUi::preferredHeaderWidth(title);
         static constexpr auto textSlack = 24.f;
         const auto contentW = (leftColW + textSlack) + gap + (mmrColW + textSlack * 0.5f);
-        const auto windowW = std::max(titleW + pad * 2.f, contentW + pad + rightPad);
+        const auto windowW = std::max({SettingsMenu::windowBoxW, titleW, contentW + pad + rightPad});
         const auto rowCount = static_cast<float>(std::size(rows));
-        const auto windowH = RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad * 2.f + rowH * rowCount;
+        const auto windowH = roundedWindowUi::HeaderH + pad * 2.f + rowH * rowCount;
         const auto windowBox = menu.placeWindowBox(windowW, windowH);
-        const auto lineTop = windowBox.y + RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + pad;
+        const auto lineTop = windowBox.y + roundedWindowUi::HeaderH + pad;
         const auto leftColX = windowBox.x + pad;
         const auto mmrColRightX = windowBox.x + windowBox.width - rightPad;
-        menu.isVisible = not GuiWindowBox(windowBox, title.c_str());
+        if (roundedWindowUi::drawChrome(WindowId::Ladder, windowBox, title, LadderIcon)) {
+            menu.isVisible = false;
+            return;
+        }
         withGuiStyle(LABEL, TEXT_PADDING, GuiGetStyle(STATUSBAR, TEXT_PADDING), [&] {
             for (auto&& [i, row] : rows | rv::enumerate) {
                 const auto rowTop = lineTop + rowH * static_cast<float>(i);
@@ -13159,12 +13863,7 @@ struct WindowDrag {
 
 // The title bar of a window, without its close button: where it is grabbed to be moved
 [[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
-{
-    const auto closeAreaW = getStyle(STATUSBAR, BORDER_WIDTH)
-        + (RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT + RAYGUI_WINDOWBOX_CLOSEBUTTON_HEIGHT) * 0.5f;
-    return {
-        drag.windowBoxPos->x, drag.windowBoxPos->y, drag.windowBoxW - closeAreaW, RAYGUI_WINDOWBOX_STATUSBAR_HEIGHT};
-}
+{ return roundedWindowUi::titleDragRect(*drag.windowBoxPos, drag.windowBoxW); }
 
 // A window of the client, as the window stack sees it (see `windowTable`)
 struct WindowEntry {

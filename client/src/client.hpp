@@ -59,6 +59,14 @@ inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
 inline constexpr auto ChampionIcon = "\uf521"; // crown
 inline constexpr auto EyeIcon = "";
 inline constexpr auto EyeSlashIcon = "";
+inline constexpr auto LoginIcon = "\uf2f6"; // right-to-bracket
+inline constexpr auto SignUpIcon = "\uf234"; // user-plus
+inline constexpr auto ProfileIcon = "\uf007"; // user
+inline constexpr auto DeleteAccountIcon = "\uf235"; // user-xmark
+inline constexpr auto TermsIcon = "\uf15c"; // file-lines
+inline constexpr auto ConfirmIcon = "\uf00c"; // check
+inline constexpr auto AnnouncementIcon = "\uf0a1"; // bullhorn
+inline constexpr auto WarningIcon = "\uf071"; // triangle-exclamation
 inline constexpr auto EyeIconHex = 0xf070;
 inline constexpr auto EyeSlashIconHex = 0xf06e;
 // The marks of the friends' buttons, glyphs of the fonts of the text (see `makeCodepoints`)
@@ -217,8 +225,9 @@ inline constexpr auto BidTable = std::array<std::array<std::string_view, 7>, 6>{
 inline constexpr auto AllRanks = std::size(BidsRank);
 
 inline constexpr auto BidCellW = VirtualW / 13.f;
-inline constexpr auto BidCellH = BidCellW / 2.f;
-inline constexpr auto BidGap = BidCellH / 10.f;
+inline constexpr auto BidCellH
+    = ToolbarButtonSize; // a bid, in a grid of them: lower than a single decision (`layout::PrimaryH`)
+inline constexpr auto BidGap = 12.f; // `layout::Gap`
 inline constexpr auto BidRows = static_cast<int>(std::size(BidTable));
 inline constexpr auto BidCols = static_cast<int>(std::size(BidTable[0]));
 inline constexpr auto BidMenuW = BidCols * BidCellW + (BidCols - 1) * BidGap;
