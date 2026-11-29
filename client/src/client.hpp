@@ -460,7 +460,6 @@ enum class GameLang : std::size_t {
     PREF_X(GameTime, "Game time", "Час гри", "Время игры")                                                             \
     PREF_X(GameTimePaused, "Game time (paused)", "Час гри (пауза)", "Время игры (пауза)")                              \
     PREF_X(TimeOfDay, "Time of day", "Час доби", "Время суток")                                                        \
-    PREF_X(GamePausedBy, "Paused — {}", "Пауза — {}", "Пауза — {}")                                                    \
     PREF_X(PausedBy, "Paused by {}", "Пауза від {}", "Паузу поставил(а) {}")                                           \
     PREF_X(PausedByYou, "You paused the game", "Ви призупинили гру", "Вы поставили игру на паузу")                      \
     PREF_X(PausesLeft, "Pauses left: {}", "Пауз залишилося: {}", "Осталось пауз: {}")                                   \

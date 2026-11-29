@@ -1716,15 +1716,18 @@ struct OfferStatusMessage {
 // The quota and the current pause belong to the game, not to a deal.
 struct GamePause {
     std::uint64_t id{};
+    double since{}; // when this pause was first told: its notice fades in from there
     PlayerId pausedBy;
     std::uint32_t pausesLeft{};
     double resumeAt{}; // when this player may resume
+    double resumeWait{}; // how long this player waits to resume, all in all: the cooldown of the notice
     double lockoutEndsAt{}; // when the opponents of the one who paused may resume: the countdown of the mark
     std::optional<double> reconnectHeldAt;
     bool hasState{};
     bool needsSnapshot{};
     bool suppressActionRelease{};
     std::optional<std::uint64_t> pressedId;
+    bool isNoticePressed{}; // the press of `pressedId` began on the notice, not on the button
 };
 
 // The time of the game without its pauses, as the server counts it (GamePauseState::game_time_ms): `played` seconds at
@@ -5791,10 +5794,18 @@ auto handleGamePauseState(const Message& msg) -> void
     holdReconnectCountdowns(state->pause_id() != 0);
     // the clock of the turn stops with the pause at once, before the server tells where (TurnClock follows)
     if (state->pause_id() != 0) { ctx().timeControl.hold(ctx().window.GetTime()); }
+    const auto resumeAfter = static_cast<double>(state->resume_after_ms()) / 1000.0;
+    if (pause.id != state->pause_id()) {
+        pause.since = ctx().window.GetTime();
+        pause.resumeWait = resumeAfter;
+    } else {
+        // the state of the same pause again (a refused request, a reconnection): the wait is as long as it was
+        pause.resumeWait = std::max(pause.resumeWait, resumeAfter);
+    }
     pause.id = state->pause_id();
     pause.pausedBy = state->paused_by();
     pause.pausesLeft = state->pauses_left();
-    pause.resumeAt = ctx().window.GetTime() + static_cast<double>(state->resume_after_ms()) / 1000.0;
+    pause.resumeAt = ctx().window.GetTime() + resumeAfter;
     pause.lockoutEndsAt = ctx().window.GetTime() + static_cast<double>(state->lockout_left_ms()) / 1000.0;
     pause.hasState = true;
     pause.needsSnapshot = false;
@@ -10857,26 +10868,48 @@ auto updateTimeControl() -> void
     }
 }
 
-// The notice of the clock to the own player, over the table for a few seconds: in the color of the bonus when it
-// starts, red when there is none left at the start of the turn
-auto drawTimeNotice() -> void
+// The colors of a notice over the table: its fill, the border inside its edge (none: the fill), the icon and the title.
+// A cooldown fills it with `doneFill` from the left, `done` of its width (0 to 1), as the wait goes.
+struct NoticePaint {
+    r::Color fill;
+    r::Color border;
+    r::Color ink;
+    float done{};
+    r::Color doneFill{};
+};
+
+// The colors of the notices of the clock: the ink on `fill`, dark or white
+[[nodiscard]] auto noticePaintOn(const r::Color fill) -> NoticePaint
+{ return {.fill = fill, .border = fill, .ink = textColorOn(fill)}; }
+
+// The colors of the pause, wherever it is told: those of the buttons of the scheme in `state`
+[[nodiscard]] auto pausePaint(const GuiState state = STATE_NORMAL) -> NoticePaint
 {
-    const auto& notice = ctx().timeControl.notice;
-    const auto now = ctx().window.GetTime();
-    if (notice.title == GameText::None or now >= notice.until or ctx().gamePause.id != 0 or ctx().isGameOver) {
-        return;
-    }
-    const auto alpha
-        = static_cast<float>(std::clamp(std::min((now - notice.since) / 0.2, (notice.until - now) / 0.5), 0.0, 1.0));
-    const auto title = ctx().localizeText(notice.title);
-    const auto text = notice.text == GameText::None ? std::string{} : ctx().localizeText(notice.text);
+    const auto offset = 3 * static_cast<int>(state);
+    return {
+        .fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL + offset),
+        .border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL + offset),
+        .ink = getGuiColor(BUTTON, TEXT_COLOR_NORMAL + offset),
+    };
+}
+
+// A notice over the table (the clock's, drawTimeNotice, and the pause's, drawGamePause): an icon and a title over an
+// optional line, in a pill that comes up a little as it appears, `shownFor` seconds ago. `paintFor` gives its colors
+// once it knows where the pill is (where the pause's is pointed at, as a button). Returns where the pill is.
+auto drawNoticeBox(
+    const char* icon,
+    const std::string& title,
+    const std::string& text,
+    const double shownFor,
+    const float alpha,
+    std::invocable<const r::Rectangle&> auto paintFor) -> r::Rectangle
+{
     const auto& titleFont = ctx().fontM;
     const auto titleSize = ctx().fontSizeM();
     const auto& textFont = ctx().fontS;
     const auto textSize = ctx().fontSizeS();
     const auto& icons = ctx().fontAwesome;
     const auto iconSize = fontSize(icons);
-    const auto icon = notice.isWarning ? HourglassEndIcon : HourglassIcon;
     const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
     const auto titleExtent = titleFont.MeasureText(title, titleSize, FontSpacing);
     const auto textExtent = std::empty(text) ? r::Vector2{} : textFont.MeasureText(text, textSize, FontSpacing);
@@ -10887,15 +10920,14 @@ auto drawTimeNotice() -> void
     const auto headW = iconExtent.x + iconGap + titleExtent.x;
     const auto width = std::max(headW, textExtent.x) + padX * 2.f;
     const auto height = padY * 2.f + titleExtent.y + lineGap + textExtent.y;
-    // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer (as the pause is
-    // told, drawGamePause)
+    // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer
     const auto centerY = VirtualH * (ctx().offerButton.isVisible and isOpenNonPassGame() ? 0.27f : 0.71f);
     // it comes up a little as it appears
-    const auto rise = (1.f - std::min(1.f, static_cast<float>((now - notice.since) / 0.2))) * titleExtent.y * 0.3f;
+    const auto rise = (1.f - std::min(1.f, static_cast<float>(shownFor / 0.2))) * titleExtent.y * 0.3f;
     const auto box = r::Rectangle{(VirtualW - width) * 0.5f, centerY - height * 0.5f + rise, width, height};
     const auto roundness = std::min(1.f, titleExtent.y * 0.9f / height);
-    const auto fill = notice.isWarning ? redColor() : bonusColor();
-    const auto ink = Fade(textColorOn(fill), alpha);
+    const NoticePaint paint = paintFor(box);
+    const auto ink = Fade(paint.ink, alpha);
     smooth::fillRoundedRectangle(
         {box.x + 4.f, box.y + 8.f, box.width, box.height}, roundness, Fade(r::Color::Black(), 0.25f * alpha));
     static constexpr auto rim = 3.f;
@@ -10903,7 +10935,18 @@ auto drawTimeNotice() -> void
         {box.x - rim, box.y - rim, box.width + rim * 2.f, box.height + rim * 2.f},
         roundness,
         Fade(getGuiColor(BACKGROUND_COLOR), alpha));
-    smooth::fillRoundedRectangle(box, roundness, Fade(fill, alpha));
+    smooth::fillRoundedRectangle(box, roundness, Fade(paint.border, alpha));
+    // the border of a button, as wide as theirs (drawRoundedButtonSurface)
+    const auto border = std::min(getGuiButtonBorderWidth(), 2.f);
+    const auto inner
+        = r::Rectangle{box.x + border, box.y + border, box.width - border * 2.f, box.height - border * 2.f};
+    const auto innerPoints = smooth::roundedRectanglePoints(inner, smooth::cornerRadius(box, roundness) - border);
+    smooth::fillConvexPolygon(innerPoints, Fade(paint.fill, alpha));
+    if (paint.done > 0.f) {
+        beginClip(inner.x, inner.y, inner.width * std::min(paint.done, 1.f), inner.height);
+        smooth::fillConvexPolygon(innerPoints, Fade(paint.doneFill, alpha));
+        EndScissorMode();
+    }
     const auto headX = box.x + (width - headW) * 0.5f;
     const auto headY = box.y + padY;
     icons.DrawText(icon, {headX, headY + (titleExtent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, ink);
@@ -10914,13 +10957,36 @@ auto drawTimeNotice() -> void
             {box.x + (width - textExtent.x) * 0.5f, headY + titleExtent.y + lineGap},
             textSize,
             FontSpacing,
-            Fade(textColorOn(fill), 0.9f * alpha));
+            Fade(paint.ink, 0.9f * alpha));
     }
+    return box;
+}
+
+// The notice of the clock to the own player, over the table for a few seconds: in the color of the bonus when it
+// starts, red when there is none left at the start of the turn. Not while the pause is told.
+auto drawTimeNotice() -> void
+{
+    const auto& notice = ctx().timeControl.notice;
+    const auto now = ctx().window.GetTime();
+    if (notice.title == GameText::None or now >= notice.until or ctx().gamePause.id != 0 or ctx().isGameOver) {
+        return;
+    }
+    const auto alpha
+        = static_cast<float>(std::clamp(std::min((now - notice.since) / 0.2, (notice.until - now) / 0.5), 0.0, 1.0));
+    const auto paint = noticePaintOn(notice.isWarning ? redColor() : bonusColor());
+    drawNoticeBox(
+        notice.isWarning ? HourglassEndIcon : HourglassIcon,
+        ctx().localizeText(notice.title),
+        notice.text == GameText::None ? std::string{} : ctx().localizeText(notice.text),
+        now - notice.since,
+        alpha,
+        [&](const r::Rectangle&) { return paint; });
 }
 
 // The mark of the player who paused the game: a pill on the top edge of their circle (where their time is otherwise,
 // see `circleMarkBox`) with the pause sign, and the seconds until their opponents may resume while the lockout lasts
-// (to everyone, the one who paused too), white on red. Hovering it tells who paused. Returns where it is, with its rim.
+// (to everyone, the one who paused too), in the colors of the pause (pausePaint). Hovering it tells who paused. Returns
+// where it is, with its rim.
 auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius) -> std::optional<r::Rectangle>
 {
     const auto& pause = ctx().gamePause;
@@ -10941,11 +11007,15 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     const auto innerGap = label.empty() ? 0.f : padX * 0.6f;
     const auto width = std::max(height, padX * 2.f + signW + innerGap + textW);
     const auto box = circleMarkBox(center, radius, width, height);
-    const auto fill = redColor();
-    const auto mark = r::Color::White();
+    const auto paint = pausePaint();
+    const auto mark = paint.ink;
     // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
     smooth::fillRoundedRectangle(withCircleMarkRim(box), 1.f, getGuiColor(BACKGROUND_COLOR));
-    smooth::fillRoundedRectangle(box, 1.f, fill);
+    smooth::fillRoundedRectangle(box, 1.f, paint.border);
+    // the border of a button, as on the notice of the pause (drawNoticeBox)
+    const auto border = std::min(getGuiButtonBorderWidth(), 2.f);
+    smooth::fillRoundedRectangle(
+        {box.x + border, box.y + border, box.width - border * 2.f, box.height - border * 2.f}, 1.f, paint.fill);
     const auto barY = box.y + (height - barH) * 0.5f;
     const auto signX = box.x + padX;
     r::Rectangle{signX, barY, barW, barH}.Draw(mark);
@@ -12875,27 +12945,19 @@ auto drawToolbarButton(
 }
 
 // A toolbar button after the upper-left ones (pause, pressed while paused, to resume), with the quota in its tooltip.
-// Who paused and the countdown are on the circle of that player (drawPauseMark).
+// Who paused and the countdown are on the circle of that player (drawPauseMark). While the game is paused, a notice
+// over the table tells it, in the style of those of the clock, and is a button as well: it resumes as the toolbar
+// button does, with the cooldown until it may. It fades in as the pause begins and goes at once as it ends.
 auto drawGamePause() -> void
 {
     auto& pause = ctx().gamePause;
     if (not pause.hasState or ctx().isGameOver) { return; }
 
+    const auto now = ctx().window.GetTime();
     const auto isPaused = pause.id != 0;
-    if (isPaused) {
-        // Below the cards in the middle of the table, or above them if the offer controls use that space.
-        const auto y = VirtualH * (ctx().offerButton.isVisible and isOpenNonPassGame() ? 0.27f : 0.63f);
-        const auto pauser = ctx().players.find(pause.pausedBy);
-        const auto text = pauser != ctx().players.end() and not pauser->second.name.empty()
-            ? fmt::format(fmt::runtime(ctx().localizeText(GameText::GamePausedBy)), pauser->second.name)
-            : ctx().localizeText(GameText::GamePaused);
-        drawGuiLabelCentered(text, {VirtualW * 0.5f, y});
-    }
-
     const auto isPauser = isPaused and ctx().myPlayerId == pause.pausedBy;
-    const auto seconds = isPaused and not isPauser
-        ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - ctx().window.GetTime())))
-        : 0;
+    const auto seconds
+        = isPaused and not isPauser ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - now))) : 0;
     const auto available = ctx().ws and not pause.needsSnapshot and (isPaused ? seconds == 0 : pause.pausesLeft != 0);
     const auto format = [](const GameText key, const auto& value) {
         return fmt::format(fmt::runtime(ctx().localizeText(key)), value);
@@ -12905,14 +12967,54 @@ auto drawGamePause() -> void
                                      : ctx().localizeText(GameText::ResumeGame);
     const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
                                              : format(GameText::PausesLeft, pause.pausesLeft);
+    const auto tooltip = fmt::format("{}\n{}", action, quota);
+    const auto mouse = r::Mouse::GetPosition();
+    const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
+
+    auto pointsAtNotice = false;
+    if (isPaused) {
+        const auto shownFor = now - pause.since;
+        const auto pauser = ctx().players.find(pause.pausedBy);
+        drawNoticeBox(
+            PauseIcon,
+            ctx().localizeText(GameText::GamePaused),
+            pauser != ctx().players.end() ? pauser->second.name : std::string{},
+            shownFor,
+            static_cast<float>(std::clamp(shownFor / 0.2, 0.0, 1.0)),
+            [&](const r::Rectangle& box) {
+                pointsAtNotice = sceneOwnsMouse() and mouse.CheckCollision(box);
+                if (pointsAtNotice) { ctx().tooltip = tooltip; }
+                if (available and pointsAtNotice and isPressed) {
+                    pause.pressedId = pause.id;
+                    pause.isNoticePressed = true;
+                }
+                const auto isHeld = pause.pressedId == pause.id
+                    and pause.isNoticePressed
+                    and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
+                auto paint = pausePaint(
+                    not available            ? STATE_DISABLED
+                        : not pointsAtNotice ? STATE_NORMAL
+                        : isHeld             ? STATE_PRESSED
+                                             : STATE_FOCUSED);
+                // the cooldown until this player may resume: the fill of the button comes from the left over the
+                // disabled one, and the button is whole when it may be pressed
+                if (seconds != 0 and pause.resumeWait > 0.0) {
+                    paint.done = static_cast<float>(1.0 - std::max(0.0, pause.resumeAt - now) / pause.resumeWait);
+                    paint.doneFill = pausePaint().fill;
+                }
+                return paint;
+            });
+    }
+
     // after the subscribed voice controls, or first when they are hidden
     const auto index = ctx().hasSubscription ? VoiceToolbarButtons + 1 : 1;
     const auto button = toolbarButtonRect(index, false, false);
-
-    const auto mouse = r::Mouse::GetPosition();
     const auto pointsAtButton = sceneOwnsMouse() and mouse.CheckCollision(button);
-    if (pointsAtButton) { ctx().tooltip = fmt::format("{}\n{}", action, quota); }
-    if (available and pointsAtButton and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { pause.pressedId = pause.id; }
+    if (pointsAtButton) { ctx().tooltip = tooltip; }
+    if (available and pointsAtButton and isPressed) {
+        pause.pressedId = pause.id;
+        pause.isNoticePressed = false;
+    }
     const auto clicked = withGuiState(STATE_DISABLED, not available, [&] {
         return withGuiState(STATE_PRESSED, isPaused and available, [&] {
             return withGuiFont(ctx().fontAwesome, [&] { return drawRoundedButton(button, PauseIcon); });
@@ -12920,7 +13022,9 @@ auto drawGamePause() -> void
     });
     if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
         const auto pressed = std::exchange(pause.pressedId, std::nullopt);
-        if (clicked and pointsAtButton and pressed == pause.id) { sendGamePauseRequest(pause.id); }
+        // released where it was pressed: the notice, or the button
+        const auto released = pause.isNoticePressed ? available and pointsAtNotice : clicked and pointsAtButton;
+        if (released and pressed == pause.id) { sendGamePauseRequest(pause.id); }
     }
 }
 
@@ -15670,7 +15774,8 @@ auto drawClocks() -> void
         gameHoverLeft = dividerX;
     }
     const auto gameColor = isPaused ? r::Color{Fade(textColor, 0.55f)} : textColor;
-    const auto gameIconColor = isPaused ? redColor() : r::Color{Fade(textColor, 0.7f)};
+    // paused: the sign in the full ink of the chip, the time dimmed
+    const auto gameIconColor = isPaused ? textColor : r::Color{Fade(textColor, 0.7f)};
     std::ignore = drawClock(gameLeft, gameIcon, gameIconColor, gameText, gameColor);
     if (hovers(gameHoverLeft, box.x + box.width)) {
         ctx().tooltip = ctx().localizeText(isPaused ? GameText::GameTimePaused : GameText::GameTime);
