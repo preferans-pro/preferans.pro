@@ -2051,6 +2051,16 @@ struct AnnouncementWindow {
     }
 };
 
+// A tooltip shows, as the browser's do, once the mouse has rested on what has it for a moment; then, while one is
+// shown or was just now, the next one shows at once. A press hides it until the mouse rests again.
+struct TooltipTiming {
+    std::string text; // of the tooltip asked for: what the mouse is on
+    r::Vector2 restPos{}; // where the mouse rests
+    double restSince{}; // since when
+    bool isShown{};
+    double hiddenAt = -1.0; // when a shown tooltip went away, for the next one to show at once
+};
+
 struct Context {
     r::Font fontS;
     r::Font fontM;
@@ -2109,6 +2119,7 @@ struct Context {
     std::unordered_map<PlayerId, SeasonAwards> ladderAwards;
     int season{};
     std::string tooltip; // requested during a frame, drawn on top of everything at its end
+    TooltipTiming tooltipTiming; // when the requested tooltip shows: once the mouse rests on what has it
     EMSCRIPTEN_WEBSOCKET_T ws{};
     int leftCardCount = 10;
     int rightCardCount = 10;
@@ -6887,11 +6898,45 @@ auto drawTooltip(const std::string& text, const r::Vector2& mousePos) -> void
         getGuiColor(LABEL, TEXT_COLOR_NORMAL));
 }
 
-// The tooltip requested during the frame is drawn last, so that nothing covers it
+// The tooltip requested during the frame is drawn last, so that nothing covers it, once the mouse has rested on what
+// has it (see `TooltipTiming`)
 auto drawPendingTooltip() -> void
 {
-    if (std::empty(ctx().tooltip)) { return; }
-    drawTooltip(ctx().tooltip, r::Mouse::GetPosition());
+    static constexpr auto showDelay = 0.25; // seconds of the mouse at rest
+    static constexpr auto reshowWithin = 0.3; // seconds after one went away, the next one shows at once
+    static constexpr auto restRadius = 6.f; // the mouse moving less still rests (virtual pixels)
+    auto& timing = ctx().tooltipTiming;
+    const auto now = ctx().window.GetTime();
+    const auto mousePos = r::Mouse::GetPosition();
+    const auto hide = [&] {
+        if (timing.isShown) { timing.hiddenAt = now; }
+        timing.isShown = false;
+    };
+    if (std::empty(ctx().tooltip)) {
+        hide();
+        timing.text.clear();
+        return;
+    }
+    const auto isPressed = r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT)
+        or r::Mouse::IsButtonDown(MOUSE_BUTTON_RIGHT)
+        or r::Mouse::IsButtonDown(MOUSE_BUTTON_MIDDLE);
+    if (isPressed) {
+        timing.isShown = false; // and not shown at once after it
+        timing.hiddenAt = -1.0;
+        timing.restPos = mousePos;
+        timing.restSince = now;
+    } else if (timing.text != ctx().tooltip) {
+        const auto isWarm = timing.isShown or (timing.hiddenAt >= 0.0 and now - timing.hiddenAt <= reshowWithin);
+        timing.restPos = mousePos;
+        timing.restSince = now;
+        timing.isShown = isWarm;
+    } else if (not timing.isShown and Vector2Distance(mousePos, timing.restPos) > restRadius) {
+        timing.restPos = mousePos;
+        timing.restSince = now;
+    }
+    timing.text = ctx().tooltip;
+    if (not timing.isShown and not isPressed and now - timing.restSince >= showDelay) { timing.isShown = true; }
+    if (timing.isShown) { drawTooltip(ctx().tooltip, mousePos); }
     ctx().tooltip.clear();
 }
 
@@ -6968,8 +7013,6 @@ auto drawAgreements(const float reservedTop) -> float
         const auto anchor = r::Vector2{BorderMargin, reservedTop + (VirtualH - reservedTop - groupBoxHeight) * 0.5f};
         const auto valueColumnX = anchor.x + pad + nameLabelWidth + pad;
         const auto mousePos = r::Mouse::GetPosition();
-        auto isTooltipVisible = false;
-        auto hoveredTooltipText = std::string{};
 
         roundedWindowUi::drawGroup({anchor.x, anchor.y, groupBoxWidth, groupBoxHeight}, agreementsGroupBoxText);
         for (auto&& [i, agr] : agreements | rv::enumerate) {
@@ -6989,11 +7032,8 @@ auto drawAgreements(const float reservedTop) -> float
                 TEXT_COLOR_NORMAL,
                 ColorToInt(isRowHovered ? getGuiColor(LABEL, TEXT_COLOR_FOCUSED) : mutedTextColor(LABEL)),
                 [&] { GuiLabel(valueLabelRect, value.data()); });
-            isTooltipVisible = isTooltipVisible or isRowHovered;
-            if (isRowHovered) { hoveredTooltipText = tooltipText; }
+            if (isRowHovered) { ctx().tooltip = tooltipText; }
         }
-
-        if (isTooltipVisible) { drawTooltip(hoveredTooltipText, mousePos); }
         return groupBoxHeight;
     });
 }
