@@ -6151,14 +6151,49 @@ auto withGuiFont(const r::Font& font, std::invocable auto draw) -> auto
     return draw();
 }
 
+// The colors the client adds to those of a scheme: green (the turn, a win, a good connection), yellow (a turn running
+// out, a draw), red (a loss, a turn over) and the ring of the forehand. Each is readable on the background of its
+// scheme (a contrast of 3 at least), and they stay apart from each other and from its bonus color (bonusColor): the
+// forehand is pink, or cyan in lavanda, whose own colors are pink and lilac. Dracula's are the colors of Dracula.
+struct SchemeAccents {
+    std::string_view scheme;
+    ::Color green;
+    ::Color yellow;
+    ::Color red;
+    ::Color forehand;
+};
+
+inline constexpr auto schemeAccents = std::array{
+    SchemeAccents{"dracula", {80, 250, 123, 255}, {255, 184, 108, 255}, {255, 85, 85, 255}, {255, 121, 198, 255}},
+    SchemeAccents{"amber", {143, 209, 106, 255}, {255, 215, 94, 255}, {255, 95, 86, 255}, {240, 98, 186, 255}},
+    // a light background: darker colors
+    SchemeAccents{"bluish", {30, 125, 58, 255}, {168, 100, 0, 255}, {198, 40, 40, 255}, {168, 48, 127, 255}},
+    SchemeAccents{"cyber", {62, 224, 143, 255}, {255, 188, 81, 255}, {255, 90, 90, 255}, {255, 110, 199, 255}},
+    SchemeAccents{"dark", {111, 220, 122, 255}, {245, 192, 69, 255}, {255, 97, 97, 255}, {240, 98, 186, 255}},
+    SchemeAccents{"genesis", {124, 207, 122, 255}, {232, 180, 80, 255}, {236, 98, 98, 255}, {224, 112, 192, 255}},
+    // a yellower green, as the greens of the scheme
+    SchemeAccents{"jungle", {159, 220, 106, 255}, {240, 200, 96, 255}, {245, 106, 90, 255}, {240, 122, 200, 255}},
+    SchemeAccents{"lavanda", {142, 240, 160, 255}, {255, 212, 121, 255}, {255, 133, 133, 255}, {127, 232, 245, 255}},
+};
+
+[[nodiscard]] auto currentSchemeAccents() -> const SchemeAccents&
+{
+    const auto it = rng::find(schemeAccents, ctx().settingsMenu.loadedColorScheme, &SchemeAccents::scheme);
+    return it != schemeAccents.end() ? *it : schemeAccents.front();
+}
+
 [[nodiscard]] auto redColor() -> r::Color
-{ return ctx().settingsMenu.loadedColorScheme == "dracula" ? r::Color{255, 85, 85} : r::Color::Red(); }
+{ return currentSchemeAccents().red; }
 
 [[nodiscard]] auto greenColor() -> r::Color
-{ return ctx().settingsMenu.loadedColorScheme == "dracula" ? r::Color{80, 250, 123} : r::Color::DarkGreen(); }
+{ return currentSchemeAccents().green; }
 
 [[nodiscard]] auto yellowColor() -> r::Color
-{ return ctx().settingsMenu.loadedColorScheme == "dracula" ? r::Color{255, 184, 108} : r::Color::Orange(); }
+{ return currentSchemeAccents().yellow; }
+
+// The ring of the forehand, apart from the clock's green, yellow and red and from the bonus color (SchemeAccents)
+[[nodiscard]] auto forehandColor() -> r::Color
+{ return currentSchemeAccents().forehand; }
 
 [[maybe_unused]] auto drawDebugDot(const r::Vector2& pos, const std::string_view text) -> void
 {
@@ -10263,7 +10298,8 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 // empties as the time goes; on top of the circle of every player a badge tells their bonus time, and the time of the
 // turn beside it while they act.
 
-// The bonus time running: a color of the scheme, apart from the green of the turn, the orange of the forehand and red
+// The bonus time running: a color of the scheme, apart from the green of the turn, the color of the forehand, the
+// yellow of a turn running out and red (SchemeAccents)
 [[nodiscard]] auto bonusColor() -> r::Color
 {
     const auto& scheme = ctx().settingsMenu.loadedColorScheme;
@@ -10597,9 +10633,9 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
 
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
-// (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
-// name doesn't push the hand aside (myNameWidth). Above it, the time of the player or the mark of the pause: returns
-// where that is, if anywhere.
+// (not while the game is frozen), else the color of the forehand when they are the forehand (forehandColor). It takes
+// no room beside the name, so a long name doesn't push the hand aside (myNameWidth). Above it, the time of the player
+// or the mark of the pause: returns where that is, if anywhere.
 auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::optional<r::Rectangle>
 {
     const auto radius = dest.width * 0.5f;
@@ -10631,7 +10667,7 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::op
         if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed and not ctx().isGameOver) {
             return greenColor();
         }
-        if (player.id == ctx().forehandId) { return yellowColor(); }
+        if (player.id == ctx().forehandId) { return forehandColor(); }
         return std::nullopt;
     });
     if (clock and clock->isActing) {
@@ -13848,21 +13884,16 @@ auto drawOverallScoreboard() -> void
         for (auto&& [j, row] : ctx().overallScoreboard.table | rv::enumerate) {
             for (auto&& [i, cell] : row | rv::enumerate) {
                 const auto color = std::invoke([&] {
-                    const auto& scheme = ctx().settingsMenu.loadedColorScheme;
                     static constexpr auto GoodWinrate = 51;
                     static constexpr auto BadWinrate = 39;
                     if (cell.starts_with('+')
                         or cell.starts_with(ctx().localizeText(GameText::Win))
                         or (cell.contains('%') and std::stoi(cell) >= GoodWinrate)) {
-                        if (scheme == "bluish") { return r::Color::DarkGreen(); }
-                        if (scheme == "dracula") { return greenColor(); }
-                        return r::Color::Lime();
+                        return greenColor();
                     }
                     if ((cell.starts_with('-') and "-" != cell and not cell.contains('/'))
                         or cell.starts_with(ctx().localizeText(GameText::Lost))
                         or (cell.contains('%') and std::stoi(cell) <= BadWinrate)) {
-                        if (scheme == "bluish") { return r::Color::Maroon(); }
-                        if (scheme == "lavanda") { return r::Color::Pink(); }
                         return redColor();
                     }
                     if ("0" == cell
@@ -14256,9 +14287,8 @@ auto drawLastTrickOrTalon() -> void
     const auto fps = GetFPS();
     const auto fpsColor = std::invoke([&] {
         if (fps < 15) { return redColor(); }
-        if (fps < 30) { return r::Color::Orange(); }
-        if (ctx().settingsMenu.loadedColorScheme == "dracula") { return greenColor(); }
-        return r::Color::Lime();
+        if (fps < 30) { return yellowColor(); }
+        return greenColor();
     });
     const auto fpsText = r::Text{fmt::format(" FPS {}", fps), fontSize, fpsColor, font, fontSpacing};
     const auto fpsX = borderX - fpsText.MeasureEx().x;
@@ -14271,11 +14301,8 @@ auto drawPing(const r::Vector2& pos, const Font& font, const float fontSize, con
     if (static_cast<int>(ctx().ping.rtt) == Ping::InvalidRtt) { return; }
     const auto ping = static_cast<int>(ctx().ping.rtt);
     const auto pingColor = std::invoke([&] {
-        if (ping <= 200) {
-            if (ctx().settingsMenu.loadedColorScheme == "dracula") { return greenColor(); }
-            return r::Color::Lime();
-        }
-        if (ping <= 600) { return r::Color::Orange(); }
+        if (ping <= 200) { return greenColor(); }
+        if (ping <= 600) { return yellowColor(); }
         return redColor();
     });
     const auto pingText
