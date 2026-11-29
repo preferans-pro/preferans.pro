@@ -384,6 +384,10 @@ auto reconnectPlayer(
     // or another answer of the ready check in
     table.player(playerId).conn.replaceChannel(table.id, ch);
     PREF_DD(table.id, session.playerName, session.playerId, session.id);
+    // the games of the season, for the scoreboard, wherever the player is: in the lobby, at a table or in a game
+    co_await sendUserGames(table, Player::Id{playerId}, ch);
+    // the player may have left, or a newer connection may have taken the seat (it finds `isLeaving` still set)
+    if (not table.isSeated(session)) { co_return; }
     const auto players = pref::players(table);
     // the game of the match is over, and the player hasn't left it yet
     if (table.isMatchPlayed and table.stage == GameStage::UNKNOWN and not table.isGameStarting) {
@@ -418,7 +422,6 @@ auto reconnectPlayer(
     // TODO: combine all the messages in a batch
     // TODO: send SpeechBubble after reconnection
     // TODO: send Offer after reconnection
-    co_await sendUserGames(table, Player::Id{playerId}, ch);
     co_await sendLadderToOne(table, ch);
     // the player may have left or come back with one more connection while the shared state was asked
     if (not table.isSeated(session) or table.stage == GameStage::UNKNOWN) { co_return; }

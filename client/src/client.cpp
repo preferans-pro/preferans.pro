@@ -4176,9 +4176,13 @@ auto setParty(const auto& response) -> void
     ctx().startGameButton.isVisible = ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
 }
 
+auto updateOverallScoreboardTable() -> void;
+
 auto finishLogin(auto& response) -> void
 {
     setParty(response);
+    // the scoreboard opens at once, with the games the client has (none after a logout) until `UserGames` comes
+    updateOverallScoreboardTable();
     ctx().friendsPanel.clear();
     ctx().findFriendsWindow.hide();
     ctx().partyInvitePopUp.invitations.clear();
@@ -5572,8 +5576,13 @@ auto updateOverallScoreboardTable() -> void
     const auto totalGames = std::ssize(games);
     const auto totalWins = rng::count_if(games, std::bind_front(std::less{}, 0), &UserGame::mmr);
     const auto totalLosses = rng::count_if(games, std::bind_front(std::greater{}, 0), &UserGame::mmr);
-    const auto winRate
-        = static_cast<int>((static_cast<float>(totalWins) / static_cast<float>(totalWins + totalLosses)) * 100.f);
+    // none without a game won or lost: the scoreboard opens before the games arrive, and with none in the season
+    const auto winRate = totalWins + totalLosses == 0
+        ? std::string{"-"}
+        : fmt::format(
+              "{}% {}",
+              static_cast<int>((static_cast<float>(totalWins) / static_cast<float>(totalWins + totalLosses)) * 100.f),
+              ctx().localizeText(GameText::WinRate));
     const auto total = [&](auto proj) { return rng::accumulate(games, 0, std::plus{}, proj); };
     auto mmrDiff = games | rv::transform(&UserGame::mmr) | rv::partial_sum(std::plus{}) | rng::to_vector;
     rng::actions::reverse(mmrDiff);
@@ -5588,7 +5597,7 @@ auto updateOverallScoreboardTable() -> void
         {ctx().localizeText(GameText::Total),
          std::string{"-"},
          formatDuration(total(&UserGame::duration)),
-         fmt::format("{}% {}", winRate, ctx().localizeText(GameText::WinRate)),
+         winRate,
          fmt::format("{}", rng::accumulate(games, 0, std::plus{}, &UserGame::mmr)),
          fmt::format("{}/{}/{}", total(&UserGame::dump), total(&UserGame::pool), total(&UserGame::whists)),
          std::format("{}", totalGames)}};
@@ -7837,6 +7846,9 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     ctx().sound.stopAllMusic();
     ctx().clear();
     ctx().scoreSheet.clear();
+    // the games are of the player who logs out, not of the next one
+    ctx().overallScoreboard.userGames.Clear();
+    ctx().overallScoreboard.isVisible = false;
     ctx().isGameStarted = false;
     teardownAudioEngine();
     ctx().hasSubscription = false;

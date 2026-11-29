@@ -225,6 +225,22 @@ TEST_CASE("lobbies")
         }
     }
 
+    SECTION("a player who comes back to the lobby or a party gets the games of the season")
+    {
+        befriend(data, {"anna", "boris"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        REQUIRE(std::size(received<UserGames>(anna)) == 1);
+        REQUIRE(std::size(received<UserGames>(boris)) == 1);
+        // the seat is kept: a new tab of the player in the lobby (no game, nobody to wait for)
+        REQUIRE(std::size(received<UserGames>(test.auth("anna"))) == 1);
+        REQUIRE(test.tableOf("anna")->phase() == TablePhase::Lobby);
+        test.join(test.clientOf(idOf("anna")), boris);
+        REQUIRE(seatedIds(*test.tableOf("boris")) == idsOf({"anna", "boris"}));
+        // and in a party that hasn't started a game
+        REQUIRE(std::size(received<UserGames>(test.auth("boris"))) == 1);
+    }
+
     SECTION("parties get separate tables")
     {
         befriend(data, {"anna", "boris", "clara"});
