@@ -685,6 +685,7 @@ struct SettingsMenu {
     std::string loadedDeck = "atlas";
     std::string loadedLang;
     bool showPingAndFps{};
+    bool showCurrentTime = true;
     bool music = true;
     bool soundEffects = true;
     r::Vector2 grabOffset{};
@@ -13069,7 +13070,7 @@ auto drawSettingsMenu() -> void
     const auto lang = nextPanel(choiceH);
     const auto scheme = nextPanel(SchemeListH);
     const auto deck = nextPanel(choiceH);
-    const auto other = nextPanel(switchH * 2.f + 2.f);
+    const auto other = nextPanel(switchH * 3.f + 4.f);
     const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
     menu.windowBox = r::Rectangle{pos.x, pos.y, SettingsMenu::windowBoxW, profile.y + profile.height + Pad - pos.y};
     if (drawChrome(
@@ -13087,13 +13088,22 @@ auto drawSettingsMenu() -> void
     const auto deckChoice = drawChoices(drawPanel(deck, GameText::Deck, palette), decks, menu.deckIdSelect);
     const auto toggles = drawPanel(other, GameText::Other, palette);
     const auto fpsRow = r::Rectangle{toggles.x, toggles.y, toggles.width, switchH};
-    const auto soundRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
+    const auto timeRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
+    const auto soundRow = r::Rectangle{toggles.x, toggles.y + (switchH + 2.f) * 2.f, toggles.width, switchH};
     r::Rectangle{toggles.x + 8.f, toggles.y + switchH, toggles.width - 16.f, 2.f}.Draw(palette.line);
+    r::Rectangle{toggles.x + 8.f, toggles.y + switchH * 2.f + 2.f, toggles.width - 16.f, 2.f}.Draw(palette.line);
     if (drawSwitch(fpsRow, GameText::ShowFps, menu.showPingAndFps)) {
         if (menu.showPingAndFps) {
             saveToLocalStorage("show_ping_and_fps", "true");
         } else {
             removeFromLocalStorage("show_ping_and_fps");
+        }
+    }
+    if (drawSwitch(timeRow, GameText::ShowCurrentTime, menu.showCurrentTime)) {
+        if (menu.showCurrentTime) {
+            removeFromLocalStorage("show_current_time");
+        } else {
+            saveToLocalStorage("show_current_time", "false");
         }
     }
     if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects)) {
@@ -14645,7 +14655,7 @@ auto drawPingAndFps() -> void
     drawPing({fpsX, y}, font, fontSize, fontSpacing);
 }
 
-// Whether the browser writes the time of day with AM and PM (asked once): the local time is written as the player is
+// Whether the browser writes the time of day with AM and PM (asked once): the current time is written as the player is
 // used to
 [[nodiscard]] auto usesTwelveHourClock() -> bool
 {
@@ -14666,7 +14676,7 @@ auto drawPingAndFps() -> void
 }
 
 // The time of day of the player's computer (the browser's time zone), hours and minutes
-[[nodiscard]] auto localTimeText() -> std::string
+[[nodiscard]] auto currentTimeText() -> std::string
 {
     const auto now = std::time(nullptr);
     auto local = std::tm{};
@@ -14690,17 +14700,20 @@ auto drawPingAndFps() -> void
 [[nodiscard]] auto isTableShown() -> bool;
 
 // The clocks: a chip in the upper row of the toolbar, before its right buttons, of the height and the colors of the
-// buttons. It shows the local time of the player, in the lobby and at the table, and at the table the time of the game
-// too, without its pauses: while the game is paused it stands still, dimmed, with the pause sign instead of the
+// buttons. It shows the current time of the player, in the lobby and at the table, and at the table the time of the
+// game too, without its pauses: while the game is paused it stands still, dimmed, with the pause sign instead of the
 // stopwatch, and after the end of the game it keeps the time of the whole game. Hovering a clock tells which it is.
+// The current time can be hidden in the settings; the chip then holds only the time of the game, if any.
 auto drawClocks() -> void
 {
     if (not ctx().isLoggedIn) { return; }
     const auto now = ctx().window.GetTime();
     const auto& clock = ctx().gameClock;
     const auto showsGame = isTableShown() and clock.hasState;
+    const auto showsTime = ctx().settingsMenu.showCurrentTime;
+    if (not showsTime and not showsGame) { return; }
     const auto isPaused = showsGame and ctx().gamePause.id != 0;
-    const auto localText = localTimeText();
+    const auto timeText = currentTimeText();
     const auto gameText = showsGame ? gameTimeText(clock.seconds(now)) : std::string{};
 
     const auto& font = ctx().fontM;
@@ -14716,9 +14729,10 @@ auto drawClocks() -> void
     const auto clockWidth = [&](const char* icon, const std::string& text) {
         return icons.MeasureText(icon, iconSize, 0.f).x + iconGap + font.MeasureText(text, fontSize, FontSpacing).x;
     };
-    const auto localW = clockWidth(ClockIcon, localText);
+    const auto timeW = showsTime ? clockWidth(ClockIcon, timeText) : 0.f;
     const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
-    const auto width = padX * 2.f + localW + (showsGame ? dividerGap * 2.f + dividerW + gameW : 0.f);
+    const auto hasDivider = showsTime and showsGame;
+    const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
     // before the leftmost of the right buttons of the upper row: LOG OUT (or LEAVE GAME), the ladder, the statistics
     const auto leftmost = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
     const auto box = r::Rectangle{leftmost.x - ToolbarButtonGap - width, leftmost.y, width, leftmost.height};
@@ -14744,20 +14758,24 @@ auto drawClocks() -> void
         return sceneOwnsMouse() and mouse.CheckCollision(r::Rectangle{left, box.y, right - left, box.height});
     };
 
-    const auto localLeft = box.x + padX;
-    const auto localRight = drawClock(localLeft, ClockIcon, Fade(textColor, 0.7f), localText, textColor);
-    if (hovers(box.x, localRight + (showsGame ? dividerGap : padX))) {
-        ctx().tooltip = ctx().localizeText(GameText::LocalTime);
+    // where the time of the game begins, and where its hover begins: the left edge of the chip without the current time
+    auto gameLeft = box.x + padX;
+    auto gameHoverLeft = box.x;
+    if (showsTime) {
+        const auto timeRight = drawClock(box.x + padX, ClockIcon, Fade(textColor, 0.7f), timeText, textColor);
+        if (hovers(box.x, timeRight + (showsGame ? dividerGap : padX))) {
+            ctx().tooltip = ctx().localizeText(GameText::CurrentTime);
+        }
+        if (not showsGame) { return; }
+        const auto dividerX = timeRight + dividerGap;
+        r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(Fade(border, 0.8f));
+        gameLeft = dividerX + dividerW + dividerGap;
+        gameHoverLeft = dividerX;
     }
-    if (not showsGame) { return; }
-
-    const auto dividerX = localRight + dividerGap;
-    r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(Fade(border, 0.8f));
-    const auto gameLeft = dividerX + dividerW + dividerGap;
     const auto gameColor = isPaused ? r::Color{Fade(textColor, 0.55f)} : textColor;
     const auto gameIconColor = isPaused ? redColor() : r::Color{Fade(textColor, 0.7f)};
     std::ignore = drawClock(gameLeft, gameIcon, gameIconColor, gameText, gameColor);
-    if (hovers(dividerX, box.x + box.width)) {
+    if (hovers(gameHoverLeft, box.x + box.width)) {
         ctx().tooltip = ctx().localizeText(isPaused ? GameText::GameTimePaused : GameText::GameTime);
     }
 }
@@ -15356,6 +15374,7 @@ int main(const int argc, const char* const argv[])
     ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) == "true";
     ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) == "true";
     ctx.settingsMenu.showPingAndFps = not std::empty(pref::loadFromLocalStorage("show_ping_and_fps"));
+    ctx.settingsMenu.showCurrentTime = std::empty(pref::loadFromLocalStorage("show_current_time"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
     ctx.settingsMenu.soundEffects = std::empty(pref::loadFromLocalStorage("sound_effects"));
     const auto args = docopt::docopt(pref::usage, {std::next(argv), std::next(argv, argc)});
