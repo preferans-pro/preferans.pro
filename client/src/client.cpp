@@ -2196,10 +2196,24 @@ struct AnnouncementWindow {
     }
 };
 
+struct TooltipRequest {
+    std::string text;
+    League league = LEAGUE_NONE; // the marked badge in the season guide, if shown
+
+    auto operator=(std::string value) -> TooltipRequest&
+    {
+        text = std::move(value);
+        league = LEAGUE_NONE;
+        return *this;
+    }
+
+    auto operator==(const TooltipRequest&) const -> bool = default;
+};
+
 // A tooltip shows, as the browser's do, once the mouse has rested on what has it for a moment; then, while one is
 // shown or was just now, the next one shows at once. A press hides it until the mouse rests again.
 struct TooltipTiming {
-    std::string text; // of the tooltip asked for: what the mouse is on
+    TooltipRequest request; // the tooltip asked for: what the mouse is on
     r::Vector2 restPos{}; // where the mouse rests
     double restSince{}; // since when
     bool isShown{};
@@ -2263,7 +2277,7 @@ struct Context {
     std::unordered_map<PlayerId, int> ladderMmr;
     std::unordered_map<PlayerId, SeasonAwards> ladderAwards;
     int season{};
-    std::string tooltip; // requested during a frame, drawn on top of everything at its end
+    TooltipRequest tooltip; // requested during a frame, drawn on top of everything at its end
     TooltipTiming tooltipTiming; // when the requested tooltip shows: once the mouse rests on what has it
     EMSCRIPTEN_WEBSOCKET_T ws{};
     int leftCardCount = 10;
@@ -7247,27 +7261,34 @@ auto drawWelcomeScreen() -> float
     return ctx().titleBottom;
 }
 
-// A tooltip next to the mouse, kept inside the window
-auto drawTooltip(const std::string& text, const r::Vector2& mousePos) -> void
+// A tooltip next to the mouse, kept inside the window. Returns the origin of its content.
+[[nodiscard]] auto drawTooltipSurface(const r::Vector2& contentSize, const r::Vector2& mousePos) -> r::Vector2
 {
     static constexpr auto padding = 8.f;
     static constexpr auto shift = 12.f;
     static constexpr auto margin = 4.f;
-    const auto textSize = ctx().fontS.MeasureText(text, ctx().fontSizeS(), FontSpacing);
     const auto rect = r::Rectangle{
-        std::min(mousePos.x + shift, VirtualW - textSize.x - padding * 2.f - margin),
-        std::min(mousePos.y + shift, VirtualH - textSize.y - padding * 2.f - margin),
-        textSize.x + padding * 2.f,
-        textSize.y + padding * 2.f,
+        std::min(mousePos.x + shift, VirtualW - contentSize.x - padding * 2.f - margin),
+        std::min(mousePos.y + shift, VirtualH - contentSize.y - padding * 2.f - margin),
+        contentSize.x + padding * 2.f,
+        contentSize.y + padding * 2.f,
     };
     roundedWindowUi::surface(rect, 10.f, getGuiColor(BASE_COLOR_NORMAL), getGuiColor(BORDER_COLOR_NORMAL));
+    return {rect.x + padding, rect.y + padding};
+}
+
+auto drawTooltip(const std::string& text, const r::Vector2& mousePos) -> void
+{
+    const auto textSize = ctx().fontS.MeasureText(text, ctx().fontSizeS(), FontSpacing);
     ctx().fontS.DrawText(
         text,
-        {rect.x + padding, rect.y + padding},
+        drawTooltipSurface(textSize, mousePos),
         ctx().fontSizeS(),
         FontSpacing,
         getGuiColor(LABEL, TEXT_COLOR_NORMAL));
 }
+
+auto drawAwardsTooltip(const TooltipRequest& tooltip, const r::Vector2& mousePos) -> void;
 
 // The tooltip requested during the frame is drawn last, so that nothing covers it, once the mouse has rested on what
 // has it (see `TooltipTiming`)
@@ -7277,15 +7298,16 @@ auto drawPendingTooltip() -> void
     static constexpr auto reshowWithin = 0.3; // seconds after one went away, the next one shows at once
     static constexpr auto restRadius = 6.f; // the mouse moving less still rests (virtual pixels)
     auto& timing = ctx().tooltipTiming;
+    auto tooltip = std::exchange(ctx().tooltip, TooltipRequest{});
     const auto now = ctx().window.GetTime();
     const auto mousePos = r::Mouse::GetPosition();
     const auto hide = [&] {
         if (timing.isShown) { timing.hiddenAt = now; }
         timing.isShown = false;
     };
-    if (std::empty(ctx().tooltip)) {
+    if (std::empty(tooltip.text)) {
         hide();
-        timing.text.clear();
+        timing.request = TooltipRequest{};
         return;
     }
     const auto isPressed = r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT)
@@ -7296,7 +7318,7 @@ auto drawPendingTooltip() -> void
         timing.hiddenAt = -1.0;
         timing.restPos = mousePos;
         timing.restSince = now;
-    } else if (timing.text != ctx().tooltip) {
+    } else if (timing.request != tooltip) {
         const auto isWarm = timing.isShown or (timing.hiddenAt >= 0.0 and now - timing.hiddenAt <= reshowWithin);
         timing.restPos = mousePos;
         timing.restSince = now;
@@ -7305,10 +7327,15 @@ auto drawPendingTooltip() -> void
         timing.restPos = mousePos;
         timing.restSince = now;
     }
-    timing.text = ctx().tooltip;
     if (not timing.isShown and not isPressed and now - timing.restSince >= showDelay) { timing.isShown = true; }
-    if (timing.isShown) { drawTooltip(ctx().tooltip, mousePos); }
-    ctx().tooltip.clear();
+    if (timing.isShown) {
+        if (tooltip.league != LEAGUE_NONE) {
+            drawAwardsTooltip(tooltip, mousePos);
+        } else {
+            drawTooltip(tooltip.text, mousePos);
+        }
+    }
+    timing.request = std::move(tooltip);
 }
 
 inline constexpr auto AgreementsPad = 24.f;
@@ -9893,12 +9920,10 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
 { return nameFontSize <= ctx().fontSizeS() + 0.5f ? ctx().fontLeagueS : ctx().fontLeagueM; }
 
 // NOTE: the font is the C struct on purpose: a temporary `r::Font` made of `GuiGetFont()` would unload the font
-[[nodiscard]] auto makeLeagueBadge(const ::Font& font, const float nameFontSize, const SeasonAwards& awards)
-    -> LeagueBadge
+[[nodiscard]] auto makeLeagueBadge(
+    const ::Font& font, const float nameFontSize, const League league, const std::int32_t titles = 0) -> LeagueBadge
 {
-    const auto league = latestLeague(awards);
     if (league == LEAGUE_NONE) { return {}; }
-    const auto titles = championTitles(awards);
     const auto& iconFont = leagueIconFont(nameFontSize);
     auto result = LeagueBadge{};
     result.league = league;
@@ -9923,6 +9948,10 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     result.size = r::Vector2{std::max(height, std::round(contentW + result.fontSize * 0.8f)), height};
     return result;
 }
+
+[[nodiscard]] auto makeLeagueBadge(const ::Font& font, const float nameFontSize, const SeasonAwards& awards)
+    -> LeagueBadge
+{ return makeLeagueBadge(font, nameFontSize, latestLeague(awards), championTitles(awards)); }
 
 // The room a badge takes after a name, nothing without a league
 [[nodiscard]] auto leagueBadgeRoom(const LeagueBadge& badge, const float gap) -> float
@@ -10017,11 +10046,68 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
     return fmt::format("{}", fmt::join(lines, "\n"));
 }
 
-// Hovering a badge tells the leagues of every season
-auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards) -> void
+// Keep the season results above a guide to all the leagues, from Bronze to Champion.
+auto drawAwardsTooltip(const TooltipRequest& tooltip, const r::Vector2& mousePos) -> void
+{
+    static constexpr auto cellPadX = 10.f;
+    static constexpr auto cellPadY = 7.f;
+    static constexpr auto cellGap = 6.f;
+    static constexpr auto labelGap = 6.f;
+    static constexpr auto dividerGap = 10.f;
+    static constexpr auto dividerH = 2.f;
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    const auto ink = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto historySize = font.MeasureText(tooltip.text, size, FontSpacing);
+
+    struct Entry {
+        LeagueBadge badge;
+        std::string label;
+        r::Vector2 labelSize;
+    };
+    auto entries = std::array<Entry, LEAGUE_CHAMPION - LEAGUE_BRONZE + 1>{};
+    auto cellW = 0.f;
+    auto badgeH = 0.f;
+    auto labelH = 0.f;
+    for (auto&& [i, entry] : entries | rv::enumerate) {
+        const auto league = static_cast<League>(LEAGUE_BRONZE + i);
+        entry.badge = makeLeagueBadge(font, ctx().fontSizeM(), league);
+        entry.label = leagueText(league);
+        entry.labelSize = font.MeasureText(entry.label, size, FontSpacing);
+        cellW = std::max(cellW, std::max(entry.badge.size.x, entry.labelSize.x) + cellPadX * 2.f);
+        badgeH = std::max(badgeH, entry.badge.size.y);
+        labelH = std::max(labelH, entry.labelSize.y);
+    }
+    const auto cellH = cellPadY * 2.f + badgeH + labelGap + labelH;
+    const auto guideW = (cellW + cellGap) * static_cast<float>(std::size(entries)) - cellGap;
+    const auto contentW = std::max(historySize.x, guideW);
+    const auto guideOffset = historySize.y + dividerGap * 2.f + dividerH;
+    const auto pos = drawTooltipSurface({contentW, guideOffset + cellH}, mousePos);
+    font.DrawText(tooltip.text, pos, size, FontSpacing, ink);
+    r::Rectangle{pos.x, pos.y + historySize.y + dividerGap, contentW, dividerH}.Draw(Fade(ink, 0.24f));
+
+    const auto y = pos.y + guideOffset;
+    auto x = pos.x + (contentW - guideW) * 0.5f;
+    for (const auto& entry : entries) {
+        if (entry.badge.league == tooltip.league) {
+            roundedWindowUi::surface({x, y, cellW, cellH}, 8.f, Fade(ink, 0.12f), Fade(ink, 0.65f), 2.f);
+        }
+        const auto centerX = x + cellW * 0.5f;
+        drawLeagueBadge(font, entry.badge, centerX - entry.badge.size.x * 0.5f, y + cellPadY + badgeH * 0.5f);
+        font.DrawText(
+            entry.label,
+            {centerX - entry.labelSize.x * 0.5f, y + cellPadY + badgeH + labelGap},
+            size,
+            FontSpacing,
+            ink);
+        x += cellW + cellGap;
+    }
+}
+
+auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards, const League league) -> void
 {
     if (not hasArea(badgeRect) or not r::Mouse::GetPosition().CheckCollision(badgeRect)) { return; }
-    ctx().tooltip = formatAwards(awards);
+    ctx().tooltip = TooltipRequest{.text = formatAwards(awards), .league = league};
 }
 
 // The friends panel, at the right of the lobby (drawFriendsPanel)
@@ -10246,7 +10332,7 @@ auto drawConnectedPlayers() -> void
                   center.x + radius * std::numbers::sqrt2_v<float> * 0.5f - badge.size.x * 0.5f,
                   center.y + radius * std::numbers::sqrt2_v<float> * 0.5f);
         // Not when a window, e.g., the ladder, covers the badge
-        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards); }
+        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards, badge.league); }
         if (seat.disconnected) {
             drawConnectionBadge(connectionBadgeText(seat), {center.x, y + maxSide}, x, x + tileW);
         }
@@ -16173,7 +16259,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 row.name, {nameX, centerY - nameSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, textColor);
             const auto badgeRect = drawLeagueBadge(ctx().fontS, row.badge, nameX + nameSize.x + badgeGap, centerY);
             if (ownsMouse(WindowId::Ladder) and r::Mouse::GetPosition().CheckCollision(clip)) {
-                showAwardsTooltip(badgeRect, row.awards);
+                showAwardsTooltip(badgeRect, row.awards, row.badge.league);
                 const auto placeRect = r::Rectangle{barX, y, placeX - barX + placeSize.x, rowH};
                 if (row.live != LEAGUE_NONE and r::Mouse::GetPosition().CheckCollision(placeRect)) {
                     ctx().tooltip = fmt::format(
@@ -16320,7 +16406,7 @@ auto drawLadder() -> void
                     + static_cast<float>(GetTextWidth(left.c_str()));
                 const auto badgeRect
                     = drawLeagueBadge(ctx().fontS, badge, leftTextEndX + badgeGap, rowTop + rowH * 0.5f);
-                if (ownsMouse(WindowId::Ladder)) { showAwardsTooltip(badgeRect, awards); }
+                if (ownsMouse(WindowId::Ladder)) { showAwardsTooltip(badgeRect, awards, badge.league); }
                 const auto color
                     = mmrValue > 0 ? greenColor() : (mmrValue < 0 ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL));
                 ctx().fontS.DrawText(
