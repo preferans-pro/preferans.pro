@@ -4410,7 +4410,7 @@ auto connectWithToken(TestServer& test, const std::string_view name) -> Client&
 
 // The server on many game threads: a table, a connection and the shared state run on a strand each, so the tables
 // run at once while the steps of one table take turns
-TEST_CASE("the leaderboard")
+TEST_CASE("the ladder")
 {
     auto test = TestServer{};
     auto& server = test.server;
@@ -4442,10 +4442,10 @@ TEST_CASE("the leaderboard")
     auto& player = test.auth("p55");
     const auto idOf = [&](const int i) { return ids.at(static_cast<std::size_t>(i)); };
     const auto ask = [&](Client& client, const std::vector<std::string>& others) {
-        auto request = makeFrom<LeaderboardRequest>(client.id);
+        auto request = makeFrom<LadderStandingsRequest>(client.id);
         for (const auto& other : others) { request.add_player_ids(other); }
         test.send(client, request);
-        const auto result = received<Leaderboard>(client);
+        const auto result = received<LadderStandings>(client);
         REQUIRE_FALSE(std::empty(result));
         return result.back();
     };
@@ -4455,8 +4455,8 @@ TEST_CASE("the leaderboard")
         const auto board = ask(player, {idOf(59), "nobody", player.id, idOf(3), idOf(4)});
         REQUIRE(board.season() == 2);
         REQUIRE(board.ranked() == Players - 1);
-        REQUIRE(board.top_size() == MaxLeaderboardTop);
-        for (auto i = 0; i < MaxLeaderboardTop; ++i) {
+        REQUIRE(board.top_size() == MaxLadderTop);
+        for (auto i = 0; i < MaxLadderTop; ++i) {
             const auto& entry = board.top(i);
             REQUIRE(entry.player_name() == nameOf(i));
             REQUIRE(entry.place() == i + 1);
@@ -4535,8 +4535,8 @@ TEST_CASE("the leaderboard")
     SECTION("a request is of the player of the connection only")
     {
         auto& other = test.auth("p10");
-        test.send(other, makeFrom<LeaderboardRequest>(player.id));
-        REQUIRE(std::empty(received<Leaderboard>(other)));
+        test.send(other, makeFrom<LadderStandingsRequest>(player.id));
+        REQUIRE(std::empty(received<LadderStandings>(other)));
     }
 }
 
@@ -4673,9 +4673,9 @@ TEST_CASE("the strands")
                     co_await send(*mover, makePlayCard(playerId, card));
                 }
                 // the standings of everyone, while the deals of the tables change them
-                auto leaderboard = makeFrom<LeaderboardRequest>(mover->id);
-                for (auto i = 0uz; i < NumberOfPlayers; ++i) { leaderboard.add_player_ids(clientAt(i).id); }
-                co_await send(*mover, leaderboard);
+                auto request = makeFrom<LadderStandingsRequest>(mover->id);
+                for (auto i = 0uz; i < NumberOfPlayers; ++i) { request.add_player_ids(clientAt(i).id); }
+                co_await send(*mover, request);
             }
         };
         auto work = std::vector<task<>>{};
@@ -4707,12 +4707,12 @@ TEST_CASE("the strands")
         }
         // one game each ranks everyone who played
         auto& asking = *clients.front();
-        test.send(asking, makeFrom<LeaderboardRequest>(asking.id));
-        const auto leaderboard = received<Leaderboard>(asking).back();
-        REQUIRE(leaderboard.ranked() == static_cast<std::int32_t>(std::size(clients)));
-        REQUIRE(leaderboard.top_size() == MaxLeaderboardTop);
-        REQUIRE(leaderboard.players(0).games() == 1);
-        REQUIRE(leaderboard.players(0).place() > 0);
+        test.send(asking, makeFrom<LadderStandingsRequest>(asking.id));
+        const auto standings = received<LadderStandings>(asking).back();
+        REQUIRE(standings.ranked() == static_cast<std::int32_t>(std::size(clients)));
+        REQUIRE(standings.top_size() == MaxLadderTop);
+        REQUIRE(standings.players(0).games() == 1);
+        REQUIRE(standings.players(0).place() > 0);
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
         const auto stored = loadGameData(server.shared.store.path);
         REQUIRE(std::size(stored.games()) == Tables);

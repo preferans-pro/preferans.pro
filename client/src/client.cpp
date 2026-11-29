@@ -743,7 +743,7 @@ struct ScoreSheetMenu {
     }
 };
 
-struct SpeechBubbleMenu {
+struct PhrasesMenu {
     static constexpr auto windowBoxW = layout::DialogW;
     static constexpr auto ListViewW = windowBoxW - (layout::Pad + layout::PanelPad) * 2.f;
     static constexpr auto SendCooldownInSec = 10;
@@ -768,7 +768,7 @@ struct SpeechBubbleMenu {
     r::Rectangle windowBox{};
 };
 
-struct OverallScoreboard {
+struct Scoreboard {
     using Table = std::vector<std::vector<std::string>>;
     float windowBoxW{};
     bool isVisible{};
@@ -786,7 +786,7 @@ struct LadderMenu {
     bool isVisible{};
     // The standings of everyone in the current season, asked for when the window opens and after every deal while it
     // is open. Without them (yet), the window ranks the players at the table.
-    std::optional<Leaderboard> leaderboard;
+    std::optional<LadderStandings> standings;
     r::Vector2 scroll{};
     r::Rectangle scrollView{};
     r::Vector2 grabOffset{};
@@ -1024,7 +1024,7 @@ struct SignUp {
 };
 
 // What the toolbar's last button asks: to log out in the lobby, to leave the game during one
-enum class LogoutMode { LogOut, LeaveGame };
+enum class LogoutMode { LogOut, AbandonGame };
 
 namespace roundedWindowUi {
 
@@ -1534,7 +1534,7 @@ struct TimeControl {
 // A game that ends before its last deal, because a player has run out of time (LostOnTime) or has left it
 // (PlayerLeft), told to everyone at the table until they close it: who, and what it costs them in a match
 struct GameOverWindow {
-    enum class Reason : std::uint8_t { LostOnTime, Left };
+    enum class Reason : std::uint8_t { LostOnTime, Abandoned };
 
     bool isVisible{};
     Reason reason = Reason::LostOnTime;
@@ -1843,8 +1843,8 @@ struct Context {
     VirtualKeyboard virtualKeyboard;
     KeyInputs keyInputs;
     ScoreSheetMenu scoreSheet;
-    SpeechBubbleMenu speechBubbleMenu;
-    OverallScoreboard overallScoreboard;
+    PhrasesMenu phrasesMenu;
+    Scoreboard scoreboard;
     LadderMenu ladderMenu;
     MiserCardsPanel miserCardsPanel;
     LogoutMessage logoutMessage;
@@ -4085,9 +4085,9 @@ auto sendFriendsRequest() -> void
 }
 
 // The standings of the current season, with the rows of the other players at the table
-auto sendLeaderboardRequest() -> void
+auto sendLadderStandingsRequest() -> void
 {
-    auto request = LeaderboardRequest{};
+    auto request = LadderStandingsRequest{};
     request.set_player_id(ctx().myPlayerId);
     for (const auto& player : ctx().players | rv::values) {
         if (player.id != ctx().myPlayerId) { request.add_player_ids(player.id); }
@@ -4337,13 +4337,13 @@ auto setParty(const auto& response) -> void
     ctx().startGameButton.isVisible = ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
 }
 
-auto updateOverallScoreboardTable() -> void;
+auto updateScoreboardTable() -> void;
 
 auto finishLogin(auto& response) -> void
 {
     setParty(response);
     // the scoreboard opens at once, with the games the client has (none after a logout) until `UserGames` comes
-    updateOverallScoreboardTable();
+    updateScoreboardTable();
     ctx().friendsPanel.clear();
     ctx().findFriendsWindow.hide();
     ctx().partyInvitePopUp.invitations.clear();
@@ -4863,7 +4863,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     if (playerId == ctx().myPlayerId) {
         ctx().gameOverWindow
             = {.isVisible = true,
-               .reason = GameOverWindow::Reason::Left,
+               .reason = GameOverWindow::Reason::Abandoned,
                .playerId = playerId,
                .playerName = ctx().myPlayer().name,
                .penalty = playerLeft->mmr_penalty(),
@@ -4873,7 +4873,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     if (ctx().isGameStarted) {
         ctx().gameOverWindow
             = {.isVisible = true,
-               .reason = GameOverWindow::Reason::Left,
+               .reason = GameOverWindow::Reason::Abandoned,
                .playerId = playerId,
                .playerName = ctx().player(playerId).name,
                .penalty = playerLeft->mmr_penalty(),
@@ -5143,8 +5143,8 @@ auto handlePartyState(const Message& msg) -> void
     if (not state) { return; }
     if (const auto& error = state->error(); not std::empty(error)) {
         PREF_DW(error);
-        // The player stays where they were. In a game it is the refusal of LEAVE GAME, told at the table.
-        showPartyNotice(localizePartyError(error), ctx().isGameStarted ? GameText::LeaveGameTitle : GameText::PARTY);
+        // The player stays where they were. In a game it is the refusal of ABANDON GAME, told at the table.
+        showPartyNotice(localizePartyError(error), ctx().isGameStarted ? GameText::AbandonGameTitle : GameText::PARTY);
         return;
     }
     ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
@@ -5267,10 +5267,10 @@ auto handleDealCards(const Message& msg) -> void
     if (shouldAnimateHandReveal) { startHandRevealAnimation(playerId); }
 }
 
-auto closeScoreSheetAndOverallScoreboard() -> void
+auto closeScoreSheetAndScoreboard() -> void
 {
     ctx().scoreSheet.isVisible = false;
-    ctx().overallScoreboard.isVisible = false;
+    ctx().scoreboard.isVisible = false;
 }
 
 [[nodiscard]] auto isAllPassGame() -> bool
@@ -5364,23 +5364,23 @@ auto handlePlayerTurn(const Message& msg) -> void
     if (ctx().stage == WITHOUT_TALON) {
         ctx().bidding.rank -= 7;
         ctx().bidding.isVisible = true;
-        closeScoreSheetAndOverallScoreboard();
+        closeScoreSheetAndScoreboard();
         return;
     }
     if (ctx().stage == BIDDING) {
         ctx().bidding.isVisible = true;
-        closeScoreSheetAndOverallScoreboard();
+        closeScoreSheetAndScoreboard();
         return;
     }
     if (ctx().stage == WHISTING) {
         ctx().whisting.canHalfWhist = playerTurn->can_half_whist();
         ctx().whisting.isVisible = true;
-        closeScoreSheetAndOverallScoreboard();
+        closeScoreSheetAndScoreboard();
         return;
     }
     if (ctx().stage == HOW_TO_PLAY) {
         ctx().howToPlay.isVisible = true;
-        closeScoreSheetAndOverallScoreboard();
+        closeScoreSheetAndScoreboard();
         return;
     }
 }
@@ -5791,8 +5791,7 @@ auto handleSpeechBubble(const Message& msg) -> void
     const auto speechBubble = makeMethod<SpeechBubble>(msg);
     if (not speechBubble) { return; }
     PREF_D("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
-    ctx().speechBubbleMenu.text.insert_or_assign(
-        std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
+    ctx().phrasesMenu.text.insert_or_assign(std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
 }
 
 auto handleAudioSignal(const Message& msg) -> void
@@ -5835,9 +5834,9 @@ auto handlePingPong(const Message& msg) -> void
     ctx().ping.sentAt.erase(id);
 }
 
-auto updateOverallScoreboardTable() -> void
+auto updateScoreboardTable() -> void
 {
-    const auto& games = ctx().overallScoreboard.userGames.games();
+    const auto& games = ctx().scoreboard.userGames.games();
     const auto totalGames = std::ssize(games);
     const auto totalWins = rng::count_if(games, std::bind_front(std::less{}, 0), &UserGame::mmr);
     const auto totalLosses = rng::count_if(games, std::bind_front(std::greater{}, 0), &UserGame::mmr);
@@ -5851,7 +5850,7 @@ auto updateOverallScoreboardTable() -> void
     const auto total = [&](auto proj) { return rng::accumulate(games, 0, std::plus{}, proj); };
     auto mmrDiff = games | rv::transform(&UserGame::mmr) | rv::partial_sum(std::plus{}) | rng::to_vector;
     rng::actions::reverse(mmrDiff);
-    ctx().overallScoreboard.table = OverallScoreboard::Table{
+    ctx().scoreboard.table = Scoreboard::Table{
         {ctx().localizeText(GameText::Date),
          ctx().localizeText(GameText::Time),
          ctx().localizeText(GameText::Duration),
@@ -5882,7 +5881,7 @@ auto updateOverallScoreboardTable() -> void
                   game.game_type() == GameType::RANKED ? ctx().localizeText(GameText::Ranked)
                                                        : ctx().localizeText(GameText::Normal)};
           });
-    std::ranges::copy(view, std::back_inserter(ctx().overallScoreboard.table));
+    std::ranges::copy(view, std::back_inserter(ctx().scoreboard.table));
 }
 
 auto handleUserGames(const Message& msg) -> void
@@ -5890,8 +5889,8 @@ auto handleUserGames(const Message& msg) -> void
     auto userGames = makeMethod<UserGames>(msg);
     if (not userGames) { return; }
     PREF_D();
-    ctx().overallScoreboard.userGames = std::move(*userGames);
-    updateOverallScoreboardTable();
+    ctx().scoreboard.userGames = std::move(*userGames);
+    updateScoreboardTable();
 }
 
 auto handleLadder(const Message& msg) -> void
@@ -5910,14 +5909,14 @@ auto handleLadder(const Message& msg) -> void
         ctx().player(playerId).awards = awards;
     }
     // it comes after every deal: the standings have changed
-    if (ctx().ladderMenu.isVisible) { sendLeaderboardRequest(); }
+    if (ctx().ladderMenu.isVisible) { sendLadderStandingsRequest(); }
 }
 
-auto handleLeaderboard(const Message& msg) -> void
+auto handleLadderStandings(const Message& msg) -> void
 {
-    auto leaderboard = makeMethod<Leaderboard>(msg);
-    if (not leaderboard) { return; }
-    ctx().ladderMenu.leaderboard = std::move(*leaderboard);
+    auto standings = makeMethod<LadderStandings>(msg);
+    if (not standings) { return; }
+    ctx().ladderMenu.standings = std::move(*standings);
 }
 
 auto handleOpenTalon(const Message& msg) -> void
@@ -6017,7 +6016,7 @@ auto updateWindowSize() -> void
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
-    PREF_X(Leaderboard) \
+    PREF_X(LadderStandings) \
     PREF_X(LeaveParty) \
     PREF_X(LoginResponse) \
     PREF_X(LostOnTime) \
@@ -8218,12 +8217,12 @@ struct AbandonQuestion {
 [[nodiscard]] auto logoutMessageRect() noexcept -> r::Rectangle
 {
     auto rect = makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos);
-    if (ctx().logoutMessage.mode == LogoutMode::LeaveGame) { rect.height = abandonQuestion().height; }
+    if (ctx().logoutMessage.mode == LogoutMode::AbandonGame) { rect.height = abandonQuestion().height; }
     return rect;
 }
 
 [[nodiscard]] auto currentLogoutMode() -> LogoutMode
-{ return ctx().isGameStarted ? LogoutMode::LeaveGame : LogoutMode::LogOut; }
+{ return ctx().isGameStarted ? LogoutMode::AbandonGame : LogoutMode::LogOut; }
 
 [[nodiscard]] auto talonDiscardPopUpRect() noexcept -> r::Rectangle
 { return makeMessageBoxRectFromTopLeft(ctx().talonDiscardPopUp.windowBoxPos); }
@@ -8307,8 +8306,8 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     ctx().clear();
     ctx().scoreSheet.clear();
     // the games are of the player who logs out, not of the next one
-    ctx().overallScoreboard.userGames.Clear();
-    ctx().overallScoreboard.isVisible = false;
+    ctx().scoreboard.userGames.Clear();
+    ctx().scoreboard.isVisible = false;
     ctx().isGameStarted = false;
     teardownAudioEngine();
     ctx().hasSubscription = false;
@@ -8329,14 +8328,14 @@ auto drawLogoutMessage() -> void
         message.isVisible = false;
         return;
     }
-    const auto isLeaving = message.mode == LogoutMode::LeaveGame;
+    const auto isAbandoning = message.mode == LogoutMode::AbandonGame;
     const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        if (isLeaving) {
+        if (isAbandoning) {
             // the text drawn by hand, the buttons by the message box, which is given no text
             const auto rect = logoutMessageRect();
             const auto clickedBox = roundedWindowUi::drawMessageBox(
-                WindowId::Logout, rect, GameText::LeaveGameTitle, {}, buttons, LeaveGameIcon);
+                WindowId::Logout, rect, GameText::AbandonGameTitle, {}, buttons, AbandonGameIcon);
             if (clickedBox == 0) { return clickedBox; } // closed
             const auto question = abandonQuestion();
             const auto& font = ctx().fontS;
@@ -8364,7 +8363,7 @@ auto drawLogoutMessage() -> void
     if (clicked == PREF_NO_CLICK) { return; }
     message.isVisible = false;
     if (clicked != PREF_OK_CLICK) { return; } // No, or the cross of the window
-    if (isLeaving) {
+    if (isAbandoning) {
         sendLeaveParty();
     } else {
         sendLogout();
@@ -8869,10 +8868,10 @@ auto drawGameOverWindow() -> void
     static constexpr auto width = layout::DialogW;
     // A match punishes the one who ran out or left, who is told so; a party of friends doesn't, and everyone is told
     // the same of the one who ran out. The one who leaves is told that they did, in a party too: they chose it.
-    const auto isLeft = window.reason == GameOverWindow::Reason::Left;
-    const auto icon = isLeft ? LeaveGameIcon : HourglassEndIcon;
+    const auto isAbandoned = window.reason == GameOverWindow::Reason::Abandoned;
+    const auto icon = isAbandoned ? AbandonGameIcon : HourglassEndIcon;
     const auto hasPenalty = window.penalty > 0;
-    const auto isMine = window.playerId == ctx().myPlayerId and (hasPenalty or isLeft);
+    const auto isMine = window.playerId == ctx().myPlayerId and (hasPenalty or isAbandoned);
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
@@ -8882,8 +8881,8 @@ auto drawGameOverWindow() -> void
     // it), so that nothing after it reads as the whole result. The name, wherever it is, in yellow: it is what matters.
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     const auto leadFormat = std::invoke([&] {
-        if (isMine) { return isLeft ? GameText::YouLeftTheGame : GameText::YourTimeRanOut; }
-        if (isLeft) { return GameText::PlayerLeftTheGame; }
+        if (isMine) { return isAbandoned ? GameText::YouAbandonedTheGame : GameText::YourTimeRanOut; }
+        if (isAbandoned) { return GameText::PlayerAbandonedTheGame; }
         return hasPenalty ? GameText::PlayerLostOnTime : GameText::PlayerTimeRanOut;
     });
     const auto endFormat = std::invoke([&] {
@@ -8907,10 +8906,10 @@ auto drawGameOverWindow() -> void
         + penaltyH
         + rowH;
     window.rect = r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
-    const auto title = isLeft ? GameText::GameOver
-        : isMine              ? GameText::YouLostOnTimeTitle
-        : hasPenalty          ? GameText::LostOnTimeTitle
-                              : GameText::TimeIsUpTitle;
+    const auto title = isAbandoned ? GameText::GameOver
+        : isMine                   ? GameText::YouLostOnTimeTitle
+        : hasPenalty               ? GameText::LostOnTimeTitle
+                                   : GameText::TimeIsUpTitle;
     if (roundedWindowUi::drawChrome(WindowId::GameOver, window.rect, title, icon)) {
         window.isVisible = false;
         return;
@@ -10059,9 +10058,9 @@ auto drawFindFriendsWindow() -> void
     });
 }
 
-// The refusal of LEAVE GAME is the only notice told at the table; the others wait for the lobby
+// The refusal of ABANDON GAME is the only notice told at the table; the others wait for the lobby
 [[nodiscard]] auto isLeaveRefusal() -> bool
-{ return ctx().partyNotice.title == GameText::LeaveGameTitle; }
+{ return ctx().partyNotice.title == GameText::AbandonGameTitle; }
 
 // at the table there is no place between the title and the players: where its decisions are
 [[nodiscard]] auto partyPopUpRect() -> r::Rectangle
@@ -10071,7 +10070,7 @@ auto drawPartyPopUp(const std::string& message, const std::string& buttons, cons
     -> int
 {
     const auto rect = partyPopUpRect();
-    const auto icon = titleText == GameText::LeaveGameTitle ? LeaveGameIcon : HandshakeIcon;
+    const auto icon = titleText == GameText::AbandonGameTitle ? AbandonGameIcon : HandshakeIcon;
     return withGuiFont(ctx().fontS, [&] {
         return roundedWindowUi::drawMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
     });
@@ -11248,16 +11247,14 @@ using PhraseSet = std::array<std::vector<std::string>, std::to_underlying(GameLa
 
 auto drawSpeechBubble(const r::Vector2& tip, const PlayerId& playerId, const DrawPosition drawPosition) -> void
 {
-    if (not ctx().speechBubbleMenu.text.contains(playerId) or std::empty(ctx().speechBubbleMenu.text[playerId])) {
-        return;
-    }
-    drawSpeechBubbleText(tip, localizePhrase(ctx().speechBubbleMenu.text[playerId]), drawPosition);
+    if (not ctx().phrasesMenu.text.contains(playerId) or std::empty(ctx().phrasesMenu.text[playerId])) { return; }
+    drawSpeechBubbleText(tip, localizePhrase(ctx().phrasesMenu.text[playerId]), drawPosition);
     waitFor(
         5s,
         [](void* ud) {
             auto id = static_cast<PlayerId*>(ud);
             auto _ = gsl::finally([&] { delete id; });
-            ctx().speechBubbleMenu.text.erase(*id);
+            ctx().phrasesMenu.text.erase(*id);
         },
         new PlayerId{playerId});
 }
@@ -11856,12 +11853,12 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
         SettingsIcon,
         EnterFullScreenIcon,
         ExitFullScreenIcon,
-        SpeechBubbleIcon,
-        OverallScoreboardIcon,
+        PhrasesIcon,
+        ScoreboardIcon,
         LadderIcon,
         StatIcon,
         LogoutIcon,
-        LeaveGameIcon,
+        AbandonGameIcon,
         HandshakeIcon,
         PauseIcon,
         MicOnIcon,
@@ -12162,14 +12159,14 @@ auto drawVirtualKeyboardButton() -> void
     drawMenuButton(ctx().virtualKeyboard, 3, KeyboardIcon, GameText::ToolbarKeyboard);
 }
 
-auto drawOverallScoreboardButton() -> void
-{ drawMenuButton(ctx().overallScoreboard, 3, OverallScoreboardIcon, GameText::ToolbarScoreboard); }
+auto drawScoreboardButton() -> void
+{ drawMenuButton(ctx().scoreboard, 3, ScoreboardIcon, GameText::ToolbarScoreboard); }
 
 auto drawScoreSheetButton() -> void
 { drawMenuButton(ctx().scoreSheet, 4, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
 
-auto drawSpeechBubbleButton() -> void
-{ drawMenuButton(ctx().speechBubbleMenu, 5, SpeechBubbleIcon, GameText::ToolbarPhrasesAndMessages); }
+auto drawPhrasesButton() -> void
+{ drawMenuButton(ctx().phrasesMenu, 5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages); }
 
 auto drawGoDownButton() -> void
 {
@@ -12206,7 +12203,7 @@ auto drawHandshakeOfferButton() -> void
     });
 }
 
-// LOG OUT in the lobby, LEAVE GAME (a door) during a game; the confirmation keeps the mode it was opened in
+// LOG OUT in the lobby, ABANDON GAME (a door) during a game; the confirmation keeps the mode it was opened in
 auto drawLogoutButton() -> void
 {
     if (not ctx().isLoggedIn) { return; }
@@ -12215,8 +12212,8 @@ auto drawLogoutButton() -> void
     withGuiState(STATE_PRESSED, isAsking, [&] {
         drawToolbarButton(
             1,
-            mode == LogoutMode::LeaveGame ? LeaveGameIcon : LogoutIcon,
-            mode == LogoutMode::LeaveGame ? GameText::ToolbarLeaveGame : GameText::ToolbarLogOut,
+            mode == LogoutMode::AbandonGame ? AbandonGameIcon : LogoutIcon,
+            mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame : GameText::ToolbarLogOut,
             [&] {
                 ctx().logoutMessage.isVisible = true;
                 ctx().logoutMessage.mode = mode;
@@ -12845,7 +12842,7 @@ auto drawLadderButton() -> void
             GameText::ToolbarLadder,
             [&] {
                 ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible;
-                if (ctx().ladderMenu.isVisible) { sendLeaderboardRequest(); }
+                if (ctx().ladderMenu.isVisible) { sendLadderStandingsRequest(); }
             },
             false);
     });
@@ -12854,10 +12851,10 @@ auto drawLadderButton() -> void
 auto speechBubbleCooldown() -> void
 {
     waitFor(1s, [] {
-        --ctx().speechBubbleMenu.cooldown;
-        if (ctx().speechBubbleMenu.cooldown <= 0) {
-            ctx().speechBubbleMenu.cooldown = SpeechBubbleMenu::SendCooldownInSec;
-            ctx().speechBubbleMenu.isSendButtonActive = true;
+        --ctx().phrasesMenu.cooldown;
+        if (ctx().phrasesMenu.cooldown <= 0) {
+            ctx().phrasesMenu.cooldown = PhrasesMenu::SendCooldownInSec;
+            ctx().phrasesMenu.isSendButtonActive = true;
             return;
         }
         speechBubbleCooldown();
@@ -12935,10 +12932,10 @@ auto speechBubbleCooldown() -> void
         | rng::to_vector;
 }
 
-auto drawSpeechBubbleMenu() -> void
+auto drawPhrasesMenu() -> void
 {
     using namespace roundedWindowUi;
-    auto& menu = ctx().speechBubbleMenu;
+    auto& menu = ctx().phrasesMenu;
     if (not menu.isVisible) { return; }
     static constexpr auto inputH = layout::ControlH;
     static constexpr auto inset = Pad + PanelPad;
@@ -12959,26 +12956,25 @@ auto drawSpeechBubbleMenu() -> void
         activeIndex = -1;
     }
     const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
-    const auto phrasesToShow = std::min(SpeechBubbleMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
-    const auto phrasesListViewH = SpeechBubbleMenu::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
+    const auto phrasesToShow = std::min(PhrasesMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
+    const auto phrasesListViewH = PhrasesMenu::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
     // SEND under the panel, as wide as the window's content, as PROFILE in the settings
     const auto sendButton = r::Rectangle{
         menu.windowBoxPos.x + Pad,
         phrasesListView.y + phrasesListViewH + PanelPad + Gap,
-        SpeechBubbleMenu::windowBoxW - Pad * 2.f,
+        PhrasesMenu::windowBoxW - Pad * 2.f,
         layout::ControlH};
-    const auto height = SpeechBubbleMenu::windowBoxH(phrasesListViewH);
-    menu.windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, SpeechBubbleMenu::windowBoxW, height};
+    const auto height = PhrasesMenu::windowBoxH(phrasesListViewH);
+    menu.windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, PhrasesMenu::windowBoxW, height};
     const auto palette = currentPalette();
-    if (drawChrome(
-            WindowId::Phrases, menu.windowBox, GameText::Phrases, SpeechBubbleIcon, CloseButton::Enabled, &palette)) {
+    if (drawChrome(WindowId::Phrases, menu.windowBox, GameText::Phrases, PhrasesIcon, CloseButton::Enabled, &palette)) {
         menu.isVisible = false;
         return;
     }
 
     // Frame the editor and list together; raygui still owns editing, selection and scrolling.
     const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
-    panelSurface(r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, panelH} + PanelPad, palette);
+    panelSurface(r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, panelH} + PanelPad, palette);
     withGuiFont(ctx().fontS, [&] {
         // what SEND sends: the selected phrase, or else what is typed, as a message of the player's own
         const auto sendLabel = std::invoke([&] {
@@ -12989,7 +12985,7 @@ auto drawSpeechBubbleMenu() -> void
         const auto sendText
             = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
         // typed in while the window is the one on top that takes the keys
-        const auto inputBox = r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, inputH};
+        const auto inputBox = r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH};
         drawTextBox(inputBox, std::data(input), static_cast<int>(input.size()), hasKeyboard(WindowId::Phrases));
         // the empty field tells its two uses, in gray, past the caret
         if (std::empty(typed)) {
@@ -13011,7 +13007,7 @@ auto drawSpeechBubbleMenu() -> void
         }
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             drawList(
-                {phrasesListView.x, phrasesListView.y, SpeechBubbleMenu::ListViewW, phrasesListViewH},
+                {phrasesListView.x, phrasesListView.y, PhrasesMenu::ListViewW, phrasesListViewH},
                 joinedPhrases,
                 scrollIndex,
                 activeIndex);
@@ -13239,7 +13235,7 @@ auto drawSettingsMenu() -> void
     // Apply choices once the window has been drawn, so all its labels use the same language for the frame.
     if (langChoice != menu.langIdSelect) {
         loadLang(localizeText(langs[static_cast<std::size_t>(langChoice)], GameLang::English));
-        updateOverallScoreboardTable();
+        updateScoreboardTable();
     }
     if (schemeChoice != menu.colorSchemeIdSelect) {
         loadColorScheme(localizeText(Schemes[static_cast<std::size_t>(schemeChoice)].first, GameLang::English));
@@ -13932,24 +13928,23 @@ auto drawScoreSheet() -> void
     // drawDebugDot(a34, "a34");
 }
 
-auto drawOverallScoreboard() -> void
+auto drawScoreboard() -> void
 {
-    if (not ctx().overallScoreboard.isVisible or std::size(ctx().overallScoreboard.table) < 2) { return; }
+    if (not ctx().scoreboard.isVisible or std::size(ctx().scoreboard.table) < 2) { return; }
     static constexpr auto maxVisibleRowCount = 10.f;
     static const auto cellSize = r::Vector2{VirtualW / 10.f, layout::ListRowH};
     static auto panelView = r::Rectangle{};
     static auto panelScroll = r::Vector2{};
-    const auto rowCount = std::max(2.f, static_cast<float>(std::size(ctx().overallScoreboard.table) - 2));
+    const auto rowCount = std::max(2.f, static_cast<float>(std::size(ctx().scoreboard.table) - 2));
     const auto panel = cellSize
-        * r::Vector2{
-            static_cast<float>(std::size(ctx().overallScoreboard.table[0])), std::min(maxVisibleRowCount, rowCount)};
+        * r::Vector2{static_cast<float>(std::size(ctx().scoreboard.table[0])), std::min(maxVisibleRowCount, rowCount)};
     const auto windowBoxSize = panel + r::Vector2{cellSize.y * 2.f, roundedWindowUi::HeaderH + cellSize.y * 4.f};
-    if (r::Vector2::Zero() == ctx().overallScoreboard.windowBoxPos) {
-        ctx().overallScoreboard.windowBoxPos = layout::centered(windowBoxSize.x, windowBoxSize.y);
+    if (r::Vector2::Zero() == ctx().scoreboard.windowBoxPos) {
+        ctx().scoreboard.windowBoxPos = layout::centered(windowBoxSize.x, windowBoxSize.y);
     }
-    const auto windowBox = r::Rectangle{ctx().overallScoreboard.windowBoxPos, windowBoxSize};
-    ctx().overallScoreboard.windowBox = windowBox;
-    ctx().overallScoreboard.windowBoxW = windowBox.width;
+    const auto windowBox = r::Rectangle{ctx().scoreboard.windowBoxPos, windowBoxSize};
+    ctx().scoreboard.windowBox = windowBox;
+    ctx().scoreboard.windowBoxW = windowBox.width;
     const auto tableY = windowBox.y + roundedWindowUi::HeaderH + cellSize.y;
     const auto scrollPanel = r::Rectangle{{windowBox.x + cellSize.y, tableY + cellSize.y * 2.f}, panel};
     const auto content = r::Rectangle{
@@ -13957,15 +13952,14 @@ auto drawOverallScoreboard() -> void
         scrollPanel.y,
         scrollPanel.width - cellSize.y,
         rowCount * cellSize.y - getGuiButtonBorderWidth()};
-    if (roundedWindowUi::drawChrome(
-            WindowId::Scoreboard, windowBox, GameText::OverallScoreboard, OverallScoreboardIcon)) {
-        ctx().overallScoreboard.isVisible = false;
+    if (roundedWindowUi::drawChrome(WindowId::Scoreboard, windowBox, GameText::ScoreboardTitle, ScoreboardIcon)) {
+        ctx().scoreboard.isVisible = false;
         return;
     }
     withGuiFont(ctx().fontS, [&] {
         roundedWindowUi::drawScrollPanel(scrollPanel, content, panelScroll, panelView);
 
-        for (auto&& [j, row] : ctx().overallScoreboard.table | rv::enumerate) {
+        for (auto&& [j, row] : ctx().scoreboard.table | rv::enumerate) {
             for (auto&& [i, cell] : row | rv::enumerate) {
                 const auto color = std::invoke([&] {
                     static constexpr auto GoodWinrate = 51;
@@ -14017,7 +14011,7 @@ auto drawOverallScoreboard() -> void
 // The line under the standings, about the player: their league now and what the next one takes ("You're Gold — +130
 // MMR to Platinum"), that they lead the season ("You lead the season: Champion"), or that they have no
 // game in it yet
-[[nodiscard]] auto leaderboardFooter(const Leaderboard& board, const LeaderboardEntry& own) -> std::string
+[[nodiscard]] auto ladderFooter(const LadderStandings& board, const LadderEntry& own) -> std::string
 {
     if (own.league() == LEAGUE_NONE) { return ctx().localizeText(GameText::Unranked); }
     const auto next = rng::find_if(board.cutoffs(), [&](const LeagueCutoff& c) { return c.league() > own.league(); });
@@ -14036,7 +14030,7 @@ auto drawOverallScoreboard() -> void
 // others at the table, each group under a caption. Each row: a bar at its left edge and the place, in the color of
 // the league the player would get if the season ended now (hovered, they say which), the name, the badge of the
 // finished seasons, the MMR.
-auto drawLeaderboard(const Leaderboard& board) -> void
+auto drawLadderStandings(const LadderStandings& board) -> void
 {
     static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
@@ -14058,7 +14052,7 @@ auto drawLeaderboard(const Leaderboard& board) -> void
             SeasonAwards awards;
             bool isOwn{};
         };
-        const auto makeRow = [&](const LeaderboardEntry& entry) {
+        const auto makeRow = [&](const LadderEntry& entry) {
             return Row{
                 .place = entry.place() > 0 ? fmt::format("{}.", entry.place()) : std::string{"—"},
                 .name = fmt::format(" {}", entry.player_name()),
@@ -14073,7 +14067,7 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         const auto table = board.players() | rv::transform(makeRow) | rng::to_vector;
         auto title = fmt::format(
             "{} — {} {}", ctx().localizeText(GameText::Ladder), ctx().localizeText(GameText::Season), board.season());
-        const auto footer = std::empty(board.players()) ? std::string{} : leaderboardFooter(board, board.players(0));
+        const auto footer = std::empty(board.players()) ? std::string{} : ladderFooter(board, board.players(0));
         const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
         const auto topCaption = ctx().localizeText(GameText::TopOfSeason);
         const auto tableCaption = ctx().localizeText(GameText::YourTable);
@@ -14208,8 +14202,8 @@ auto drawLadder() -> void
 {
     auto& menu = ctx().ladderMenu;
     if (not menu.isVisible) { return; }
-    if (menu.leaderboard) {
-        drawLeaderboard(*menu.leaderboard);
+    if (menu.standings) {
+        drawLadderStandings(*menu.standings);
         return;
     }
     struct RankedPlayer {
@@ -14818,7 +14812,7 @@ auto drawClocks() -> void
     const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
     const auto hasDivider = showsTime and showsGame;
     const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
-    // before the leftmost of the right buttons of the upper row: LOG OUT (or LEAVE GAME), the ladder, the statistics
+    // before the leftmost of the right buttons of the upper row: LOG OUT (or ABANDON GAME), the ladder, the statistics
     const auto leftmost = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
     const auto box = r::Rectangle{leftmost.x - ToolbarButtonGap - width, leftmost.y, width, leftmost.height};
 
@@ -14988,23 +14982,19 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          }},
     {.id = WindowId::Scoreboard,
-     .isOpen =
-         [] {
-             return ctx().isLoggedIn
-                 and ctx().overallScoreboard.isVisible
-                 and std::size(ctx().overallScoreboard.table) >= 2;
-         },
+     .isOpen
+     = [] { return ctx().isLoggedIn and ctx().scoreboard.isVisible and std::size(ctx().scoreboard.table) >= 2; },
      .draw =
          [](float) {
-             if (ctx().isLoggedIn) { drawOverallScoreboard(); }
+             if (ctx().isLoggedIn) { drawScoreboard(); }
          },
-     .rect = [] { return ctx().overallScoreboard.windowBox; },
+     .rect = [] { return ctx().scoreboard.windowBox; },
      .close =
          [] {
-             ctx().overallScoreboard.isVisible = false;
+             ctx().scoreboard.isVisible = false;
              return true;
          },
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().overallScoreboard); }},
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().scoreboard); }},
     {.id = WindowId::Ladder,
      .isOpen = [] { return ctx().isLoggedIn and ctx().ladderMenu.isVisible; },
      .draw =
@@ -15029,19 +15019,19 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().voiceVolumeMenu); }},
     {.id = WindowId::Phrases,
-     .isOpen = [] { return isTableShown() and ctx().speechBubbleMenu.isVisible; },
+     .isOpen = [] { return isTableShown() and ctx().phrasesMenu.isVisible; },
      .draw =
          [](float) {
-             if (isTableShown()) { drawSpeechBubbleMenu(); }
+             if (isTableShown()) { drawPhrasesMenu(); }
          },
-     .rect = [] { return ctx().speechBubbleMenu.windowBox; },
+     .rect = [] { return ctx().phrasesMenu.windowBox; },
      .close =
          [] {
-             ctx().speechBubbleMenu.isVisible = false;
+             ctx().phrasesMenu.isVisible = false;
              return true;
          },
      .takesKeys = true, // the text of a phrase is typed
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().speechBubbleMenu); }},
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().phrasesMenu); }},
     {.id = WindowId::Settings,
      .isOpen = [] { return ctx().settingsMenu.isVisible; },
      .draw = [](float) { drawSettingsMenu(); },
@@ -15337,7 +15327,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawTalonDiscards();
         drawScoreSheetButton();
         drawLastTrickOrTalon();
-        drawSpeechBubbleButton();
+        drawPhrasesButton();
         drawHandshakeOfferButton();
         drawGoDownButton();
         drawGamePause();
@@ -15346,7 +15336,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawConnectedPlayers();
     }
     if (ctx().isLoggedIn) {
-        drawOverallScoreboardButton();
+        drawScoreboardButton();
         if (ctx().hasSubscription) {
             drawMicButton();
             drawVoiceButton();

@@ -1086,15 +1086,16 @@ struct SharedState {
 
     // The standings of the current season: the top of them, and the rows of the player and of the ones they ask for
     // (at most two: the others at their table), whether they are ranked or not
-    [[nodiscard]] auto leaderboard(const PlayerId playerId, const std::vector<PlayerId> others) -> task<Leaderboard>
+    [[nodiscard]] auto ladderStandings(const PlayerId playerId, const std::vector<PlayerId> others)
+        -> task<LadderStandings>
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto& standings = store.currentStandings(standingsRefresh);
         const auto& awards = store.finishedSeasonAwards();
-        auto result = Leaderboard{};
+        auto result = LadderStandings{};
         result.set_season(standings.seasonId);
         result.set_ranked(static_cast<std::int32_t>(std::ssize(standings.ranked)));
-        const auto fill = [&](LeaderboardEntry& entry, const PlayerId& id) {
+        const auto fill = [&](LadderEntry& entry, const PlayerId& id) {
             entry.set_player_id(id);
             if (const auto it = awards.find(id); it != std::end(awards)) { *entry.mutable_awards() = it->second; }
             if (const auto user = userByPlayerId(store, id)) {
@@ -1112,7 +1113,7 @@ struct SharedState {
                 entry.set_games(store.currentSeasonGameCount(id));
             }
         };
-        const auto topCount = std::min(std::size(standings.ranked), static_cast<std::size_t>(MaxLeaderboardTop));
+        const auto topCount = std::min(std::size(standings.ranked), static_cast<std::size_t>(MaxLadderTop));
         for (const auto& standing : standings.ranked | rv::take(topCount)) {
             fill(*result.add_top(), standing.playerId);
         }
@@ -1174,7 +1175,7 @@ struct SharedState {
     std::function<TablePtr(TableId)> makeTable; // the shared state doesn't know what a table is made of
     std::size_t maxTables = DefaultMaxTables;
     std::chrono::milliseconds saveDelay = 1s; // the changes made meanwhile go in the same write
-    // how old the standings of the leaderboard may be (`GameStore::currentStandings`): 0 in the tests
+    // how old the standings of the ladder may be (`GameStore::currentStandings`): 0 in the tests
     std::chrono::milliseconds standingsRefresh = 1s;
     SessionId lastSessionId{};
     std::map<PlayerId, SessionId, std::less<>> sessions; // the latest session of every seated player

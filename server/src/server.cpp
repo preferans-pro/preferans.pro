@@ -2120,13 +2120,13 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
 }
 
 // The standings of the current season, of everyone (the LADDER window)
-auto handleLeaderboardRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
-    -> task<>
+auto handleLadderStandingsRequest(
+    Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
 {
-    const auto request = makeSessionMethod<LeaderboardRequest>(session, msg, &LeaderboardRequest::player_id);
+    const auto request = makeSessionMethod<LadderStandingsRequest>(session, msg, &LadderStandingsRequest::player_id);
     if (not request) { co_return; }
     auto others = request->player_ids() | rv::take(NumberOfPlayers - 1) | rng::to<std::vector<PlayerId>>;
-    const auto result = co_await server.shared.leaderboard(session.playerId, std::move(others));
+    const auto result = co_await server.shared.ladderStandings(session.playerId, std::move(others));
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }
 
@@ -3140,7 +3140,7 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
-    if (method == "LeaderboardRequest") { co_await handleLeaderboardRequest(server, ch, session, *msg); co_return; }
+    if (method == "LadderStandingsRequest") { co_await handleLadderStandingsRequest(server, ch, session, *msg); co_return; }
     if (method == "FriendRequest") { co_await handleFriendRequest(server, ch, session, *msg); co_return; }
     if (method == "FriendRequestReply") { co_await handleFriendRequestReply(server, session, *msg); co_return; }
     if (method == "CancelFriendRequest") { co_await handleCancelFriendRequest(server, session, *msg); co_return; }

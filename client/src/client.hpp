@@ -40,8 +40,8 @@ inline constexpr auto SettingsIcon = "";
 inline constexpr auto ScoreSheetIcon = "";
 inline constexpr auto EnterFullScreenIcon = "";
 inline constexpr auto ExitFullScreenIcon = "";
-inline constexpr auto SpeechBubbleIcon = "";
-inline constexpr auto OverallScoreboardIcon = "";
+inline constexpr auto PhrasesIcon = "";
+inline constexpr auto ScoreboardIcon = "";
 inline constexpr auto LadderIcon = "";
 inline constexpr auto StatIcon = "";
 inline constexpr auto LogoutIcon = "";
@@ -52,7 +52,7 @@ inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
 inline constexpr auto VoiceVolumeIcon = "\uf1de"; // sliders
 inline constexpr auto KeyboardIcon = "";
-inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
+inline constexpr auto AbandonGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto PauseIcon = ""; // pause and resume the game
 inline constexpr auto ClockIcon = "\uf017"; // clock: the time of day
 inline constexpr auto StopwatchIcon = "\uf2f2"; // stopwatch: the time of the game
@@ -299,7 +299,7 @@ enum class GameLang : std::size_t {
     PREF_X(HalfWhist, PREF_HALF_WHIST, "Піввіста", "Полвиста")                                                         \
     PREF_X(IfSeasonEndedNow, "If the season ended now: {}", "Якби сезон скінчився: {}", "Если б сезон закончился: {}") \
     PREF_X(Jungle, "Jungle", "Джунглі", "Джунгли")                                                                     \
-    PREF_X(Ladder, "LADDER", "ЛІДЕРИ", "ЛИДЕРЫ")                                                                       \
+    PREF_X(Ladder, "LADDER", "ТАБЛИЦЯ ЛІДЕРІВ", "ТАБЛИЦА ЛИДЕРОВ")                                                                       \
     PREF_X(Language, "Language", "Мова", "Язык")                                                                       \
     PREF_X(Lavanda, "Lavanda", "Лаванда", "Лаванда")                                                                   \
     PREF_X(LeagueBronze, "Bronze", "Бронза", "Бронза")                                                                 \
@@ -311,9 +311,9 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueNow, "You're {} now", "Зараз у вас {}", "Сейчас у вас {}")                                           \
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
-    PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
+    PREF_X(LogOut, "LOG OUT", "ВИЙТИ З АКАУНТА", "ВЫЙТИ ИЗ АККАУНТА")                                                                        \
     PREF_X(LogOutOfTheAccount, "Log out of your account?", "Вийти з акаунта?", "Выйти из аккаунта?")                   \
-    PREF_X(LeaveGameTitle, "ABANDON GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                            \
+    PREF_X(AbandonGameTitle, "ABANDON GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                            \
     PREF_X(AbandonGameQuestion, "Abandon this game?", "Покинути цю гру?", "Покинуть эту игру?")                      \
     PREF_X(                                                                                                            \
         AbandonEndsGame,                                                                                               \
@@ -323,7 +323,7 @@ enum class GameLang : std::size_t {
     PREF_X(AbandonPenaltyForMe, "On top of them, you will get:", "Понад них ви отримаєте:", "Сверх них вы получите:")  \
     PREF_X(NoMmrPenalty, "There is no MMR penalty.", "Штрафу в MMR не буде.", "Штрафа в MMR не будет.")              \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
-    PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛЕННЯ АКАУНТА", "УДАЛЕНИЕ АККАУНТА")                             \
+    PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                             \
     PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \
                                  "Ваш акаунт з усіма даними буде видалено.",                                           \
                                  "Ваш аккаунт со всеми данными будет удалён.")                                         \
@@ -404,7 +404,7 @@ enum class GameLang : std::size_t {
     PREF_X(Ok, "OK", "OK", "OK")                                                                                       \
     PREF_X(Openly, PREF_OPENLY, "У світлу", "В светлую")                                                               \
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \
-    PREF_X(OverallScoreboard, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
+    PREF_X(ScoreboardTitle, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
     PREF_X(ADDFRIEND, "ADD FRIEND", "ДОДАТИ ДРУГА", "ДОБАВИТЬ ДРУГА")                                                  \
@@ -518,8 +518,8 @@ enum class GameLang : std::size_t {
     PREF_X(PressCreateToSignUp, "Press Create to sign up.", "Натисніть «Створити».", "Нажмите «Создать».")             \
     PREF_X(PressEnterToLogIn, "Press Enter to log in.", "Натисніть «Увійти».", "Нажмите «Войти».")                     \
     PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
-    PREF_X(YouLeftTheGame, "You left the game.", "Ви покинули гру.", "Вы покинули игру.")                                \
-    PREF_X(PlayerLeftTheGame, "{} left the game.", "{} покинув(ла) гру.", "{} покинул(а) игру.")                                \
+    PREF_X(YouAbandonedTheGame, "You abandoned the game.", "Ви покинули гру.", "Вы покинули игру.")                                \
+    PREF_X(PlayerAbandonedTheGame, "{} abandoned the game.", "{} покинув(ла) гру.", "{} покинул(а) игру.")                                \
     PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
     PREF_X(                                                                                                            \
         ConnectingCountdown,                                                                                           \
@@ -568,16 +568,16 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarKeyboard, "On-screen keyboard", "Екранна клавіатура", "Экранная клавиатура") \
     PREF_X(ToolbarScoreboard, "Scoreboard", "Таблиця результатів", "Таблица результатов") \
     PREF_X(ToolbarScoreSheet, "Score sheet", "Пулька", "Пулька") \
-    PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази й повідомлення", "Фразы и сообщения") \
+    PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази та повідомлення", "Фразы и сообщения") \
     PREF_X(ToolbarMakeOffer, "Make an offer", "Зробити пропозицію", "Сделать предложение") \
     PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \
-    PREF_X(ToolbarLeaveGame, "Leave game", "Покинути гру", "Покинуть игру") \
+    PREF_X(ToolbarAbandonGame, "Abandon game", "Покинути гру", "Покинуть игру") \
     PREF_X(ToolbarStatistics, "Statistics", "Статистика", "Статистика") \
     PREF_X(ToolbarMuteVoice, "Mute voice chat", "Вимкнути звук голосового чату", "Выключить звук голосового чата") \
     PREF_X(ToolbarUnmuteVoice, "Unmute voice chat", "Увімкнути звук голосового чату", "Включить звук голосового чата") \
     PREF_X(ToolbarMuteMic, "Mute microphone", "Вимкнути мікрофон", "Выключить микрофон") \
     PREF_X(ToolbarUnmuteMic, "Unmute microphone", "Увімкнути мікрофон", "Включить микрофон") \
-    PREF_X(ToolbarLadder, "Leaderboard", "Таблиця лідерів", "Таблица лидеров") \
+    PREF_X(ToolbarLadder, "Ladder", "Таблиця лідерів", "Таблица лидеров") \
     PREF_X(ShowTimeOfDay, "Show time of day", "Показувати час доби", "Показывать время суток")                         \
     PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \

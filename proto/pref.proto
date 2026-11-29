@@ -784,12 +784,12 @@ message Ladder {
 
 // The standings of the current season, of everyone: what the LADDER window shows. Asked for by the player of the
 // connection, with the other players whose rows they want too (the ones at their table).
-message LeaderboardRequest {
+message LadderStandingsRequest {
   string player_id = 1;
   repeated string player_ids = 2; // at most two
 }
 
-message LeaderboardEntry {
+message LadderEntry {
   string player_id = 1;
   string player_name = 2;
   int32 mmr = 3; // of the current season
@@ -807,12 +807,12 @@ message LeagueCutoff {
   int32 mmr = 3;
 }
 
-message Leaderboard {
+message LadderStandings {
   int32 season = 1;
   int32 ranked = 2; // the players who have played in the season
   reserved 3; // min_games: a season ranks whoever has played a game in it
-  repeated LeaderboardEntry top = 4; // the best of the ranked, the first place first
-  repeated LeaderboardEntry players = 5; // the player who asked first, then the ones they asked for
+  repeated LadderEntry top = 4; // the best of the ranked, the first place first
+  repeated LadderEntry players = 5; // the player who asked first, then the ones they asked for
   repeated LeagueCutoff cutoffs = 6; // the lowest league first; a league no place has is left out
 }
 

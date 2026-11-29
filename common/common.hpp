@@ -319,7 +319,7 @@ template<typename Value>
 
 constexpr auto sum = []<typename Rng>(Rng&& rng) { return rng::fold_left(std::forward<Rng>(rng), 0, std::plus{}); };
 
-inline constexpr auto MaxLeaderboardTop = 50; // the rows of the best players a leaderboard has
+inline constexpr auto MaxLadderTop = 50; // the rows of the best players the ladder has
 
 // The leagues of a season by the place among its ranked players: the winner is the champion, the others are in the
 // best league whose share of the players their place is in (rounded up, so a small season has a top too)
@@ -499,8 +499,8 @@ PREF_DEFINE_METHOD_NAME(GamePauseState)
 PREF_DEFINE_METHOD_NAME(GameState)
 PREF_DEFINE_METHOD_NAME(HowToPlay)
 PREF_DEFINE_METHOD_NAME(Ladder)
-PREF_DEFINE_METHOD_NAME(LeaderboardRequest)
-PREF_DEFINE_METHOD_NAME(Leaderboard)
+PREF_DEFINE_METHOD_NAME(LadderStandingsRequest)
+PREF_DEFINE_METHOD_NAME(LadderStandings)
 PREF_DEFINE_METHOD_NAME(Log)
 PREF_DEFINE_METHOD_NAME(LostOnTime)
 PREF_DEFINE_METHOD_NAME(LoginRequest)

@@ -852,7 +852,7 @@ struct CurrentSeason {
 };
 
 // The ranked standings of the current season (`rankedStandings`), with the league each place would get if the season
-// ended now, and the lowest place and the MMR of each league: what the leaderboard shows. Made of `CurrentSeason`.
+// ended now, and the lowest place and the MMR of each league: what the ladder shows. Made of `CurrentSeason`.
 struct CurrentStandings {
     std::int32_t seasonId{};
     std::vector<SeasonStanding> ranked; // by place
