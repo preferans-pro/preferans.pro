@@ -6751,23 +6751,54 @@ auto drawRectangleRoundedWithBorder(
     smooth::strokeRoundedRectangle(rect, roundness, thick, borderColor);
 }
 
-auto drawSpeechBubbleText(const r::Vector2 p3, const std::string& text, const DrawPosition drawPosition) -> void
+// Where the tail of a speech bubble points from it: to the left (the bubble is at the right of the speaker), to the
+// right, or down (the bubble is above the speaker, the player's own, whose cards are beside them).
+enum class BubbleTail { Left, Right, Down };
+
+// A bubble with its tail down stays above bottomY, its tail longer to reach the tip (the player's own: over their
+// cards)
+auto drawSpeechBubbleText(
+    const r::Vector2 p3,
+    const std::string& text,
+    const BubbleTail tail,
+    const float bottomY = std::numeric_limits<float>::max()) -> void
 {
-    using enum DrawPosition;
+    using enum BubbleTail;
     static constexpr auto roundness = 0.7f;
     const auto fontSize = ctx().fontSizeM();
     const auto textSize = ctx().fontM.MeasureText(text.c_str(), fontSize, FontSpacing);
     const auto padding = textSize.y * 0.5f;
     const auto bubbleWidth = textSize.x + padding * 2.f;
     const auto bubbleHeight = textSize.y + padding * 2.f;
-    const auto pos = isRight(drawPosition) ? r::Vector2{p3.x - textSize.y - bubbleWidth, p3.y - bubbleHeight * 0.5f}
-                                           : r::Vector2{p3.x + textSize.y, p3.y - bubbleHeight * 0.5f};
+    const auto tailLength = textSize.y;
+    // a tail down is as wide as one to a side is high, and clear of the rounded corner at the left of the bubble
+    const auto tailBase = bubbleHeight * 0.33f;
+    const auto cornerRadius = bubbleHeight * roundness * 0.5f;
+    const auto pos = std::invoke([&] {
+        switch (tail) {
+        case Left: return r::Vector2{p3.x + tailLength, p3.y - bubbleHeight * 0.5f};
+        case Right: return r::Vector2{p3.x - tailLength - bubbleWidth, p3.y - bubbleHeight * 0.5f};
+        case Down:
+            return r::Vector2{
+                std::max(BorderMargin, p3.x - tailBase * 0.5f - cornerRadius),
+                std::min(p3.y - tailLength, bottomY) - bubbleHeight};
+        }
+        std::unreachable();
+    });
     const auto rect = r::Rectangle{pos.x, pos.y, bubbleWidth, bubbleHeight};
 
-    const auto p1 = isRight(drawPosition) ? r::Vector2{rect.x + rect.width, rect.y + bubbleHeight * 0.66f}
-                                          : r::Vector2{rect.x, rect.y + bubbleHeight * 0.66f};
-    const auto p2 = isRight(drawPosition) ? r::Vector2{rect.x + rect.width, rect.y + bubbleHeight * 0.33f}
-                                          : r::Vector2{rect.x, rect.y + bubbleHeight * 0.33f};
+    const auto [p1, p2] = std::invoke([&] -> std::pair<r::Vector2, r::Vector2> {
+        const auto bottom = rect.y + rect.height;
+        switch (tail) {
+        case Left: return {{rect.x, rect.y + bubbleHeight * 0.66f}, {rect.x, rect.y + bubbleHeight * 0.33f}};
+        case Right:
+            return {
+                {rect.x + rect.width, rect.y + bubbleHeight * 0.66f},
+                {rect.x + rect.width, rect.y + bubbleHeight * 0.33f}};
+        case Down: return {{p3.x - tailBase * 0.5f, bottom}, {p3.x + tailBase * 0.5f, bottom}};
+        }
+        std::unreachable();
+    });
     const auto colorBorder = getGuiColor(BORDER_COLOR_NORMAL);
     const auto colorBackground = getGuiColor(BASE_COLOR_NORMAL);
     const auto colorText = getGuiColor(TEXT_COLOR_NORMAL);
@@ -6776,7 +6807,8 @@ auto drawSpeechBubbleText(const r::Vector2 p3, const std::string& text, const Dr
     // the tail covers the border where it meets the bubble: it goes on into the bubble along its sides, so that its
     // soft edge is over the fill and not over the border
     const auto extended = [&](const r::Vector2 p) {
-        const auto k = 1.f + thick * 2.f / std::max(1.f, std::abs(p.x - p3.x));
+        const auto length = tail == Down ? p.y - p3.y : p.x - p3.x;
+        const auto k = 1.f + thick * 2.f / std::max(1.f, std::abs(length));
         return r::Vector2{p3.x + (p.x - p3.x) * k, p3.y + (p.y - p3.y) * k};
     };
     smooth::fillTriangle(extended(p1), extended(p2), p3, colorBackground);
@@ -11127,6 +11159,8 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::op
 struct PlayerNameLayout {
     r::Vector2 center;
     float pictureInnerEdgeX; // the edge toward the table center, including room for the ring
+    r::Vector2 pictureCenter;
+    float pictureTopY; // the top of the time or the pause mark above the circle, or of the circle with its ring
 };
 
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> PlayerNameLayout
@@ -11158,6 +11192,8 @@ struct PlayerNameLayout {
     };
     // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
+    auto pictureCenter = r::Vector2{};
+    auto pictureTopY = 0.f;
     const auto pictureInnerEdgeX = std::invoke([&] {
         const auto side = textSize.y * PlayerPictureSide;
         const auto gap = textSize.y * PlayerPictureGap;
@@ -11168,6 +11204,8 @@ struct PlayerNameLayout {
         const auto ringRadius = playerRingOuterRadius(radius);
         const auto avatarX = picture.x + radius;
         const auto circleMark = drawPlayerCircle(player, picture);
+        pictureCenter = r::Vector2{avatarX, picture.y + radius};
+        pictureTopY = circleMark ? circleMark->y : pictureCenter.y - ringRadius;
         const auto ringEdgeX = isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
         if (not player.disconnected or not hasShift(shift, Shift::Vertical)) { return ringEdgeX; }
         // The badge of an opponent whose connection is gone: on the row of the name, beyond the circle, toward the
@@ -11199,7 +11237,7 @@ struct PlayerNameLayout {
         drawGameTextAnimatedScale(
             {trickAnchor.x, trickAnchor.y - trickY}, trick.text, Shift::None, trick.scaleX, trick.scaleY);
     });
-    return {anchor, pictureInnerEdgeX};
+    return {anchor, pictureInnerEdgeX, pictureCenter, pictureTopY};
 }
 
 [[nodiscard]] auto isOpenNonPassGame() -> bool
@@ -11595,10 +11633,14 @@ using PhraseSet = std::array<std::vector<std::string>, std::to_underlying(GameLa
     return text;
 }
 
-auto drawSpeechBubble(const r::Vector2& tip, const PlayerId& playerId, const DrawPosition drawPosition) -> void
+auto drawSpeechBubble(
+    const r::Vector2& tip,
+    const PlayerId& playerId,
+    const BubbleTail tail,
+    const float bottomY = std::numeric_limits<float>::max()) -> void
 {
     if (not ctx().phrasesMenu.text.contains(playerId) or std::empty(ctx().phrasesMenu.text[playerId])) { return; }
-    drawSpeechBubbleText(tip, localizePhrase(ctx().phrasesMenu.text[playerId]), drawPosition);
+    drawSpeechBubbleText(tip, localizePhrase(ctx().phrasesMenu.text[playerId]), tail, bottomY);
     waitFor(
         5s,
         [](void* ud) {
@@ -11630,12 +11672,17 @@ auto drawMyHand() -> void
             drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
         }
     }
-    const auto playerNameCenter = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont).center;
+    const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
     const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId);
     drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
         or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
-    static constexpr auto phraseShift = VirtualH / 10.f;
-    drawSpeechBubble({playerNameCenter.x + phraseShift, yourTurnTopY + gap * 2}, ctx().myPlayerId, Left);
+    // above the circle, pointing down at it, past the time or the pause mark on top of it
+    // above the cards too, the hovered and the chosen ones raised by a tenth of a card (drawCards)
+    drawSpeechBubble(
+        {playerName.pictureCenter.x, playerName.pictureTopY - gap},
+        ctx().myPlayerId,
+        BubbleTail::Down,
+        cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
     static constexpr auto shift = 40.0f; // TOOD: make reative or calculate properly
     if (ctx().offerStatusMessage.isVisible) {
         if (ctx().window.GetTime() >= ctx().offerStatusMessage.visibleUntil) {
@@ -11686,7 +11733,10 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
         or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
     const auto phraseGap = ctx().fontSizeM() * 0.25f;
     const auto phraseX = playerName.pictureInnerEdgeX + (isRightSeat ? -phraseGap : phraseGap);
-    drawSpeechBubble({phraseX, cardFirstLeftTopPos.y - VirtualH / 25.f}, playerId, drawPosition);
+    drawSpeechBubble(
+        {phraseX, cardFirstLeftTopPos.y - VirtualH / 25.f},
+        playerId,
+        isRightSeat ? BubbleTail::Right : BubbleTail::Left);
     // drawDebugVertLine(cardCenterX, "cardCenterX");
     // drawDebugDot(cardFirstCenterTopPos, "cardFirstCenterTopPos");
     // drawDebugDot(cardLastCenterBottomPos, "cardLastCenterBottomPos");
