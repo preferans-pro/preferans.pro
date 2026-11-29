@@ -264,31 +264,30 @@ template<typename... Args>
 [[nodiscard]] auto loadCardTexture(const std::string& path) -> r::Texture
 {
     auto image = r::Image{path};
-    image.Resize(static_cast<int>(CardWidth), static_cast<int>(CardHeight));
+    if (image.width != static_cast<int>(CardWidth) or image.height != static_cast<int>(CardHeight)) {
+        image.Resize(static_cast<int>(CardWidth), static_cast<int>(CardHeight));
+    }
     return image.LoadTexture();
 }
+
+struct SmallCard;
+[[nodiscard]] auto getSmallCard(CardNameView name) -> const SmallCard&;
+auto cardPackReady(bool atlas) -> bool&;
 
 struct Card {
     Card(CardNameView n)
         : name{n}
-        , pokerEnglishTexture{loadCardTexture(handCardResourcePath(name, "poker", true))}
-        , pokerAlternativeTexture{loadCardTexture(handCardResourcePath(name, "poker", false))}
-        , atlasEnglishTexture{loadCardTexture(handCardResourcePath(name, "atlas", true))}
-        , atlasAlternativeTexture{loadCardTexture(handCardResourcePath(name, "atlas", false))}
     {
     }
 
-    [[nodiscard]] auto faceTexture() const noexcept -> const r::Texture&
-    {
-        if (isAtlasDeck()) { return isEnglishCardLanguage() ? atlasEnglishTexture : atlasAlternativeTexture; }
-        return isEnglishCardLanguage() ? pokerEnglishTexture : pokerAlternativeTexture;
-    }
+    [[nodiscard]] auto faceTexture() const -> const r::Texture&;
+    [[nodiscard]] auto selectedFaceTexture() const -> std::optional<r::Texture>&;
 
     CardNameView name;
-    r::Texture pokerEnglishTexture{};
-    r::Texture pokerAlternativeTexture{};
-    r::Texture atlasEnglishTexture{};
-    r::Texture atlasAlternativeTexture{};
+    mutable std::optional<r::Texture> pokerEnglishTexture;
+    mutable std::optional<r::Texture> pokerAlternativeTexture;
+    mutable std::optional<r::Texture> atlasEnglishTexture;
+    mutable std::optional<r::Texture> atlasAlternativeTexture;
 };
 
 struct SmallCard {
@@ -310,6 +309,33 @@ struct SmallCard {
     r::Texture englishTexture{};
     r::Texture alternativeTexture{};
 };
+
+auto cardPackReady(const bool atlas) -> bool&
+{
+    static bool atlasReady = false;
+    static bool pokerReady = false;
+    return atlas ? atlasReady : pokerReady;
+}
+
+auto Card::selectedFaceTexture() const -> std::optional<r::Texture>&
+{
+    const auto atlas = isAtlasDeck();
+    const auto english = isEnglishCardLanguage() or not usesAlternativeFaceOnNonEnglish(name);
+    return atlas ? (english ? atlasEnglishTexture : atlasAlternativeTexture)
+                 : (english ? pokerEnglishTexture : pokerAlternativeTexture);
+}
+
+auto Card::faceTexture() const -> const r::Texture&
+{
+    const auto atlas = isAtlasDeck();
+    assert(cardPackReady(atlas));
+    const auto english = isEnglishCardLanguage() or not usesAlternativeFaceOnNonEnglish(name);
+    auto& texture = selectedFaceTexture();
+    if (not texture) {
+        texture.emplace(loadCardTexture(handCardResourcePath(name, atlas ? "atlas" : "poker", english)));
+    }
+    return *texture;
+}
 
 struct CardShineShader {
     ::Shader shader{};
@@ -1191,10 +1217,8 @@ struct Ping {
     double rtt = static_cast<double>(InvalidRtt);
 };
 
-// The textures of the cards, loaded one card a frame after the start (`loadNextCards`), not all of them before the
-// first frame: a PNG decoded and resized per texture takes seconds there, in which the browser shows nothing new, not
-// even the pointer over a link of the loading screen. A card that is needed before its turn is loaded then. The map
-// keeps a card where it is, so a reference to one stays good.
+// Cards needed before their turn in the background warmup are loaded on demand. The map keeps a card where it is,
+// so a reference to one stays good.
 template<typename CardType>
 struct CardTextures {
     std::map<CardNameView, CardType> cards;
@@ -1250,10 +1274,32 @@ auto loadScreenShader() -> void;
 [[nodiscard]] auto getSmallCard(const CardNameView name) -> const SmallCard&
 { return smallCardTextures().get(name); }
 
-// One card a frame, the big ones first, until all are loaded
+// Warm the selected full-size faces first, then the simple faces used by the last trick.
 auto loadNextCards() -> void
 {
-    if (not cardTextures().loadNext()) { std::ignore = smallCardTextures().loadNext(); }
+    if (not cardPackReady(isAtlasDeck())) { return; }
+    static auto selection = std::optional<std::pair<bool, bool>>{};
+    static auto complete = false;
+    const auto current = std::pair{isAtlasDeck(), isEnglishCardLanguage()};
+    if (selection != current) {
+        selection = current;
+        complete = false;
+    }
+    if (complete) {
+        std::ignore = smallCardTextures().loadNext();
+        return;
+    }
+#define PREF_X(PREF_CARD_NAME)                                                                                         \
+    {                                                                                                                  \
+        const auto& card = getCard(PREF_CARD_NAME);                                                                    \
+        if (not card.selectedFaceTexture()) {                                                                          \
+            std::ignore = card.faceTexture();                                                                          \
+            return;                                                                                                    \
+        }                                                                                                              \
+    }
+    PREF_CARDS
+#undef PREF_X
+    complete = true;
 }
 
 struct PassGameTalon {
@@ -1707,17 +1753,17 @@ auto updateMusic(std::optional<r::Music>& music) -> void;
 [[nodiscard]] auto isTalonTransferAnimating() -> bool;
 
 struct Sound {
-    std::optional<r::Sound> gameAboutToStarted = makeSound("game_about_to_start.mp3");
-    std::optional<r::Sound> gameStarted = makeSound("game_started.mp3");
+    std::optional<r::Sound> gameAboutToStarted; // of the game: `loadGameSounds`
+    std::optional<r::Sound> gameStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> readyCheckAccepted = makeSound("ready_check_accepted.mp3");
     std::optional<r::Sound> readyCheckDeclined = makeSound("ready_check_declined.mp3");
     std::optional<r::Sound> readyCheckReceived = makeSound("ready_check_received.mp3");
     std::optional<r::Sound> readyCheckRequested = makeSound("ready_check_requested.mp3");
     std::optional<r::Sound> readyCheckSucceeded = makeSound("ready_check_succeeded.mp3");
-    std::optional<r::Sound> dealCards = makeSound("deal_cards.wav");
-    std::optional<r::Sound> placeCard = makeSound("place_card.mp3");
-    std::optional<r::Sound> collectTrick = makeSound("collect_trick.mp3");
-    std::optional<r::Sound> discardCards = makeSound("discard_cards.mp3");
+    std::optional<r::Sound> dealCards; // of the game: `loadGameSounds`
+    std::optional<r::Sound> placeCard; // of the game: `loadGameSounds`
+    std::optional<r::Sound> collectTrick; // of the game: `loadGameSounds`
+    std::optional<r::Sound> discardCards; // of the game: `loadGameSounds`
     // the clock of the own turn: the bonus time has started, no bonus is left at the start of the turn, and a tick a
     // second in the last seconds of the time
     std::optional<r::Sound> bonusTimeStarted = makeTone({{660.f, 0.09f}, {880.f, 0.16f}}, 0.35f);
@@ -1725,6 +1771,18 @@ struct Sound {
     std::optional<r::Sound> clockTick = makeTone({{1320.f, 0.045f}}, 0.3f);
     std::optional<r::Music> soundTrack = makeMusic("sound_track.mp3");
     bool isSoundTrackPaused = false;
+
+    // The sounds of the game come in a package of their own, loaded in the background after the deck
+    // (`pref_on_game_sounds_ready`): the lobby doesn't wait for them, and a sound that is played before is not heard
+    auto loadGameSounds() -> void
+    {
+        gameAboutToStarted = makeSound("game_about_to_start.mp3");
+        gameStarted = makeSound("game_started.mp3");
+        dealCards = makeSound("deal_cards.wav");
+        placeCard = makeSound("place_card.mp3");
+        collectTrick = makeSound("collect_trick.mp3");
+        discardCards = makeSound("discard_cards.mp3");
+    }
 
     auto withoutSoundEffects() -> void
     {
@@ -2079,8 +2137,14 @@ auto raiseWindow(const WindowId id) -> void
 auto addWindowRect(const WindowId id, const r::Rectangle& rect) -> void
 { ctx().windows.rects[windowIndex(id)].push_back(rect); }
 
+[[nodiscard]] auto displayedAtlasDeck() noexcept -> bool&
+{
+    static auto atlas = ctx().settingsMenu.loadedDeck == "atlas";
+    return atlas;
+}
+
 [[nodiscard]] auto isAtlasDeck() noexcept -> bool
-{ return ctx().settingsMenu.loadedDeck == "atlas"; }
+{ return displayedAtlasDeck(); }
 
 [[nodiscard]] auto isEnglishCardLanguage() noexcept -> bool
 { return ctx().settingsMenu.loadedLang == "english"; }
@@ -14937,6 +15001,7 @@ auto drawVersion() -> void
 
 auto handleMousePress() -> void
 {
+    if (not isTableShown() or not cardPackReady(isAtlasDeck())) { return; }
     if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) or ctx().isGameFreezed or gameActionBlocked()) { return; }
     if (not sceneOwnsMouse()) { return; } // a window under the mouse has it
     if (ctx().stage == GameStage::PLAYING) {
@@ -15352,72 +15417,81 @@ auto drawWindows(const float reservedTop) -> void
 
 auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 {
-    loadNextCards();
+    const auto requestedAtlas = ctx().settingsMenu.loadedDeck == "atlas";
+    auto& displayedAtlas = displayedAtlasDeck();
+    if (cardPackReady(requestedAtlas) or not cardPackReady(displayedAtlas)) { displayedAtlas = requestedAtlas; }
     updateMusic(ctx().sound.soundTrack);
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
     updateTimeControl();
-    beginWindowFrame();
-    handleMousePress();
+    const auto waitingForCards = isTableShown() and not cardPackReady(isAtlasDeck());
+    auto tableDrawn = false;
+    if (not waitingForCards) {
+        beginWindowFrame();
+        handleMousePress();
+    }
 
     ctx().target.BeginMode();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
-    // The scene: the table or the lobby, and the toolbar, under the windows
-    setGuiMouseTarget(sceneOwnsMouse());
-    const auto reservedTop = drawWelcomeScreen();
-    drawLogoutButton();
-    if (isTableShown()) {
-        drawWhistingOrMiserMenu();
-        drawHowToPlayMenu();
-        drawBiddingMenu();
-        drawMiserCards();
-        drawMyHand();
-        drawOfferButton();
-        drawRightHand();
-        drawLeftHand();
-        if (isInitialDealAnimating()) {
-            // Dealing cards pass in front of the names and avatars of all three players.
-            const auto [leftId, rightId] = getOpponentIds();
-            drawInitialDealAnimation(ctx().myPlayerId);
-            drawInitialDealAnimation(rightId);
-            drawInitialDealAnimation(leftId);
+    if (not waitingForCards) {
+        // The scene: the table or the lobby, and the toolbar, under the windows
+        setGuiMouseTarget(sceneOwnsMouse());
+        const auto reservedTop = drawWelcomeScreen();
+        drawLogoutButton();
+        if (isTableShown()) {
+            tableDrawn = true;
+            drawWhistingOrMiserMenu();
+            drawHowToPlayMenu();
+            drawBiddingMenu();
+            drawMiserCards();
+            drawMyHand();
+            drawOfferButton();
+            drawRightHand();
+            drawLeftHand();
+            if (isInitialDealAnimating()) {
+                // Dealing cards pass in front of the names and avatars of all three players.
+                const auto [leftId, rightId] = getOpponentIds();
+                drawInitialDealAnimation(ctx().myPlayerId);
+                drawInitialDealAnimation(rightId);
+                drawInitialDealAnimation(leftId);
+            }
+            drawPlayedCards();
+            drawTrickCollections();
+            drawPendingTalonReveal();
+            drawTalonTransfers();
+            drawTalonDiscards();
+            drawScoreSheetButton();
+            drawLastTrickOrTalon();
+            drawPhrasesButton();
+            drawHandshakeOfferButton();
+            drawGoDownButton();
+            drawGamePause();
+            drawTimeNotice();
+        } else {
+            drawConnectedPlayers();
         }
-        drawPlayedCards();
-        drawTrickCollections();
-        drawPendingTalonReveal();
-        drawTalonTransfers();
-        drawTalonDiscards();
-        drawScoreSheetButton();
-        drawLastTrickOrTalon();
-        drawPhrasesButton();
-        drawHandshakeOfferButton();
-        drawGoDownButton();
-        drawGamePause();
-        drawTimeNotice();
-    } else {
-        drawConnectedPlayers();
-    }
-    if (ctx().isLoggedIn) {
-        drawScoreboardButton();
-        if (ctx().hasSubscription) {
-            drawMicButton();
-            drawVoiceButton();
-            drawVoiceVolumeButton();
-            drawStatButton(); // Prefbuff is for the players with a subscription
+        if (ctx().isLoggedIn) {
+            drawScoreboardButton();
+            if (ctx().hasSubscription) {
+                drawMicButton();
+                drawVoiceButton();
+                drawVoiceVolumeButton();
+                drawStatButton(); // Prefbuff is for the players with a subscription
+            }
+            drawLadderButton();
+            drawClocks();
         }
-        drawLadderButton();
-        drawClocks();
+        drawSettingsButton();
+        drawVirtualKeyboardButton();
+        drawFullScreenButton();
+        drawPingAndFps();
+        drawVersion();
+        const auto agreementsHeight = drawAgreements(reservedTop);
+        drawFriendsPanel(reservedTop, agreementsHeight);
+        drawWindows(reservedTop);
+        drawPendingTooltip();
+        requestAvatars(); // of the players drawn in this frame
     }
-    drawSettingsButton();
-    drawVirtualKeyboardButton();
-    drawFullScreenButton();
-    drawPingAndFps();
-    drawVersion();
-    const auto agreementsHeight = drawAgreements(reservedTop);
-    drawFriendsPanel(reservedTop, agreementsHeight);
-    drawWindows(reservedTop);
-    drawPendingTooltip();
-    requestAvatars(); // of the players drawn in this frame
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
@@ -15442,6 +15516,29 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         r::Rectangle{ctx().offsetX, ctx().offsetY, VirtualW * ctx().scale, VirtualH * ctx().scale});
     if (isAveraged) { EndShaderMode(); }
     ctx().window.EndDrawing();
+    static auto requestedDeck = std::string{};
+    const auto firstFrame = requestedDeck.empty();
+    const auto& selectedDeck = ctx().settingsMenu.loadedDeck;
+    if (requestedDeck != selectedDeck) {
+        requestedDeck = selectedDeck;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+        EM_ASM({ window.prefLoadCardPack(UTF8ToString($0)); }, requestedDeck.c_str());
+#pragma GCC diagnostic pop
+    }
+    // Keep the overlay until a frame using the displayed artwork has actually been drawn.
+    static auto shownCardWait = std::string{};
+    const auto cardWait = isTableShown() and (not tableDrawn or not cardPackReady(isAtlasDeck()))
+        ? std::string{isAtlasDeck() ? "atlas" : "poker"}
+        : std::string{};
+    if (shownCardWait != cardWait) {
+        shownCardWait = cardWait;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+        EM_ASM({ window.prefSetCardWait(UTF8ToString($0)); }, shownCardWait.c_str());
+#pragma GCC diagnostic pop
+    }
+    if (not firstFrame) { loadNextCards(); }
     endKeyInputFrame();
 }
 
@@ -15471,6 +15568,17 @@ auto setMicStatus(std::string status, const bool isError) -> void
 }
 
 } // namespace pref
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_card_pack_ready(const int atlas) -> void
+{ pref::cardPackReady(atlas != 0) = true; }
+
+// The deck chosen on the screen that waits for cards that can't be loaded (the page's card wait), as the settings
+// choose it
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_select_deck(const int atlas) -> void
+{ pref::loadDeck(atlas != 0 ? "atlas" : "poker"); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_game_sounds_ready() -> void
+{ pref::ctx().sound.loadGameSounds(); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_microphone_status(const char* status, const int isError) -> void
 { pref::setMicStatus(status ? status : "", isError != 0); }

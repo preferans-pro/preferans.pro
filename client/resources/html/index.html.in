@@ -66,22 +66,24 @@
         background-color: #282a36;
         overflow: hidden;
       }
-      #loading-screen {
+      .loading-screen {
         position: fixed;
         inset: 0;
-        z-index: 10;
-        display: flex;
         align-items: center;
         justify-content: center;
         background: #282a36;
         color: #f8f8f2;
+      }
+      #loading-screen {
+        z-index: 10;
+        display: flex;
         transition: opacity 180ms ease-out, visibility 180ms ease-out;
       }
       body.game-ready #loading-screen {
         opacity: 0;
         visibility: hidden;
       }
-      body.game-ready .loading-spinner {
+      body.game-ready #loading-screen .loading-spinner {
         animation: none;
       }
       .loading-panel {
@@ -121,6 +123,44 @@
       .loading-about p { margin: 0 0 8px; }
       .loading-about a { color: #bd93f9; text-decoration: none; }
       .loading-about a:hover { color: #ffb86c; }
+      #card-wait {
+        width: auto;
+        height: auto;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        text-align: center;
+      }
+      #card-wait[open] { display: flex; }
+      #card-wait::backdrop { background: #282a36; }
+      #card-wait-status:focus { outline: none; }
+      #card-wait-status { text-align: center; }
+      /* after a few failures: reload, or the other deck. As the buttons of the game, of its size in the frame */
+      .card-wait-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: calc(24 * var(--px));
+      }
+      .card-wait-actions[hidden], .card-wait-actions button[hidden] { display: none; }
+      .card-wait-actions button {
+        font: 400 calc(40 / 1.164 * var(--px)) / 1.164 "DejaVu Sans", Verdana, sans-serif;
+        color: #f8f8f2;
+        background: #44475a;
+        border: max(1px, calc(2 * var(--px))) solid #bd93f9;
+        border-radius: calc(12 * var(--px));
+        padding: calc(16 * var(--px)) calc(40 * var(--px));
+        cursor: pointer;
+      }
+      .card-wait-actions button:hover, .card-wait-actions button:focus-visible {
+        border-color: #ffb86c;
+        outline: none;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #card-wait .loading-spinner { animation: none; }
+      }
       @keyframes loading-spin {
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
@@ -147,7 +187,7 @@
     </style>
   </head>
   <body>
-    <div id="loading-screen" aria-live="polite">
+    <div class="loading-screen" id="loading-screen" aria-live="polite">
       <div class="loading-panel">
         <span class="preferans-logo" id="loading-logo" role="img" aria-label="Преферанс Про">
           <span class="preferans-logo-title">ПРЕФЕРАНС</span> <span class="preferans-logo-pro">PRO</span>
@@ -166,6 +206,20 @@
         </div>
       </div>
     </div>
+    <dialog class="loading-screen" id="card-wait" aria-labelledby="card-wait-logo"
+            aria-describedby="card-wait-status">
+      <div class="loading-panel">
+        <span class="preferans-logo" id="card-wait-logo" role="img" aria-label="Преферанс Про">
+          <span class="preferans-logo-title">ПРЕФЕРАНС</span> <span class="preferans-logo-pro">PRO</span>
+        </span>
+        <div class="loading-spinner" aria-hidden="true"></div>
+        <div class="loading-status" id="card-wait-status" role="status" tabindex="-1">Загрузка карт...</div>
+        <div class="card-wait-actions" id="card-wait-actions" hidden>
+          <button type="button" id="card-wait-reload">Перезагрузить</button>
+          <button type="button" id="card-wait-other-deck">Покерная колода</button>
+        </div>
+      </div>
+    </dialog>
     <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()"></canvas>
     <script type="text/javascript">
       // The language of the game: the one of a link (`?lang=`, which becomes the player's choice), the one the player
@@ -216,6 +270,10 @@
         english: { loading: "Loading game...", remaining: "Loading game... {n} remaining",
                    logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
                    failed: "Loading failed. Check the browser console.",
+                   cardsLoading: "Loading cards...", cardsRetrying: "Couldn’t load the cards. Retrying…",
+                   cardsFailed: "The cards still can’t be loaded. Check the connection, reload the page or take the "
+                     + "other deck: we keep trying.",
+                   reload: "Reload", atlasDeck: "Atlas deck", pokerDeck: "Poker deck",
                    about: "Preferans online",
                    aboutText: "Classic three-player preferans in the browser: Sochi, a pool of 10, whist and half-whist, "
                      + "misère and passing rounds. Play with friends or find a match with anyone, free and with nothing "
@@ -226,6 +284,11 @@
         ukrainian: { loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
                      logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                      failed: "Не вдалося завантажити. Перевірте консоль браузера.",
+                     cardsLoading: "Завантаження карт...",
+                     cardsRetrying: "Не вдалося завантажити карти. Повторюємо спробу…",
+                     cardsFailed: "Карти досі не завантажуються. Перевірте з’єднання, перезавантажте сторінку або "
+                       + "візьміть іншу колоду: ми пробуємо далі.",
+                     reload: "Перезавантажити", atlasDeck: "Атласна колода", pokerDeck: "Покерна колода",
                      about: "Преферанс онлайн",
                      aboutText: "Класичний преферанс на трьох у браузері: сочинка, пулька до 10, віст і піввіста, "
                        + "мізер і розпаси. Грайте з друзями або знайдіть гру з будь-ким — безкоштовно й без завантаження.",
@@ -234,6 +297,11 @@
                      pageTitle: "Преферанс онлайн — грати безкоштовно з друзями | Preferans Pro" },
         russian: { loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
                    logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
+                   cardsLoading: "Загрузка карт...",
+                   cardsRetrying: "Не удалось загрузить карты. Повторяем попытку…",
+                   cardsFailed: "Карты всё ещё не загружаются. Проверьте соединение, перезагрузите страницу или "
+                     + "возьмите другую колоду: мы пробуем дальше.",
+                   reload: "Перезагрузить", atlasDeck: "Атласная колода", pokerDeck: "Покерная колода",
                    pageTitle: document.title, // the page is in Russian
                    failed: "Не удалось загрузить. Проверьте консоль браузера." },
       }[language];
@@ -241,9 +309,12 @@
 
       function applyLoadingLanguage() {
         document.title = loadingTexts.pageTitle;
-        var logo = document.getElementById("loading-logo");
-        logo.querySelector(".preferans-logo-title").textContent = loadingTexts.logoTitle;
-        logo.setAttribute("aria-label", loadingTexts.logoLabel);
+        document.getElementById("card-wait-reload").textContent = loadingTexts.reload;
+        ["loading-logo", "card-wait-logo"].forEach(function (id) {
+          var logo = document.getElementById(id);
+          logo.querySelector(".preferans-logo-title").textContent = loadingTexts.logoTitle;
+          logo.setAttribute("aria-label", loadingTexts.logoLabel);
+        });
         setLoadingStatus("");
         if (loadingTexts.about) { // Russian is what the page has
           document.getElementById("about-title").textContent = loadingTexts.about;
@@ -272,9 +343,150 @@
         // Hidden, not removed: search engines read the page after its scripts have run, and the h1 and the text about
         // the game are in the loading screen
         document.body.classList.add("game-ready");
+        updateCardWait();
       }
 
       applyLoadingLanguage();
+
+      // Fetch decks outside the startup run dependencies. Only the client can show or dismiss the table wait. A deck
+      // that fails is fetched again, sooner and then every 8 s, while it is the one selected (in the settings) or the
+      // one the table waits for: the settings never show one deck while the table keeps the other for good.
+      var cardPacks = {};
+      var cardPackFailures = {};
+      var pendingCardRetries = {}; // by deck: its timer
+      var cardRetryDelays = {}; // by deck
+      var selectedCardDeck = "";
+      var waitingCardDeck = "";
+      var cardWait = document.getElementById("card-wait");
+      var cardWaitStatus = document.getElementById("card-wait-status");
+      var cardWaitActions = document.getElementById("card-wait-actions");
+      var cardWaitOtherDeck = document.getElementById("card-wait-other-deck");
+      var CardFailuresToOfferWayOut = 3;
+
+      function otherDeck(deck) { return deck === "atlas" ? "poker" : "atlas"; }
+
+      function scheduleCardRetry(deck) {
+        if (pendingCardRetries[deck]) { return; }
+        var delay = cardRetryDelays[deck] || 1000;
+        pendingCardRetries[deck] = setTimeout(function () {
+          delete pendingCardRetries[deck];
+          if (cardPacks[deck] || (deck !== selectedCardDeck && deck !== waitingCardDeck)) { return; }
+          cardRetryDelays[deck] = Math.min(delay * 2, 8000);
+          loadCardPack(deck, true);
+        }, delay);
+      }
+
+      function updateCardWait() {
+        var deck = waitingCardDeck;
+        if (!deck || !document.body.classList.contains("game-ready")) {
+          if (cardWait.open) { cardWait.close(); }
+          return;
+        }
+        var failures = cardPacks[deck] ? 0 : (cardPackFailures[deck] || 0);
+        // after a few failures, a way out: the page again, or the other deck when it hasn't failed as often
+        var stuck = failures >= CardFailuresToOfferWayOut;
+        var text = stuck ? loadingTexts.cardsFailed : failures ? loadingTexts.cardsRetrying : loadingTexts.cardsLoading;
+        if (cardWaitStatus.textContent !== text) { cardWaitStatus.textContent = text; }
+        cardWaitActions.hidden = !stuck;
+        cardWaitOtherDeck.textContent = loadingTexts[otherDeck(deck) + "Deck"];
+        cardWaitOtherDeck.hidden = (cardPackFailures[otherDeck(deck)] || 0) >= CardFailuresToOfferWayOut;
+        if (!cardWait.open) {
+          cardWait.showModal();
+          cardWaitStatus.focus();
+        }
+      }
+
+      document.getElementById("card-wait-reload").addEventListener("click", function () { location.reload(); });
+      cardWaitOtherDeck.addEventListener("click", function () {
+        if (waitingCardDeck) {
+          Module.ccall("pref_select_deck", null, ["number"], [otherDeck(waitingCardDeck) === "atlas" ? 1 : 0]);
+        }
+      });
+
+      // GLFW listens on the window, even when the modal has focus. Don't pass these presses to the game.
+      ["keydown", "keypress"].forEach(function (type) {
+        window.addEventListener(type, function (event) {
+          if (cardWait.open) { event.stopImmediatePropagation(); }
+        }, true);
+      });
+      cardWait.addEventListener("cancel", function (event) { event.preventDefault(); });
+
+      // A package of files made by Emscripten's file packager, put into the file system of the running game
+      function loadPackage(url) {
+        return import(url).then(function (loader) {
+          return loader.default({
+            FS_createPath: Module.FS_createPath,
+            FS_createDataFile: Module.FS_createDataFile,
+            addRunDependency: function () {},
+            removeRunDependency: function () {},
+            locateFile: function (name) { return new URL(name, document.baseURI).href; },
+          });
+        });
+      }
+
+      // The sounds of the game, after the deck: once a page, and the game goes on without them if they fail
+      var gameSounds = null;
+      function loadGameSounds() {
+        if (gameSounds) { return; }
+        gameSounds = loadPackageOnce("game-sounds").then(function () {
+          Module.ccall("pref_on_game_sounds_ready", null, [], []);
+        }).catch(function (error) {
+          console.warn("Could not load the game sounds:", error);
+        });
+      }
+
+      // A package once a page, whoever needs it (the small cards of the last trick come with every deck). After a
+      // failure it is fetched again, by a new URL: a failed module import can stay cached for the page.
+      var packages = {};
+      var packageFailures = {};
+      function loadPackageOnce(name) {
+        if (!packages[name]) {
+          var failures = packageFailures[name] || 0;
+          packages[name] = loadPackage("./" + name + ".js" + (failures ? "?retry=" + failures : ""))
+            .catch(function (error) {
+              delete packages[name];
+              packageFailures[name] = failures + 1;
+              throw error;
+            });
+        }
+        return packages[name];
+      }
+
+      function loadCardPack(deck, retry) {
+        if ((deck !== "atlas" && deck !== "poker") || cardPacks[deck]) { return; }
+        var failures = cardPackFailures[deck] || 0;
+        if (failures && !retry) { return; }
+        var cards = [loadPackageOnce(deck + "-cards"), loadPackageOnce("simple-cards")];
+        cardPacks[deck] = Promise.all(cards).then(function () {
+          Module.ccall("pref_on_card_pack_ready", null, ["number"], [deck === "atlas" ? 1 : 0]);
+          delete cardPackFailures[deck];
+          delete cardRetryDelays[deck];
+          if (waitingCardDeck === deck) { updateCardWait(); }
+          loadGameSounds();
+        }, function (error) {
+          console.warn("Could not load " + deck + " cards:", error);
+          delete cardPacks[deck];
+          cardPackFailures[deck] = failures + 1;
+          if (deck === selectedCardDeck || deck === waitingCardDeck) { scheduleCardRetry(deck); }
+          if (waitingCardDeck === deck) { updateCardWait(); }
+        });
+        if (waitingCardDeck === deck) { updateCardWait(); }
+      }
+
+      // the deck selected in the settings: fetched at once, and again after a failure (`scheduleCardRetry`)
+      window.prefLoadCardPack = function (deck) {
+        selectedCardDeck = deck;
+        loadCardPack(deck, true);
+      };
+      window.prefSetCardWait = function (deck) {
+        if (deck !== "" && deck !== "atlas" && deck !== "poker") { return; }
+        waitingCardDeck = deck;
+        if (deck) {
+          loadCardPack(deck, false);
+          if (cardPackFailures[deck] && !cardPacks[deck]) { scheduleCardRetry(deck); }
+        }
+        updateCardWait();
+      };
 
       var Module = {
         preRun: [],

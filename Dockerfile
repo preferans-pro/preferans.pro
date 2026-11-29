@@ -11,6 +11,7 @@ RUN pacman -Syu --noconfirm \
     emscripten \
     fmt \
     gcc \
+    imagemagick \
     make \
     microsoft-gsl \
     nginx \

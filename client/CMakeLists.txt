@@ -171,6 +171,78 @@ add_custom_target(
 )
 add_dependencies(client web)
 
+# The selected deck is fetched after the first frame. Resize the original art to the gameplay texture size;
+# list each pack input explicitly so files left in the build tree after a deletion cannot enter a pack.
+find_program(PREF_IMAGEMAGICK NAMES magick convert REQUIRED)
+# `simple` is not a deck of its own: the small cards of the last trick, which come with the selected deck
+foreach(deck atlas poker simple)
+    file(GLOB_RECURSE deck_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/cards/${deck}/*")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${deck}-cards-inputs.txt" CONTENT "${deck_files}")
+    set(deck_pack_inputs)
+    set(deck_dependencies)
+    foreach(deck_file IN LISTS deck_files)
+        file(RELATIVE_PATH deck_path "${CMAKE_CURRENT_SOURCE_DIR}/resources/cards/${deck}" "${deck_file}")
+        if(deck_file MATCHES "\\.png$")
+            set(staged_file "${CMAKE_CURRENT_BINARY_DIR}/resized-cards/${deck}/${deck_path}")
+            get_filename_component(staged_dir "${staged_file}" DIRECTORY)
+            add_custom_command(
+                OUTPUT "${staged_file}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${staged_dir}"
+                COMMAND "${PREF_IMAGEMAGICK}" "${deck_file}" -filter Lanczos -resize "198x288!" -strip "${staged_file}"
+                DEPENDS "${deck_file}"
+                VERBATIM
+            )
+            list(APPEND deck_dependencies "${staged_file}")
+            list(APPEND deck_pack_inputs "${staged_file}@/resources/cards/${deck}/${deck_path}")
+        else()
+            list(APPEND deck_dependencies "${deck_file}")
+            list(APPEND deck_pack_inputs "${deck_file}@/resources/cards/${deck}/${deck_path}")
+        endif()
+    endforeach()
+    add_custom_command(
+        OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.data"
+               "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.js"
+        COMMAND python3 "${EMSCRIPTEN_ROOT_PATH}/tools/file_packager.py"
+                "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.data"
+                --preload ${deck_pack_inputs}
+                "--js-output=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.js" --export-es6 --no-node --quiet
+        DEPENDS ${deck_dependencies} "${CMAKE_CURRENT_BINARY_DIR}/${deck}-cards-inputs.txt"
+        VERBATIM
+    )
+    add_custom_target(${deck}_cards DEPENDS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.data"
+                                            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${deck}-cards.js")
+    add_dependencies(client ${deck}_cards)
+endforeach()
+
+# The sounds of the game (not those of the lobby), fetched after the deck. Some aren't in git: the ones that are there
+# (the glob configures again when one is added or removed)
+set(PREF_GAME_SOUNDS game_about_to_start.mp3 game_started.mp3 deal_cards.wav place_card.mp3 collect_trick.mp3
+                     discard_cards.mp3)
+file(GLOB sound_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/sounds/*")
+set(game_sound_inputs)
+set(game_sound_dependencies)
+set(game_sound_excludes)
+foreach(sound IN LISTS PREF_GAME_SOUNDS)
+    set(sound_file "${CMAKE_CURRENT_SOURCE_DIR}/resources/sounds/${sound}")
+    if(NOT sound_file IN_LIST sound_files)
+        continue()
+    endif()
+    list(APPEND game_sound_dependencies "${sound_file}")
+    list(APPEND game_sound_inputs "${sound_file}@/resources/sounds/${sound}")
+    list(APPEND game_sound_excludes "SHELL:--exclude-file '*/sounds/${sound}'")
+endforeach()
+add_custom_command(
+    OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.data" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.js"
+    COMMAND python3 "${EMSCRIPTEN_ROOT_PATH}/tools/file_packager.py" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.data"
+            --preload ${game_sound_inputs}
+            "--js-output=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.js" --export-es6 --no-node --quiet
+    DEPENDS ${game_sound_dependencies}
+    VERBATIM
+)
+add_custom_target(game_sounds DEPENDS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.data"
+                                      "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game-sounds.js")
+add_dependencies(client game_sounds)
+
 if(CMAKE_BUILD_TYPE STREQUAL Debug)
     target_link_options(client PRIVATE -sDISABLE_EXCEPTION_CATCHING=0)
 else()
@@ -184,11 +256,18 @@ target_link_options(
     -sSTACK_SIZE=1048576
     -sINITIAL_MEMORY=128MB
     -sALLOW_MEMORY_GROWTH=0
-    -sEXPORTED_RUNTIME_METHODS=requestFullscreen,HEAPF32,ccall
+    -sFORCE_FILESYSTEM=1 # the separately loaded deck packs write to the virtual filesystem
+    -sEXPORTED_RUNTIME_METHODS=requestFullscreen,HEAPF32,ccall,FS_createPath,FS_createDataFile
     --shell-file
     ${PREF_INDEX_HTML}
     --preload-file
     resources
+    "SHELL:--exclude-file '*/cards/atlas'"
+    "SHELL:--exclude-file '*/cards/poker'"
+    "SHELL:--exclude-file '*/cards/simple'"
+    "SHELL:--exclude-file '*/cards/favicon.png'" # favicon.ico, next to the game
+    "SHELL:--exclude-file '*/images'" # the README's
+    ${game_sound_excludes}
     -lwebsocket.js
 )
 
