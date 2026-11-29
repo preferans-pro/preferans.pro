@@ -7051,11 +7051,13 @@ auto drawAgreements(const float reservedTop) -> float
     });
 }
 
+// The eye beside a password, with its tooltip: `isEye`, the password is shown
 auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
 {
-    const auto state = guiOwnsMouse and r::Mouse::GetPosition().CheckCollision(rec)
-        ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
-        : GuiState{STATE_NORMAL};
+    const auto isHovered = guiOwnsMouse and r::Mouse::GetPosition().CheckCollision(rec);
+    const auto state = isHovered ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
+                                 : GuiState{STATE_NORMAL};
+    if (isHovered) { ctx().tooltip = ctx().localizeText(isEye ? GameText::HidePassword : GameText::ShowPassword); }
     drawRoundedButtonSurface(rec, getGuiColor(BUTTON, BASE + state * 3), getGuiColor(BUTTON, BORDER + state * 3));
     const auto fSize = fontSize(ctx().fontEye);
     const auto icon = isEye ? EyeIcon : EyeSlashIcon;
@@ -15890,7 +15892,7 @@ auto drawPingAndFps() -> void
 
 [[nodiscard]] auto isTableShown() -> bool;
 
-// The clocks: a chip in the upper row of the toolbar, before its right buttons, of the height and the colors of the
+// The clocks: a chip in the upper row of the toolbar, after its left buttons, of the height and the colors of the
 // buttons. It shows the time of day of the player, in the lobby and at the table, and at the table the time of the
 // game too, without its pauses: while the game is paused it stands still, dimmed, with the pause sign instead of the
 // stopwatch, and after the end of the game it keeps the time of the whole game. Hovering a clock tells which it is.
@@ -15924,9 +15926,15 @@ auto drawClocks() -> void
     const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
     const auto hasDivider = showsTime and showsGame;
     const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
-    // before the leftmost of the right buttons of the upper row: LOG OUT (or ABANDON GAME), the ladder, the statistics
-    const auto leftmost = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
-    const auto box = r::Rectangle{leftmost.x - ToolbarButtonGap - width, leftmost.y, width, leftmost.height};
+    // after the left buttons of the upper row: the voice controls (with a subscription) and the pause (at the table,
+    // until the end of the game)
+    const auto& pause = ctx().gamePause;
+    const auto leftButtons = (ctx().hasSubscription ? VoiceToolbarButtons : 0)
+        + (isTableShown() and pause.hasState and not ctx().isGameOver ? 1 : 0);
+    const auto left = leftButtons == 0
+        ? BorderMargin
+        : toolbarButtonRect(leftButtons, false, false).x + ToolbarButtonSize + ToolbarButtonGap;
+    const auto box = r::Rectangle{left, BorderMargin, width, ToolbarButtonSize};
 
     const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);

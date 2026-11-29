@@ -512,6 +512,8 @@ enum class GameLang : std::size_t {
     PREF_X(ForehandMark, "Forehand", "Перша рука", "Первая рука")                                                      \
     PREF_X(Phrases, "PHRASES AND MESSAGES", "ФРАЗИ ТА ПОВІДОМЛЕННЯ", "ФРАЗЫ И СООБЩЕНИЯ")                             \
     PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
+    PREF_X(ShowPassword, "Show password", "Показати пароль", "Показать пароль")                                        \
+    PREF_X(HidePassword, "Hide password", "Приховати пароль", "Скрыть пароль")                                         \
     PREF_X(PasswordIsName, "The name and password must be different.", "Ім'я та пароль не повинні збігатися.", "Имя и пароль не должны совпадать.")\
     PREF_X(PasswordRules, "Password: 8-32 characters", "Пароль: 8-32 символи", "Пароль: 8-32 символа")                 \
     PREF_X(PasswordsDiffer, "The passwords don't match.", "Паролі не збігаються.", "Пароли не совпадают.")             \
