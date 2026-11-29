@@ -507,7 +507,9 @@ enum class GameLang : std::size_t {
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \
-    PREF_X(Phrases, "PHRASES", "ФРАЗИ", "ФРАЗЫ")                                                                       \
+    PREF_X(ForehandMark, "Forehand: the first after the dealer", "Перша рука: перша після того, хто здає",           \
+                         "Первая рука: первая после сдающего")                                                     \
+    PREF_X(Phrases, "PHRASES AND MESSAGES", "ФРАЗИ ТА ПОВІДОМЛЕННЯ", "ФРАЗЫ И СООБЩЕНИЯ")                             \
     PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
     PREF_X(PasswordIsName, "The name and password must be different.", "Ім'я та пароль не повинні збігатися.", "Имя и пароль не должны совпадать.")\
     PREF_X(PasswordRules, "Password: 8-32 characters", "Пароль: 8-32 символи", "Пароль: 8-32 символа")                 \
@@ -543,6 +545,10 @@ enum class GameLang : std::size_t {
     PREF_X(Unranked, "You are unranked: no games yet",                                                                 \
                      "Ви поза рейтингом: ще без ігор",                                                                 \
                      "Вы вне рейтинга: ещё без игр")                                                                   \
+    PREF_X(SendPhrase, "Send phrase", "Надіслати фразу", "Отправить фразу")                                            \
+    PREF_X(SendMessage, "Send message", "Надіслати повідомлення", "Отправить сообщение")                               \
+    PREF_X(PhrasesFieldHint, "Type a message or search the phrases", "Напишіть повідомлення або знайдіть фразу",       \
+                     "Напишите сообщение или найдите фразу")                                                           \
     PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\

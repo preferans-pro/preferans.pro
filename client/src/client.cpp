@@ -6152,28 +6152,27 @@ auto withGuiFont(const r::Font& font, std::invocable auto draw) -> auto
 }
 
 // The colors the client adds to those of a scheme: green (the turn, a win, a good connection), yellow (a turn running
-// out, a draw), red (a loss, a turn over) and the ring of the forehand. Each is readable on the background of its
-// scheme (a contrast of 3 at least), and they stay apart from each other and from its bonus color (bonusColor): the
-// forehand is pink, or cyan in lavanda, whose own colors are pink and lilac. Dracula's are the colors of Dracula.
+// out, a draw) and red (a loss, a turn over). Each is readable on the background of its scheme (a contrast of 3 at
+// least), and they stay apart from each other and from its bonus color (bonusColor). Dracula's are the colors of
+// Dracula.
 struct SchemeAccents {
     std::string_view scheme;
     ::Color green;
     ::Color yellow;
     ::Color red;
-    ::Color forehand;
 };
 
 inline constexpr auto schemeAccents = std::array{
-    SchemeAccents{"dracula", {80, 250, 123, 255}, {255, 184, 108, 255}, {255, 85, 85, 255}, {255, 121, 198, 255}},
-    SchemeAccents{"amber", {143, 209, 106, 255}, {255, 215, 94, 255}, {255, 95, 86, 255}, {240, 98, 186, 255}},
+    SchemeAccents{"dracula", {80, 250, 123, 255}, {255, 184, 108, 255}, {255, 85, 85, 255}},
+    SchemeAccents{"amber", {143, 209, 106, 255}, {255, 215, 94, 255}, {255, 95, 86, 255}},
     // a light background: darker colors
-    SchemeAccents{"bluish", {30, 125, 58, 255}, {168, 100, 0, 255}, {198, 40, 40, 255}, {168, 48, 127, 255}},
-    SchemeAccents{"cyber", {62, 224, 143, 255}, {255, 188, 81, 255}, {255, 90, 90, 255}, {255, 110, 199, 255}},
-    SchemeAccents{"dark", {111, 220, 122, 255}, {245, 192, 69, 255}, {255, 97, 97, 255}, {240, 98, 186, 255}},
-    SchemeAccents{"genesis", {124, 207, 122, 255}, {232, 180, 80, 255}, {236, 98, 98, 255}, {224, 112, 192, 255}},
+    SchemeAccents{"bluish", {30, 125, 58, 255}, {168, 100, 0, 255}, {198, 40, 40, 255}},
+    SchemeAccents{"cyber", {62, 224, 143, 255}, {255, 188, 81, 255}, {255, 90, 90, 255}},
+    SchemeAccents{"dark", {111, 220, 122, 255}, {245, 192, 69, 255}, {255, 97, 97, 255}},
+    SchemeAccents{"genesis", {124, 207, 122, 255}, {232, 180, 80, 255}, {236, 98, 98, 255}},
     // a yellower green, as the greens of the scheme
-    SchemeAccents{"jungle", {159, 220, 106, 255}, {240, 200, 96, 255}, {245, 106, 90, 255}, {240, 122, 200, 255}},
-    SchemeAccents{"lavanda", {142, 240, 160, 255}, {255, 212, 121, 255}, {255, 133, 133, 255}, {127, 232, 245, 255}},
+    SchemeAccents{"jungle", {159, 220, 106, 255}, {240, 200, 96, 255}, {245, 106, 90, 255}},
+    SchemeAccents{"lavanda", {142, 240, 160, 255}, {255, 212, 121, 255}, {255, 133, 133, 255}},
 };
 
 [[nodiscard]] auto currentSchemeAccents() -> const SchemeAccents&
@@ -6190,10 +6189,6 @@ inline constexpr auto schemeAccents = std::array{
 
 [[nodiscard]] auto yellowColor() -> r::Color
 { return currentSchemeAccents().yellow; }
-
-// The ring of the forehand, apart from the clock's green, yellow and red and from the bonus color (SchemeAccents)
-[[nodiscard]] auto forehandColor() -> r::Color
-{ return currentSchemeAccents().forehand; }
 
 [[maybe_unused]] auto drawDebugDot(const r::Vector2& pos, const std::string_view text) -> void
 {
@@ -9202,7 +9197,11 @@ inline constexpr auto ConnectionBadgePadX = 8.f;
     return fmt::format(fmt::runtime(ctx().localizeText(GameText::ConnectingCountdown)), left / 60, left % 60);
 }
 
-// The status is centered on the seat's X when it fits and kept within the given edges.
+[[nodiscard]] auto textColorOn(r::Color fill) -> r::Color;
+
+// The status is centered on the seat's X when it fits and kept within the given edges: a yellow pill with dark text (or
+// light, on the dark yellow of a light scheme), as the time of a turn that runs out, parted from what is under it by a
+// rim of the background.
 auto drawConnectionBadge(
     const std::string& text, const r::Vector2 top, const float left, const float right, const float padY = 4.f) -> void
 {
@@ -9214,14 +9213,15 @@ auto drawConnectionBadge(
     const auto height = natural.y + padY * 2.f;
     const auto box
         = r::Rectangle{std::clamp(top.x - width * 0.5f, left, std::max(left, right - width)), top.y, width, height};
-    smooth::fillRoundedRectangle(box, 1.f, getGuiColor(BACKGROUND_COLOR));
-    smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, yellowColor());
+    const auto fill = yellowColor();
+    smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillRoundedRectangle(box, 1.f, fill);
     font.DrawText(
         text,
         {box.x + ConnectionBadgePadX, box.y + (height - natural.y * scale) * 0.5f},
         size * scale,
         FontSpacing * scale,
-        getGuiColor(LABEL, TEXT_COLOR_NORMAL));
+        textColorOn(fill));
 }
 
 // The answer of a player to the ready check: a round mark on the edge of their circle at the lower right, or at the
@@ -10298,8 +10298,8 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 // empties as the time goes; on top of the circle of every player a badge tells their bonus time, and the time of the
 // turn beside it while they act.
 
-// The bonus time running: a color of the scheme, apart from the green of the turn, the color of the forehand, the
-// yellow of a turn running out and red (SchemeAccents)
+// The bonus time running: a color of the scheme, apart from the green of the turn, the yellow of a turn
+// running out and red (SchemeAccents)
 [[nodiscard]] auto bonusColor() -> r::Color
 {
     const auto& scheme = ctx().settingsMenu.loadedColorScheme;
@@ -10631,16 +10631,57 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     return withCircleMarkRim(box);
 }
 
+// The mark of the forehand (the first after the dealer): a round badge in the middle of the lower edge of their circle
+// (as the time is on the upper one), with two fanned cards, in the colors of the buttons of the scheme. Hovering it
+// tells what it is.
+auto drawForehandMark(const r::Vector2 center, const float radius) -> void
+{
+    const auto at = r::Vector2{center.x, center.y + radius};
+    const auto markRadius = std::max(radius * 0.4f, 10.f);
+    const auto rim = std::max(markRadius * 0.12f, 2.f);
+    const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto ink = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
+    // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
+    smooth::fillCircle(at, markRadius + rim, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillCircle(at, markRadius, getGuiColor(BUTTON, BORDER_COLOR_NORMAL));
+    smooth::fillCircle(at, markRadius - rim * 0.8f, fill);
+    // a card turned by `degrees` about the middle of its lower edge, a little under the middle of the mark
+    const auto cardH = markRadius * 1.f;
+    const auto cardW = cardH * 0.68f;
+    const auto pivot = r::Vector2{at.x, at.y + cardH * 0.5f};
+    const auto card = [&](const float degrees) {
+        const auto angle = degrees * std::numbers::pi_v<float> / 180.f;
+        const auto cos = std::cos(angle);
+        const auto sin = std::sin(angle);
+        auto points
+            = smooth::roundedRectanglePoints({pivot.x - cardW * 0.5f, pivot.y - cardH, cardW, cardH}, cardW * 0.18f);
+        for (auto& point : points) {
+            const auto dx = point.x - pivot.x;
+            const auto dy = point.y - pivot.y;
+            point = {pivot.x + dx * cos - dy * sin, pivot.y + dx * sin + dy * cos};
+        }
+        return points;
+    };
+    const auto back = card(-16.f);
+    const auto front = card(14.f);
+    smooth::fillConvexPolygon(back, Fade(ink, 0.55f));
+    smooth::fillConvexPolygon(front, ink);
+    smooth::strokeClosed(front, std::max(rim * 0.6f, 1.5f), fill);
+    if (sceneOwnsMouse() and CheckCollisionPointCircle(r::Mouse::GetPosition(), at, markRadius + rim)) {
+        ctx().tooltip = ctx().localizeText(GameText::ForehandMark);
+    }
+}
+
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
-// circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
-// (not while the game is frozen), else the color of the forehand when they are the forehand (forehandColor). It takes
-// no room beside the name, so a long name doesn't push the hand aside (myNameWidth). Above it, the time of the player
-// or the mark of the pause: returns where that is, if anywhere.
+// circle (as in the profile) when they have none or until it comes. On its edge, a green ring while it is their turn
+// (not while the game is frozen), and the mark of the forehand under it when they are the forehand. Neither takes room
+// beside the name, so a long name doesn't push the hand aside (myNameWidth). Above it, the time of the player or the
+// mark of the pause: returns where that is, if anywhere.
 auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::optional<r::Rectangle>
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
-    // Match the faded pictures in the friends list without losing the turn or forehand ring.
+    // Match the faded pictures in the friends list without losing the turn ring.
     const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
     if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
         drawAvatar(*picture, dest, tint(WHITE));
@@ -10667,7 +10708,6 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::op
         if (ctx().turnPlayerId == player.id and not ctx().isGameFreezed and not ctx().isGameOver) {
             return greenColor();
         }
-        if (player.id == ctx().forehandId) { return forehandColor(); }
         return std::nullopt;
     });
     if (clock and clock->isActing) {
@@ -10677,6 +10717,7 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::op
         const auto thick = radius * PlayerRingThickness;
         smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
     }
+    if (player.id == ctx().forehandId) { drawForehandMark(center, radius); }
     const auto timeBadge = drawTimeBadge(player, center, radius);
     const auto pauseMark = drawPauseMark(player, center, radius);
     return pauseMark ? pauseMark : timeBadge;
@@ -10714,14 +10755,6 @@ struct PlayerNameLayout {
             return withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), draw);
         });
     };
-    // where the trick counter is (centered under its position, as drawGameTextAnimatedScale puts it), for the
-    // connection badge to keep off it; none without tricks
-    const auto trickBox = std::invoke([&] {
-        if (std::empty(trick.text)) { return r::Rectangle{}; }
-        const auto size = withTrickFont([&] { return measureGuiText(trick.text); });
-        const auto center = r::Vector2{trickAnchor.x, trickAnchor.y - trickY + size.y};
-        return r::Rectangle{center.x - size.x * 0.5f, center.y - size.y * 0.5f, size.x, size.y};
-    });
     // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
     const auto pictureInnerEdgeX = std::invoke([&] {
@@ -10734,59 +10767,32 @@ struct PlayerNameLayout {
         const auto ringRadius = playerRingOuterRadius(radius);
         const auto avatarX = picture.x + radius;
         const auto circleMark = drawPlayerCircle(player, picture);
-        if (player.disconnected and hasShift(shift, Shift::Vertical)) {
-            // Dock the badge just above the name. Slide it away from the avatar if its rounded end would touch the
-            // ring, and past the mark on top of the circle (which keeps to the other side); only lift it if the screen
-            // edge prevents that slide.
-            static constexpr auto padY = 1.f;
-            const auto fontSize = ctx().fontSizeS();
-            const auto halfHeight = fontSize * 0.5f + padY;
-            const auto badgeRadius = halfHeight + ConnectionBadgeBorder;
-            const auto dock = textSize.y * 0.5f + 10.f + badgeRadius;
-            const auto clearance = ringRadius + badgeRadius + 2.f;
-            const auto arc
-                = [&](const float offset) { return std::sqrt(std::max(0.f, clearance * clearance - offset * offset)); };
-            const auto text = connectionBadgeText(player);
-            const auto textWidth = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
-            const auto halfWidth = textWidth * 0.5f + ConnectionBadgePadX;
-            const auto halfSpine = halfWidth - halfHeight;
-            const auto inset = halfSpine + arc(dock);
-            static constexpr auto markGap = 4.f;
-            const auto targetX = std::invoke([&] {
-                if (isAtRight) {
-                    const auto x = std::min(anchor.x, avatarX - inset);
-                    return circleMark ? std::min(x, circleMark->x - markGap - badgeRadius - halfSpine) : x;
-                }
-                const auto x = std::max(anchor.x, avatarX + inset);
-                return circleMark ? std::max(x, circleMark->x + circleMark->width + markGap + badgeRadius + halfSpine)
-                                  : x;
-            });
-            const auto badgeX = std::clamp(targetX, BorderMargin + halfWidth, VirtualW - BorderMargin - halfWidth);
-            const auto dx = std::max(0.f, std::abs(avatarX - badgeX) - halfSpine);
-            const auto docked = anchor.y - std::max(dock, arc(dx)) - halfHeight;
-            const auto overMark = circleMark
-                and badgeX + halfSpine + badgeRadius + markGap > circleMark->x
-                and badgeX - halfSpine - badgeRadius - markGap < circleMark->x + circleMark->width;
-            const auto belowMark = overMark
-                ? std::min(docked, circleMark->y - markGap - ConnectionBadgeBorder - halfHeight * 2.f)
-                : docked;
-            // above the trick counter when it would cover it
-            const auto badgeBox = r::Rectangle{
-                badgeX - halfWidth - ConnectionBadgeBorder,
-                belowMark - ConnectionBadgeBorder,
-                (halfWidth + ConnectionBadgeBorder) * 2.f,
-                (halfHeight + ConnectionBadgeBorder) * 2.f};
-            const auto overTricks = hasArea(trickBox)
-                and badgeBox.x < trickBox.x + trickBox.width + markGap
-                and badgeBox.x + badgeBox.width + markGap > trickBox.x
-                and badgeBox.y < trickBox.y + trickBox.height + markGap
-                and badgeBox.y + badgeBox.height + markGap > trickBox.y;
-            const auto top = overTricks
-                ? std::min(belowMark, trickBox.y - markGap - ConnectionBadgeBorder - halfHeight * 2.f)
-                : belowMark;
-            drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
-        }
-        return isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
+        const auto ringEdgeX = isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
+        if (not player.disconnected or not hasShift(shift, Shift::Vertical)) { return ringEdgeX; }
+        // The badge of an opponent whose connection is gone: on the row of the name, beyond the circle, toward the
+        // middle of the table, where nothing else is (the toolbar is above, the trick counter over the cards, the time
+        // or the pause on top of the circle, the mark of the forehand under it, the cards under the name). Past the
+        // mark on top of the circle too, if it is that wide and that low.
+        static constexpr auto padY = 1.f;
+        static constexpr auto badgeGap = 8.f;
+        const auto fontSize = ctx().fontSizeS();
+        const auto text = connectionBadgeText(player);
+        const auto natural = ctx().fontS.MeasureText(text, fontSize, FontSpacing);
+        const auto width = natural.x + ConnectionBadgePadX * 2.f;
+        const auto height = natural.y + padY * 2.f;
+        const auto top = anchor.y - height * 0.5f;
+        const auto isMarkBeside = circleMark and circleMark->y + circleMark->height + badgeGap > top;
+        const auto innerX = std::invoke([&] {
+            if (isAtRight) {
+                const auto x = ringEdgeX + badgeGap;
+                return isMarkBeside ? std::max(x, circleMark->x + circleMark->width + badgeGap) : x;
+            }
+            const auto x = ringEdgeX - badgeGap;
+            return isMarkBeside ? std::min(x, circleMark->x - badgeGap) : x;
+        });
+        const auto badgeX = isAtRight ? innerX + width * 0.5f : innerX - width * 0.5f;
+        drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
+        return isAtRight ? innerX + width + ConnectionBadgeBorder : innerX - width - ConnectionBadgeBorder;
     });
     withTrickFont([&] {
         drawGameTextAnimatedScale(
@@ -12880,11 +12886,20 @@ auto drawSpeechBubbleMenu() -> void
     const auto inputPos = r::Vector2{menu.windowBoxPos.x + inset, menu.windowBoxPos.y + HeaderH + inset};
     const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + inputH + Gap};
     static auto input = std::string(32, '\0');
+    const auto typed = std::string_view{input.c_str()};
     const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
-    const auto phrases = fuzzySearch(origPhrases, std::string_view{input.c_str()});
+    const auto phrases = fuzzySearch(origPhrases, typed);
     const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
     static auto scrollIndex = -1;
     static auto activeIndex = -1;
+    // A change of what is typed filters the list again, so the phrase selected before is no longer what it was: it is
+    // dropped, and SEND sends the typed text until a phrase is selected in the new list.
+    static auto lastTyped = std::string{};
+    if (typed != lastTyped) {
+        lastTyped = typed;
+        activeIndex = -1;
+    }
+    const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
     const auto phrasesToShow = std::min(SpeechBubbleMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
     const auto phrasesListViewH = SpeechBubbleMenu::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
     // SEND under the panel, as wide as the window's content, as PROFILE in the settings
@@ -12906,14 +12921,35 @@ auto drawSpeechBubbleMenu() -> void
     const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
     panelSurface(r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, panelH} + PanelPad, palette);
     withGuiFont(ctx().fontS, [&] {
+        // what SEND sends: the selected phrase, or else what is typed, as a message of the player's own
+        const auto sendLabel = std::invoke([&] {
+            if (hasPhrase) { return GameText::SendPhrase; }
+            if (not std::empty(typed)) { return GameText::SendMessage; }
+            return GameText::Send;
+        });
         const auto sendText
-            = menu.isSendButtonActive ? ctx().localizeText(GameText::Send) : fmt::format("{}", menu.cooldown);
+            = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
         // typed in while the window is the one on top that takes the keys
-        drawTextBox(
-            r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, inputH},
-            std::data(input),
-            static_cast<int>(input.size()),
-            hasKeyboard(WindowId::Phrases));
+        const auto inputBox = r::Rectangle{inputPos.x, inputPos.y, SpeechBubbleMenu::ListViewW, inputH};
+        drawTextBox(inputBox, std::data(input), static_cast<int>(input.size()), hasKeyboard(WindowId::Phrases));
+        // the empty field tells its two uses, in gray, past the caret
+        if (std::empty(typed)) {
+            const auto bounds = GetTextBounds(TEXTBOX, inputBox);
+            const auto hint = ctx().localizeText(GameText::PhrasesFieldHint);
+            const auto font = GuiGetFont();
+            const auto caretGap = 6.f;
+            const auto natural = getGuiTextSize();
+            const auto width = MeasureTextEx(font, hint.c_str(), natural, FontSpacing).x;
+            const auto size = natural * std::min(1.f, (bounds.width - caretGap) / width);
+            const auto height = MeasureTextEx(font, hint.c_str(), size, FontSpacing).y;
+            DrawTextEx(
+                font,
+                hint.c_str(),
+                {bounds.x + caretGap, bounds.y + (bounds.height - height) * 0.5f},
+                size,
+                FontSpacing * size / natural,
+                Fade(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL), 0.5f));
+        }
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             drawList(
                 {phrasesListView.x, phrasesListView.y, SpeechBubbleMenu::ListViewW, phrasesListViewH},
@@ -12923,12 +12959,8 @@ auto drawSpeechBubbleMenu() -> void
             withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
                 const auto sent = drawRoundedButton(sendButton, sendText.c_str());
                 if (sent) {
-                    auto text = std::string{};
-                    if (activeIndex >= 0 and activeIndex < std::ssize(phrases)) {
-                        text = phrases[static_cast<std::size_t>(activeIndex)];
-                    } else {
-                        text = std::string{input.c_str()};
-                    }
+                    auto text
+                        = hasPhrase ? std::string{phrases[static_cast<std::size_t>(activeIndex)]} : std::string{typed};
                     if (not std::empty(text)) {
                         sendSpeechBubble(text);
                         menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
