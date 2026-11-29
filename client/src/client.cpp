@@ -6946,6 +6946,19 @@ auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, cons
     return static_cast<GuiState>(state);
 }
 
+[[nodiscard]] auto actionButtonFill(const Color accent, const bool isHovered, const bool isHeld) -> Color
+{
+    // Soften the scheme's accent without making the idle button much darker.
+    const auto gray
+        = static_cast<unsigned char>(std::lround(0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b));
+    const auto idleAccent = ColorLerp(accent, Color{gray, gray, gray, accent.a}, 0.30f);
+    const auto fill = ColorLerp(readableTextToward(idleAccent, BLACK, luminance(WHITE)), idleAccent, 0.16f);
+    return isHovered ? ColorLerp(fill, BLACK, isHeld ? 0.22f : 0.10f) : fill;
+}
+
+[[nodiscard]] auto actionButtonBorder(const Color fill) -> Color
+{ return ColorLerp(fill, BLACK, 0.16f); }
+
 template<std::invocable Draw>
 auto withRoundedControl(const r::Rectangle& bounds, const int control, const GuiState state, Draw&& draw)
 {
@@ -9592,15 +9605,14 @@ auto drawProfileWindow() -> void
         const auto state = guiButtonState(rect);
         if (isGameOn or state == STATE_DISABLED) { return draw(); }
         const auto offset = 3 * static_cast<int>(state);
-        const auto red = redColor();
-        const auto tint = state == STATE_PRESSED ? 0.55f : state == STATE_FOCUSED ? 0.45f : 0.35f;
-        const auto fill = ColorLerp(getGuiColor(BUTTON, BASE_COLOR_NORMAL + offset), red, tint);
+        const auto isHeld = state == STATE_PRESSED;
+        const auto fill = actionButtonFill(redColor(), state == STATE_FOCUSED or isHeld, isHeld);
         const auto level = luminance(fill);
         const auto label = contrast(1.f, level) > contrast(0.f, level) ? WHITE : BLACK;
         return withGuiStyles(
             BUTTON,
             {{BASE_COLOR_NORMAL + offset, ColorToInt(fill)},
-             {BORDER_COLOR_NORMAL + offset, ColorToInt(red)},
+             {BORDER_COLOR_NORMAL + offset, ColorToInt(actionButtonBorder(fill))},
              {TEXT_COLOR_NORMAL + offset, ColorToInt(label)}},
             draw);
     }();
@@ -10437,21 +10449,14 @@ auto paintFriendAction(
     const auto scale = std::max(alpha, 0.5f);
     const auto box = button - (button.width - 40.f * scale);
     const auto accent = look.accent;
-    // Soften the scheme's accent without making the idle button much darker.
-    const auto gray
-        = static_cast<unsigned char>(std::lround(0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b));
-    const auto idleAccent = ColorLerp(accent, Color{gray, gray, gray, accent.a}, 0.30f);
-    auto fill = ColorLerp(readableTextToward(idleAccent, BLACK, luminance(WHITE)), idleAccent, 0.16f);
-    if (state.isHovered and state.isEnabled and not state.isPending) {
-        fill = ColorLerp(fill, BLACK, state.isHeld ? 0.22f : 0.10f);
-    }
-    if (not state.isEnabled) { fill = getGuiColor(BUTTON, BASE_COLOR_DISABLED); }
+    const auto fill = state.isEnabled ? actionButtonFill(accent, state.isHovered and not state.isPending, state.isHeld)
+                                      : static_cast<Color>(getGuiColor(BUTTON, BASE_COLOR_DISABLED));
     const auto radius = 4.5f * scale;
     roundedWindowUi::surface(
         box,
         radius,
         Fade(ColorLerp(fill, rowFill, pendingMix), alpha),
-        Fade(ColorLerp(ColorLerp(fill, BLACK, 0.16f), rowFill, pendingMix), alpha),
+        Fade(ColorLerp(actionButtonBorder(fill), rowFill, pendingMix), alpha),
         1.5f * scale);
     if (pendingMix > 0.f and trailTime) {
         drawPartyInviteTrail(box, radius, 3.f * scale, Fade(accent, pendingMix * alpha), *trailTime);
