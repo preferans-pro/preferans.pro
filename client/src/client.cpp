@@ -2201,6 +2201,9 @@ struct Context {
     // The game of the match is over and the server has told the player to leave it: the client does once the end
     // screen of the game is over (`handleDealFinished`)
     bool leavesMatch{};
+    // The players who have abandoned the game: they stay at the table, as the others see it, until its end screen is
+    // over (`removeDepartedPlayers`), so that the score sheet of the game is shown as after any other end
+    std::vector<PlayerId> departedPlayers;
     FriendsPanel friendsPanel;
     FindFriendsWindow findFriendsWindow;
     PartyInvitePopUp partyInvitePopUp;
@@ -4639,6 +4642,7 @@ auto setParty(const auto& response) -> void
 {
     ctx().players.clear();
     ctx().tableOrder.clear();
+    ctx().departedPlayers.clear();
     for (const auto& p : response.players()) {
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
@@ -5162,10 +5166,21 @@ auto handlePlayerConnectionChanged(const Message& msg) -> void
     }
 }
 
+// The players who have abandoned the game leave the table, as the others see it, now
+auto removeDepartedPlayers() -> void
+{
+    for (const auto& playerId : std::exchange(ctx().departedPlayers, {})) {
+        ctx().players.erase(playerId);
+        std::erase(ctx().tableOrder, playerId);
+    }
+}
+
 auto handlePlayerJoined(const Message& msg) -> void
 {
     auto playerJoined = makeMethod<PlayerJoined>(msg);
     if (not playerJoined) { return; }
+    // the seat of one who has abandoned the game is taken while its end screen is still shown
+    removeDepartedPlayers();
     auto playerId = std::string{playerJoined->player_id()};
     auto playerName = std::string{playerJoined->player_name()};
     PREF_DD(playerId, playerName);
@@ -5202,8 +5217,10 @@ auto handlePlayerLeft(const Message& msg) -> void
         return;
     }
     // Only one who leaves a game still on abandons it: after its end (a player of a match ran out of time, say), the
-    // others leave on their own, and the window of that end stays
-    if (ctx().isGameStarted and not ctx().isGameOver) {
+    // others leave on their own, and the window of that end stays. One who abandons it stays at the table until the end
+    // screen of the game (DealFinished follows) is over, as after a loss on time.
+    const auto isAbandoned = ctx().isGameStarted and not ctx().isGameOver and ctx().players.contains(playerId);
+    if (isAbandoned) {
         ctx().gameOverWindow
             = {.isVisible = true,
                .reason = GameOverWindow::Reason::Abandoned,
@@ -5220,8 +5237,12 @@ auto handlePlayerLeft(const Message& msg) -> void
             f.partyId = 0;
         }
     }
-    ctx().players.erase(playerId);
-    std::erase(ctx().tableOrder, playerId);
+    if (isAbandoned) {
+        if (not rng::contains(ctx().departedPlayers, playerId)) { ctx().departedPlayers.push_back(playerId); }
+    } else {
+        ctx().players.erase(playerId);
+        std::erase(ctx().tableOrder, playerId);
+    }
     // nobody is asked whether they are ready until there are three again
     ctx().startGameButton.isVisible = false;
     ctx().readyCheckPopUp.isVisible = false;
@@ -5539,32 +5560,27 @@ auto handleForehand(const Message& msg) -> void
     ctx().forehandId = std::move(playerId);
 }
 
+auto playGameStartedAfterCue(const std::uint64_t epoch) -> void
+{
+    if (ctx().gameEpoch != epoch
+        or not ctx().isLoggedIn
+        or not ctx().isGameStarted
+        or not ctx().settingsMenu.soundEffects) {
+        return;
+    }
+    const auto& cue = ctx().sound.gameAboutToStarted;
+    if (cue and cue->IsPlaying()) {
+        waitFor(50ms, [epoch] { playGameStartedAfterCue(epoch); });
+    } else {
+        playSound(ctx().sound.gameStarted);
+    }
+}
+
 auto handleDealCards(const Message& msg) -> void
 {
-    ctx().isDealFinished = false;
-    // The delays below belong to the game that is starting: a player who has left it by then (logged out, lost the
-    // seat, went to the lobby) isn't brought into it, and doesn't hear its sounds and music in the lobby
-    const auto isSameGame = [epoch = ctx().gameEpoch] { return ctx().isLoggedIn and ctx().gameEpoch == epoch; };
-    if (not ctx().isGameStarted) {
-        waitFor(1s, [isSameGame] {
-            if (isSameGame()) { playSound(ctx().sound.gameAboutToStarted); }
-        });
-        waitFor(3s, [isSameGame] {
-            if (not isSameGame()) { return; }
-            ctx().isGameStarted = true;
-            ctx().gameOverWindow.isVisible = false; // of the game before
-            resetReadyCheck();
-            playSound(ctx().sound.gameStarted);
-            playSound(ctx().sound.dealCards);
-            waitFor(5s, [isSameGame] {
-                if (isSameGame() and ctx().isGameStarted) {
-                    playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
-                }
-            });
-        });
-    }
     auto dealCards = makeMethod<DealCards>(msg);
     if (not dealCards) { return; }
+    ctx().isDealFinished = false;
     const auto playerId = std::string{dealCards->player_id()};
     const auto shouldAnimateHandReveal
         = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand) && not dealCards->cards().empty();
@@ -5584,19 +5600,32 @@ auto handleDealCards(const Message& msg) -> void
         && std::empty(ctx().cardsOnTable)
         && ctx().areAllPlayersJoined()
         && !player.hand.empty();
-    if (shouldAnimateInitialDeal) {
-        if (ctx().isGameStarted) {
-            startInitialDealAnimations();
-        } else {
-            waitFor(3s, [isSameGame] {
-                if (isSameGame()
-                    && ctx().isGameStarted
-                    && ctx().areAllPlayersJoined()
-                    && !ctx().myPlayer().hand.empty()) {
-                    startInitialDealAnimations();
+    if (playerId == ctx().myPlayerId and not ctx().isGameStarted) {
+        static constexpr auto GameStartDelay = 500ms;
+        const auto epoch = ctx().gameEpoch;
+        const auto isSameGame = [epoch] { return ctx().isLoggedIn and ctx().gameEpoch == epoch; };
+        // The first deal can arrive right after the ready check, so stagger the cue inside the pre-deal wait.
+        waitFor(GameStartDelay / 2, [isSameGame] {
+            if (isSameGame() and not ctx().isGameStarted) { playSound(ctx().sound.gameAboutToStarted); }
+        });
+        waitFor(GameStartDelay, [epoch, isSameGame, shouldAnimateInitialDeal] {
+            if (not isSameGame() or ctx().isGameStarted) { return; }
+            ctx().isGameStarted = true;
+            ctx().gameOverWindow.isVisible = false; // of the game before
+            resetReadyCheck();
+            playSound(ctx().sound.dealCards);
+            if (shouldAnimateInitialDeal and ctx().areAllPlayersJoined() and not ctx().myPlayer().hand.empty()) {
+                startInitialDealAnimations();
+            }
+            playGameStartedAfterCue(epoch);
+            waitFor(2500ms, [isSameGame] {
+                if (isSameGame() and ctx().isGameStarted) {
+                    playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
                 }
             });
-        }
+        });
+    } else if (shouldAnimateInitialDeal) {
+        startInitialDealAnimations();
     }
     if (shouldAnimateHandReveal) { startHandRevealAnimation(playerId); }
 }
@@ -6100,7 +6129,10 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().scoreSheet.lastDealMmr = dealFinished->last_deal_mmr()
         | rv::transform(unpair([](const auto& playerId, const auto& mmr) { return std::pair{playerId, mmr}; }))
         | rng::to<std::map<PlayerId, std::int32_t>>();
-    if (not std::empty(ctx().myPlayer().hand)) { ctx().scoreSheet.isVisible = true; }
+    // A game that ends before its last deal (abandoned, lost on time) shows its score sheet at once, between the deals
+    // too; one that is played out shows it after the last trick is collected
+    const auto isEndedEarly = ctx().isGameOver and ctx().gameOverWindow.isVisible;
+    if (not std::empty(ctx().myPlayer().hand) or isEndedEarly) { ctx().scoreSheet.isVisible = true; }
     // Drops this game after its end screen has been shown for a while. A player who has left it meanwhile (to the
     // lobby, to another game, logged out) isn't touched: what the client has by then isn't this game's.
     const auto overGame = [epoch = ctx().gameEpoch] {
@@ -6111,6 +6143,8 @@ auto handleDealFinished(const Message& msg) -> void
         ctx().scoreSheet.clear();
         ctx().timeControl = {};
         ctx().isGameStarted = false;
+        removeDepartedPlayers();
+        syncAudioPeers();
         // the players of a match don't play another game together: each one goes back to the lobby alone
         if (std::exchange(ctx().leavesMatch, false)) {
             sendLeaveParty();
@@ -8728,11 +8762,11 @@ auto drawLogoutMessage() -> void
 {
     auto& message = ctx().logoutMessage;
     if (not message.isVisible) { return; }
-    if (not ctx().isLoggedIn or message.mode != currentLogoutMode()) {
+    const auto isAbandoning = message.mode == LogoutMode::AbandonGame;
+    if (not ctx().isLoggedIn or message.mode != currentLogoutMode() or (isAbandoning and ctx().isGameOver)) {
         message.isVisible = false;
         return;
     }
-    const auto isAbandoning = message.mode == LogoutMode::AbandonGame;
     const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         if (isAbandoning) {
@@ -13322,18 +13356,22 @@ auto drawLogoutButton() -> void
     if (not ctx().isLoggedIn) { return; }
     const auto mode = currentLogoutMode();
     const auto isAsking = ctx().logoutMessage.isVisible and ctx().logoutMessage.mode == mode;
-    withGuiState(STATE_PRESSED, isAsking, [&] {
-        drawToolbarButton(
-            1,
-            mode == LogoutMode::AbandonGame ? AbandonGameIcon : LogoutIcon,
-            mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame : GameText::ToolbarLogOut,
-            [&] {
-                ctx().logoutMessage.isVisible = true;
-                ctx().logoutMessage.mode = mode;
-                ctx().logoutMessage.windowBoxPos
-                    = dialogPos(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH);
-            },
-            false);
+    // a game that is over (its end screen still shown) can't be abandoned
+    const auto isDisabled = mode == LogoutMode::AbandonGame and ctx().isGameOver;
+    withGuiState(STATE_DISABLED, isDisabled, [&] {
+        withGuiState(STATE_PRESSED, isAsking, [&] {
+            drawToolbarButton(
+                1,
+                mode == LogoutMode::AbandonGame ? AbandonGameIcon : LogoutIcon,
+                mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame : GameText::ToolbarLogOut,
+                [&] {
+                    ctx().logoutMessage.isVisible = true;
+                    ctx().logoutMessage.mode = mode;
+                    ctx().logoutMessage.windowBoxPos
+                        = dialogPos(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH);
+                },
+                false);
+        });
     });
 }
 
@@ -15544,7 +15582,9 @@ auto drawPing(const r::Vector2& pos, const Font& font, const float fontSize, con
     auto ids = std::vector<std::string>{};
     if (not ctx().hasSubscription) { return ids; }
     for (const auto& [playerId, player] : ctx().players) {
-        if (playerId == ctx().myPlayerId or not player.subscription) { continue; }
+        if (playerId == ctx().myPlayerId or not player.subscription or rng::contains(ctx().departedPlayers, playerId)) {
+            continue;
+        }
         ids.push_back(playerId);
     }
     return ids;
