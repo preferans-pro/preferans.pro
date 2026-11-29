@@ -46,6 +46,7 @@ inline constexpr auto LadderIcon = "";
 inline constexpr auto StatIcon = "";
 inline constexpr auto LogoutIcon = "";
 inline constexpr auto HandshakeIcon = "";
+inline constexpr auto RemoveFriendIcon = "\uf503"; // user-minus
 inline constexpr auto MicOnIcon = "";
 inline constexpr auto MicOffIcon = "";
 inline constexpr auto VoiceOnIcon = "";
@@ -427,6 +428,9 @@ enum class GameLang : std::size_t {
     PREF_X(RemoveFromFriends, "Remove from friends", "Видалити з друзів", "Удалить из друзей")                         \
     PREF_X(RemoveFriendTitle, "REMOVE FRIEND", "ВИДАЛИТИ ДРУГА", "УДАЛИТЬ ДРУГА")                                      \
     PREF_X(ConfirmRemoveFriend, "Remove {} from friends?", "Видалити {} з друзів?", "Удалить {} из друзей?")          \
+    PREF_X(TooltipFriendOnline, "Online", "У мережі", "В сети")                                                       \
+    PREF_X(TooltipFriendDisconnected, "Connection lost", "Зв’язок втрачено", "Связь потеряна")                        \
+    PREF_X(TooltipFriendOffline, "Offline | Last seen", "Поза мережею | Був востаннє", "Не в сети | Виден последний раз") \
     PREF_X(LastSeenNever, "never", "ніколи", "никогда")                                                               \
     PREF_X(LastSeenJustNow, "just now", "щойно", "только что")                                                         \
     PREF_X(LastSeenMinutesAgo, "{}m ago", "{} хв тому", "{} мин назад")                                                \
@@ -508,8 +512,7 @@ enum class GameLang : std::size_t {
     PREF_X(PassHalfWhistWhist, "Pass, half-whist, whist", "Пас, піввіста, віст", "Пас, полвиста, вист")                \
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \
-    PREF_X(ForehandMark, "Forehand: the first after the dealer", "Перша рука: перша після того, хто здає",           \
-                         "Первая рука: первая после сдающего")                                                     \
+    PREF_X(ForehandMark, "Forehand", "Перша рука", "Первая рука")                                                      \
     PREF_X(Phrases, "PHRASES AND MESSAGES", "ФРАЗИ ТА ПОВІДОМЛЕННЯ", "ФРАЗЫ И СООБЩЕНИЯ")                             \
     PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
     PREF_X(PasswordIsName, "The name and password must be different.", "Ім'я та пароль не повинні збігатися.", "Имя и пароль не должны совпадать.")\

@@ -500,21 +500,41 @@ auto drawRankAndSuitText(
 [[nodiscard]] auto contrast(const float a, const float b) -> float
 { return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
 
-// Text that is meant to be dim but read (the agreements, notes, hints, placeholders, friends who are away): the
-// disabled text color of the scheme, brought toward its normal one as far as it takes to stand out of the background,
-// which the disabled color of some schemes (Amber, Dark) hardly does
-[[nodiscard]] auto mutedTextColor(const int control, const r::Color under = getGuiColor(BACKGROUND_COLOR)) -> r::Color
+[[nodiscard]] auto readableTextToward(const Color preferred, const Color fallback, const float background) -> Color
 {
     static constexpr auto minContrast = 4.5f; // what WCAG asks of text
     static constexpr auto steps = 10;
-    const auto background = luminance(under);
-    const auto muted = getGuiColor(control, TEXT_COLOR_DISABLED);
-    const auto normal = getGuiColor(control, TEXT_COLOR_NORMAL);
     for (auto step = 0; step < steps; ++step) {
-        const auto color = ColorLerp(muted, normal, static_cast<float>(step) / static_cast<float>(steps));
+        const auto color = ColorLerp(preferred, fallback, static_cast<float>(step) / static_cast<float>(steps));
         if (contrast(luminance(color), background) >= minContrast) { return color; }
     }
-    return normal;
+    return fallback;
+}
+
+// Text that is meant to be dim but read (the agreements, notes, hints, friends who are away): blend the disabled
+// text color of the scheme toward its normal one until it stands out from the background.
+[[nodiscard]] auto mutedTextColor(const int control, const r::Color under = getGuiColor(BACKGROUND_COLOR)) -> r::Color
+{
+    return readableTextToward(
+        getGuiColor(control, TEXT_COLOR_DISABLED), getGuiColor(control, TEXT_COLOR_NORMAL), luminance(under));
+}
+
+// A field may have a bright editing fill even in a dark scheme. Keep the theme's ink when it reads on the actual
+// fill, otherwise move it toward whichever of black or white has more contrast. Hints use solid, muted ink.
+[[nodiscard]] auto fieldTextColor(const Color preferred, const Color under) -> Color
+{
+    const auto background = luminance(under);
+    const auto fallback = contrast(1.f, background) > contrast(0.f, background) ? WHITE : BLACK;
+    auto ink = readableTextToward(preferred, fallback, background);
+    ink.a = 255;
+    return ink;
+}
+
+[[nodiscard]] auto fieldHintColor(const Color ink, const Color under) -> Color
+{
+    auto hint = readableTextToward(getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED), ink, luminance(under));
+    hint.a = 255;
+    return hint;
 }
 
 [[nodiscard]] auto getGuiButtonBorderWidth() noexcept -> float
@@ -7199,6 +7219,8 @@ auto drawInputField(
     const auto state = isActive ? STATE_PRESSED : (isHovered ? STATE_FOCUSED : STATE_NORMAL);
     constexpr auto radius = 10.f;
     const Color fill = isActive ? getGuiColor(TEXTBOX, BASE_COLOR_PRESSED) : r::Color{BLANK};
+    const auto under = ColorAlphaBlend(getGuiColor(BACKGROUND_COLOR), fill, WHITE);
+    const auto ink = fieldTextColor(getGuiColor(TEXTBOX, TEXT + state * 3), under);
     roundedWindowUi::surface(
         rect, radius, fill, getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
     const auto& text = field.text;
@@ -7244,15 +7266,10 @@ auto drawInputField(
         field.typedAt = now;
     }
     if (std::empty(text)) {
-        font.DrawText(
-            ctx().localizeText(placeholder),
-            pos,
-            fontSize,
-            FontSpacing,
-            mutedTextColor(TEXTBOX, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
+        font.DrawText(ctx().localizeText(placeholder), pos, fontSize, FontSpacing, fieldHintColor(ink, under));
     } else {
         const auto visible = shown.substr(offset(first), offset(last) - offset(first));
-        font.DrawText(visible, pos, fontSize, FontSpacing, getGuiColor(TEXTBOX, TEXT + state * 3));
+        font.DrawText(visible, pos, fontSize, FontSpacing, ink);
     }
     if (isActive and static_cast<int>((now - field.typedAt) * 2.) % 2 == 0) {
         // after the last character, or in the middle of the space between two
@@ -8825,7 +8842,25 @@ auto drawProfileWindow() -> void
     y += hintH(passwordHint);
     const auto isChangePasswordClicked
         = drawButton({password.x, y, password.width, actionH}, GameText::ChangePasswordButton, canChangePassword);
-    if (drawButton({panelX, panelY, panelW, actionH}, GameText::DeleteAccountButton, not isGameOn)) {
+    const auto isDeleteClicked = [&] {
+        const auto rect = r::Rectangle{panelX, panelY, panelW, actionH};
+        const auto draw = [&] { return drawButton(rect, GameText::DeleteAccountButton, not isGameOn); };
+        const auto state = guiButtonState(rect);
+        if (isGameOn or state == STATE_DISABLED) { return draw(); }
+        const auto offset = 3 * static_cast<int>(state);
+        const auto red = redColor();
+        const auto tint = state == STATE_PRESSED ? 0.55f : state == STATE_FOCUSED ? 0.45f : 0.35f;
+        const auto fill = ColorLerp(getGuiColor(BUTTON, BASE_COLOR_NORMAL + offset), red, tint);
+        const auto level = luminance(fill);
+        const auto label = contrast(1.f, level) > contrast(0.f, level) ? WHITE : BLACK;
+        return withGuiStyles(
+            BUTTON,
+            {{BASE_COLOR_NORMAL + offset, ColorToInt(fill)},
+             {BORDER_COLOR_NORMAL + offset, ColorToInt(red)},
+             {TEXT_COLOR_NORMAL + offset, ColorToInt(label)}},
+            draw);
+    }();
+    if (isDeleteClicked) {
         if (ctx().deleteAccountWindow.isVisible) {
             raiseWindow(WindowId::DeleteAccount);
         } else {
@@ -9826,7 +9861,11 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto name
                     = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
                 const auto nameW = secondButton.x - nameX - pad * 0.5f;
+                const auto identityLeft = textX - pad * 0.5f;
+                const auto isIdentityHovered
+                    = isMouse and mousePos.CheckCollision({identityLeft, rowTop, nameX + nameW - identityLeft, rowH});
                 if (isDisconnected) {
+                    if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendDisconnected); }
                     GuiLabel({nameX, rowTop, nameW, rowH * 0.5f}, name.c_str());
                     const auto status = ctx().localizeText(GameText::Connecting);
                     const auto size = ctx().fontSizeS() * 0.85f;
@@ -9834,9 +9873,10 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     const auto scale = std::min(1.f, nameW / statusW);
                     ctx().fontS.DrawText(
                         status, {nameX, centerY + 1.f}, size * scale, FontSpacing * scale, mutedTextColor(LABEL));
-                } else if (f.status == FriendStatus::OFFLINE) {
+                } else if (not isOnline) {
                     const auto age = f.lastSeenAgo ? formatFriendLastSeen(*f.lastSeenAgo)
                                                    : ctx().localizeText(GameText::LastSeenNever);
+                    if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOffline); }
                     const auto& font = ctx().fontS;
                     const auto nameSize = ctx().fontSizeS();
                     const auto ageSize = nameSize * 0.85f;
@@ -9857,8 +9897,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     font.DrawText(name, {left, nameY}, nameSize * nameScale, FontSpacing * nameScale, color);
                     font.DrawText(age, {left, ageY}, ageSize * ageScale, FontSpacing * ageScale, color);
                 } else {
-                    withGuiState(
-                        STATE_DISABLED, not isOnline, [&] { GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str()); });
+                    if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOnline); }
+                    GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str());
                 }
                 const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
                 if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
@@ -9906,7 +9946,7 @@ auto drawRemoveFriendConfirmation() -> void
         const auto fontSize = static_cast<int>(getGuiTextSize() * std::min(1.f, availableWidth / textWidth));
         return withGuiStyle(DEFAULT, TEXT_SIZE, std::max(1, fontSize), [&] {
             return roundedWindowUi::drawMessageBox(
-                WindowId::RemoveFriend, rect, GameText::RemoveFriendTitle, message, buttons, HandshakeIcon);
+                WindowId::RemoveFriend, rect, GameText::RemoveFriendTitle, message, buttons, RemoveFriendIcon);
         });
     });
     if (clicked == PREF_NO_CLICK) { return; }
@@ -11868,6 +11908,7 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
         LogoutIcon,
         AbandonGameIcon,
         HandshakeIcon,
+        RemoveFriendIcon,
         PauseIcon,
         MicOnIcon,
         MicOffIcon,
@@ -12519,7 +12560,13 @@ auto drawList(const r::Rectangle& box, const std::string& text, int& first, int&
     }
 }
 
-auto drawTextBox(const r::Rectangle& box, char* text, const int size, const bool isEditing) -> void
+auto drawTextBox(
+    const r::Rectangle& box,
+    char* text,
+    const int size,
+    const bool isEditing,
+    const Color background,
+    const std::string& hint) -> void
 {
     auto state = static_cast<GuiState>(GuiGetState());
     if (state != STATE_DISABLED
@@ -12533,19 +12580,38 @@ auto drawTextBox(const r::Rectangle& box, char* text, const int size, const bool
             state = STATE_FOCUSED;
         }
     }
-    GuiTextBox(box, text, size, isEditing);
+    const auto paint = controlPaint(TEXTBOX, state);
+    // Raygui only paints a fill in these two states; otherwise the panel shows through.
+    const auto fill = state == STATE_PRESSED or state == STATE_DISABLED ? paint.fill : BLANK;
+    const auto under = ColorAlphaBlend(background, fill, WHITE);
+    const auto ink = fieldTextColor(paint.text, under);
+    withGuiStyle(TEXTBOX, TEXT + state * 3, ColorToInt(ink), [&] { GuiTextBox(box, text, size, isEditing); });
 
-    // Only repaint corners outside the text/caret insets. The native editor keeps the exact same drawing and input.
     const auto textBounds = GetTextBounds(TEXTBOX, box);
+    // Check after the editor has handled typing, so the hint never overlaps newly entered text.
+    if (text[0] == '\0' and not std::empty(hint)) {
+        const auto font = GuiGetFont();
+        const auto caretGap = 6.f;
+        const auto natural = getGuiTextSize();
+        const auto width = MeasureTextEx(font, hint.c_str(), natural, FontSpacing).x;
+        const auto hintSize = natural * std::min(1.f, (textBounds.width - caretGap) / width);
+        const auto height = MeasureTextEx(font, hint.c_str(), hintSize, FontSpacing).y;
+        DrawTextEx(
+            font,
+            hint.c_str(),
+            {textBounds.x + caretGap, textBounds.y + (textBounds.height - height) * 0.5f},
+            hintSize,
+            FontSpacing * hintSize / natural,
+            fieldHintColor(ink, under));
+    }
+
+    // Only repaint corners outside the text and caret insets. Raygui keeps its own editing and cursor drawing.
     const auto left = textBounds.x - box.x;
     const auto right = box.x + box.width - (textBounds.x + textBounds.width);
     const auto radius
         = static_cast<int>(std::min({9.f, left - 1.f, right - 1.f, (box.height - getGuiTextSize()) * 0.5f}));
     const auto width = getStyle(TEXTBOX, BORDER_WIDTH);
     if (radius < 2 or static_cast<float>(radius) <= width) { return; }
-    const auto paint = controlPaint(TEXTBOX, state);
-    const Color background = getGuiColor(BACKGROUND_COLOR);
-    const auto fill = state == STATE_PRESSED or state == STATE_DISABLED ? paint.fill : background;
     const auto x = static_cast<int>(box.x);
     const auto y = static_cast<int>(box.y);
     const auto w = static_cast<int>(box.width);
@@ -12994,25 +13060,13 @@ auto drawPhrasesMenu() -> void
             = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
         // typed in while the window is the one on top that takes the keys
         const auto inputBox = r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH};
-        drawTextBox(inputBox, std::data(input), static_cast<int>(input.size()), hasKeyboard(WindowId::Phrases));
-        // the empty field tells its two uses, in gray, past the caret
-        if (std::empty(typed)) {
-            const auto bounds = GetTextBounds(TEXTBOX, inputBox);
-            const auto hint = ctx().localizeText(GameText::PhrasesFieldHint);
-            const auto font = GuiGetFont();
-            const auto caretGap = 6.f;
-            const auto natural = getGuiTextSize();
-            const auto width = MeasureTextEx(font, hint.c_str(), natural, FontSpacing).x;
-            const auto size = natural * std::min(1.f, (bounds.width - caretGap) / width);
-            const auto height = MeasureTextEx(font, hint.c_str(), size, FontSpacing).y;
-            DrawTextEx(
-                font,
-                hint.c_str(),
-                {bounds.x + caretGap, bounds.y + (bounds.height - height) * 0.5f},
-                size,
-                FontSpacing * size / natural,
-                Fade(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL), 0.5f));
-        }
+        drawTextBox(
+            inputBox,
+            std::data(input),
+            static_cast<int>(input.size()),
+            hasKeyboard(WindowId::Phrases),
+            palette.background,
+            ctx().localizeText(GameText::PhrasesFieldHint));
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             drawList(
                 {phrasesListView.x, phrasesListView.y, PhrasesMenu::ListViewW, phrasesListViewH},
