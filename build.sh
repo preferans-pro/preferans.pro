@@ -5,12 +5,32 @@
 
 set -euo pipefail
 
+USAGE="Usage: $0 [--no-cli] [--no-tests] [Release|Debug|Bench|ASan|TSan|Dev] [host] [ws|wss] [port]"
+
+# Options may appear anywhere; the rest are positional arguments.
+WITH_PREF_CLI=1
+WITH_TESTS=1
+FLAGS=()
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --no-cli) WITH_PREF_CLI=0; FLAGS+=("$arg") ;;
+        --no-tests) WITH_TESTS=0; FLAGS+=("$arg") ;;
+        -h|--help) echo "$USAGE"; exit 0 ;;
+        -*) echo "$USAGE" >&2; exit 1 ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]}"
+
 BUILD_MODE=${1:-Debug}
 WS_HOST=${2:-0.0.0.0}
 WS_PROTOCOL=${3:-ws}
 WS_PORT=${4:-8080}
 BUILD_TYPE=Debug
-SERVER_TARGETS=(server pref-cli test_server)
+SERVER_TARGETS=(server)
+(( WITH_PREF_CLI )) && SERVER_TARGETS+=(pref-cli)
+(( WITH_TESTS )) && SERVER_TARGETS+=(test_server)
 SERVER_OPTIONS=()
 CLIENT_DIR=""
 
@@ -40,12 +60,12 @@ case "$BUILD_MODE" in
     Dev)
         for mode in Debug Bench ASan TSan; do
             echo "Building $mode..."
-            "$0" "$mode" "$WS_HOST" "$WS_PROTOCOL" "$WS_PORT"
+            "$0" "${FLAGS[@]}" "$mode" "$WS_HOST" "$WS_PROTOCOL" "$WS_PORT"
         done
         exit 0
         ;;
     *)
-        echo "Usage: $0 [Release|Debug|Bench|ASan|TSan|Dev] [host] [ws|wss] [port]" >&2
+        echo "$USAGE" >&2
         exit 1
         ;;
 esac
