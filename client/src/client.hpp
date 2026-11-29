@@ -579,6 +579,7 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarMakeOffer, "Make an offer", "Зробити пропозицію", "Сделать предложение") \
     PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \
     PREF_X(ToolbarAbandonGame, "Abandon game", "Покинути гру", "Покинуть игру") \
+    PREF_X(ToolbarReturnToLobby, "Return to lobby", "Повернутися до лобі", "Вернуться в лобби") \
     PREF_X(ToolbarStatistics, "Statistics", "Статистика", "Статистика") \
     PREF_X(ToolbarMuteVoice, "Mute voice chat", "Вимкнути звук голосового чату", "Выключить звук голосового чата") \
     PREF_X(ToolbarUnmuteVoice, "Unmute voice chat", "Увімкнути звук голосового чату", "Включить звук голосового чата") \

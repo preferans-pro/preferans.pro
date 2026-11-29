@@ -2310,8 +2310,7 @@ struct Context {
     // The game of the match is over and the server has told the player to leave it: the client does once the end
     // screen of the game is over (`handleDealFinished`)
     bool leavesMatch{};
-    // The players who have abandoned the game: they stay at the table, as the others see it, until its end screen is
-    // over (`removeDepartedPlayers`), so that the score sheet of the game is shown as after any other end
+    // Players who have left stay in the local table view until its end screen closes (`removeDepartedPlayers`).
     std::vector<PlayerId> departedPlayers;
     FriendsPanel friendsPanel;
     FindFriendsWindow findFriendsWindow;
@@ -2478,12 +2477,16 @@ auto beginClip(const auto x, const auto y, const auto width, const auto height) 
         std::max(1, static_cast<int>(std::ceil(y1)) - top));
 }
 
-// The window goes on top of the others
+// The window goes on top of the others, except that the game-over notice stays above the score sheet.
 auto raiseWindow(const WindowId id) -> void
 {
     auto& order = ctx().windows.order;
     if (const auto it = rng::find(order, id); it != std::end(order)) {
         std::rotate(it, std::next(it), std::end(order));
+        if (id == WindowId::ScoreSheet and ctx().gameOverWindow.isVisible) {
+            const auto popup = rng::find(order, WindowId::GameOver);
+            std::rotate(popup, std::prev(std::end(order)), std::end(order));
+        }
     }
 }
 
@@ -5310,7 +5313,7 @@ auto handlePlayerConnectionChanged(const Message& msg) -> void
     }
 }
 
-// The players who have abandoned the game leave the table, as the others see it, now
+// Remove seats that were kept for the results screen.
 auto removeDepartedPlayers() -> void
 {
     for (const auto& playerId : std::exchange(ctx().departedPlayers, {})) {
@@ -5344,7 +5347,7 @@ auto handlePlayerLeft(const Message& msg) -> void
 {
     const auto playerLeft = makeMethod<PlayerLeft>(msg);
     if (not playerLeft) { return; }
-    clearGamePause();
+    if (not ctx().isGameOver) { clearGamePause(); }
     ctx().gameInput = {};
     const auto playerId = std::string{playerLeft->player_id()};
     PREF_DD(playerId);
@@ -5360,11 +5363,9 @@ auto handlePlayerLeft(const Message& msg) -> void
                .rect = {}};
         return;
     }
-    // Only one who leaves a game still on abandons it: after its end (a player of a match ran out of time, say), the
-    // others leave on their own, and the window of that end stays. One who abandons it stays at the table until the end
-    // screen of the game (DealFinished follows) is over, as after a loss on time.
-    const auto isAbandoned = ctx().isGameStarted and not ctx().isGameOver and ctx().players.contains(playerId);
-    if (isAbandoned) {
+    // Keep all three seats for the results, but only a departure before DealFinished is an abandonment.
+    const auto keepsSeatForResults = ctx().isGameStarted and ctx().players.contains(playerId);
+    if (keepsSeatForResults and not ctx().isGameOver) {
         ctx().gameOverWindow
             = {.isVisible = true,
                .reason = GameOverWindow::Reason::Abandoned,
@@ -5381,7 +5382,7 @@ auto handlePlayerLeft(const Message& msg) -> void
             f.partyId = 0;
         }
     }
-    if (isAbandoned) {
+    if (keepsSeatForResults) {
         if (not rng::contains(ctx().departedPlayers, playerId)) { ctx().departedPlayers.push_back(playerId); }
     } else {
         ctx().players.erase(playerId);
@@ -6298,10 +6299,34 @@ auto handleTrickFinished(const Message& msg) -> void
         new TrickFinished{*trickFinished});
 }
 
+// Leave the end screen, either from the toolbar or when its timer expires.
+auto returnToLobby() -> void
+{
+    ++ctx().gameEpoch;
+    ctx().sound.stopAllMusic();
+    ctx().clear();
+    ctx().scoreSheet.clear();
+    ctx().gameOverWindow = {};
+    ctx().timeControl = {};
+    ctx().isGameStarted = false;
+    removeDepartedPlayers();
+    syncAudioPeers();
+    // Players of a match go back alone. If the server's LeaveParty is still in flight, its handler will send the reply.
+    if (std::exchange(ctx().leavesMatch, false)) {
+        sendLeaveParty();
+        return;
+    }
+    // A party member who returned early may have started a ready check while we were still at the table.
+    if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY and not ctx().readyCheckPopUp.isVisible) {
+        ctx().startGameButton.isVisible = true;
+    }
+}
+
 auto handleDealFinished(const Message& msg) -> void
 {
     const auto dealFinished = makeMethod<DealFinished>(msg);
-    if (not dealFinished) { return; }
+    // When another player leaves an ended match, the server can send DealFinished again without the scores.
+    if (not dealFinished or ctx().isGameOver) { return; }
     if (const auto cards = std::exchange(ctx().gameInput.downThree, std::nullopt)) {
         startMyTalonDiscardAnimation(*cards);
         removeCardsFromHand(ctx().myPlayer(), *cards);
@@ -6353,32 +6378,14 @@ auto handleDealFinished(const Message& msg) -> void
     // too; one that is played out shows it after the last trick is collected
     const auto isEndedEarly = ctx().isGameOver and ctx().gameOverWindow.isVisible;
     if (not std::empty(ctx().myPlayer().hand) or isEndedEarly) { ctx().scoreSheet.isVisible = true; }
-    // Drops this game after its end screen has been shown for a while. A player who has left it meanwhile (to the
-    // lobby, to another game, logged out) isn't touched: what the client has by then isn't this game's.
-    const auto overGame = [epoch = ctx().gameEpoch] {
-        if (ctx().gameEpoch != epoch) { return; }
-        ++ctx().gameEpoch;
-        ctx().sound.stopAllMusic();
-        ctx().clear();
-        ctx().scoreSheet.clear();
-        ctx().timeControl = {};
-        ctx().isGameStarted = false;
-        removeDepartedPlayers();
-        syncAudioPeers();
-        // the players of a match don't play another game together: each one goes back to the lobby alone
-        if (std::exchange(ctx().leavesMatch, false)) {
-            sendLeaveParty();
-            return;
-        }
-        if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY) {
-            ctx().startGameButton.isVisible = true;
-        }
-    };
     if (ctx().isGameOver) {
         if (ctx().areAllPlayersJoined()) {
-            waitFor(10s, overGame);
+            // A player who has already left the end screen (or logged out) isn't touched by the old timer.
+            waitFor(10s, [epoch = ctx().gameEpoch] {
+                if (ctx().gameEpoch == epoch) { returnToLobby(); }
+            });
         } else {
-            overGame();
+            returnToLobby();
         }
     }
 }
@@ -9682,8 +9689,7 @@ auto drawGameOverWindow() -> void
     const auto endLines = hasPenalty ? wrap(endFormat, mmrChangeRuns(change, changeColor, color)) : wrap(endFormat);
     const auto lines
         = [&](const std::vector<ColoredLine>& part) { return lineH * static_cast<float>(std::size(part)); };
-    const auto height
-        = roundedWindowUi::HeaderH + pad * 2.f + layout::Gap * 2.f + lines(leadLines) + lines(endLines) + rowH;
+    const auto height = roundedWindowUi::HeaderH + pad * 2.f + lines(leadLines) + lines(endLines) + layout::Gap + rowH;
     // At the table it stands over the upper part of the score sheet, clear of the final results around its middle:
     // centered a quarter of the sheet down. In the lobby where its pop-ups are.
     const auto sheet = scoreSheetRect();
@@ -9698,7 +9704,7 @@ auto drawGameOverWindow() -> void
         return;
     }
     auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
-    y = drawCenteredLines(font, fontSize, leadLines, window.rect, y, lineH) + layout::Gap;
+    y = drawCenteredLines(font, fontSize, leadLines, window.rect, y, lineH);
     y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH) + layout::Gap;
     static constexpr auto buttonW = layout::ButtonW;
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
@@ -14172,28 +14178,28 @@ auto drawHandshakeOfferButton() -> void
     });
 }
 
-// LOG OUT in the lobby, ABANDON GAME (a door) during a game; the confirmation keeps the mode it was opened in
+// LOG OUT in the lobby, ABANDON GAME during a game, or return to the lobby from the end screen
 auto drawLogoutButton() -> void
 {
     if (not ctx().isLoggedIn) { return; }
     const auto mode = currentLogoutMode();
+    if (mode == LogoutMode::AbandonGame and ctx().isGameOver) {
+        drawToolbarButton(1, AbandonGameIcon, GameText::ToolbarReturnToLobby, returnToLobby, false);
+        return;
+    }
     const auto isAsking = ctx().logoutMessage.isVisible and ctx().logoutMessage.mode == mode;
-    // a game that is over (its end screen still shown) can't be abandoned
-    const auto isDisabled = mode == LogoutMode::AbandonGame and ctx().isGameOver;
-    withGuiState(STATE_DISABLED, isDisabled, [&] {
-        withGuiState(STATE_PRESSED, isAsking, [&] {
-            drawToolbarButton(
-                1,
-                mode == LogoutMode::AbandonGame ? AbandonGameIcon : LogoutIcon,
-                mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame : GameText::ToolbarLogOut,
-                [&] {
-                    ctx().logoutMessage.isVisible = true;
-                    ctx().logoutMessage.mode = mode;
-                    ctx().logoutMessage.windowBoxPos
-                        = dialogPos(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH);
-                },
-                false);
-        });
+    withGuiState(STATE_PRESSED, isAsking, [&] {
+        drawToolbarButton(
+            1,
+            mode == LogoutMode::AbandonGame ? AbandonGameIcon : LogoutIcon,
+            mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame : GameText::ToolbarLogOut,
+            [&] {
+                ctx().logoutMessage.isVisible = true;
+                ctx().logoutMessage.mode = mode;
+                ctx().logoutMessage.windowBoxPos
+                    = dialogPos(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH);
+            },
+            false);
     });
 }
 
@@ -15592,6 +15598,14 @@ auto drawScoreSheet() -> void
         Left,
         Right,
     };
+    const auto [leftId, rightId] = getOpponentIds();
+    const auto& recordedScore = ctx().scoreSheet.score;
+    const auto isInitialScore = std::empty(recordedScore);
+    auto initialScore = ScoreSheet{};
+    if (isInitialScore) {
+        for (const auto& playerId : {ctx().myPlayerId, leftId, rightId}) { initialScore.try_emplace(playerId); }
+    }
+    const auto& scores = isInitialScore ? initialScore : recordedScore;
     const auto makeCumulativeValues = [](const auto& values) {
         return values | rv::filter(notEqualTo(0)) | rv::partial_sum(std::plus{}) | rng::to_vector;
     };
@@ -15614,13 +15628,12 @@ auto drawScoreSheet() -> void
         if (rotation == ResultRotation::Left) { return r::Vector2{-offset.y, offset.x}; }
         return offset;
     };
-    const auto finalResult = calculateFinalResult(makeFinalScore(ctx().scoreSheet.score));
+    const auto finalResult = calculateFinalResult(makeFinalScore(scores));
     const auto dealResultFontSize = ctx().fontSizeS();
     const auto dealResultGap = gap * 0.5f;
-    const auto [leftId, rightId] = getOpponentIds();
     static const auto emptyValues = std::vector<std::int32_t>{};
     static const auto emptyScore = Score{};
-    for (const auto& [playerId, score] : ctx().scoreSheet.score) {
+    for (const auto& [playerId, score] : scores) {
         const auto& lastDealScore = ctx().scoreSheet.lastDealScore.contains(playerId)
             ? ctx().scoreSheet.lastDealScore.at(playerId)
             : emptyScore;
@@ -15724,21 +15737,23 @@ auto drawScoreSheet() -> void
                 const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultValue;
                 const auto totalCenter
                     = center + rotateOffset({0.f, radius + totalSize.y * 0.5f}, ResultRotation::None);
-                const auto dealCenter = center
-                    + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
-                                   ResultRotation::None);
                 ctx().fontM.DrawText(
                     totalText,
                     {totalCenter.x - totalSize.x * 0.5f, totalCenter.y - totalSize.y * 0.5f},
                     ctx().fontSizeM(),
                     fSpace,
                     totalColor);
-                ctx().fontS.DrawText(
-                    dealText,
-                    {dealCenter.x - dealSize.x * 0.5f, dealCenter.y - dealSize.y * 0.5f},
-                    dealResultFontSize,
-                    fSpace,
-                    dealColor);
+                if (not isInitialScore) {
+                    const auto dealCenter = center
+                        + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
+                                       ResultRotation::None);
+                    ctx().fontS.DrawText(
+                        dealText,
+                        {dealCenter.x - dealSize.x * 0.5f, dealCenter.y - dealSize.y * 0.5f},
+                        dealResultFontSize,
+                        fSpace,
+                        dealColor);
+                }
             }
         } else if (playerId == rightId) {
             { // right dump
@@ -15824,13 +15839,15 @@ auto drawScoreSheet() -> void
                 const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultValue;
                 const auto totalCenter
                     = center + rotateOffset({0.f, radius + totalSize.y * 0.5f}, ResultRotation::Right);
-                const auto dealCenter = center
-                    + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
-                                   ResultRotation::Right);
                 ctx().fontM.DrawText(
                     totalText, totalCenter, totalSize * 0.5f, rotateR, ctx().fontSizeM(), fSpace, totalColor);
-                ctx().fontS.DrawText(
-                    dealText, dealCenter, dealSize * 0.5f, rotateR, dealResultFontSize, fSpace, dealColor);
+                if (not isInitialScore) {
+                    const auto dealCenter = center
+                        + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
+                                       ResultRotation::Right);
+                    ctx().fontS.DrawText(
+                        dealText, dealCenter, dealSize * 0.5f, rotateR, dealResultFontSize, fSpace, dealColor);
+                }
             }
         } else if (playerId == leftId) {
             { // left dump
@@ -15915,13 +15932,15 @@ auto drawScoreSheet() -> void
                 const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultValue;
                 const auto totalCenter
                     = center + rotateOffset({0.f, radius + totalSize.y * 0.5f}, ResultRotation::Left);
-                const auto dealCenter = center
-                    + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
-                                   ResultRotation::Left);
                 ctx().fontM.DrawText(
                     totalText, totalCenter, totalSize * 0.5f, rotateL, ctx().fontSizeM(), fSpace, totalColor);
-                ctx().fontS.DrawText(
-                    dealText, dealCenter, dealSize * 0.5f, rotateL, dealResultFontSize, fSpace, dealColor);
+                if (not isInitialScore) {
+                    const auto dealCenter = center
+                        + rotateOffset({0.f, radius + totalSize.y + dealResultGap + dealSize.y * 0.5f},
+                                       ResultRotation::Left);
+                    ctx().fontS.DrawText(
+                        dealText, dealCenter, dealSize * 0.5f, rotateL, dealResultFontSize, fSpace, dealColor);
+                }
             }
         }
     }

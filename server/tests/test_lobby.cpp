@@ -1159,6 +1159,8 @@ TEST_CASE("lobbies")
         for (const auto* client : clients) {
             before.push_back(*server.shared.store.currentSeasonGame(client->id, gameId));
         }
+        const auto borisUpdates = std::size(received<UserGames>(*clients[1]));
+        const auto claraUpdates = std::size(received<UserGames>(*clients[2]));
 
         SECTION("explicitly leaving")
         { test.leaveParty(*clients[0]); }
@@ -1167,9 +1169,22 @@ TEST_CASE("lobbies")
             table->reconnectTimeout = 0s;
             test.run(connectionClosed(server, clients[0]->session));
             stdx::sync_wait(server.reconnects.on_empty());
+            TestServer::drain(*clients[1]);
+            TestServer::drain(*clients[2]);
         }
         REQUIRE(table->phase() == TablePhase::Lobby);
         REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
+        for (const auto& [client, previousUpdates] :
+             {std::pair{clients[1], borisUpdates}, std::pair{clients[2], claraUpdates}}) {
+            const auto updates = received<UserGames>(*client);
+            REQUIRE(std::size(updates) == previousUpdates + 1);
+            const auto& games = updates.back().games();
+            const auto game = rng::find_if(games, [&](const UserGame& row) { return row.id() == gameId; });
+            REQUIRE(game != rng::end(games));
+            REQUIRE(
+                game->SerializeAsString()
+                == server.shared.store.currentSeasonGame(client->id, gameId)->SerializeAsString());
+        }
         for (auto i = std::size_t{0}; i < std::size(clients); ++i) {
             REQUIRE(
                 server.shared.store.currentSeasonGame(clients[i]->id, gameId)->SerializeAsString()
@@ -1304,6 +1319,8 @@ TEST_CASE("lobbies")
                     REQUIRE(gameOf(anna).SerializeAsString() == annaBefore.SerializeAsString());
                     REQUIRE(gameOf(boris).SerializeAsString() == borisBefore.SerializeAsString());
                     REQUIRE(gameOf(clara).SerializeAsString() == claraBefore.SerializeAsString());
+                    const auto borisUpdates = std::size(received<UserGames>(boris));
+                    const auto claraUpdates = std::size(received<UserGames>(clara));
                     test.leaveParty(anna);
                     // the penalty goes to the others, half each: the game stays zero-sum
                     const auto changed = [](UserGame game, const std::int32_t by) {
@@ -1313,6 +1330,22 @@ TEST_CASE("lobbies")
                     REQUIRE(gameOf(anna).SerializeAsString() == changed(annaBefore, -AbandonmentPenalty));
                     REQUIRE(gameOf(boris).SerializeAsString() == changed(borisBefore, AbandonmentPenalty / 2));
                     REQUIRE(gameOf(clara).SerializeAsString() == changed(claraBefore, AbandonmentPenalty / 2));
+                    const auto annaGames = received<UserGames>(anna);
+                    REQUIRE_FALSE(std::empty(annaGames));
+                    const auto& annaRows = annaGames.back().games();
+                    const auto annaGame
+                        = rng::find_if(annaRows, [&](const UserGame& row) { return row.id() == gameId; });
+                    REQUIRE(annaGame != rng::end(annaRows));
+                    REQUIRE(annaGame->SerializeAsString() == gameOf(anna).SerializeAsString());
+                    for (const auto& [client, previousUpdates] :
+                         {std::pair{&boris, borisUpdates}, std::pair{&clara, claraUpdates}}) {
+                        const auto updates = received<UserGames>(*client);
+                        REQUIRE(std::size(updates) == previousUpdates + 1);
+                        const auto& games = updates.back().games();
+                        const auto game = rng::find_if(games, [&](const UserGame& row) { return row.id() == gameId; });
+                        REQUIRE(game != rng::end(games));
+                        REQUIRE(game->SerializeAsString() == gameOf(*client).SerializeAsString());
+                    }
                     REQUIRE(seatedIds(*table) == idsOf({"boris", "clara"}));
                     REQUIRE(table->phase() == TablePhase::Lobby);
                     requireSolo(anna);

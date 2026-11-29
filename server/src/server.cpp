@@ -658,6 +658,8 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
               table.id, playerId, penaltyGameId, AbandonmentPenalty, table.players | rv::keys | rng::to_vector)
         : MmrPenalty{};
     co_await sendPlayerLeft(table, std::move(playerId), penalty);
+    // The players who stay may not have received this game's row yet, or may still have the score before the penalty.
+    if (isGameOn) { co_await sendUserGames(table); }
     co_await sendToAll(table, std::move(dealFinished));
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
     // solo again. After the game they have been told already.
