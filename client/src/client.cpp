@@ -6237,10 +6237,11 @@ auto drawWelcomeScreen() -> float
     const auto underlineEndX = proPos.x + proSize.x + underlineExtraWidth;
     const auto underlineRise = (underlineEndX - underlineStartX) * std::tan(underlineAngle);
 
-    // Give the white and orange wordmark a dark backing on the light theme.
+    // Give the wordmark a backing of the theme's blue on the light theme.
     if (ctx().settingsMenu.loadedColorScheme == "bluish") {
         static constexpr auto pad = 16.0f;
-        smooth::fillRoundedRectangle({x - pad, y, totalWidth + 2.f * pad, titleSize.y}, 0.24f, Color{40, 42, 54, 255});
+        smooth::fillRoundedRectangle(
+            {x - pad, y, totalWidth + 2.f * pad, titleSize.y}, 0.24f, getGuiColor(BASE_COLOR_NORMAL));
     }
     ctx().fontL.DrawText(title, titlePos + 4.0f, titleFontSize, FontSpacing, Fade(shadowTint, 0.45f));
     ctx().fontL.DrawText(title, titlePos, titleFontSize, FontSpacing, textColor);
