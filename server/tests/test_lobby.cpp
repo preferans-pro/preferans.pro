@@ -2082,6 +2082,7 @@ TEST_CASE("the database")
             user.set_banned(user.banned());
             user.set_banned_until(user.banned_until());
             user.set_ban_reason(std::string{user.ban_reason()});
+            user.set_hidden_from_ladder(user.hidden_from_ladder());
             for (auto& game : *user.mutable_games()) {
                 game.set_id(game.id());
                 game.set_game_type(game.game_type());
@@ -2889,6 +2890,32 @@ TEST_CASE("the administrators and the activity in the database")
         REQUIRE(store.startLogin(idOf("anna"), "password", "web", "1.0") == 1);
         REQUIRE(store.flush());
         REQUIRE(query("SELECT count(*) FROM logins") == 1);
+    }
+
+    SECTION("who is hidden from the ladder is kept; a database of version 6 has nobody hidden, and is upgraded")
+    {
+        {
+            auto store = GameStore{path};
+            REQUIRE(store.setHiddenFromLadder(idOf("anna"), true));
+            REQUIRE_FALSE(store.setHiddenFromLadder("nobody", true));
+            REQUIRE(store.flush());
+        }
+        REQUIRE(userOf(loadGameData(path, Games::None), "anna").hidden_from_ladder());
+        REQUIRE_FALSE(userOf(loadGameData(path, Games::None), "boris").hidden_from_ladder());
+        // version 6, as it was made
+        {
+            auto db = openDatabase(path);
+            db.exec("ALTER TABLE users DROP COLUMN hidden_from_ladder");
+            db.exec("PRAGMA user_version = 6");
+        }
+        const auto stored = loadGameData(path, Games::None);
+        REQUIRE(version() == 6);
+        REQUIRE_FALSE(userOf(stored, "anna").hidden_from_ladder());
+        auto store = GameStore{path};
+        REQUIRE(version() == DatabaseVersion);
+        REQUIRE(store.setHiddenFromLadder(idOf("boris"), true));
+        REQUIRE(store.flush());
+        REQUIRE(query("SELECT count(*) FROM users WHERE hidden_from_ladder = 1") == 1);
     }
 
     SECTION("a game voided and a season started live are as a restart has them")
@@ -4547,6 +4574,58 @@ TEST_CASE("the ladder")
         auto& other = test.auth("p10");
         test.send(other, makeFrom<LadderStandingsRequest>(player.id));
         REQUIRE(std::empty(received<LadderStandings>(other)));
+    }
+
+    SECTION("a player who hides is left out of the ladder of the others, and sees their own row")
+    {
+        auto& hiding = test.auth("p01");
+        const auto visibility = [&](Client& client) {
+            const auto answers = received<LadderVisibility>(client);
+            REQUIRE_FALSE(std::empty(answers));
+            return answers.back().hidden();
+        };
+        // shown by default
+        test.send(hiding, makeFrom<LadderVisibilityRequest>(hiding.id));
+        REQUIRE_FALSE(visibility(hiding));
+
+        auto hide = makeFrom<SetLadderVisibility>(hiding.id);
+        hide.set_hidden(true);
+        test.send(hiding, hide);
+        REQUIRE(visibility(hiding));
+        REQUIRE(store.data.users(1).hidden_from_ladder());
+        test.send(hiding, makeFrom<LadderVisibilityRequest>(hiding.id));
+        REQUIRE(visibility(hiding));
+
+        // the others: the top goes on without them, everyone keeps their place; asked for, they aren't there either
+        const auto board = ask(player, {hiding.id});
+        REQUIRE(board.top_size() == MaxLadderTop);
+        REQUIRE(rng::none_of(board.top(), [&](const LadderEntry& entry) { return entry.player_id() == hiding.id; }));
+        REQUIRE(board.top(0).place() == 1);
+        REQUIRE(board.top(1).player_name() == nameOf(2));
+        REQUIRE(board.top(1).place() == 3);
+        REQUIRE(board.top(MaxLadderTop - 1).place() == MaxLadderTop + 1);
+        REQUIRE(board.players_size() == 1);
+        REQUIRE(board.players(0).place() == 56);
+        // the one who hides
+        const auto own = ask(hiding, {});
+        REQUIRE(own.top(1).player_id() == hiding.id);
+        REQUIRE(own.players(0).place() == 2);
+
+        // back in the ladder
+        hide.set_hidden(false);
+        test.send(hiding, hide);
+        REQUIRE_FALSE(visibility(hiding));
+        REQUIRE(ask(player, {}).top(1).player_id() == hiding.id);
+    }
+
+    SECTION("the visibility is of the player of the connection only")
+    {
+        auto& other = test.auth("p10");
+        auto hide = makeFrom<SetLadderVisibility>(player.id);
+        hide.set_hidden(true);
+        test.send(other, hide);
+        REQUIRE(std::empty(received<LadderVisibility>(other)));
+        REQUIRE_FALSE(store.data.users(55).hidden_from_ladder());
     }
 }
 

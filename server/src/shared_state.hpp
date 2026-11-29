@@ -359,6 +359,28 @@ struct SharedState {
         co_return version;
     }
 
+    // Whether the player is left out of the ladder of the others: nothing when there is no such user
+    [[nodiscard]] auto isHiddenFromLadder(const PlayerIdView playerId) -> task<std::optional<bool>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return userByPlayerId(std::as_const(store), playerId).transform(&User::hidden_from_ladder);
+    }
+
+    // The player leaves the ladder of the others, or comes back to it: returns whether they are hidden now, nothing
+    // when there is no such user
+    [[nodiscard]] auto setHiddenFromLadder(const PlayerIdView playerId, const bool hidden) -> task<std::optional<bool>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto before = userByPlayerId(std::as_const(store), playerId).transform(&User::hidden_from_ladder);
+        if (not before) { co_return std::nullopt; }
+        if (*before != hidden) {
+            std::ignore = store.setHiddenFromLadder(playerId, hidden);
+            recordOwnEvent(event_kind::LadderVisibility, playerId, {}, {}, hidden ? 1 : 0);
+            store.save();
+        }
+        co_return hidden;
+    }
+
     // The pictures of the players, in their order, as they are now, with their versions: version 0 and no image of a
     // player who has none (or isn't a user). The server doesn't keep the pictures: what isn't written yet is taken from
     // the changes in the memory (`GameStore::pendingAvatar`), the rest is read from the database on the writer thread,
@@ -1138,13 +1160,20 @@ struct SharedState {
                 entry.set_games(store.currentSeasonGameCount(id));
             }
         };
-        const auto topCount = std::min(std::size(standings.ranked), static_cast<std::size_t>(MaxLadderTop));
-        for (const auto& standing : standings.ranked | rv::take(topCount)) {
+        // the ones who have asked to be left out are, but for the player themselves: the others keep their places
+        const auto isShown = [&](const PlayerId& id) {
+            if (id == playerId) { return true; }
+            const auto user = userByPlayerId(store, id);
+            return user and not user->get().hidden_from_ladder();
+        };
+        for (const auto& standing : standings.ranked
+                 | rv::filter([&](const SeasonStanding& standing) { return isShown(standing.playerId); })
+                 | rv::take(MaxLadderTop)) {
             fill(*result.add_top(), standing.playerId);
         }
         fill(*result.add_players(), playerId);
         for (const auto& other : others | rv::take(NumberOfPlayers - 1)) {
-            if (other == playerId or not userByPlayerId(store, other)) { continue; }
+            if (other == playerId or not isShown(other)) { continue; }
             fill(*result.add_players(), other);
         }
         for (const auto& cutoff : standings.cutoffs) { *result.add_cutoffs() = cutoff; }

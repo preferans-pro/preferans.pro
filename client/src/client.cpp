@@ -1403,6 +1403,10 @@ struct ProfileWindow {
     bool isNamePending{}; // sent, not answered yet
     bool isPasswordPending{};
     bool isAvatarPending{}; // a picture is being chosen or sent
+    // Whether the player is in the ladder of the others: what the server has said, nothing until it has (asked for
+    // when the window is shown); pending while a change is sent and not answered yet
+    std::optional<bool> isShownInLadder;
+    bool isLadderPending{};
     std::string avatarImage; // the PNG sent: it is the player's own picture once the server takes it
     ProfileNotice avatarNotice;
     ProfileNotice nameNotice;
@@ -1426,13 +1430,15 @@ struct ProfileWindow {
         isNamePending = false;
         isPasswordPending = false;
         isAvatarPending = false;
+        isLadderPending = false;
+        isShownInLadder.reset();
         isPasswordShown = false;
         avatarImage.clear();
         for (auto* field : {&newName, &currentPassword, &newPassword, &confirmation}) { field->wipe(); }
     }
 
     [[nodiscard]] auto isPending() const noexcept -> bool
-    { return isNamePending or isPasswordPending or isAvatarPending; }
+    { return isNamePending or isPasswordPending or isAvatarPending or isLadderPending; }
 };
 
 // The picture of a player as the client has it: of the version the server said, round and ready to draw
@@ -4327,6 +4333,23 @@ auto sendSetAvatar(const std::string& image) -> bool
     return sendMessage(ctx().ws, makeMessage(request));
 }
 
+// Whether the player is in the ladder of the others: answered with LadderVisibility (`handleLadderVisibility`)
+auto sendLadderVisibilityRequest() -> bool
+{
+    auto request = LadderVisibilityRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    return sendMessage(ctx().ws, makeMessage(request));
+}
+
+// The player leaves the ladder of the others, or comes back to it: answered with LadderVisibility
+auto sendSetLadderVisibility(const bool hidden) -> bool
+{
+    auto request = SetLadderVisibility{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_hidden(hidden);
+    return sendMessage(ctx().ws, makeMessage(request));
+}
+
 // How long a picture asked for and not got isn't asked for again
 inline constexpr auto AvatarRetryPeriod = 10.0; // seconds
 
@@ -4941,6 +4964,17 @@ auto handleChangePasswordResponse(const Message& msg) -> void
     saveSessionCookies();
     storePasswordCredential(ctx().myPlayerName, window.newPassword.text);
     for (auto* field : {&window.currentPassword, &window.newPassword, &window.confirmation}) { field->wipe(); }
+}
+
+// Whether the player is in the ladder of the others, asked for or just changed: the switch of the profile shows it
+auto handleLadderVisibility(const Message& msg) -> void
+{
+    const auto visibility = makeMethod<LadderVisibility>(msg);
+    if (not visibility) { return; }
+    PREF_I("hidden: {}", visibility->hidden());
+    auto& window = ctx().profileWindow;
+    window.isLadderPending = false;
+    if (window.isVisible) { window.isShownInLadder = not visibility->hidden(); }
 }
 
 // The player's picture is taken (or removed): it is the one sent, the client doesn't ask for it
@@ -6337,6 +6371,7 @@ auto updateWindowSize() -> void
     PREF_X(HowToPlay) \
     PREF_X(Ladder) \
     PREF_X(LadderStandings) \
+    PREF_X(LadderVisibility) \
     PREF_X(LeaveParty) \
     PREF_X(LoginResponse) \
     PREF_X(LostOnTime) \
@@ -6698,6 +6733,8 @@ struct Palette {
 [[nodiscard]] auto drawPanel(const r::Rectangle& box, GameText heading, const Palette& palette) -> r::Rectangle;
 
 auto surface(const r::Rectangle& box, float radius, Color fill, Color border = BLANK, float borderWidth = 1.5f) -> void;
+[[nodiscard]] auto drawSwitch(WindowId id, const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true)
+    -> bool;
 
 auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
 {
@@ -9014,8 +9051,10 @@ auto drawProfileWindow() -> void
     const auto avatarH = avatarBlockH + hintH(avatarHint);
     const auto nameH = fieldH + Gap + hintH(nameHint) + actionH;
     const auto passwordH = 3.f * (fieldH + Gap) + hintH(passwordHint) + actionH;
+    constexpr auto privacyH = layout::ControlH; // the switch of the ladder
     constexpr auto panelOverhead = PanelHeadingH + PanelPad;
-    const auto height = HeaderH + 4.f * Gap + 3.f * panelOverhead + avatarH + nameH + passwordH + actionH + Pad;
+    const auto height
+        = HeaderH + 5.f * Gap + 4.f * panelOverhead + avatarH + nameH + passwordH + privacyH + actionH + Pad;
     if (not std::exchange(window.isPlaced, true)) {
         // Where the settings are, with room for all three notices to appear without moving the window.
         const auto maxHeight = height + 3.f * (lineH + Gap) - hintH(avatarHint) - hintH(nameHint) - hintH(passwordHint);
@@ -9182,6 +9221,22 @@ auto drawProfileWindow() -> void
     y += hintH(passwordHint);
     const auto isChangePasswordClicked
         = drawButton({password.x, y, password.width, actionH}, GameText::ChangePasswordButton, canChangePassword);
+
+    // whether the others see the player in the ladder: switched once the server has said what it is, and sent at once
+    const auto privacy = nextPanel(GameText::PrivacySection, privacyH);
+    auto isShownInLadder = window.isShownInLadder.value_or(true);
+    const auto canSwitchLadder = window.isShownInLadder.has_value() and not window.isLadderPending;
+    if (drawSwitch(
+            WindowId::Profile,
+            {privacy.x, privacy.y, privacy.width, privacyH},
+            GameText::ShowMeInLadder,
+            isShownInLadder,
+            canSwitchLadder)
+        and sendSetLadderVisibility(not isShownInLadder)) {
+        window.isLadderPending = true;
+        window.isShownInLadder = isShownInLadder;
+    }
+
     const auto isDeleteClicked = [&] {
         const auto rect = r::Rectangle{panelX, panelY, panelW, actionH};
         const auto draw = [&] { return drawButton(rect, GameText::DeleteAccountButton, not isGameOn); };
@@ -13685,6 +13740,28 @@ auto label(
     return r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
 }
 
+// A switch of `isOn` in the window `id`, the label at the left of the row; with `isEnabled` false it is shown disabled
+// and can't be switched. Returns whether it was switched.
+[[nodiscard]] auto drawSwitch(
+    const WindowId id, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
+{
+    const auto isHovered = isEnabled and hovered(id, row);
+    const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    if (clicked) { isOn = not isOn; }
+    constexpr auto w = 52.f;
+    constexpr auto h = 28.f;
+    const auto middleY = row.y + row.height * 0.5f;
+    const auto track = r::Rectangle{row.x + row.width - 8.f - w, middleY - h * 0.5f, w, h};
+    const auto toggle = controlPaint(TOGGLE, isEnabled ? pointerState(isHovered, isOn) : STATE_DISABLED);
+    surface(track, h * 0.5f, toggle.fill, toggle.border);
+    smooth::fillCircle({track.x + (isOn ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
+    label(
+        {row.x + 8.f, row.y, track.x - row.x - 20.f, row.height},
+        ctx().localizeText(text),
+        controlPaint(LABEL, isEnabled ? pointerState(isHovered) : STATE_DISABLED).text);
+    return clicked;
+}
+
 [[nodiscard]] auto closeRect(const r::Vector2& pos, const float width) -> r::Rectangle
 { return {pos.x + width - Pad - CloseSize, pos.y + (HeaderH - CloseSize) * 0.5f, CloseSize, CloseSize}; }
 
@@ -14232,26 +14309,9 @@ constexpr auto SchemeListH = static_cast<float>(SchemeRows * SchemeStep + 2 * Sc
     return selected;
 }
 
-// A switch of `isOn`; with `isEnabled` false it is shown disabled and can't be switched.
 [[nodiscard]] auto drawSwitch(const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled = true)
     -> bool
-{
-    const auto isHovered = isEnabled and hovered(row);
-    const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
-    if (clicked) { isOn = not isOn; }
-    constexpr auto w = 52.f;
-    constexpr auto h = 28.f;
-    const auto middleY = row.y + row.height * 0.5f;
-    const auto track = r::Rectangle{row.x + row.width - 8.f - w, middleY - h * 0.5f, w, h};
-    const auto toggle = controlPaint(TOGGLE, isEnabled ? pointerState(isHovered, isOn) : STATE_DISABLED);
-    surface(track, h * 0.5f, toggle.fill, toggle.border);
-    smooth::fillCircle({track.x + (isOn ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
-    label(
-        {row.x + 8.f, row.y, track.x - row.x - 20.f, row.height},
-        ctx().localizeText(text),
-        controlPaint(LABEL, isEnabled ? pointerState(isHovered) : STATE_DISABLED).text);
-    return clicked;
-}
+{ return roundedWindowUi::drawSwitch(WindowId::Settings, row, text, isOn, isEnabled); }
 
 [[nodiscard]] auto drawProfileButton(const r::Rectangle& box, const bool enabled) -> bool
 {
@@ -14364,6 +14424,7 @@ auto drawSettingsMenu() -> void
             raiseWindow(WindowId::Profile);
         } else {
             ctx().profileWindow.show(ctx().myPlayerName);
+            std::ignore = sendLadderVisibilityRequest();
         }
     }
 }

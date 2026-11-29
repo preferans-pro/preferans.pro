@@ -2138,6 +2138,36 @@ auto handleLadderStandingsRequest(
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }
 
+[[nodiscard]] auto makeLadderVisibility(const bool hidden) -> std::string
+{
+    auto result = LadderVisibility{};
+    result.set_hidden(hidden);
+    return makeMessage(result).SerializeAsString();
+}
+
+// Whether the player is in the ladder of the others (the PROFILE window)
+auto handleLadderVisibilityRequest(
+    Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto request = makeSessionMethod<LadderVisibilityRequest>(session, msg, &LadderVisibilityRequest::player_id);
+    if (not request) { co_return; }
+    const auto hidden = co_await server.shared.isHiddenFromLadder(session.playerId);
+    if (not hidden) { co_return; }
+    co_await sendToOne(ch, makeLadderVisibility(*hidden));
+}
+
+// The player leaves the ladder of the others, or comes back to it
+auto handleSetLadderVisibility(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeSessionMethod<SetLadderVisibility>(session, msg, &SetLadderVisibility::player_id);
+    if (not request) { co_return; }
+    const auto hidden = co_await server.shared.setHiddenFromLadder(session.playerId, request->hidden());
+    PREF_I("{}, {}, hidden: {}", PREF_V(session.tableId), PREF_V(session.playerId), request->hidden());
+    if (not hidden) { co_return; }
+    co_await sendToOne(ch, makeLadderVisibility(*hidden));
+}
+
 // The users the player looks for, to ask them to be friends
 auto handleSearchUsers(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
 {
@@ -3149,6 +3179,8 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
     if (method == "LadderStandingsRequest") { co_await handleLadderStandingsRequest(server, ch, session, *msg); co_return; }
+    if (method == "LadderVisibilityRequest") { co_await handleLadderVisibilityRequest(server, ch, session, *msg); co_return; }
+    if (method == "SetLadderVisibility") { co_await handleSetLadderVisibility(server, ch, session, *msg); co_return; }
     if (method == "FriendRequest") { co_await handleFriendRequest(server, ch, session, *msg); co_return; }
     if (method == "FriendRequestReply") { co_await handleFriendRequestReply(server, session, *msg); co_return; }
     if (method == "CancelFriendRequest") { co_await handleCancelFriendRequest(server, session, *msg); co_return; }

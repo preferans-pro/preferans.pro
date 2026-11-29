@@ -374,6 +374,8 @@ enum class GameLang : std::size_t {
     PREF_X(PasswordChanged, "Your password has been changed.", "Ваш пароль змінено.", "Ваш пароль изменён.")          \
     PREF_X(AvatarChanged, "Your avatar has been changed.", "Ваш аватар змінено.", "Ваш аватар изменён.")              \
     PREF_X(AvatarRemoved, "Your avatar has been removed.", "Ваш аватар видалено.", "Ваш аватар удалён.")              \
+    PREF_X(PrivacySection, "Privacy", "Приватність", "Приватность")                                                    \
+    PREF_X(ShowMeInLadder, "Appear in ladder", "Відображатися в лідерах", "Отображаться в лидерах")                    \
     PREF_X(InvalidImage, "This image can't be used.", "Це зображення не підходить.", "Это изображение не подходит.")  \
     PREF_X(ProfileNotChanged, "Something went wrong. Try again.", "Щось пішло не так. Спробуйте ще раз.",             \
                               "Что-то пошло не так. Попробуйте ещё раз.")                                              \

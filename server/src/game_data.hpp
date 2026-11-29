@@ -165,6 +165,7 @@ inline constexpr auto PasswordChanged = std::string_view{"password-changed"};
 inline constexpr auto AvatarChanged = std::string_view{"avatar-changed"}; // number: the version, 0 when removed
 inline constexpr auto TermsAccepted = std::string_view{"terms-accepted"};
 inline constexpr auto AccountDeleted = std::string_view{"account-deleted"}; // old_value: the name
+inline constexpr auto LadderVisibility = std::string_view{"ladder-visibility"}; // number: 1 hidden, 0 shown again
 // by an administrator, the actor
 inline constexpr auto UserCreated = std::string_view{"user-created"}; // new_value: the name
 inline constexpr auto Admin = std::string_view{"admin"}; // number: 1 made one, 0 not anymore
@@ -904,11 +905,11 @@ inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrit
 // On the disk the data is an SQLite database (see database.hpp). The server changes the data only through the
 // functions of the store that record the change (`recordUserGame`, `recordDeal`, `addAuthToken`, `revokeAuthToken`,
 // `addUser`, `acceptTerms`, `removeUser`, `requestFriend`, `answerFriendRequest`, `cancelFriendRequest`,
-// `removeFriendship`, `renameUser`, `changePassword`, `setAvatar`, and the ones of the administrators: `setAdmin`,
-// `setSubscription`, `setTermsAccepted`, `setBan`, `revokeAuthTokens`, `setPassword`, `makeFriends`, `voidGame`,
-// `startSeason`; and `startLogin`, `endLogin`, `setLastSeen`, `recordEvent`):
-// what is changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much
-// as everything ever played.
+// `removeFriendship`, `renameUser`, `changePassword`, `setAvatar`, `setHiddenFromLadder`, and the ones of the
+// administrators: `setAdmin`, `setSubscription`, `setTermsAccepted`, `setBan`, `revokeAuthTokens`, `setPassword`,
+// `makeFriends`, `voidGame`, `startSeason`; and `startLogin`, `endLogin`, `setLastSeen`, `recordEvent`): what is
+// changed in `data` directly never gets to the disk. So saving costs as much as what has changed, not as much as
+// everything ever played.
 struct GameStore {
     GameStore() = default;
     explicit GameStore(fs::path dataPath)
@@ -1077,6 +1078,17 @@ struct GameStore {
         if (user->subscription() == subscription) { return true; }
         user->set_subscription(subscription);
         recordChange(SubscriptionChanged{.playerId = PlayerId{playerId}, .subscription = subscription});
+        return true;
+    }
+
+    // The user is left out of the ladder of the others, or is in it. Returns whether there is such a user.
+    [[nodiscard]] auto setHiddenFromLadder(const PlayerIdView playerId, const bool hidden) -> bool
+    {
+        auto* user = mutableUser(playerId);
+        if (user == nullptr) { return false; }
+        if (user->hidden_from_ladder() == hidden) { return true; }
+        user->set_hidden_from_ladder(hidden);
+        recordChange(LadderVisibilityChanged{.playerId = PlayerId{playerId}, .hidden = hidden});
         return true;
     }
 

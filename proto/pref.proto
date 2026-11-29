@@ -718,6 +718,8 @@ message User {
   bool banned = 14;
   int64 banned_until = 15;
   string ban_reason = 16;
+  // The user has asked to be left out of the LADDER of the others: they see their own row only
+  bool hidden_from_ladder = 17;
   int32 version = 100;
 }
 
@@ -817,6 +819,22 @@ message LadderStandings {
   repeated LadderEntry top = 4; // the best of the ranked, the first place first
   repeated LadderEntry players = 5; // the player who asked first, then the ones they asked for
   repeated LeagueCutoff cutoffs = 6; // the lowest league first; a league no place has is left out
+}
+
+// Whether the player is in the LADDER of the others (by default they are). A player who hides is left out of the
+// `top` and the `players` of the others' LadderStandings; the places of the others stay as they are. Both are answered
+// with LadderVisibility.
+message LadderVisibilityRequest {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+}
+
+message SetLadderVisibility {
+  string player_id = 1 [features.(pb.cpp).string_type=STRING];
+  bool hidden = 2;
+}
+
+message LadderVisibility {
+  bool hidden = 1;
 }
 
 

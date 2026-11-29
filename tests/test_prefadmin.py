@@ -185,7 +185,7 @@ def test_login_and_what_is_shown(setup):
     assert client.get('api/moderation')[1]['bans'] == []
     # the events are written a second later, as everything the server changes
     assert wait_for(lambda: any(e['kind'] == 'admin-login' for e in client.get('api/moderation')[1]['audit']))
-    assert client.get('api/database')[1]['version'] == 6
+    assert client.get('api/database')[1]['version'] == 7
     log = client.get('api/log?max_lines=50')[1]['result']
     assert any('admin login' in line['text'] for line in log['lines'])
 

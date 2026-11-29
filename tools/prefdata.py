@@ -61,8 +61,9 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
 # grows, and the server writes to it all the time. A request reads what it needs, by the indexes of the tables.
 # Version 4 has the friend requests that wait for an answer (`friend_requests`), version 5 the pictures of the users
 # (`avatars`), version 6 the administrators, the bans and the dates of the users (`users.admin`, `banned`, `created`,
-# ...), the sessions (`logins`) and the history of the accounts (`events`).
-DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
+# ...), the sessions (`logins`) and the history of the accounts (`events`), version 7 who is hidden from the ladder
+# (`users.hidden_from_ladder`).
+DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
 def announce_serving(name: str, host: str, port: int, *details: str) -> None:

@@ -54,14 +54,14 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 6; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 7; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
 // `friend_requests`: no friend request waits for an answer there.
 // Versions 1 to 4 have no `avatars`: nobody has a picture there. Versions 1 to 5 have no administrators, bans, dates of
 // the users (`users.admin`, `banned`, `created`, ...), `logins` and `events`: nobody is an administrator or banned
-// there.
+// there. Versions 1 to 6 have no `users.hidden_from_ladder`: everyone is in the ladder there.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -87,7 +87,8 @@ CREATE TABLE IF NOT EXISTS users (
     last_seen INTEGER NOT NULL DEFAULT 0,
     banned INTEGER NOT NULL DEFAULT 0,
     banned_until INTEGER NOT NULL DEFAULT 0,
-    ban_reason TEXT NOT NULL DEFAULT ''
+    ban_reason TEXT NOT NULL DEFAULT '',
+    hidden_from_ladder INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS auth_tokens (
     player_id TEXT NOT NULL,
@@ -238,6 +239,12 @@ struct AdminChanged {
     bool admin{};
 };
 
+// A user is left out of the ladder of the others, or is in it again
+struct LadderVisibilityChanged {
+    PlayerId playerId;
+    bool hidden{};
+};
+
 // A user has a subscription, or hasn't anymore
 struct SubscriptionChanged {
     PlayerId playerId;
@@ -386,7 +393,8 @@ using StoreChange = std::variant<
     SeasonAdded,
     LoginStarted,
     LoginEnded,
-    EventAdded>;
+    EventAdded,
+    LadderVisibilityChanged>;
 
 namespace detail {
 
@@ -475,6 +483,9 @@ inline auto upgradeToVersion6(SQLite::Database& db) -> void
             if (version < 4) { db.exec(FriendRequestsSchema); }
             if (version < 5) { db.exec(AvatarsSchema); }
             if (version < 6) { detail::upgradeToVersion6(db); }
+            if (version < 7 and not detail::hasColumn(db, "users", "hidden_from_ladder")) {
+                db.exec("ALTER TABLE users ADD COLUMN hidden_from_ladder INTEGER NOT NULL DEFAULT 0");
+            }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
@@ -557,13 +568,14 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
     }
     auto users = std::unordered_map<std::string, User*>{};
     // an older database, which is only read, has no subscriptions (version 1), no terms accepted (1 and 2), and no
-    // administrators, dates and bans (1 to 5)
+    // administrators, dates and bans (1 to 5), and nobody hidden from the ladder (1 to 6)
     const auto version = db.execAndGet("PRAGMA user_version").getInt();
     const auto usersQuery = fmt::format(
-        "SELECT player_id, player_name, password, version, {}, {}, {} FROM users ORDER BY id",
+        "SELECT player_id, player_name, password, version, {}, {}, {}, {} FROM users ORDER BY id",
         version >= 2 ? "subscription" : "0",
         version >= 3 ? "terms_accepted" : "0",
-        version >= 6 ? "admin, created, last_seen, banned, banned_until, ban_reason" : "0, 0, 0, 0, 0, ''");
+        version >= 6 ? "admin, created, last_seen, banned, banned_until, ban_reason" : "0, 0, 0, 0, 0, ''",
+        version >= 7 ? "hidden_from_ladder" : "0");
     for (auto query = SQLite::Statement{db, usersQuery}; query.executeStep();) {
         auto& user = *result.add_users();
         user.set_player_id(query.getColumn(0).getString());
@@ -578,6 +590,7 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
         user.set_banned(query.getColumn(9).getInt() != 0);
         user.set_banned_until(query.getColumn(10).getInt64());
         user.set_ban_reason(query.getColumn(11).getString());
+        user.set_hidden_from_ladder(query.getColumn(12).getInt() != 0);
         users.try_emplace(std::string{user.player_id()}, &user);
     }
     const auto userOf = [&](const std::string& playerId) -> User* {
@@ -689,8 +702,8 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     auto addUser = SQLite::Statement{
         db,
         "INSERT INTO users (player_id, player_name, password, version, subscription, terms_accepted, admin, created, "
-        "last_seen, banned, banned_until, ban_reason) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"};
+        "last_seen, banned, banned_until, ban_reason, hidden_from_ladder) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"};
     // a token or a friend that is there twice is there once
     auto addToken = SQLite::Statement{db, "INSERT OR IGNORE INTO auth_tokens (player_id, token) VALUES (?, ?)"};
     auto addFriend = SQLite::Statement{db, "INSERT OR IGNORE INTO friends (player_id, friend_id) VALUES (?, ?)"};
@@ -717,7 +730,8 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
             user.last_seen(),
             std::int32_t{user.banned() ? 1 : 0},
             user.banned_until(),
-            std::string_view{user.ban_reason()});
+            std::string_view{user.ban_reason()},
+            std::int32_t{user.hidden_from_ladder() ? 1 : 0});
         for (const auto& token : user.auth_tokens()) { run(addToken, playerId, std::string_view{token}); }
         for (const auto& friendId : user.friends()) { run(addFriend, playerId, std::string_view{friendId}); }
         for (const auto& toId : user.friend_requests()) { run(addFriendRequest, playerId, std::string_view{toId}); }
@@ -939,6 +953,9 @@ private:
         auto apply(const SubscriptionChanged& change) -> void
         { detail::run(setSubscription, std::int32_t{change.subscription ? 1 : 0}, std::string_view{change.playerId}); }
 
+        auto apply(const LadderVisibilityChanged& change) -> void
+        { detail::run(setHiddenFromLadder, std::int32_t{change.hidden ? 1 : 0}, std::string_view{change.playerId}); }
+
         auto apply(const BanChanged& change) -> void
         {
             detail::run(
@@ -1077,6 +1094,7 @@ private:
         SQLite::Statement setTerms{db, "UPDATE users SET terms_accepted = ? WHERE player_id = ?"};
         SQLite::Statement setAdmin{db, "UPDATE users SET admin = ? WHERE player_id = ?"};
         SQLite::Statement setSubscription{db, "UPDATE users SET subscription = ? WHERE player_id = ?"};
+        SQLite::Statement setHiddenFromLadder{db, "UPDATE users SET hidden_from_ladder = ? WHERE player_id = ?"};
         SQLite::Statement setBan{
             db, "UPDATE users SET banned = ?, banned_until = ?, ban_reason = ? WHERE player_id = ?"};
         SQLite::Statement setLastSeen{db, "UPDATE users SET last_seen = ? WHERE player_id = ?"};
