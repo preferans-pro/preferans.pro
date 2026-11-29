@@ -69,6 +69,7 @@ void prefDrawTextEx(Font font, const char* text, Vector2 position, float fontSiz
 #include <set>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pref {
@@ -1781,18 +1782,28 @@ struct PartyInvitePopUp {
     }
 };
 
+// A localized message with a slot for a player name, rather than a name to find in the finished text
+struct PlayerNoticeText {
+    GameText format;
+    PlayerName name;
+};
+
+using PartyNoticeText = std::variant<std::string, PlayerNoticeText>;
+
 // A short message about the party or the match, or about the friends, shown for a while
 struct PartyNotice {
-    std::string text;
+    PartyNoticeText text;
     double visibleUntil{};
     GameText title = GameText::PARTY;
 
-    auto clear() -> void
+    [[nodiscard]] auto hasText() const -> bool
     {
-        text.clear();
-        visibleUntil = {};
-        title = GameText::PARTY;
+        const auto* plain = std::get_if<std::string>(&text);
+        return not plain or not plain->empty();
     }
+
+    auto clear() -> void
+    { *this = {}; }
 };
 
 struct StartGameButton {
@@ -1836,13 +1847,13 @@ struct OfferPopUp {
 
 struct OfferStatusMessage {
     bool isVisible{};
-    std::string text;
+    PlayerName name;
     double visibleUntil = 0.0;
 
     auto clear() -> void
     {
         isVisible = false;
-        text.clear();
+        name.clear();
         visibleUntil = 0.0;
     }
 };
@@ -5383,16 +5394,19 @@ auto handlePlayerLeft(const Message& msg) -> void
     syncAudioPeers();
 }
 
-auto showPartyNotice(std::string text, const GameText title = GameText::PARTY) -> void
+auto showPartyNotice(PartyNoticeText text, const GameText title = GameText::PARTY) -> void
 {
     static constexpr auto ShownFor = 4.0; // seconds
-    PREF_DD(text);
-    ctx().partyNotice.text = std::move(text);
-    ctx().partyNotice.visibleUntil = ctx().window.GetTime() + ShownFor;
-    ctx().partyNotice.title = title;
+    if (const auto* plain = std::get_if<std::string>(&text)) {
+        PREF_D("{}", *plain);
+    } else {
+        const auto& named = std::get<PlayerNoticeText>(text);
+        PREF_D("{}", fmt::format(fmt::runtime(ctx().localizeText(named.format)), named.name));
+    }
+    ctx().partyNotice = {.text = std::move(text), .visibleUntil = ctx().window.GetTime() + ShownFor, .title = title};
 }
 
-auto showFriendsNotice(std::string text) -> void
+auto showFriendsNotice(PartyNoticeText text) -> void
 { showPartyNotice(std::move(text), GameText::FRIENDS); }
 
 // What the server says when a player can't be invited or a table can't be changed, in the language of the player
@@ -5442,11 +5456,12 @@ auto noticeFriendRequests(
     const auto& panel = ctx().friendsPanel;
     for (const auto& request : panel.incoming) {
         if (rng::contains(oldIncoming, request.id, &PendingFriendRequest::id)) { continue; }
-        showFriendsNotice(fmt::format("{} {}", request.name, ctx().localizeText(GameText::WantsToBeFriends)));
+        showFriendsNotice(PlayerNoticeText{GameText::WantsToBeFriends, request.name});
     }
     for (const auto& request : oldOutgoing) {
-        if (not rng::contains(panel.friends, request.id, &FriendEntry::id)) { continue; }
-        showFriendsNotice(fmt::format("{} {}", request.name, ctx().localizeText(GameText::AcceptedFriendRequest)));
+        const auto friendEntry = rng::find(panel.friends, request.id, &FriendEntry::id);
+        if (friendEntry == std::end(panel.friends)) { continue; }
+        showFriendsNotice(PlayerNoticeText{GameText::AcceptedFriendRequest, friendEntry->name});
     }
 }
 
@@ -5571,8 +5586,21 @@ auto handleFriendRequestResponse(const Message& msg) -> void
         return; // waits for the answer, as it is shown
     }
     auto& panel = ctx().friendsPanel;
-    const auto it = rng::find(panel.outgoing, toId, &PendingFriendRequest::id);
-    const auto name = it != std::end(panel.outgoing) ? it->name : PlayerName{};
+    const auto name = std::invoke([&] -> PlayerName {
+        if (error != FriendRequestError::FRIEND_REQUEST_ACCEPTED) { return {}; }
+        if (const auto it = rng::find(panel.outgoing, toId, &PendingFriendRequest::id);
+            it != std::end(panel.outgoing)) {
+            return it->name;
+        }
+        if (const auto it = rng::find(panel.incoming, toId, &PendingFriendRequest::id);
+            it != std::end(panel.incoming)) {
+            return it->name;
+        }
+        if (const auto it = rng::find(panel.friends, toId, &FriendEntry::id); it != std::end(panel.friends)) {
+            return it->name;
+        }
+        return {};
+    });
     erasePendingFriendRequest(panel.outgoing, toId);
     erasePendingFriendRequest(panel.incoming, toId);
     if (not panel.hasSnapshot) {
@@ -5583,23 +5611,24 @@ auto handleFriendRequestResponse(const Message& msg) -> void
     }
     sendFriendsRequest(); // the list as it is now
     const auto text = std::invoke([&] {
-        if (error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) { return GameText::NowFriends; }
         if (error == FriendRequestError::FRIEND_REQUEST_NOT_FOUND) { return GameText::PlayerNotFound; }
         if (error == FriendRequestError::FRIEND_REQUEST_SELF) { return GameText::CantAddYourself; }
         if (error == FriendRequestError::FRIEND_REQUEST_ALREADY_FRIENDS) { return GameText::AlreadyFriends; }
         if (error == FriendRequestError::FRIEND_REQUEST_TOO_MANY) { return GameText::TooManyFriendRequests; }
         return GameText::None;
     });
-    if (text == GameText::None) { return; }
     // a friend made at once is told outside a game only, as the other news of the friends; what went wrong always
     if (error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) {
         if (not ctx().isGameStarted) {
-            showFriendsNotice(
-                std::empty(name) ? ctx().localizeText(text) : fmt::format("{}: {}", name, ctx().localizeText(text)));
+            if (name.empty()) {
+                showFriendsNotice(ctx().localizeText(GameText::NowFriends));
+            } else {
+                showFriendsNotice(PlayerNoticeText{GameText::NowFriendsWithName, name});
+            }
         }
         return;
     }
-    showFriendsNotice(ctx().localizeText(text));
+    if (text != GameText::None) { showFriendsNotice(ctx().localizeText(text)); }
 }
 
 auto handlePartyInvite(const Message& msg) -> void
@@ -5677,7 +5706,7 @@ auto handlePartyInviteReply(const Message& msg) -> void
     if (reply->state() == PartyInviteState::INVITE_DECLINED) {
         const auto it = rng::find(panel.friends, friendId, &FriendEntry::id);
         const auto name = it != std::end(panel.friends) ? it->name : PlayerName{};
-        showPartyNotice(fmt::format("{} {}", name, ctx().localizeText(GameText::DeclinedInvitation)));
+        showPartyNotice(PlayerNoticeText{GameText::DeclinedInvitation, name});
     } else if (reply->state() == PartyInviteState::INVITE_FAILED) {
         showPartyNotice(localizePartyError(reply->error()));
     }
@@ -6012,8 +6041,7 @@ auto handleMakeOffer(const Message& msg) -> void
     }
     if (offer == Offer::OFFER_DECLINED) {
         ++ctx().gameInput.offerRevision;
-        ctx().offerStatusMessage.text
-            = fmt::format("{}: {}", ctx().player(playerId).name, ctx().localizeText(GameText::OfferDeclined));
+        ctx().offerStatusMessage.name = ctx().player(playerId).name;
         ctx().offerStatusMessage.visibleUntil = ctx().window.GetTime() + 1.5;
         ctx().offerStatusMessage.isVisible = true;
         ctx().offerPopUp.isVisible = false;
@@ -7029,20 +7057,20 @@ auto drawChrome(
     return {box.x + pad, box.y + HeaderH + pad, box.width - 2.f * pad, box.height - HeaderH - 3.f * pad - buttonH};
 }
 
-// Keep the message body, text rendering and result codes (-1 idle, 0 close, 1 onward for buttons).
-[[nodiscard]] auto drawMessageBox(
+// Keep the chrome, buttons and result codes (-1 idle, 0 close, 1 onward for buttons) for any message body.
+[[nodiscard]] auto drawMessageBoxBody(
     const WindowId id,
     const r::Rectangle& box,
     const GameText title,
-    const std::string& message,
     const std::string& buttons,
-    const char* icon = nullptr) -> int
+    const char* icon,
+    std::invocable<const r::Rectangle&> auto drawMessage) -> int
 {
     constexpr auto pad = layout::Pad;
     constexpr auto buttonH = layout::ControlH;
     auto clicked = drawChrome(id, box, title, icon) ? 0 : PREF_NO_CLICK;
     if (clicked == 0) { return clicked; }
-    withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(messageArea(box), message.c_str()); });
+    drawMessage(messageArea(box));
 
     auto count = 0;
     const auto texts = GuiTextSplit(buttons.c_str(), ';', &count, nullptr);
@@ -7056,6 +7084,19 @@ auto drawChrome(
         }
     });
     return clicked;
+}
+
+[[nodiscard]] auto drawMessageBox(
+    const WindowId id,
+    const r::Rectangle& box,
+    const GameText title,
+    const std::string& message,
+    const std::string& buttons,
+    const char* icon = nullptr) -> int
+{
+    return drawMessageBoxBody(id, box, title, buttons, icon, [&](const r::Rectangle& area) {
+        withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(area, message.c_str()); });
+    });
 }
 
 } // namespace roundedWindowUi
@@ -8724,9 +8765,75 @@ struct ColoredRun {
 };
 using ColoredLine = std::vector<ColoredRun>;
 
-// `format` with `name` for its "{}", in lines of `width` at most (broken between the words), in `color` but for the
-// words of the name, which are in `nameColor`, wherever the lines break; then the runs of `tail`, if any, in their
-// colors, never broken
+auto appendColoredRun(ColoredLine& line, const std::string_view text, const r::Color color) -> void
+{
+    if (text.empty()) { return; }
+    if (not line.empty() and line.back().color == color) {
+        line.back().text += text;
+    } else {
+        line.push_back({std::string{text}, color});
+    }
+}
+
+[[nodiscard]] auto coloredLineWidth(const r::Font& font, const float fontSize, const ColoredLine& line) -> float
+{
+    auto width = 0.f;
+    for (const auto& run : line) { width += font.MeasureText(run.text, fontSize, FontSpacing).x; }
+    // The spacing between the runs is the same as between the letters of one text.
+    return line.empty() ? 0.f : width + FontSpacing * static_cast<float>(line.size() - 1);
+}
+
+// Wrap at spaces when possible, but split a long word (e.g. a name) at UTF-8 character boundaries when needed.
+// Measure the whole line regardless of color; its pieces take their colors from the original runs.
+[[nodiscard]] auto wrapColoredText(
+    const r::Font& font, const float fontSize, const ColoredLine& runs, const float width) -> std::vector<ColoredLine>
+{
+    auto text = std::string{};
+    for (const auto& run : runs) { text += run.text; }
+    const auto measure = [&](const std::size_t first, const std::size_t last) {
+        return font.MeasureText(text.substr(first, last - first), fontSize, FontSpacing).x;
+    };
+    auto lines = std::vector<ColoredLine>{};
+    for (auto first = text.find_first_not_of(' '); first != std::string::npos;
+         first = text.find_first_not_of(' ', first)) {
+        auto last = first;
+        auto space = std::string::npos;
+        const auto paragraphEnd = text.find('\n', first);
+        const auto limit = paragraphEnd == std::string::npos ? text.size() : paragraphEnd;
+        if (measure(first, limit) <= width) {
+            last = limit;
+        } else {
+            while (last < limit) {
+                if (text[last] == ' ' and last > first and text[last - 1] != ' ') { space = last; }
+                const auto next = nextCharacter(text, last);
+                if (last > first and measure(first, next) > width) {
+                    if (space != std::string::npos) { last = space; }
+                    break;
+                }
+                last = next;
+            }
+        }
+        const auto nextLine = last == paragraphEnd ? last + 1 : last;
+        while (last > first and text[last - 1] == ' ') { --last; }
+        auto& line = lines.emplace_back();
+        auto runStart = 0uz;
+        for (const auto& run : runs) {
+            const auto runEnd = runStart + run.text.size();
+            const auto from = std::max(first, runStart);
+            const auto to = std::min(last, runEnd);
+            if (from < to) {
+                appendColoredRun(line, std::string_view{run.text}.substr(from - runStart, to - from), run.color);
+            }
+            if (runEnd >= last) { break; }
+            runStart = runEnd;
+        }
+        first = nextLine;
+    }
+    return lines;
+}
+
+// `format` with `name` for its "{}", in `color` but for the name, which is in `nameColor`, wherever the lines break.
+// Then the runs of `tail`, if any, in their colors, never broken.
 [[nodiscard]] auto wrapWithName(
     const r::Font& font,
     const float fontSize,
@@ -8746,53 +8853,20 @@ using ColoredLine = std::vector<ColoredRun>;
         runs.push_back({std::string{name}, nameColor});
         runs.push_back({std::string{format.substr(namePos + 2)}, color});
     }
-    // the words, each one made of the runs of its letters
-    auto words = std::vector<ColoredLine>{{}};
-    for (const auto& [text, runColor] : runs) {
-        for (const auto c : text) {
-            if (c == ' ') {
-                if (not std::empty(words.back())) { words.emplace_back(); }
-                continue;
-            }
-            auto& word = words.back();
-            if (std::empty(word) or word.back().color != runColor) { word.push_back({{}, runColor}); }
-            word.back().text += c;
-        }
-    }
-    if (std::empty(words.back())) { words.pop_back(); }
-    if (not std::empty(tail)) { words.push_back(tail); }
-    const auto textOf = [](const ColoredLine& line) {
-        auto result = std::string{};
-        for (const auto& run : line) { result += run.text; }
-        return result;
-    };
-    auto result = std::vector<ColoredLine>{};
-    auto line = ColoredLine{};
-    for (const auto& word : words) {
-        auto candidate = line;
-        if (not std::empty(candidate)) { candidate.push_back({" ", color}); }
-        candidate.insert(std::end(candidate), std::begin(word), std::end(word));
-        if (not std::empty(line) and font.MeasureText(textOf(candidate), fontSize, FontSpacing).x > width) {
-            result.push_back(std::move(line));
-            line = word;
-        } else {
-            line = std::move(candidate);
-        }
-    }
-    if (not std::empty(line)) { result.push_back(std::move(line)); }
-    // the neighbouring runs of one color are drawn as one
-    for (auto& each : result) {
-        auto merged = ColoredLine{};
-        for (auto& run : each) {
-            if (not std::empty(merged) and merged.back().color == run.color) {
-                merged.back().text += run.text;
-            } else {
-                merged.push_back(std::move(run));
+    auto lines = wrapColoredText(font, fontSize, runs, width);
+    if (not tail.empty()) {
+        if (not lines.empty() and not lines.back().empty()) {
+            auto candidate = lines.back();
+            appendColoredRun(candidate, " ", color);
+            for (const auto& run : tail) { appendColoredRun(candidate, run.text, run.color); }
+            if (coloredLineWidth(font, fontSize, candidate) <= width) {
+                lines.back() = std::move(candidate);
+                return lines;
             }
         }
-        each = std::move(merged);
+        lines.push_back(tail);
     }
-    return result;
+    return lines;
 }
 
 // The lines of `part` centered in `box`, from `y` on, each run in its color; returns where they end
@@ -8802,21 +8876,48 @@ auto drawCenteredLines(
     const std::vector<ColoredLine>& part,
     const r::Rectangle& box,
     float y,
-    const float lineH) -> float
+    const float lineH,
+    const float alpha = 1.f) -> float
 {
     for (const auto& line : part) {
-        auto lineW = 0.f;
-        for (const auto& run : line) { lineW += font.MeasureText(run.text, fontSize, FontSpacing).x; }
-        // the spacing between the runs, as between the letters of one text
-        lineW += FontSpacing * static_cast<float>(std::ssize(line) - 1);
+        const auto lineW = coloredLineWidth(font, fontSize, line);
         auto x = box.x + (box.width - lineW) * 0.5f;
         for (const auto& [text, runColor] : line) {
-            font.DrawText(text, {x, y}, fontSize, FontSpacing, runColor);
+            font.DrawText(
+                text, {x, y}, fontSize, FontSpacing, alpha == 1.f ? runColor : r::Color{Fade(runColor, alpha)});
             x += font.MeasureText(text, fontSize, FontSpacing).x + FontSpacing;
         }
         y += lineH;
     }
     return y;
+}
+
+// Named messages share the Game Over text style. Keep the dialog's ordinary size unless the wrapped body needs more
+// room; the actual bounds, including any extra height, are the ones used for hit testing.
+[[nodiscard]] auto drawPlayerMessageBox(
+    const WindowId id,
+    r::Rectangle box,
+    const GameText title,
+    const GameText format,
+    const PlayerNameView name,
+    const std::string& buttons,
+    const char* icon) -> int
+{
+    const auto& font = ctx().fontS;
+    const auto size = getGuiTextSize();
+    const auto lineH = font.MeasureText("Ag", size, FontSpacing).y;
+    const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto area = roundedWindowUi::messageArea(box);
+    const auto lines
+        = wrapWithName(font, size, ctx().localizeText(format), name, color, yellowColor(), area.width - 8.f);
+    const auto textH = lineH * static_cast<float>(lines.size());
+    box.height += std::max(0.f, textH - area.height);
+    const auto clicked
+        = roundedWindowUi::drawMessageBoxBody(id, box, title, buttons, icon, [&](const r::Rectangle& body) {
+              drawCenteredLines(font, size, lines, body, body.y + (body.height - textH) * 0.5f, lineH);
+          });
+    if (clicked == PREF_NO_CLICK) { addWindowRect(id, box); }
+    return clicked;
 }
 
 // A change of MMR (a penalty, negative, or a share of one) as the windows of the end of a game tell it, in `color`
@@ -11007,8 +11108,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     }
 }
 
-// Where the confirmation of REMOVE FRIEND is: opened where the lobby's pop-ups are (`lobbyPopUpRect`, as tall), then
-// where the player moves it
+// Where the confirmation of REMOVE FRIEND opens (before fitting its text), then where the player moves it
 [[nodiscard]] auto removeFriendRect() -> r::Rectangle
 {
     auto rect = lobbyPopUpRect();
@@ -11030,18 +11130,17 @@ auto drawRemoveFriendConfirmation() -> void
         panel.friendToRemove.reset();
         return;
     }
-    const auto message = fmt::format(fmt::runtime(ctx().localizeText(GameText::ConfirmRemoveFriend)), target->name);
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::RemoveButton), ctx().localizeText(GameText::CancelButton));
-    const auto rect = removeFriendRect();
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        const auto textWidth = measureGuiText(message).x;
-        const auto availableWidth = rect.width - (layout::Pad + 4.f) * 2.f;
-        const auto fontSize = static_cast<int>(getGuiTextSize() * std::min(1.f, availableWidth / textWidth));
-        return withGuiStyle(DEFAULT, TEXT_SIZE, std::max(1, fontSize), [&] {
-            return roundedWindowUi::drawMessageBox(
-                WindowId::RemoveFriend, rect, GameText::RemoveFriendTitle, message, buttons, RemoveFriendIcon);
-        });
+        return drawPlayerMessageBox(
+            WindowId::RemoveFriend,
+            removeFriendRect(),
+            GameText::RemoveFriendTitle,
+            GameText::ConfirmRemoveFriend,
+            target->name,
+            buttons,
+            RemoveFriendIcon);
     });
     if (clicked == PREF_NO_CLICK) { return; }
     if (clicked == PREF_OK_CLICK) { sendRemoveFriend(*panel.friendToRemove); }
@@ -11251,13 +11350,20 @@ auto drawFindFriendsWindow() -> void
 [[nodiscard]] auto partyPopUpRect() -> r::Rectangle
 { return ctx().isGameStarted ? tableMessageBoxRect() : lobbyPopUpRect(); }
 
-auto drawPartyPopUp(const std::string& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
-    -> int
+auto drawPartyPopUp(const auto& message, const std::string& buttons, const GameText titleText = GameText::PARTY) -> int
 {
     const auto rect = partyPopUpRect();
     const auto icon = titleText == GameText::AbandonGameTitle ? AbandonGameIcon : HandshakeIcon;
     return withGuiFont(ctx().fontS, [&] {
-        return roundedWindowUi::drawMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
+        if constexpr (std::same_as<decltype(message), const PlayerNoticeText&>) {
+            return drawPlayerMessageBox(
+                WindowId::PartyPopUp, rect, titleText, message.format, message.name, buttons, icon);
+        } else {
+            const auto clicked
+                = roundedWindowUi::drawMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
+            if (clicked == PREF_NO_CLICK) { addWindowRect(WindowId::PartyPopUp, rect); }
+            return clicked;
+        }
     });
 }
 
@@ -11273,8 +11379,8 @@ auto drawPartyInvitePopUp() -> void
     if (std::empty(invitations) or ctx().isGameStarted) { return; }
     const auto& [fromId, fromName, kind, joinRequestId] = invitations.front();
     const auto isJoinRequest = kind == PartyInviteKind::JOIN_REQUEST;
-    const auto message = fmt::format(
-        "{} {}", fromName, ctx().localizeText(isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty));
+    const auto message
+        = PlayerNoticeText{isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty, fromName};
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::ACCEPT), ctx().localizeText(GameText::DECLINE));
     const auto clicked = drawPartyPopUp(message, buttons);
@@ -11294,7 +11400,7 @@ auto drawPartyInvitePopUp() -> void
 auto drawPartyNotice() -> void
 {
     auto& notice = ctx().partyNotice;
-    if (std::empty(notice.text)) { return; }
+    if (not notice.hasText()) { return; }
     if (not ctx().isLoggedIn or ctx().window.GetTime() >= notice.visibleUntil) {
         notice.clear();
         return;
@@ -11306,7 +11412,10 @@ auto drawPartyNotice() -> void
     }
     // an invitation is answered first
     if (not std::empty(ctx().partyInvitePopUp.invitations) and not ctx().isGameStarted) { return; }
-    if (PREF_NO_CLICK == drawPartyPopUp(notice.text, ctx().localizeText(GameText::Ok), notice.title)) { return; }
+    const auto buttons = ctx().localizeText(GameText::Ok);
+    const auto clicked
+        = std::visit([&](const auto& text) { return drawPartyPopUp(text, buttons, notice.title); }, notice.text);
+    if (clicked == PREF_NO_CLICK) { return; }
     notice.clear();
 }
 
@@ -11781,7 +11890,8 @@ auto drawNoticeBox(
     const std::string& text,
     const double shownFor,
     const float alpha,
-    std::invocable<const r::Rectangle&> auto paintFor) -> r::Rectangle
+    std::invocable<const r::Rectangle&> auto paintFor,
+    const bool textIsPlayerName = false) -> r::Rectangle
 {
     const auto& titleFont = ctx().fontM;
     const auto titleSize = ctx().fontSizeM();
@@ -11791,12 +11901,23 @@ auto drawNoticeBox(
     const auto iconSize = fontSize(icons);
     const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
     const auto titleExtent = titleFont.MeasureText(title, titleSize, FontSpacing);
-    const auto textExtent = std::empty(text) ? r::Vector2{} : textFont.MeasureText(text, textSize, FontSpacing);
     const auto padX = titleExtent.y * 0.6f;
     const auto padY = titleExtent.y * 0.3f;
     const auto iconGap = titleExtent.y * 0.35f;
     const auto lineGap = std::empty(text) ? 0.f : titleExtent.y * 0.1f;
     const auto headW = iconExtent.x + iconGap + titleExtent.x;
+    const auto nameLines = textIsPlayerName
+        ? wrapColoredText(textFont, textSize, {{text, yellowColor()}}, std::max(headW, layout::DialogW - padX * 2.f))
+        : std::vector<ColoredLine>{};
+    const auto lineH = textFont.MeasureText("Ag", textSize, FontSpacing).y;
+    const auto textExtent = std::invoke([&] -> r::Vector2 {
+        if (textIsPlayerName) {
+            auto width = 0.f;
+            for (const auto& line : nameLines) { width = std::max(width, coloredLineWidth(textFont, textSize, line)); }
+            return {width, lineH * static_cast<float>(nameLines.size())};
+        }
+        return text.empty() ? r::Vector2{} : textFont.MeasureText(text, textSize, FontSpacing);
+    });
     const auto width = std::max(headW, textExtent.x) + padX * 2.f;
     const auto height = padY * 2.f + titleExtent.y + lineGap + textExtent.y;
     // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer
@@ -11830,7 +11951,9 @@ auto drawNoticeBox(
     const auto headY = box.y + padY;
     icons.DrawText(icon, {headX, headY + (titleExtent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, ink);
     titleFont.DrawText(title, {headX + iconExtent.x + iconGap, headY}, titleSize, FontSpacing, ink);
-    if (not std::empty(text)) {
+    if (textIsPlayerName) {
+        drawCenteredLines(textFont, textSize, nameLines, box, headY + titleExtent.y + lineGap, lineH, 0.9f * alpha);
+    } else if (not std::empty(text)) {
         textFont.DrawText(
             text,
             {box.x + (width - textExtent.x) * 0.5f, headY + titleExtent.y + lineGap},
@@ -12531,20 +12654,29 @@ auto drawMyHand() -> void
         BubbleTail::Down,
         cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
     static constexpr auto shift = 40.0f; // TOOD: make reative or calculate properly
+    const auto drawOfferText = [&](const PlayerNameView name, const std::string& text) {
+        const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        const auto size = getGuiTextSize();
+        const auto& font = ctx().fontM;
+        const auto lineH = font.MeasureText("Ag", size, FontSpacing).y;
+        const auto box = r::Rectangle{BorderMargin, 0.f, VirtualW - 2.f * BorderMargin, 0.f};
+        const auto lines
+            = wrapColoredText(font, size, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
+        const auto bottom = yourTurnTopY - shift + lineH * 0.5f;
+        drawCenteredLines(font, size, lines, box, bottom - lineH * static_cast<float>(lines.size()), lineH);
+    };
     if (ctx().offerStatusMessage.isVisible) {
         if (ctx().window.GetTime() >= ctx().offerStatusMessage.visibleUntil) {
             ctx().offerStatusMessage.clear();
         } else {
-            drawGuiLabelCentered(ctx().offerStatusMessage.text, {VirtualW * 0.5f, yourTurnTopY - shift});
+            drawOfferText(ctx().offerStatusMessage.name, ctx().localizeText(GameText::OfferDeclined));
         }
     }
     if (not std::empty(ctx().offerPopUp.requesterId)) {
         const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
-        const auto offerText = fmt::format(
-            "{}: {}",
+        drawOfferText(
             requester.name,
             isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
-        drawGuiLabelCentered(offerText, {VirtualW * 0.5f, yourTurnTopY - shift});
     }
     // drawDebugHorzLine(cardCenterY, "cardCenterY");
     // drawDebugDot(cardFirstLeftCenterPos, "cardFirstLeftCenterPos");
@@ -13900,7 +14032,8 @@ auto drawGamePause() -> void
                     paint.doneFill = pausePaint().fill;
                 }
                 return paint;
-            });
+            },
+            true);
     }
 
     // after the subscribed voice controls, or first when they are hidden
@@ -16963,7 +17096,6 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
      .isOpen
      = [] { return ctx().isLoggedIn and not ctx().isGameStarted and ctx().friendsPanel.friendToRemove.has_value(); },
      .draw = [](float) { drawRemoveFriendConfirmation(); },
-     .rect = [] { return removeFriendRect(); },
      .close =
          [] {
              ctx().friendsPanel.friendToRemove.reset();
@@ -17029,14 +17161,13 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          [] {
              if (not ctx().isLoggedIn) { return false; }
              if (ctx().isGameStarted) { return isLeaveRefusal(); }
-             return not std::empty(ctx().partyInvitePopUp.invitations) or not std::empty(ctx().partyNotice.text);
+             return not std::empty(ctx().partyInvitePopUp.invitations) or ctx().partyNotice.hasText();
          },
      .draw =
          [](float) {
              drawPartyInvitePopUp();
              drawPartyNotice(); // when there is no invitation
-         },
-     .rect = [] { return partyPopUpRect(); }},
+         }},
     {.id = WindowId::Announcement,
      .isOpen = [] { return ctx().announcementWindow.isShownNow(ctx().isLoggedIn); },
      .draw = [](float) { drawAnnouncementWindow(); },

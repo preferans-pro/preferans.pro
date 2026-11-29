@@ -253,7 +253,7 @@ enum class GameLang : std::size_t {
     PREF_X(Amber, "Amber", "Бурштин", "Янтарь")                                                                        \
     PREF_X(Arithmetic123, "Arithmetic (1, 2, 3)", "Арифметична (1, 2, 3)", "Арифметическая (1, 2, 3)")                 \
     PREF_X(AskToJoinParty, "Ask to join the party", "Попроситися до групи", "Попроситься в группу")                    \
-    PREF_X(AsksToJoinParty, "asks to join the party.", "просить прийняти до групи.", "просит принять в группу.")       \
+    PREF_X(AsksToJoinParty, "{} asks to join the party.", "{} просить прийняти до групи.", "{} просит принять в группу.") \
     PREF_X(Assistance, "Assistance", "Допомога", "Помощь")                                                             \
     PREF_X(Atlas, "Atlas", "Атласна", "Атласная")                                                                      \
     PREF_X(Bluish, "Bluish", "Блакитний", "Голубоватый")                                                               \
@@ -269,7 +269,7 @@ enum class GameLang : std::size_t {
     PREF_X(CurrentPlayers, "Current players:", "Поточні гравці:", "Текущие игроки:")                                   \
     PREF_X(Cyber, "Cyber", "Кібер", "Кибер")                                                                           \
     PREF_X(DECLINE, "DECLINE", "ВІДХИЛИТИ", "ОТКЛОНИТЬ")                                                               \
-    PREF_X(DeclinedInvitation, "declined the invitation.", "відхилив(ла) запрошення.", "отклонил(а) приглашение.")     \
+    PREF_X(DeclinedInvitation, "{} declined the invitation.", "{} відхилив(ла) запрошення.", "{} отклонил(а) приглашение.") \
     PREF_X(DPW, "D/P/W", "Г/П/В", "Г/П/В")                                                                             \
     PREF_X(Dark, "Dark", "Темний", "Тёмный")                                                                           \
     PREF_X(ChooseName, "Choose a name.", "Придумайте ім'я.", "Придумайте имя.")                                        \
@@ -437,9 +437,10 @@ enum class GameLang : std::size_t {
     PREF_X(LastSeenMinutesAgo, "{}m ago", "{} хв тому", "{} мин назад")                                                \
     PREF_X(LastSeenHoursAgo, "{}h ago", "{} год тому", "{} ч назад")                                                   \
     PREF_X(LastSeenDaysAgo, "{}d ago", "{} дн. тому", "{} дн. назад")                                                   \
-    PREF_X(WantsToBeFriends, "wants to be your friend.", "хоче додати вас у друзі.", "хочет добавить вас в друзья.")   \
-    PREF_X(AcceptedFriendRequest, "accepted your friend request.", "прийняв(ла) ваш запит у друзі.", "принял(а) вашу заявку в друзья.") \
+    PREF_X(WantsToBeFriends, "{} wants to be your friend.", "{} хоче додати вас у друзі.", "{} хочет добавить вас в друзья.") \
+    PREF_X(AcceptedFriendRequest, "{} accepted your friend request.", "{} прийняв(ла) ваш запит у друзі.", "{} принял(а) вашу заявку в друзья.") \
     PREF_X(NowFriends, "You are friends now.", "Тепер ви друзі.", "Теперь вы друзья.")                                 \
+    PREF_X(NowFriendsWithName, "{}: You are friends now.", "{}: Тепер ви друзі.", "{}: Теперь вы друзья.")                \
     PREF_X(PlayerNotFound, "The player isn't found.", "Гравця не знайдено.", "Игрок не найден.")                       \
     PREF_X(AlreadyFriends, "You are friends already.", "Ви вже друзі.", "Вы уже друзья.")                              \
     PREF_X(FriendRequestAlreadySent, "The request is sent already.", "Запит уже надіслано.", "Заявка уже отправлена.") \
@@ -449,7 +450,7 @@ enum class GameLang : std::size_t {
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
     PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
     PREF_X(InviteToParty, "Invite to party", "Запросити до групи", "Пригласить в группу")                              \
-    PREF_X(InvitesYouToParty, "invites you to a party.", "запрошує вас до групи.", "приглашает вас в группу.")         \
+    PREF_X(InvitesYouToParty, "{} invites you to a party.", "{} запрошує вас до групи.", "{} приглашает вас в группу.") \
     PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \
     PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
     PREF_X(NoAccountSignUp, "Don't have an account? Press Sign Up.", "Немає акаунта? Натисніть «Реєстрація».", "Нет аккаунта? Нажмите «Регистрация».")\
