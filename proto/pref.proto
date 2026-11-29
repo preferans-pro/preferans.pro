@@ -555,6 +555,9 @@ message GamePauseState {
   // How long until the opponents of the one who paused may resume, the same for every player (so the one who paused
   // sees it too): 0 while the game runs and once the lockout is over.
   uint32 lockout_left_ms = 6;
+  // How long the game has run so far, without its pauses, by the server's monotonic clock: the client counts on from
+  // here while the game runs and stands still while it is paused.
+  uint64 game_time_ms = 7;
 }
 
 message TrickFinished {

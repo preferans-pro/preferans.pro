@@ -5731,8 +5731,29 @@ TEST_CASE("the pause of a game")
             REQUIRE(states.front().pauses_left() == 3);
             REQUIRE(states.front().resume_after_ms() == 0);
             REQUIRE(states.front().lockout_left_ms() == 0);
+            REQUIRE(states.front().game_time_ms() == 0);
             REQUIRE(std::empty(states.front().blocked_method()));
         }
+    }
+
+    SECTION("the time of the game counts while it runs and stands still while it is paused")
+    {
+        elapsed = 5'000;
+        test.send(boris, makePause(true));
+        const auto pauseId = table->pause.id;
+        for (const auto* client : clients) { REQUIRE(latest(*client).game_time_ms() == 5'000); }
+        // a refused resume is answered with the time of the pause
+        elapsed = 20'000;
+        test.send(anna, makePause(false, pauseId));
+        REQUIRE(table->isPaused());
+        REQUIRE(latest(anna).game_time_ms() == 5'000);
+        elapsed = 65'000;
+        test.send(boris, makePause(false, pauseId));
+        REQUIRE_FALSE(table->isPaused());
+        for (const auto* client : clients) { REQUIRE(latest(*client).game_time_ms() == 5'000); }
+        elapsed = 70'000;
+        test.send(anna, makePause(true));
+        for (const auto* client : clients) { REQUIRE(latest(*client).game_time_ms() == 10'000); }
     }
 
     SECTION("a pause stops the game at once for everyone and tells who paused, the quota and the lockout")

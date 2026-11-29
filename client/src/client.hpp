@@ -54,6 +54,8 @@ inline constexpr auto VoiceVolumeIcon = "\uf1de"; // sliders
 inline constexpr auto KeyboardIcon = "";
 inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto PauseIcon = ""; // pause and resume the game
+inline constexpr auto ClockIcon = "\uf017"; // clock: the local time
+inline constexpr auto StopwatchIcon = "\uf2f2"; // stopwatch: the time of the game
 inline constexpr auto LeagueIcon = "\uf3ed"; // shield-halved
 inline constexpr auto DiamondLeagueIcon = "\uf3a5"; // gem
 inline constexpr auto ChampionIcon = "\uf521"; // crown
@@ -456,6 +458,9 @@ enum class GameLang : std::size_t {
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PauseGame, "Pause game", "Пауза", "Пауза")                                                                  \
     PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \
+    PREF_X(GameTime, "Game time", "Час гри", "Время игры")                                                             \
+    PREF_X(GameTimePaused, "Game time (paused)", "Час гри (пауза)", "Время игры (пауза)")                              \
+    PREF_X(LocalTime, "Local time", "Місцевий час", "Местное время")                                                   \
     PREF_X(GamePausedBy, "Paused — {}", "Пауза — {}", "Пауза — {}")                                                    \
     PREF_X(PausedBy, "Paused by {}", "Пауза від {}", "Паузу поставил(а) {}")                                           \
     PREF_X(PausedByYou, "You paused the game", "Ви призупинили гру", "Вы поставили игру на паузу")                      \

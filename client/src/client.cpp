@@ -1426,6 +1426,27 @@ struct GamePause {
     std::optional<std::uint64_t> pressedId;
 };
 
+// The time of the game without its pauses, as the server counts it (GamePauseState::game_time_ms): `played` seconds at
+// `since` (the window clock), counting on from there while it runs. It stands still while the game is paused, and from
+// the end of the game on.
+struct GameClock {
+    double played{};
+    double since{};
+    bool isRunning{};
+    bool hasState{};
+
+    [[nodiscard]] auto seconds(const double now) const -> double
+    { return isRunning ? played + std::max(0.0, now - since) : played; }
+
+    auto set(const double seconds, const bool running, const double now) -> void
+    {
+        played = seconds;
+        since = now;
+        isRunning = running;
+        hasState = true;
+    }
+};
+
 struct GameInput {
     struct CardPlay {
         PlayerId playerId;
@@ -1498,6 +1519,7 @@ struct Voice {
 };
 
 inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
+inline constexpr auto ClockIconSize = static_cast<int>(VirtualH / 42.f); // the icons of the clocks (drawClocks)
 
 struct VoiceVolumeMenu {
     bool isVisible{};
@@ -1613,6 +1635,7 @@ struct Context {
     // the emblems of the leagues, of the sizes they are drawn in next to the names of fontS and fontM
     r::Font fontLeagueS;
     r::Font fontLeagueM;
+    r::Font fontClockIcons; // the clock, the stopwatch and the pause of the clocks, of the size they are drawn in
     std::map<std::tuple<int, int, int, int>, r::Texture> badgeTextures; // by size and colors
     // The pictures of the players, by their versions (`avatarOf`): the ones drawn that the client doesn't have are
     // asked for in one AvatarRequest a frame, and asked for again only after a while (`AvatarRetryPeriod`)
@@ -1716,6 +1739,7 @@ struct Context {
     OfferPopUp offerPopUp;
     OfferStatusMessage offerStatusMessage;
     GamePause gamePause;
+    GameClock gameClock;
     GameInput gameInput;
     WindowStack windows;
     Ping ping;
@@ -4143,6 +4167,7 @@ auto clearGamePause() -> void
 {
     holdReconnectCountdowns(false);
     ctx().gamePause = {};
+    ctx().gameClock = {};
 }
 
 auto setPlayerConnection(Player& player, const auto& state) -> void
@@ -5365,6 +5390,8 @@ auto handleGamePauseState(const Message& msg) -> void
     pause.lockoutEndsAt = ctx().window.GetTime() + static_cast<double>(state->lockout_left_ms()) / 1000.0;
     pause.hasState = true;
     pause.needsSnapshot = false;
+    ctx().gameClock.set(
+        static_cast<double>(state->game_time_ms()) / 1000.0, state->pause_id() == 0, ctx().window.GetTime());
     const auto& method = state->blocked_method();
     if (method == "PlayCard") { ctx().gameInput.cardPlay.reset(); }
     if (method == "DiscardTalon") { ctx().gameInput.downThree.reset(); }
@@ -5470,7 +5497,14 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().gameInput = {};
     ctx().offerButton.beenClicked = false;
     ctx().isGameOver = dealFinished->is_game_over();
-    if (ctx().isGameOver) { clearGamePause(); }
+    if (ctx().isGameOver) {
+        // the end screen keeps the time of the whole game
+        const auto now = ctx().window.GetTime();
+        auto clock = ctx().gameClock;
+        if (clock.hasState) { clock.set(clock.seconds(now), false, now); }
+        clearGamePause();
+        ctx().gameClock = clock;
+    }
     PREF_DD(ctx().isGameOver);
     ctx().scoreSheet.score = dealFinished->score_sheet() // clang-format off
         | rv::transform(unpair([](const auto& playerId, const auto& score) {
@@ -11074,6 +11108,9 @@ auto loadFonts() -> void
         *font = loadIconFont(fontAwesomePath, badgeSize, leagueCodepoints);
         SetTextureFilter(font->texture, TEXTURE_FILTER_BILINEAR);
     }
+    auto clockCodepoints = makeCodepoints(ClockIcon, StopwatchIcon, PauseIcon);
+    ctx().fontClockIcons = loadIconFont(fontAwesomePath, ClockIconSize, clockCodepoints);
+    SetTextureFilter(ctx().fontClockIcons.texture, TEXTURE_FILTER_BILINEAR);
     setDefaultFont();
 }
 
@@ -13827,6 +13864,123 @@ auto drawPingAndFps() -> void
     drawPing({fpsX, y}, font, fontSize, fontSpacing);
 }
 
+// Whether the browser writes the time of day with AM and PM (asked once): the local time is written as the player is
+// used to
+[[nodiscard]] auto usesTwelveHourClock() -> bool
+{
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    static const auto isTwelveHour = EM_ASM_INT({
+        try {
+            const options = new Intl.DateTimeFormat(undefined, {hour: "numeric"}).resolvedOptions();
+            return options.hourCycle === "h12" || options.hourCycle === "h11" || options.hour12 === true ? 1 : 0;
+        } catch (e) {
+            return 0;
+        }
+    }) != 0;
+#pragma GCC diagnostic pop
+    // clang-format on
+    return isTwelveHour;
+}
+
+// The time of day of the player's computer (the browser's time zone), hours and minutes
+[[nodiscard]] auto localTimeText() -> std::string
+{
+    const auto now = std::time(nullptr);
+    auto local = std::tm{};
+    if (localtime_r(&now, &local) == nullptr) { return "--:--"; }
+    if (not usesTwelveHourClock()) { return fmt::format("{:02}:{:02}", local.tm_hour, local.tm_min); }
+    const auto hour = local.tm_hour % 12 == 0 ? 12 : local.tm_hour % 12;
+    return fmt::format("{}:{:02} {}", hour, local.tm_min, local.tm_hour < 12 ? "AM" : "PM");
+}
+
+// 7:05 under an hour, 1:07:05 from then on
+[[nodiscard]] auto gameTimeText(const double seconds) -> std::string
+{
+    const auto total = static_cast<long>(std::max(0.0, seconds));
+    const auto hours = total / 3600;
+    const auto minutes = total / 60 % 60;
+    const auto secs = total % 60;
+    if (hours == 0) { return fmt::format("{}:{:02}", minutes, secs); }
+    return fmt::format("{}:{:02}:{:02}", hours, minutes, secs);
+}
+
+[[nodiscard]] auto isTableShown() -> bool;
+
+// The clocks: a chip in the upper row of the toolbar, before its right buttons, of the height and the colors of the
+// buttons. It shows the local time of the player, in the lobby and at the table, and at the table the time of the game
+// too, without its pauses: while the game is paused it stands still, dimmed, with the pause sign instead of the
+// stopwatch, and after the end of the game it keeps the time of the whole game. Hovering a clock tells which it is.
+auto drawClocks() -> void
+{
+    if (not ctx().isLoggedIn) { return; }
+    const auto now = ctx().window.GetTime();
+    const auto& clock = ctx().gameClock;
+    const auto showsGame = isTableShown() and clock.hasState;
+    const auto isPaused = showsGame and ctx().gamePause.id != 0;
+    const auto localText = localTimeText();
+    const auto gameText = showsGame ? gameTimeText(clock.seconds(now)) : std::string{};
+
+    const auto& font = ctx().fontM;
+    const auto fontSize = ctx().fontSizeM();
+    const auto& icons = ctx().fontClockIcons;
+    const auto iconSize = static_cast<float>(icons.baseSize);
+    static constexpr auto padX = ToolbarButtonSize * 0.26f;
+    static constexpr auto iconGap = ToolbarButtonSize * 0.14f;
+    static constexpr auto dividerGap = ToolbarButtonSize * 0.24f;
+    static constexpr auto dividerW = 2.f;
+    const auto gameIcon = isPaused ? PauseIcon : StopwatchIcon;
+    // the width of a clock: its icon, the gap, its time
+    const auto clockWidth = [&](const char* icon, const std::string& text) {
+        return icons.MeasureText(icon, iconSize, 0.f).x + iconGap + font.MeasureText(text, fontSize, FontSpacing).x;
+    };
+    const auto localW = clockWidth(ClockIcon, localText);
+    const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
+    const auto width = padX * 2.f + localW + (showsGame ? dividerGap * 2.f + dividerW + gameW : 0.f);
+    // before the leftmost of the right buttons of the upper row: LOG OUT (or LEAVE GAME), the ladder, the statistics
+    const auto leftmost = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
+    const auto box = r::Rectangle{leftmost.x - ToolbarButtonGap - width, leftmost.y, width, leftmost.height};
+
+    const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
+    const auto textColor = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
+    drawRoundedButtonSurface(box, fill, border);
+
+    const auto centerY = box.y + box.height * 0.5f;
+    // one clock from `x`, its parts centered on the middle of the chip; returns where it ends
+    const auto drawClock =
+        [&](const float x, const char* icon, const r::Color iconColor, const std::string& text, const r::Color color) {
+            const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
+            icons.DrawText(icon, {x, centerY - iconExtent.y * 0.5f}, iconSize, 0.f, iconColor);
+            const auto textX = x + iconExtent.x + iconGap;
+            const auto textExtent = font.MeasureText(text, fontSize, FontSpacing);
+            font.DrawText(text, {textX, centerY - textExtent.y * 0.5f}, fontSize, FontSpacing, color);
+            return textX + textExtent.x;
+        };
+    const auto mouse = r::Mouse::GetPosition();
+    const auto hovers = [&](const float left, const float right) {
+        return sceneOwnsMouse() and mouse.CheckCollision(r::Rectangle{left, box.y, right - left, box.height});
+    };
+
+    const auto localLeft = box.x + padX;
+    const auto localRight = drawClock(localLeft, ClockIcon, Fade(textColor, 0.7f), localText, textColor);
+    if (hovers(box.x, localRight + (showsGame ? dividerGap : padX))) {
+        ctx().tooltip = ctx().localizeText(GameText::LocalTime);
+    }
+    if (not showsGame) { return; }
+
+    const auto dividerX = localRight + dividerGap;
+    r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(Fade(border, 0.8f));
+    const auto gameLeft = dividerX + dividerW + dividerGap;
+    const auto gameColor = isPaused ? r::Color{Fade(textColor, 0.55f)} : textColor;
+    const auto gameIconColor = isPaused ? redColor() : r::Color{Fade(textColor, 0.7f)};
+    std::ignore = drawClock(gameLeft, gameIcon, gameIconColor, gameText, gameColor);
+    if (hovers(dividerX, box.x + box.width)) {
+        ctx().tooltip = ctx().localizeText(isPaused ? GameText::GameTimePaused : GameText::GameTime);
+    }
+}
+
 auto drawVersion() -> void
 {
     if (not ctx().isLoggedIn or ctx().isGameStarted) { return; }
@@ -14313,6 +14467,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawStatButton(); // Prefbuff is for the players with a subscription
         }
         drawLadderButton();
+        drawClocks();
     }
     drawSettingsButton();
     drawVirtualKeyboardButton();

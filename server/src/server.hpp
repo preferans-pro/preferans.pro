@@ -222,9 +222,17 @@ struct GamePause {
     std::chrono::steady_clock::time_point opponentsMayResumeAt; // by `PauseRules::now`, while paused
     std::uint32_t count{}; // the pauses of the game so far: they number the pauses
     std::map<Player::Id, std::uint32_t, std::less<>> used; // the pauses taken by each player in the game
+    // The time the game has run, without its pauses: `played` until `runningSince`, and since then while it runs (both
+    // by `PauseRules::now`)
+    std::chrono::steady_clock::duration played{};
+    std::chrono::steady_clock::time_point runningSince;
 
     [[nodiscard]] auto isPaused() const noexcept -> bool
     { return id != 0; }
+
+    [[nodiscard]] auto playedBy(const std::chrono::steady_clock::time_point now) const noexcept
+        -> std::chrono::steady_clock::duration
+    { return isPaused() ? played : played + (now - runningSince); }
 };
 
 // The state of the table is derived from who sits at it and from its game

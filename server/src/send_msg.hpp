@@ -307,6 +307,13 @@ inline auto sendMiserCards(const Table& table) -> task<>
 [[nodiscard]] inline auto resumeAfterMs(const Table& table, const Player::IdView playerId) -> std::uint32_t
 { return table.isPaused() and table.pause.by == playerId ? 0 : lockoutLeftMs(table); }
 
+// How long the game has run, without its pauses, in milliseconds
+[[nodiscard]] inline auto gameTimeMs(const Table& table) -> std::uint64_t
+{
+    const auto played = std::chrono::floor<std::chrono::milliseconds>(table.pause.playedBy(table.pauseRules.now()));
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(played.count(), 0));
+}
+
 [[nodiscard]] inline auto pausesLeft(const Table& table, const Player::IdView playerId) -> std::uint32_t
 {
     const auto it = table.pause.used.find(playerId);
@@ -326,6 +333,7 @@ inline auto sendMiserCards(const Table& table) -> task<>
         pausesLeft(table, playerId),
         resumeAfterMs(table, playerId),
         lockoutLeftMs(table),
+        gameTimeMs(table),
         blockedMethod);
 }
 

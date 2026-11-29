@@ -484,10 +484,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const std::uint32_t pausesLeft,
     const std::uint32_t resumeAfterMs,
     const std::uint32_t lockoutLeftMs,
+    const std::uint64_t gameTimeMs,
     const std::string_view blockedMethod = {}) -> std::string
 {
-    PREF_DD(tableId, pauseId, pausedBy, pausesLeft, resumeAfterMs, lockoutLeftMs, blockedMethod);
+    PREF_DD(tableId, pauseId, pausedBy, pausesLeft, resumeAfterMs, lockoutLeftMs, gameTimeMs, blockedMethod);
     auto result = GamePauseState{};
+    result.set_game_time_ms(gameTimeMs);
     result.set_pause_id(pauseId);
     result.set_paused_by(pausedBy);
     result.set_pauses_left(pausesLeft);

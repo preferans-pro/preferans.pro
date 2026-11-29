@@ -996,7 +996,8 @@ auto startGame(Table& table) -> task<>
     table.gameStarted = gameStarted;
     table.gameId = gameId;
     table.dealId = 0;
-    table.pause = {}; // the quota of the pauses is of a game
+    table.pause = {}; // the quota of the pauses and the time played are of a game
+    table.pause.runningSince = table.pauseRules.now();
     PREF_I(
         "{}, gameId: {} started: {} {}",
         PREF_V(table.id),
@@ -1837,6 +1838,7 @@ auto handleGamePause(Table& table, const PlayerSession& session, const Message& 
         if (used >= rules.pausesPerGame) { co_return refuse("no pauses left"); }
         ++used;
         ++table.pause.count;
+        table.pause.played = table.pause.playedBy(rules.now()); // before the ID: it counts while the game runs
         // never zero, and never the ID of a pause of another game
         table.pause.id = (static_cast<std::uint64_t>(table.gameId) << 32) | table.pause.count;
         table.pause.by = playerId;
@@ -1856,6 +1858,7 @@ auto handleGamePause(Table& table, const PlayerSession& session, const Message& 
     PREF_DI(table.id, playerId, table.pause.id);
     table.pause.id = 0;
     table.pause.by.clear();
+    table.pause.runningSince = rules.now();
     if (table.dealTimer) { table.dealTimer->cancel(); } // the wait goes on with what it has left
     for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
     notifyGamePause(table);
