@@ -352,7 +352,12 @@ inline auto sendOrClose(Stream& ws, std::string payload) -> task<bool>
         }
         co_return true;
     }
-    assert(ws.is_open());
+    // The other side may have closed the stream while the payload waited in the channel (the messages to a seat are
+    // sent without waiting, `trySendToOne`): it is dropped, and so are the ones after it
+    if (not ws.is_open()) {
+        PREF_D("dropped: the stream is closed");
+        co_return true;
+    }
     co_await ws.async_write(net::buffer(payload), useSender(ws));
     co_return false;
 }
