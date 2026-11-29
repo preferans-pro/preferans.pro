@@ -86,12 +86,28 @@
       body.game-ready #loading-screen .loading-spinner {
         animation: none;
       }
+      /* Laid out as the lobby is drawn, so that it takes the place of the loading screen in place: the logo of
+         drawWelcomeScreen, the spinner where the circle of the player is (drawConnectedPlayers) and the status where
+         the name is, all in pixels of the game's frame (2560x1440, fit into the window as the client fits it) */
+      .loading-screen {
+        --px: min(100vw / 2560, 100vh / 1440);
+        --frame-top: calc((100vh - 1440 * var(--px)) / 2);
+      }
       .loading-panel {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 18px;
-        padding: 24px 28px;
+        position: absolute;
+        inset: 0;
+      }
+      .loading-panel > .preferans-logo {
+        position: absolute;
+        top: calc(var(--frame-top) + (1440 / 54 + 16) * var(--px)); /* where the letters are in the lobby */
+        left: 50%;
+        width: calc(763 * var(--px));
+        max-width: none;
+        transform: translateX(calc(-50% + 6 * var(--px)));
+      }
+      .loading-panel > .preferans-logo:is(:lang(ru), :lang(uk)) {
+        top: calc(var(--frame-top) + (1440 / 54 + 13) * var(--px));
+        width: calc(797 * var(--px));
       }
       .loading-spinner {
         width: 104px;
@@ -102,10 +118,37 @@
         animation: loading-spin 900ms linear infinite;
         box-shadow: 0 0 22px rgba(189, 147, 249, 0.22);
       }
+      .loading-panel > .loading-spinner {
+        position: absolute;
+        top: calc(var(--frame-top) + 695.5 * var(--px));
+        left: 50%;
+        box-sizing: border-box;
+        width: calc(158 * var(--px));
+        height: calc(158 * var(--px));
+        margin: calc(-79 * var(--px)) 0 0 calc(-79 * var(--px)); /* not a transform: the spin is one */
+        border-width: calc(12 * var(--px));
+      }
+      .loading-below {
+        position: absolute;
+        top: calc(var(--frame-top) + 780 * var(--px)); /* the status where the name under the circle is */
+        left: 50%;
+        width: max-content;
+        max-width: min(560px, 90vw);
+        transform: translateX(-50%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+      }
       .loading-status {
         min-height: 1.2em;
         font: 400 14px/1.4 sans-serif;
         color: rgba(248, 248, 242, 0.74);
+      }
+      /* as the name under the circle: the font of the game (DejaVu Sans, when the system has it) of the size of fontM,
+         48 pixels of the frame for its whole height, which is 1.164 of what CSS calls its size */
+      .loading-below > .loading-status {
+        font: 400 calc(48 / 1.164 * var(--px)) / 1.164 "DejaVu Sans", Verdana, sans-serif;
       }
       .loading-about {
         max-width: 560px;
@@ -113,7 +156,18 @@
         text-align: center;
         font: 400 15px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
         color: rgba(248, 248, 242, 0.62);
+        /* For whoever waits on a slow load: one as fast as usual (1-2 s) is over before it shows, rather than showing it
+           for a moment it can't be read in. It is in the page all the while, for the search engines. Hidden (not only
+           transparent) until then: its links take neither a click nor the focus. */
+        opacity: 0;
+        visibility: hidden;
+        animation: loading-about-reveal 400ms ease-out 3s forwards;
       }
+      @keyframes loading-about-reveal {
+        to { opacity: 1; visibility: visible; }
+      }
+      /* hidden with the loading screen: shown, it would take the clicks over the game, invisible */
+      body.game-ready .loading-about { animation: none; }
       .loading-about h1 {
         margin: 0 0 6px;
         font-size: 18px;
@@ -160,6 +214,7 @@
       }
       @media (prefers-reduced-motion: reduce) {
         #card-wait .loading-spinner { animation: none; }
+        .loading-about { animation-duration: 1ms; } /* at the same time, without the fade */
       }
       @keyframes loading-spin {
         from { transform: rotate(0deg); }
@@ -193,16 +248,18 @@
           <span class="preferans-logo-title">ПРЕФЕРАНС</span> <span class="preferans-logo-pro">PRO</span>
         </span>
         <div class="loading-spinner" aria-hidden="true"></div>
-        <div class="loading-status" id="loading-status">Загрузка игры...</div>
-        <!-- What the page is, for whoever reads it before the game is there (search engines too); in the language of
-             the player (`loadingTexts`) -->
-        <div class="loading-about">
-          <h1 id="about-title">Преферанс онлайн</h1>
-          <p id="about-text">Классический преферанс на троих в браузере: сочинка, пуля до 10, вист и полвиста, мизер и
-            распасы. Играйте с друзьями или найдите игру с кем угодно — бесплатно и без скачивания.</p>
-          <p><a id="about-rules" href="/ru/rules/">Правила преферанса</a> ·
-            <a id="about-other-1" href="/ua/" hreflang="uk">Українською</a> ·
-            <a id="about-other-2" href="/en/" hreflang="en">In English</a></p>
+        <div class="loading-below">
+          <div class="loading-status" id="loading-status">Загрузка игры...</div>
+          <!-- What the page is, for whoever reads it before the game is there (search engines too); in the language of
+               the player (`loadingTexts`) -->
+          <div class="loading-about">
+            <h1 id="about-title">Преферанс онлайн</h1>
+            <p id="about-text">Классический преферанс на троих в браузере: сочинка, пуля до 10, вист и полвиста, мизер и
+              распасы. Играйте с друзьями или найдите игру с кем угодно — бесплатно и без скачивания.</p>
+            <p><a id="about-rules" href="/ru/rules/">Правила преферанса</a> ·
+              <a id="about-other-1" href="/ua/" hreflang="uk">Українською</a> ·
+              <a id="about-other-2" href="/en/" hreflang="en">In English</a></p>
+          </div>
         </div>
       </div>
     </div>
@@ -213,10 +270,12 @@
           <span class="preferans-logo-title">ПРЕФЕРАНС</span> <span class="preferans-logo-pro">PRO</span>
         </span>
         <div class="loading-spinner" aria-hidden="true"></div>
-        <div class="loading-status" id="card-wait-status" role="status" tabindex="-1">Загрузка карт...</div>
-        <div class="card-wait-actions" id="card-wait-actions" hidden>
-          <button type="button" id="card-wait-reload">Перезагрузить</button>
-          <button type="button" id="card-wait-other-deck">Покерная колода</button>
+        <div class="loading-below">
+          <div class="loading-status" id="card-wait-status" role="status" tabindex="-1">Загрузка карт...</div>
+          <div class="card-wait-actions" id="card-wait-actions" hidden>
+            <button type="button" id="card-wait-reload">Перезагрузить</button>
+            <button type="button" id="card-wait-other-deck">Покерная колода</button>
+          </div>
         </div>
       </div>
     </dialog>
@@ -267,7 +326,7 @@
         return true;
       })();
       var loadingTexts = {
-        english: { loading: "Loading game...", remaining: "Loading game... {n} remaining",
+        english: { loading: "Loading game...",
                    logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
                    failed: "Loading failed. Check the browser console.",
                    cardsLoading: "Loading cards...", cardsRetrying: "Couldn’t load the cards. Retrying…",
@@ -281,7 +340,7 @@
                    rules: "Preferans rules", rulesUrl: "/en/rules/",
                    others: [["/ru/", "ru", "По-русски"], ["/ua/", "uk", "Українською"]],
                    pageTitle: "Preferans online — play free with friends | Preferans Pro" },
-        ukrainian: { loading: "Завантаження гри...", remaining: "Завантаження гри... лишилося: {n}",
+        ukrainian: { loading: "Завантаження гри...",
                      logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                      failed: "Не вдалося завантажити. Перевірте консоль браузера.",
                      cardsLoading: "Завантаження карт...",
@@ -295,7 +354,7 @@
                      rules: "Правила преферансу", rulesUrl: "/ua/rules/",
                      others: [["/ru/", "ru", "По-русски"], ["/en/", "en", "In English"]],
                      pageTitle: "Преферанс онлайн — грати безкоштовно з друзями | Preferans Pro" },
-        russian: { loading: "Загрузка игры...", remaining: "Загрузка игры... осталось: {n}",
+        russian: { loading: "Загрузка игры...",
                    logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                    cardsLoading: "Загрузка карт...",
                    cardsRetrying: "Не удалось загрузить карты. Повторяем попытку…",
@@ -338,6 +397,9 @@
         }
       }
 
+      // Called by the client once its first screen is whole (`updateDrawFrame`), not when it starts: the lobby isn't shown
+      // before the friends and the pictures in it
+      window.prefHideLoadingScreen = function () { hideLoadingScreen(); };
       function hideLoadingScreen() {
         document.title = loadingTexts.pageTitle; // the window of the game has a title of its own
         // Hidden, not removed: search engines read the page after its scripts have run, and the h1 and the text about
@@ -490,7 +552,7 @@
 
       var Module = {
         preRun: [],
-        postRun: [hideLoadingScreen],
+        postRun: [],
         print: (function () {
           return function (text) {
             text = Array.prototype.slice.call(arguments).join(" ");
@@ -573,25 +635,27 @@
 
           return canvas;
         })(),
+        // Emscripten's progress ("Downloading data... (1/2)", "Running...") isn't shown: it is of index.data only, a
+        // small part of the load, which comes at once ("100%"), and the status went back and forth. The status stays
+        // "Loading game..." until the lobby, or says what failed.
         setStatus: function (text) {
-          // Emscripten's texts are English ("Downloading data... (1/2)", "Running..."): only the progress is kept
-          var progress = /\((\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\)/.exec(text || "");
-          setLoadingStatus(progress && Number(progress[2]) > 0
-            ? loadingTexts.loading + " " + Math.floor(100 * Number(progress[1]) / Number(progress[2])) + "%"
-            : "");
           console.log("status: " + text);
-        },
-        monitorRunDependencies: function (left) {
-          if (left > 0) {
-            setLoadingStatus(loadingTexts.remaining.replace("{n}", left));
-          }
         },
         arguments: ["--url=@CMAKE_WEBSOCKET_URL@", "--language=" + language, "--color-scheme=dracula"]
           .concat(signUp ? ["--sign-up"] : []),
       };
-      window.onerror = function () {
+      // A download of the game that fails (index.data, index.wasm) rejects a promise of Emscripten's that nothing
+      // catches, which window.onerror doesn't see: without this, "Loading game..." would stay for good.
+      window.addEventListener("unhandledrejection", function (event) {
+        console.error("unhandledrejection:", event.reason);
+        if (!document.body.classList.contains("game-ready")) {
+          setLoadingStatus(loadingTexts.failed);
+        }
+      });
+      window.onerror = function (message, source, line, column, error) {
         setLoadingStatus(loadingTexts.failed);
-        console.log("onerror: " + event);
+        console.error("onerror: " + message + " (" + source + ":" + line + ":" + column + ")",
+          error && error.stack ? error.stack : "");
       };
     </script>
     {{{ SCRIPT }}}

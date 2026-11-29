@@ -12131,7 +12131,10 @@ static_assert(firstNotIn(iconGlyphList(), loadedIcons()) == 0, "glyphs/icons.txt
     font.glyphPadding = Padding;
     font.glyphs = LoadFontData(data, dataSize, size, std::data(codepoints), font.glyphCount, FONT_DEFAULT);
     UnloadFileData(data);
-    if (font.glyphs == nullptr) { return GetFontDefault(); }
+    if (font.glyphs == nullptr) {
+        PREF_E("{} can't be loaded: its icons are drawn as raylib's default font has them, `?`", path);
+        return GetFontDefault();
+    }
     const auto glyphs = std::span{font.glyphs, static_cast<std::size_t>(font.glyphCount)};
     auto width = 0;
     auto height = 0;
@@ -15660,6 +15663,22 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
         EM_ASM({ window.prefSetCardWait(UTF8ToString($0)); }, shownCardWait.c_str());
 #pragma GCC diagnostic pop
+    }
+    // The loading screen of the page stays until the first screen is whole: the login (or the terms it asks for), or
+    // the lobby (or the table) with the friends and the pictures it shows, not drawn bare and filled in a moment later.
+    // A table waiting for its deck has a loading screen of its own (`cardWait`). Not longer than `StartTimeout`: a slow
+    // server doesn't keep it.
+    static constexpr auto StartTimeout = 4.0; // seconds
+    static auto isStartShown = false;
+    if (not isStartShown) {
+        const auto hasLobby = ctx().friendsPanel.hasSnapshot and std::empty(ctx().requestedAvatars);
+        // the terms of use asked for at a login (after they changed) are whole too: the login waits for them
+        const auto isWhole = ctx().loginTerms.isVisible
+            or (not ctx().isLoginInProgress and (not ctx().isLoggedIn or waitingForCards or hasLobby));
+        if (isWhole or ctx().window.GetTime() > StartTimeout) {
+            isStartShown = true;
+            emscripten_run_script("window.prefHideLoadingScreen()");
+        }
     }
     if (not firstFrame) { loadNextCards(); }
     endKeyInputFrame();
