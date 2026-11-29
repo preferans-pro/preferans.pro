@@ -948,10 +948,17 @@ struct SharedState {
     }
 
     // The player ends a friendship, on both sides at once, without asking the other one. The invitations between the
-    // two, to the party of either of them, are gone with it. Returns whether they were friends.
-    [[nodiscard]] auto removeFriend(const PlayerIdView playerId, const PlayerIdView friendId) -> task<bool>
+    // two, to the party of either of them, are gone with it. Player actions require separate tables; admin actions
+    // may remove the friendship regardless. Returns whether the friendship was removed.
+    [[nodiscard]] auto removeFriend(
+        const PlayerIdView playerId, const PlayerIdView friendId, const bool requireSeparateTables = false)
+        -> task<bool>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        const auto playerTable = lobbies->findByPlayer(playerId);
+        if (requireSeparateTables and playerTable and playerTable == lobbies->findByPlayer(friendId)) {
+            co_return false;
+        }
         if (not store.removeFriendship(playerId, friendId)) { co_return false; }
         store.save();
         // what the other one sent, wherever they are now, and the invitations to their party

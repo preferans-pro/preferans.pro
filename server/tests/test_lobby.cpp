@@ -3771,6 +3771,25 @@ TEST_CASE("friend requests")
         REQUIRE(request(boris, anna) == FRIEND_REQUEST_OK);
     }
 
+    SECTION("friends at the same table cannot remove each other until one leaves")
+    {
+        befriend(data, {"anna", "boris"});
+        test.join(anna, boris);
+        REQUIRE(seatedIds(*test.tableOf("anna")) == idsOf({"anna", "boris"}));
+        const auto annaBefore = std::size(received<FriendsRequest>(anna));
+        const auto borisBefore = std::size(received<FriendsRequest>(boris));
+        test.send(anna, makeRemoveFriend(anna, boris.id));
+        test.send(boris, makeRemoveFriend(boris, anna.id));
+        REQUIRE(areFriendsBothWays(anna, boris));
+        REQUIRE(std::size(received<FriendsRequest>(anna)) == annaBefore);
+        REQUIRE(std::size(received<FriendsRequest>(boris)) == borisBefore);
+        test.leaveParty(boris);
+        REQUIRE(test.tableOf("anna") != test.tableOf("boris"));
+        test.send(anna, makeRemoveFriend(anna, boris.id));
+        REQUIRE_FALSE(areFriends(store, anna.id, boris.id));
+        REQUIRE_FALSE(areFriends(store, boris.id, anna.id));
+    }
+
     SECTION("both are told to get the list of their friends again, and so are the friends of who logs in")
     {
         befriend(data, {"anna", "dmitri"});

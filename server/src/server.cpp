@@ -2239,7 +2239,7 @@ auto handleRemoveFriend(Server& server, const PlayerSession& session, const Mess
     const auto request = makeSessionMethod<RemoveFriend>(session, msg, &RemoveFriend::player_id);
     if (not request) { co_return; }
     const auto friendId = PlayerId{request->friend_id()};
-    const auto isRemoved = co_await server.shared.removeFriend(session.playerId, friendId);
+    const auto isRemoved = co_await server.shared.removeFriend(session.playerId, friendId, true);
     PREF_I("{}, {}, {}, removed: {}", PREF_V(session.tableId), PREF_V(session.playerId), PREF_V(friendId), isRemoved);
 }
 

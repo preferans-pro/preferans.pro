@@ -1592,6 +1592,12 @@ struct PendingFriendRequest {
     AvatarVersion avatarVersion{};
 };
 
+struct FriendRequestPress {
+    PlayerId id;
+    UserRelation relation;
+    bool isArmed{};
+};
+
 // The friends of the player, whom they invite to the party or ask to be let into theirs, and the friend requests that
 // wait for an answer. Kept during a game too: it tells which players at the table aren't friends yet.
 struct FriendsPanel {
@@ -1610,7 +1616,7 @@ struct FriendsPanel {
     };
     std::map<PlayerId, PartyAction> invited;
 
-    struct InviteTween {
+    struct ActionTween {
         float from{};
         bool to{};
         std::optional<double> startedAt;
@@ -1631,13 +1637,14 @@ struct FriendsPanel {
             startedAt = now;
         }
     };
-    struct InviteMotion {
-        InviteTween reveal;
-        InviteTween pending;
-        InviteTween cancel;
+    struct ActionMotion {
+        ActionTween reveal;
+        ActionTween pending;
+        ActionTween turn;
         bool isDrawn{};
     };
-    std::map<PlayerId, InviteMotion> inviteMotion;
+    using ActionMotions = std::map<PlayerId, ActionMotion>;
+    ActionMotions inviteMotion;
     struct InvitePress {
         PlayerId id;
         PartyAction action;
@@ -1645,8 +1652,18 @@ struct FriendsPanel {
         bool isArmed{};
     };
     std::optional<InvitePress> invitePress;
-    bool pointsAtInvite{};
+    bool pointsAtFriendAction{};
 
+    ActionMotions removeMotion;
+    struct RemovePress {
+        PlayerId id;
+        bool isCancel{};
+        bool isArmed{};
+    };
+    std::optional<RemovePress> removePress;
+    ActionMotions declineMotion;
+    ActionMotions withdrawMotion;
+    std::optional<FriendRequestPress> requestPress;
     std::optional<PlayerId> friendToRemove;
     // the confirmation of the removal, moved by its title bar (see `windowTable`); placed when it is opened
     struct RemoveConfirmation {
@@ -1656,6 +1673,9 @@ struct FriendsPanel {
         r::Vector2 windowBoxPos{};
     } removeConfirmation;
     double requestedAt = -RefreshPeriod;
+
+    [[nodiscard]] auto requestMotions(const UserRelation relation) -> ActionMotions&
+    { return relation == UserRelation::RELATION_REQUEST_SENT ? withdrawMotion : declineMotion; }
 
     auto clear() -> void
     {
@@ -1667,7 +1687,12 @@ struct FriendsPanel {
         invited.clear();
         inviteMotion.clear();
         invitePress.reset();
-        pointsAtInvite = false;
+        pointsAtFriendAction = false;
+        removeMotion.clear();
+        removePress.reset();
+        declineMotion.clear();
+        withdrawMotion.clear();
+        requestPress.reset();
         friendToRemove.reset();
         requestedAt = -RefreshPeriod;
     }
@@ -1694,6 +1719,8 @@ struct FindFriendsWindow {
     std::string sentQuery; // the latest one sent, which the results are of
     std::optional<std::vector<FoundUserEntry>> results; // none until they come
     std::size_t firstRow{}; // the result the shown rows start with
+    FriendsPanel::ActionMotions requestMotion;
+    std::optional<FriendRequestPress> requestPress;
     r::Rectangle windowBox{}; // where it was drawn last
     // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
     bool isPlaced{};
@@ -1701,6 +1728,19 @@ struct FindFriendsWindow {
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos{};
     float windowBoxW{};
+
+    auto clearRequestMotion() -> void
+    {
+        requestMotion.clear();
+        if (requestPress) { requestPress->isArmed = false; }
+    }
+
+    auto updateResultRelation(const PlayerId& id, const UserRelation relation) -> void
+    {
+        if (not results) { return; }
+        const auto result = rng::find(*results, id, &FoundUserEntry::id);
+        if (result != results->end()) { result->relation = relation; }
+    }
 
     auto show() -> void
     {
@@ -1716,6 +1756,8 @@ struct FindFriendsWindow {
         sentQuery.clear();
         results.reset();
         firstRow = 0;
+        clearRequestMotion();
+        requestPress.reset();
     }
 };
 
@@ -4489,16 +4531,21 @@ auto erasePendingFriendRequest(std::vector<PendingFriendRequest>& requests, cons
 }
 
 // Asks the player to be friends: the request waits for their answer
-auto sendFriendRequest(const PlayerId& toId, const PlayerName& name) -> void
+auto sendFriendRequest(const PlayerId& toId, const PlayerName& name) -> bool
 {
     auto request = FriendRequest{};
     request.set_player_id(ctx().myPlayerId);
     request.set_to_player_id(toId);
-    sendMessage(ctx().ws, makeMessage(request));
-    auto& outgoing = ctx().friendsPanel.outgoing;
+    if (not sendMessage(ctx().ws, makeMessage(request))) { return false; }
+    auto& panel = ctx().friendsPanel;
+    auto& outgoing = panel.outgoing;
     if (not rng::contains(outgoing, toId, &PendingFriendRequest::id)) {
         outgoing.push_back({.id = toId, .name = name});
     }
+    if (not panel.hasSnapshot) {
+        ctx().findFriendsWindow.updateResultRelation(toId, UserRelation::RELATION_REQUEST_SENT);
+    }
+    return true;
 }
 
 // Accepts or declines the friend request of the player
@@ -4517,13 +4564,16 @@ auto sendFriendRequestReply(const PlayerId& fromId, const bool accept) -> void
     erasePendingFriendRequest(panel.incoming, fromId);
 }
 
-auto sendCancelFriendRequest(const PlayerId& toId) -> void
+auto sendCancelFriendRequest(const PlayerId& toId) -> bool
 {
     auto request = CancelFriendRequest{};
     request.set_player_id(ctx().myPlayerId);
     request.set_to_player_id(toId);
-    sendMessage(ctx().ws, makeMessage(request));
-    erasePendingFriendRequest(ctx().friendsPanel.outgoing, toId);
+    if (not sendMessage(ctx().ws, makeMessage(request))) { return false; }
+    auto& panel = ctx().friendsPanel;
+    erasePendingFriendRequest(panel.outgoing, toId);
+    if (not panel.hasSnapshot) { ctx().findFriendsWindow.updateResultRelation(toId, UserRelation::RELATION_NONE); }
+    return true;
 }
 
 // The friendship is over for both at once: the friend isn't asked
@@ -5505,6 +5555,7 @@ auto handleSearchUsersResult(const Message& msg) -> void
     }
     window.results = std::move(users);
     window.firstRow = 0;
+    window.clearRequestMotion();
 }
 
 // What came of a friend request: it waits for the answer, the two are friends at once (the other one had asked), or
@@ -5524,6 +5575,12 @@ auto handleFriendRequestResponse(const Message& msg) -> void
     const auto name = it != std::end(panel.outgoing) ? it->name : PlayerName{};
     erasePendingFriendRequest(panel.outgoing, toId);
     erasePendingFriendRequest(panel.incoming, toId);
+    if (not panel.hasSnapshot) {
+        const auto isFriend = error == FriendRequestError::FRIEND_REQUEST_ACCEPTED
+            or error == FriendRequestError::FRIEND_REQUEST_ALREADY_FRIENDS;
+        ctx().findFriendsWindow.updateResultRelation(
+            toId, isFriend ? UserRelation::RELATION_FRIEND : UserRelation::RELATION_NONE);
+    }
     sendFriendsRequest(); // the list as it is now
     const auto text = std::invoke([&] {
         if (error == FriendRequestError::FRIEND_REQUEST_ACCEPTED) { return GameText::NowFriends; }
@@ -6890,6 +6947,15 @@ using layout::Gap;
 using layout::Pad;
 using layout::PanelHeadingH;
 using layout::PanelPad;
+
+template<std::invocable Draw>
+auto withoutGuiPaint(Draw&& draw) -> decltype(auto)
+{
+    const auto previousAlpha = guiAlpha;
+    const auto _ = gsl::finally([previousAlpha] { GuiSetAlpha(previousAlpha); });
+    GuiSetAlpha(0.f);
+    return std::invoke(std::forward<Draw>(draw));
+}
 
 struct ControlPaint {
     Color fill;
@@ -10177,22 +10243,6 @@ struct FriendsRow {
     return rows;
 }
 
-// A small button of a row (✓, ✗, `+`) with its tooltip: returns whether it is clicked
-// `isMouse`: the mouse is of the window (or the scene) the button is in, see `ownsMouse`: its tooltip is shown then
-auto drawRowButton(
-    const r::Rectangle& button,
-    const char* const text,
-    const GameText tooltip,
-    const bool isMouse,
-    const bool isEnabled = true) -> bool
-{
-    const auto isClicked = withGuiState(STATE_DISABLED, not isEnabled, [&] { return drawRoundedButton(button, text); });
-    if (isMouse and isEnabled and r::Mouse::GetPosition().CheckCollision(button)) {
-        ctx().tooltip = ctx().localizeText(tooltip);
-    }
-    return isClicked and isEnabled;
-}
-
 // Walk the rounded outline by distance, not angle, so the highlight doesn't speed up on the straight edges.
 auto drawPartyInviteTrail(
     const r::Rectangle& bounds, const float radius, const float width, const Color color, const double now) -> void
@@ -10243,6 +10293,210 @@ auto drawPartyInviteTrail(
     smooth::strokeClosed(points, width, colors);
 }
 
+struct FriendActionLook {
+    Color accent;
+    std::optional<Color> turnInk;
+    float idleAngle{};
+    float turnAngle{};
+    bool isCheck{};
+};
+
+[[nodiscard]] auto invitationActionLook() -> FriendActionLook
+{ return {.accent = greenColor(), .turnInk = redColor(), .turnAngle = 135.f}; }
+
+[[nodiscard]] auto removalActionLook() -> FriendActionLook
+{ return {.accent = redColor(), .turnInk = {}, .idleAngle = 45.f, .turnAngle = 90.f}; }
+
+struct FriendActionState {
+    bool wasPending{};
+    bool isPending{};
+    bool isVisible{};
+    bool isHovered{};
+    bool isHeld{};
+    bool isEnabled{};
+    bool turns{};
+};
+
+auto paintFriendAction(
+    const r::Rectangle& button,
+    const Color rowFill,
+    const FriendActionLook& look,
+    const FriendActionState& state,
+    const float alpha,
+    const float pendingMix,
+    const float turnMix,
+    const std::optional<double> trailTime) -> void
+{
+    const auto scale = std::max(alpha, 0.5f);
+    const auto box = button - (button.width - 40.f * scale);
+    const auto accent = look.accent;
+    // Soften the scheme's accent without making the idle button much darker.
+    const auto gray
+        = static_cast<unsigned char>(std::lround(0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b));
+    const auto idleAccent = ColorLerp(accent, Color{gray, gray, gray, accent.a}, 0.30f);
+    auto fill = ColorLerp(readableTextToward(idleAccent, BLACK, luminance(WHITE)), idleAccent, 0.16f);
+    if (state.isHovered and state.isEnabled and not state.isPending) {
+        fill = ColorLerp(fill, BLACK, state.isHeld ? 0.22f : 0.10f);
+    }
+    if (not state.isEnabled) { fill = getGuiColor(BUTTON, BASE_COLOR_DISABLED); }
+    const auto radius = 4.5f * scale;
+    roundedWindowUi::surface(
+        box,
+        radius,
+        Fade(ColorLerp(fill, rowFill, pendingMix), alpha),
+        Fade(ColorLerp(ColorLerp(fill, BLACK, 0.16f), rowFill, pendingMix), alpha),
+        1.5f * scale);
+    if (pendingMix > 0.f and trailTime) {
+        drawPartyInviteTrail(box, radius, 3.f * scale, Fade(accent, pendingMix * alpha), *trailTime);
+    }
+
+    const auto idleInk = state.isEnabled ? WHITE : static_cast<Color>(getGuiColor(BUTTON, TEXT_COLOR_DISABLED));
+    const auto pendingInk = look.turnInk ? fieldTextColor(ColorLerp(accent, rowFill, 0.15f), rowFill) : accent;
+    const auto pendingInkMix
+        = look.turnInk ? std::max(0.f, pendingMix - turnMix) / std::max(1.f - turnMix, 0.001f) : pendingMix;
+    auto ink = ColorLerp(idleInk, pendingInk, pendingInkMix);
+    if (look.turnInk) { ink = ColorLerp(ink, *look.turnInk, turnMix); }
+    const auto center = Vector2{button.x + button.width * 0.5f, button.y + button.height * 0.5f};
+    const auto mark = Fade(ink, alpha);
+    if (look.isCheck) {
+        const auto point = [center, scale](const float x, const float y) {
+            return Vector2{center.x + x * scale, center.y + y * scale};
+        };
+        const auto corner = point(-2.f, 5.f);
+        const auto stroke = 4.f * scale;
+        smooth::line(point(-8.f, -1.f), corner, stroke, mark);
+        smooth::line(corner, point(8.f, -6.f), stroke, mark);
+        smooth::fillCircle(corner, stroke * 0.5f, mark);
+    } else {
+        const auto angle = look.idleAngle * DEG2RAD + turnMix * look.turnAngle * DEG2RAD;
+        smooth::cross(center, 9.f * scale, 5.5f * scale, angle, mark);
+    }
+}
+
+auto drawFriendAction(
+    FriendsPanel::ActionMotions& motions,
+    const r::Rectangle& button,
+    const Color rowFill,
+    const PlayerId& id,
+    const double now,
+    const FriendActionLook& look,
+    const FriendActionState& state) -> void
+{
+    auto it = motions.find(id);
+    if (it == motions.end()) {
+        if (not state.isVisible) { return; }
+        it = motions.try_emplace(id).first;
+        // A pending button returns fully visible when its row scrolls back into view.
+        it->second.reveal.to = state.wasPending;
+        it->second.pending.to = state.wasPending;
+    }
+    auto& motion = it->second;
+    motion.isDrawn = true;
+    constexpr auto revealDuration = 0.15;
+    constexpr auto morphDuration = 0.18;
+    const auto wasHidden = motion.reveal.value(now, revealDuration) <= 0.f;
+    motion.reveal.aim(state.isVisible, now, revealDuration, state.isVisible and wasHidden ? 0.5f : 0.f);
+    motion.pending.aim(state.isPending, now, morphDuration);
+    motion.turn.aim(state.turns, now, morphDuration);
+    const auto alpha = motion.reveal.value(now, revealDuration);
+    if (alpha <= 0.f) {
+        motions.erase(it);
+        return;
+    }
+    paintFriendAction(
+        button,
+        rowFill,
+        look,
+        state,
+        alpha,
+        motion.pending.value(now, morphDuration),
+        motion.turn.value(now, morphDuration),
+        now);
+}
+
+[[nodiscard]] auto trackFriendRequestPress(
+    std::optional<FriendRequestPress>& press,
+    const PlayerId& id,
+    const UserRelation relation,
+    const bool pointsAtButton) -> bool
+{
+    if (pointsAtButton and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        press = FriendRequestPress{.id = id, .relation = relation, .isArmed = true};
+    }
+    if (not press or press->id != id) { return false; }
+    press->isArmed = press->isArmed and pointsAtButton and press->relation == relation;
+    return press->isArmed;
+}
+
+[[nodiscard]] auto drawAcceptFriendRequestButton(const r::Rectangle& button, const bool isMouse) -> bool
+{
+    const auto state = guiButtonState(button);
+    const auto isEnabled = state != STATE_DISABLED;
+    const auto isHovered = isMouse and (state == STATE_FOCUSED or state == STATE_PRESSED);
+    if (isMouse and isEnabled and r::Mouse::GetPosition().CheckCollision(button)) {
+        if (isHovered) { ctx().friendsPanel.pointsAtFriendAction = true; }
+        ctx().tooltip = ctx().localizeText(GameText::AcceptFriendRequest);
+    }
+    paintFriendAction(
+        button,
+        getGuiColor(BACKGROUND_COLOR),
+        {.accent = greenColor(), .turnInk = {}, .isCheck = true},
+        {.isHovered = isHovered, .isHeld = state == STATE_PRESSED, .isEnabled = isEnabled},
+        1.f,
+        0.f,
+        0.f,
+        std::nullopt);
+    // Keep raygui's pointer ownership, hit box and click behavior, but use the friend-action paint.
+    return roundedWindowUi::withoutGuiPaint([&] { return GuiButton(button, nullptr) != 0; });
+}
+
+[[nodiscard]] auto drawPanelFriendRequestButton(
+    const r::Rectangle& button, const PlayerId& id, const UserRelation relation, const double now, const bool isMouse)
+    -> bool
+{
+    auto& panel = ctx().friendsPanel;
+    auto& press = panel.requestPress;
+    const auto isWithdraw = relation == UserRelation::RELATION_REQUEST_SENT;
+    const auto isEnabled = GuiGetState() != STATE_DISABLED and (not isWithdraw or ctx().ws != 0);
+    // The scene's raygui controls are locked until the captured gesture ends.
+    const auto acceptsPointer = press ? press->id == id and press->relation == relation : not GuiIsLocked();
+    const auto pointsAtButton = isMouse
+        and isEnabled
+        and acceptsPointer
+        and not panel.invitePress
+        and not panel.removePress
+        and not guiControlExclusiveMode
+        and r::Mouse::GetPosition().CheckCollision(button);
+    const auto isArmed
+        = (not press or press->relation == relation) and trackFriendRequestPress(press, id, relation, pointsAtButton);
+    const auto isHeld = isArmed and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
+    if (pointsAtButton) {
+        panel.pointsAtFriendAction = true;
+        ctx().tooltip = ctx().localizeText(isWithdraw ? GameText::CancelFriendRequest : GameText::DeclineFriendRequest);
+    }
+    auto& motions = panel.requestMotions(relation);
+    if (not isWithdraw) {
+        // Decline is always visible; only the cross turns.
+        const auto [it, inserted] = motions.try_emplace(id);
+        if (inserted) { it->second.reveal.to = true; }
+    }
+    drawFriendAction(
+        motions,
+        button,
+        getGuiColor(BACKGROUND_COLOR),
+        id,
+        now,
+        isWithdraw ? invitationActionLook() : removalActionLook(),
+        {.wasPending = isWithdraw,
+         .isPending = isWithdraw,
+         .isVisible = true,
+         .isHovered = pointsAtButton,
+         .isHeld = isHeld,
+         .isEnabled = isEnabled,
+         .turns = isWithdraw ? pointsAtButton : isHeld});
+    return isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+}
+
 auto drawPartyInviteButton(
     const r::Rectangle& button,
     const Color rowFill,
@@ -10287,70 +10541,82 @@ auto drawPartyInviteButton(
     // After withdrawing, the row can still be here even though a new invitation is unavailable.
     const auto isEnabled = (canSend or pending) and ctx().ws != 0;
     if (pointsAtButton and isEnabled) {
-        panel.pointsAtInvite = true;
+        panel.pointsAtFriendAction = true;
         const auto tooltip = isInvite ? (pending ? GameText::PartyInvitePending : GameText::InviteToParty)
                                       : (pending ? GameText::PartyJoinRequestPending : GameText::AskToJoinParty);
         ctx().tooltip = ctx().localizeText(tooltip);
     }
 
-    const auto isVisible = isRevealedByHover or pending;
-    auto it = panel.inviteMotion.find(id);
-    if (not isVisible and it == panel.inviteMotion.end()) { return; }
-    if (it == panel.inviteMotion.end()) {
-        it = panel.inviteMotion.try_emplace(id).first;
-        // A pending button returns fully visible when its row scrolls back into view.
-        it->second.reveal.to = isPending;
-        it->second.pending.to = isPending;
-    }
-    auto& motion = it->second;
-    motion.isDrawn = true;
-    constexpr auto revealDuration = 0.15;
-    constexpr auto morphDuration = 0.18;
-    const auto wasHidden = motion.reveal.value(now, revealDuration) <= 0.f;
-    motion.reveal.aim(isVisible, now, revealDuration, isVisible and wasHidden ? 0.5f : 0.f);
-    motion.pending.aim(pending, now, morphDuration);
-    motion.cancel.aim(pending and isActionHovered, now, morphDuration);
-    const auto alpha = motion.reveal.value(now, revealDuration);
-    if (alpha <= 0.f) {
-        panel.inviteMotion.erase(it);
-        return;
-    }
-    const auto scale = std::max(alpha, 0.5f);
-    constexpr auto visualSize = 40.f;
-    const auto box = button - (button.width - visualSize * scale);
-    const auto pendingMix = motion.pending.value(now, morphDuration);
-    const auto cancelMix = motion.cancel.value(now, morphDuration);
-    const auto green = greenColor();
-    // Soften the scheme's green without making the idle button much darker.
-    const auto gray
-        = static_cast<unsigned char>(std::lround(0.2126f * green.r + 0.7152f * green.g + 0.0722f * green.b));
-    const auto idleGreen = ColorLerp(green, Color{gray, gray, gray, green.a}, 0.30f);
-    auto fill = ColorLerp(readableTextToward(idleGreen, BLACK, luminance(WHITE)), idleGreen, 0.16f);
-    if (isActionHovered and isEnabled and not pending) {
-        const auto isHeld = press and press->isArmed and press->id == id and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
-        fill = ColorLerp(fill, BLACK, isHeld ? 0.22f : 0.10f);
-    }
-    if (not isEnabled) { fill = getGuiColor(BUTTON, BASE_COLOR_DISABLED); }
-    constexpr auto borderWidth = 1.5f;
-    const auto radius = 4.5f * scale;
-    roundedWindowUi::surface(
-        box,
-        radius,
-        Fade(ColorLerp(fill, rowFill, pendingMix), alpha),
-        Fade(ColorLerp(ColorLerp(fill, BLACK, 0.16f), rowFill, pendingMix), alpha),
-        borderWidth * scale);
-    if (pendingMix > 0.f) { drawPartyInviteTrail(box, radius, 3.f * scale, Fade(green, pendingMix * alpha), now); }
+    const auto isHeld = press and press->isArmed and press->id == id and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
+    drawFriendAction(
+        panel.inviteMotion,
+        button,
+        rowFill,
+        id,
+        now,
+        invitationActionLook(),
+        {.wasPending = isPending,
+         .isPending = pending,
+         .isVisible = isRevealedByHover or pending,
+         .isHovered = isActionHovered,
+         .isHeld = isHeld,
+         .isEnabled = isEnabled,
+         .turns = pending and isActionHovered});
+}
 
-    const auto idleInk = isEnabled ? WHITE : static_cast<Color>(getGuiColor(BUTTON, TEXT_COLOR_DISABLED));
-    const auto pendingInk = fieldTextColor(ColorLerp(green, rowFill, 0.15f), rowFill);
-    const auto cancelInk = redColor();
-    const auto greenMix = std::max(0.f, pendingMix - cancelMix) / std::max(1.f - cancelMix, 0.001f);
-    const auto ink = Fade(ColorLerp(ColorLerp(idleInk, pendingInk, greenMix), cancelInk, cancelMix), alpha);
-    const auto center = Vector2{button.x + button.width * 0.5f, button.y + button.height * 0.5f};
-    const auto angle = cancelMix * 135.f * DEG2RAD;
-    const auto arm = 9.f * scale;
-    const auto stroke = 5.5f * scale;
-    smooth::cross(center, arm, stroke, angle, ink);
+auto drawRemoveFriendButton(
+    const r::Rectangle& button, const Color rowFill, const PlayerId& id, const double now, const bool isRowHovered)
+    -> void
+{
+    auto& panel = ctx().friendsPanel;
+    auto& press = panel.removePress;
+    const auto wasPending = panel.friendToRemove == id;
+    const auto isEnabled = GuiGetState() != STATE_DISABLED and (not panel.friendToRemove or wasPending);
+    // Raygui is locked for the rest of a captured gesture; the row still checks scene ownership.
+    const auto acceptsPointer = press ? press->id == id and press->isArmed : not GuiIsLocked();
+    const auto pointsAtButton = isRowHovered
+        and isEnabled
+        and not panel.invitePress
+        and acceptsPointer
+        and not guiControlExclusiveMode
+        and r::Mouse::GetPosition().CheckCollision(button);
+    if (not press and pointsAtButton and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        press = FriendsPanel::RemovePress{.id = id, .isCancel = wasPending, .isArmed = true};
+    }
+    if (press and press->id == id) {
+        press->isArmed = press->isArmed and pointsAtButton and press->isCancel == wasPending;
+        if (press->isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+            if (press->isCancel) {
+                panel.friendToRemove.reset();
+            } else {
+                panel.friendToRemove = id;
+                const auto popUp = lobbyPopUpRect();
+                panel.removeConfirmation.windowBoxPos = r::Vector2{popUp.x, popUp.y};
+                raiseWindow(WindowId::RemoveFriend);
+            }
+        }
+    }
+
+    const auto pending = panel.friendToRemove == id;
+    if (pointsAtButton) {
+        panel.pointsAtFriendAction = true;
+        ctx().tooltip = ctx().localizeText(pending ? GameText::CancelFriendRemoval : GameText::RemoveFromFriends);
+    }
+    const auto isHeld = press and press->id == id and press->isArmed and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON);
+    drawFriendAction(
+        panel.removeMotion,
+        button,
+        rowFill,
+        id,
+        now,
+        removalActionLook(),
+        {.wasPending = wasPending,
+         .isPending = pending,
+         .isVisible = isRowHovered or pending,
+         .isHovered = pointsAtButton,
+         .isHeld = isHeld,
+         .isEnabled = isEnabled,
+         .turns = isHeld or (pending and pointsAtButton)});
 }
 
 [[nodiscard]] auto formatFriendLastSeen(const std::int64_t seconds) -> std::string
@@ -10370,21 +10636,30 @@ auto drawPartyInviteButton(
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
 // player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend or
 // asks to join their party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
-// player has sent (✗ withdraws one). ADD FRIEND under them opens the window of FIND FRIENDS.
+// player has sent (the + turns into × on hover to withdraw one). ADD FRIEND opens the window of FIND FRIENDS.
 auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
 {
     auto& panel = ctx().friendsPanel;
     if (not ctx().isLoggedIn or ctx().isGameStarted) {
         panel.inviteMotion.clear();
         panel.invitePress.reset();
+        panel.removeMotion.clear();
+        panel.removePress.reset();
+        panel.declineMotion.clear();
+        panel.withdrawMotion.clear();
+        panel.requestPress.reset();
         return;
     }
+    if (panel.friendToRemove and ctx().players.contains(*panel.friendToRemove)) { panel.friendToRemove.reset(); }
     const auto now = ctx().window.GetTime();
     if (now - panel.requestedAt >= FriendsPanel::RefreshPeriod) {
         panel.requestedAt = now;
         sendFriendsRequest();
     }
     for (auto& [id, motion] : panel.inviteMotion) { motion.isDrawn = false; }
+    for (auto& [id, motion] : panel.removeMotion) { motion.isDrawn = false; }
+    for (auto& [id, motion] : panel.declineMotion) { motion.isDrawn = false; }
+    for (auto& [id, motion] : panel.withdrawMotion) { motion.isDrawn = false; }
     static constexpr auto rowH = layout::ControlH;
     static constexpr auto pad = layout::Pad;
     static constexpr auto dotR = 7.92f;
@@ -10398,6 +10673,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     const auto canInvite = not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
     // only who has no party asks to be let into one
     const auto isSolo = std::size(ctx().players) == 1 and ctx().partyKind == PartyKind::PARTY;
+    auto decline = std::optional<PlayerId>{};
+    auto withdraw = std::optional<PlayerId>{};
     withGuiFont(ctx().fontS, [&] {
         using enum FriendsRowKind;
         const auto rows = makeFriendsRows(panel);
@@ -10431,6 +10708,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             rowHitRight = grab.x;
             if (isMouse
                 and not panel.invitePress
+                and not panel.removePress
+                and not panel.requestPress
                 and r::Mouse::IsButtonDown(MOUSE_BUTTON_LEFT)
                 and mousePos.CheckCollision(grab)) {
                 isScrolling = true;
@@ -10515,6 +10794,17 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
             withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
         };
+        const auto pendingText = ctx().localizeText(GameText::Pending);
+        const auto pendingSize = ctx().fontS.MeasureText(pendingText, ctx().fontSizeS(), FontSpacing);
+        const auto pendingLeft = [&](const r::Rectangle& button) { return button.x - pad * 0.5f - pendingSize.x; };
+        const auto drawPending = [&](const float x, const float centerY, const Color under) {
+            ctx().fontS.DrawText(
+                pendingText,
+                {x, centerY - pendingSize.y * 0.5f},
+                ctx().fontSizeS(),
+                FontSpacing,
+                mutedTextColor(LABEL, under));
+        };
         for (auto i = 0uz; i < shownRows; ++i) {
             const auto rowIndex = panel.firstRow + i;
             const auto& row = rows[rowIndex];
@@ -10553,29 +10843,28 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto request = panel.incoming[row.index]; // a copy: the button may take it from the list
                 const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, false);
                 GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, request.name.c_str());
-                if (drawRowButton(secondButton, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
+                if (drawAcceptFriendRequestButton(button, isMouse)) {
                     sendFriendRequestReply(request.id, true);
-                } else if (drawRowButton(button, CrossMark, GameText::DeclineFriendRequest, isMouse)) {
-                    sendFriendRequestReply(request.id, false);
+                } else if (
+                    drawPanelFriendRequestButton(
+                        secondButton,
+                        request.id,
+                        UserRelation::RELATION_REQUEST_RECEIVED,
+                        now,
+                        isMouse and not isScrolling)) {
+                    decline = request.id;
                 }
                 break;
             }
             case Outgoing: {
                 const auto request = panel.outgoing[row.index];
-                const auto pending = ctx().localizeText(GameText::Pending);
-                const auto pendingW = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).x;
-                const auto pendingX = button.x - pad * 0.5f - pendingW;
+                const auto pendingX = pendingLeft(button);
                 const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, true);
                 dimLabel({nameX, rowTop, pendingX - nameX - pad * 0.5f, rowH}, request.name);
-                const auto pendingH = ctx().fontS.MeasureText(pending, ctx().fontSizeS(), FontSpacing).y;
-                ctx().fontS.DrawText(
-                    pending,
-                    {pendingX, centerY - pendingH * 0.5f},
-                    ctx().fontSizeS(),
-                    FontSpacing,
-                    mutedTextColor(LABEL));
-                if (drawRowButton(button, CrossMark, GameText::CancelFriendRequest, isMouse)) {
-                    sendCancelFriendRequest(request.id);
+                drawPending(pendingX, centerY, getGuiColor(BACKGROUND_COLOR));
+                if (drawPanelFriendRequestButton(
+                        button, request.id, UserRelation::RELATION_REQUEST_SENT, now, isMouse and not isScrolling)) {
+                    withdraw = request.id;
                 }
                 break;
             }
@@ -10616,13 +10905,36 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, mutedTextColor(LABEL));
                 }
                 const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not isOnline);
+                const auto isInViewerParty = ctx().players.contains(f.id);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
-                const auto isInParty = f.partySize > 1
-                    and not ctx().players.contains(f.id)
-                    and (f.partyId == 0 or f.partyId != panel.viewerTableId);
+                const auto isInParty
+                    = f.partySize > 1 and not isInViewerParty and (f.partyId == 0 or f.partyId != panel.viewerTableId);
+                const auto pending = panel.invited.find(f.id);
+                const auto isPending = pending != std::end(panel.invited);
+                if (not isInViewerParty and not isPending) {
+                    drawRemoveFriendButton(secondButton, rowFill, f.id, now, isHovered);
+                }
+                const auto isReachable = isOnline and not isInViewerParty;
+                const auto showsAction = isPending or isReachable;
+                if (panel.friendToRemove != f.id and (showsAction or panel.inviteMotion.contains(f.id))) {
+                    // Pending uses its original direction even if the friend moves into or out of a party.
+                    const auto newKind = isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
+                    const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
+                    const auto canSend = isReachable
+                        and action.kind == newKind
+                        and (isInParty ? isSolo and f.partySize < static_cast<int>(NumberOfPlayers) : canInvite);
+                    const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
+                    drawPartyInviteButton(
+                        button, rowFill, f.id, action, now, pointsAtRow, showsAction, canSend, isPending);
+                }
+                // Sending or withdrawing above can change the label in the same frame.
+                const auto showsPending = panel.friendToRemove != f.id and panel.invited.contains(f.id);
+                const auto pendingX = pendingLeft(button);
+                const auto nameRight = showsPending ? std::min(secondButton.x, pendingX) : secondButton.x;
+                if (showsPending) { drawPending(pendingX, centerY, rowFill); }
                 const auto name
                     = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
-                const auto nameW = secondButton.x - nameX - pad * 0.5f;
+                const auto nameW = nameRight - nameX - pad * 0.5f;
                 const auto identityLeft = textX - pad * 0.5f;
                 const auto isIdentityHovered
                     = isMouse and mousePos.CheckCollision({identityLeft, rowTop, nameX + nameW - identityLeft, rowH});
@@ -10662,39 +10974,37 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOnline); }
                     GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str());
                 }
-                if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
-                    panel.friendToRemove = f.id;
-                    const auto popUp = lobbyPopUpRect();
-                    panel.removeConfirmation.windowBoxPos = r::Vector2{popUp.x, popUp.y};
-                    raiseWindow(WindowId::RemoveFriend);
-                    break;
-                }
-                const auto pending = panel.invited.find(f.id);
-                const auto isPending = pending != std::end(panel.invited);
-                const auto isReachable = isOnline and not ctx().players.contains(f.id);
-                const auto showsAction = isPending or isReachable;
-                if (showsAction or panel.inviteMotion.contains(f.id)) {
-                    // Pending uses its original direction even if the friend moves into or out of a party.
-                    const auto newKind = isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
-                    const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
-                    const auto canSend = isReachable
-                        and action.kind == newKind
-                        and (isInParty ? isSolo and f.partySize < static_cast<int>(NumberOfPlayers) : canInvite);
-                    const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
-                    drawPartyInviteButton(
-                        button, rowFill, f.id, action, now, pointsAtRow, showsAction, canSend, isPending);
-                }
                 break;
             }
             }
         }
     });
+    // Declining or withdrawing erases the request; finish using the row indices first.
+    if (decline) {
+        sendFriendRequestReply(*decline, false);
+        panel.declineMotion.erase(*decline);
+    }
+    if (withdraw and sendCancelFriendRequest(*withdraw)) { panel.withdrawMotion.erase(*withdraw); }
     // A row that scrolled out is gone, not an animation on whatever now occupies its screen position.
     std::erase_if(panel.inviteMotion, [](const auto& entry) { return not entry.second.isDrawn; });
+    std::erase_if(panel.removeMotion, [](const auto& entry) { return not entry.second.isDrawn; });
+    std::erase_if(panel.declineMotion, [](const auto& entry) { return not entry.second.isDrawn; });
+    std::erase_if(panel.withdrawMotion, [](const auto& entry) { return not entry.second.isDrawn; });
     if (panel.invitePress and not panel.inviteMotion.contains(panel.invitePress->id)) {
         panel.invitePress->isArmed = false;
     }
-    if (not IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { panel.invitePress.reset(); }
+    if (panel.removePress and not panel.removeMotion.contains(panel.removePress->id)) {
+        panel.removePress->isArmed = false;
+    }
+    if (panel.requestPress
+        and not panel.requestMotions(panel.requestPress->relation).contains(panel.requestPress->id)) {
+        panel.requestPress->isArmed = false;
+    }
+    if (not IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        panel.invitePress.reset();
+        panel.removePress.reset();
+        panel.requestPress.reset();
+    }
 }
 
 // Where the confirmation of REMOVE FRIEND is: opened where the lobby's pop-ups are (`lobbyPopUpRect`, as tall), then
@@ -10713,7 +11023,10 @@ auto drawRemoveFriendConfirmation() -> void
     auto& panel = ctx().friendsPanel;
     if (not panel.friendToRemove) { return; }
     const auto target = rng::find(panel.friends, *panel.friendToRemove, &FriendEntry::id);
-    if (not ctx().isLoggedIn or ctx().isGameStarted or target == std::end(panel.friends)) {
+    if (not ctx().isLoggedIn
+        or ctx().isGameStarted
+        or target == std::end(panel.friends)
+        or ctx().players.contains(*panel.friendToRemove)) {
         panel.friendToRemove.reset();
         return;
     }
@@ -10735,9 +11048,8 @@ auto drawRemoveFriendConfirmation() -> void
     panel.friendToRemove.reset();
 }
 
-// The player looks for other users by ID, and asks them to be friends (see `FindFriendsWindow`). The
-// results show the name, the beginning of the ID, and what the user is to the player: `+` asks them, `…` withdraws the
-// request that waits for their answer, ✓ accepts theirs, or "friend".
+// The results show the name and the beginning of the ID. The + sends a request and turns into × on hover while
+// waiting for a reply; ✓ accepts an incoming request. If they are already friends, only the status is shown.
 auto drawFindFriendsWindow() -> void
 {
     auto& window = ctx().findFriendsWindow;
@@ -10782,6 +11094,7 @@ auto drawFindFriendsWindow() -> void
         window.isQueryChanged = false;
         window.results.reset();
         window.firstRow = 0;
+        window.clearRequestMotion();
         if (std::size(trimmed) >= MinSearchIdLength) {
             window.sentQuery = window.query.text;
             sendSearchUsers(window.query.text);
@@ -10811,7 +11124,10 @@ auto drawFindFriendsWindow() -> void
     const auto box = r::Rectangle{window.windowBoxPos, r::Vector2{width, height}};
     window.windowBox = box;
     const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
-    if (roundedWindowUi::drawChrome(WindowId::FindFriends, box, GameText::FindFriendsTitle, HandshakeIcon)) {
+    const auto closeButton
+        = window.requestPress ? roundedWindowUi::CloseButton::Disabled : roundedWindowUi::CloseButton::Enabled;
+    if (roundedWindowUi::drawChrome(
+            WindowId::FindFriends, box, GameText::FindFriendsTitle, HandshakeIcon, closeButton)) {
         window.hide();
         return;
     }
@@ -10832,6 +11148,7 @@ auto drawFindFriendsWindow() -> void
             mutedTextColor(TEXTBOX));
     }
     if (hint != GameText::None) {
+        window.clearRequestMotion();
         if (hint != GameText::SearchRules) { drawLoginHint({inner.x, y, inner.width, contentH}, LoginHint{hint}); }
         return;
     }
@@ -10840,11 +11157,14 @@ auto drawFindFriendsWindow() -> void
     const auto list = r::Rectangle{inner.x, y, inner.width, listH};
     const auto maxFirstRow = std::size(results) - std::min(std::size(results), FindFriendsWindow::MaxRows);
     const auto mousePos = r::Mouse::GetPosition();
+    const auto oldFirstRow = window.firstRow;
     if (const auto wheel = r::Mouse::GetWheelMove(); isMouse and wheel != 0.f and mousePos.CheckCollision(list)) {
         const auto row = static_cast<std::ptrdiff_t>(window.firstRow) - (wheel > 0.f ? 1 : -1);
         window.firstRow = static_cast<std::size_t>(std::max<std::ptrdiff_t>(0, row));
     }
     window.firstRow = std::min(window.firstRow, maxFirstRow);
+    if (window.firstRow != oldFirstRow) { window.clearRequestMotion(); }
+    for (auto& [id, motion] : window.requestMotion) { motion.isDrawn = false; }
     // the pictures before the names: the names are in line when some have one
     static constexpr auto avatarS = layout::CompactH;
     const auto hasAvatars = rng::any_of(results, [](const FoundUserEntry& user) { return user.avatarVersion != 0; });
@@ -10865,6 +11185,15 @@ auto drawFindFriendsWindow() -> void
                 GuiLabel({nameX + nameW + pad, rowTop, button.x - nameX - nameW - pad * 2.f, rowH}, idPrefix.c_str());
             });
             const auto relation = ctx().friendsPanel.hasSnapshot ? relationTo(user.id) : user.relation;
+            const auto isEnabled = ctx().ws != 0 and GuiGetState() != STATE_DISABLED;
+            const auto pointsAtButton = relation != UserRelation::RELATION_FRIEND
+                and isMouse
+                and isEnabled
+                and not GuiIsLocked()
+                and not guiControlExclusiveMode
+                and mousePos.CheckCollision(button);
+            const auto isArmed = trackFriendRequestPress(window.requestPress, user.id, relation, pointsAtButton);
+            const auto isClicked = isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
             const auto drawStatus = [&](const GameText text, const float right) {
                 const auto status = ctx().localizeText(text);
                 const auto statusW = ctx().fontS.MeasureText(status, fontSize, FontSpacing).x;
@@ -10874,20 +11203,44 @@ auto drawFindFriendsWindow() -> void
             };
             if (relation == UserRelation::RELATION_FRIEND) {
                 drawStatus(GameText::FriendMark, list.x + list.width);
-            } else if (relation == UserRelation::RELATION_REQUEST_SENT) {
-                drawStatus(GameText::Pending, button.x - pad * 0.5f);
-                if (drawRowButton(button, CrossMark, GameText::CancelFriendRequest, isMouse)) {
-                    sendCancelFriendRequest(user.id);
-                }
             } else if (relation == UserRelation::RELATION_REQUEST_RECEIVED) {
-                if (drawRowButton(button, CheckMark, GameText::AcceptFriendRequest, isMouse)) {
+                if (drawAcceptFriendRequestButton(button, isMouse) and isClicked) {
                     sendFriendRequestReply(user.id, true);
                 }
-            } else if (drawRowButton(button, "+", GameText::AddToFriends, isMouse)) {
-                sendFriendRequest(user.id, user.name);
+            } else {
+                const auto wasPending = relation == UserRelation::RELATION_REQUEST_SENT;
+                auto pending = wasPending;
+                if (isClicked) {
+                    if (wasPending) {
+                        if (sendCancelFriendRequest(user.id)) { pending = false; }
+                    } else if (sendFriendRequest(user.id, user.name)) {
+                        pending = true;
+                    }
+                }
+                if (pending) { drawStatus(GameText::Pending, button.x - pad * 0.5f); }
+                if (pointsAtButton) {
+                    ctx().friendsPanel.pointsAtFriendAction = true;
+                    ctx().tooltip
+                        = ctx().localizeText(pending ? GameText::CancelFriendRequest : GameText::AddToFriends);
+                }
+                drawFriendAction(
+                    window.requestMotion,
+                    button,
+                    getGuiColor(BACKGROUND_COLOR),
+                    user.id,
+                    now,
+                    invitationActionLook(),
+                    {.wasPending = wasPending,
+                     .isPending = pending,
+                     .isVisible = true,
+                     .isHovered = pointsAtButton,
+                     .isHeld = isArmed and r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON),
+                     .isEnabled = isEnabled,
+                     .turns = pending and pointsAtButton});
             }
         }
     });
+    std::erase_if(window.requestMotion, [](const auto& entry) { return not entry.second.isDrawn; });
 }
 
 // The refusal of ABANDON GAME is the only notice told at the table; the others wait for the lobby
@@ -13865,15 +14218,6 @@ auto surface(const r::Rectangle& box, const float radius, const Color fill, cons
     strokeInsetRoundedRectangle(box, radius, borderWidth, border);
 }
 
-template<std::invocable Draw>
-auto withoutGuiPaint(Draw&& draw) -> void
-{
-    const auto previousAlpha = guiAlpha;
-    const auto _ = gsl::finally([previousAlpha] { GuiSetAlpha(previousAlpha); });
-    GuiSetAlpha(0.f);
-    std::invoke(std::forward<Draw>(draw));
-}
-
 // Paint the vertical, arrowless bars used by the client over the unchanged raygui input geometry.
 auto paintVerticalScrollBar(const r::Rectangle& bounds, const float requestedThumb, const float fraction) -> void
 {
@@ -16791,6 +17135,9 @@ auto beginWindowFrame() -> void
     if (isPressed or not stack.isLeftGestureActive) {
         partyPopUp.dismissedDuringPress = false;
         ctx().friendsPanel.invitePress.reset();
+        ctx().friendsPanel.removePress.reset();
+        ctx().friendsPanel.requestPress.reset();
+        ctx().findFriendsWindow.requestPress.reset();
     }
     if (isPressed) {
         ctx().gamePause.suppressActionRelease = gameActionBlocked();
@@ -16920,7 +17267,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     updateTimeControl();
     const auto waitingForCards = isTableShown() and not cardPackReady(isAtlasDeck());
     auto tableDrawn = false;
-    ctx().friendsPanel.pointsAtInvite = false;
+    ctx().friendsPanel.pointsAtFriendAction = false;
     if (not waitingForCards) {
         beginWindowFrame();
         handleMousePress();
@@ -16933,8 +17280,12 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     BeginMode2D(Camera2D{.offset = {0.f, 0.f}, .target = {0.f, 0.f}, .rotation = 0.f, .zoom = ctx().scale});
     if (not waitingForCards) {
         // The scene: the table or the lobby, and the toolbar, under the windows
-        // A gesture begun on the custom invite control is not a raygui click on whatever it ends over.
-        setGuiMouseTarget(sceneOwnsMouse() and not ctx().friendsPanel.invitePress);
+        // A gesture begun on a custom friend action is not a raygui click on whatever it ends over.
+        setGuiMouseTarget(
+            sceneOwnsMouse()
+            and not ctx().friendsPanel.invitePress
+            and not ctx().friendsPanel.removePress
+            and not ctx().friendsPanel.requestPress);
         const auto reservedTop = drawWelcomeScreen();
         drawLogoutButton();
         if (isTableShown()) {
@@ -16991,7 +17342,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawPendingTooltip();
         requestAvatars(); // of the players drawn in this frame
     }
-    SetMouseCursor(ctx().friendsPanel.pointsAtInvite ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    SetMouseCursor(ctx().friendsPanel.pointsAtFriendAction ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     EndMode2D();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();

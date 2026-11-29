@@ -426,6 +426,7 @@ enum class GameLang : std::size_t {
     PREF_X(DeclineFriendRequest, "Decline the friend request", "Відхилити запит у друзі", "Отклонить заявку в друзья") \
     PREF_X(CancelFriendRequest, "Withdraw the friend request", "Скасувати запит у друзі", "Отменить заявку в друзья")  \
     PREF_X(RemoveFromFriends, "Remove from friends", "Видалити з друзів", "Удалить из друзей")                         \
+    PREF_X(CancelFriendRemoval, "Cancel friend removal", "Скасувати видалення з друзів", "Отменить удаление из друзей") \
     PREF_X(RemoveFriendTitle, "REMOVE FRIEND", "ВИДАЛИТИ ДРУГА", "УДАЛИТЬ ДРУГА")                                      \
     PREF_X(ConfirmRemoveFriend, "Remove {} from friends?", "Видалити {} з друзів?", "Удалить {} из друзей?")          \
     PREF_X(TooltipFriendOnline, "Online", "У мережі", "В сети")                                                       \
@@ -455,9 +456,8 @@ enum class GameLang : std::size_t {
     PREF_X(NoFriends, "No friends yet", "Друзів ще немає", "Друзей пока нет")                                          \
     PREF_X(PLAY, "PLAY", "ГРАТИ", "ИГРАТЬ")                                                                            \
     PREF_X(PARTY, "PARTY", "ГРУПА", "ГРУППА")                                                                          \
-    PREF_X(PartyInvitePending, "Party invite pending\nClick to cancel invite", \
-          "Запрошення до групи очікує відповіді\nНатисніть, щоб скасувати запрошення", \
-          "Приглашение в группу ожидает ответа\nНажмите, чтобы отменить приглашение") \
+    PREF_X(PartyInvitePending, "Withdraw the party invite", "Відкликати запрошення до групи", \
+          "Отозвать приглашение в группу") \
     PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
     PREF_X(PartyJoinRequestPending, "Join request pending\nClick to cancel request", \
           "Запит на вступ очікує відповіді\nНатисніть, щоб скасувати запит", \
