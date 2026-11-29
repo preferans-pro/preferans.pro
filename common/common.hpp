@@ -333,7 +333,7 @@ struct LeagueBand {
 inline constexpr auto LeagueBands = std::array{
     LeagueBand{.league = LEAGUE_DIAMOND, .percent = 2},
     LeagueBand{.league = LEAGUE_PLATINUM, .percent = 10},
-    LeagueBand{.league = LEAGUE_GOLD, .percent = 30},
+    LeagueBand{.league = LEAGUE_GOLD, .percent = 34},
     LeagueBand{.league = LEAGUE_SILVER, .percent = 60}};
 
 // The last place of a league among `ranked` players (the champion's is 1)

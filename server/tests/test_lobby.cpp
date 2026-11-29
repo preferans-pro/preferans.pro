@@ -2544,11 +2544,11 @@ TEST_CASE("the database")
         using Award = std::tuple<std::int32_t, std::int32_t, League>;
         REQUIRE(
             whole.at(idOf("anna"))
-            == std::vector{Award{1, 1, LEAGUE_CHAMPION}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 2, LEAGUE_SILVER}});
+            == std::vector{Award{1, 1, LEAGUE_CHAMPION}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 2, LEAGUE_GOLD}});
         REQUIRE(
             whole.at(idOf("boris"))
-            == std::vector{Award{1, 2, LEAGUE_SILVER}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 3, LEAGUE_BRONZE}});
-        REQUIRE(whole.at(idOf("clara")) == std::vector{Award{1, 2, LEAGUE_SILVER}, Award{3, 1, LEAGUE_CHAMPION}});
+            == std::vector{Award{1, 2, LEAGUE_GOLD}, Award{2, 1, LEAGUE_BRONZE}, Award{3, 3, LEAGUE_BRONZE}});
+        REQUIRE(whole.at(idOf("clara")) == std::vector{Award{1, 2, LEAGUE_GOLD}, Award{3, 1, LEAGUE_CHAMPION}});
         REQUIRE(awardsOf(store.finishedSeasonAwards()) == whole);
         for (const auto* name : {"anna", "boris", "clara", "dmitri"}) {
             INFO(name);
@@ -3120,7 +3120,7 @@ TEST_CASE("the administrators and the activity in the database")
         REQUIRE(annaAwards.awards(0).place() == 1);
         REQUIRE(annaAwards.awards(0).league() == LEAGUE_CHAMPION);
         REQUIRE(store.finishedSeasonAwards().at(idOf("clara")).awards(0).place() == 2);
-        REQUIRE(store.finishedSeasonAwards().at(idOf("clara")).awards(0).league() == LEAGUE_SILVER);
+        REQUIRE(store.finishedSeasonAwards().at(idOf("clara")).awards(0).league() == LEAGUE_GOLD);
         REQUIRE(store.flush());
         REQUIRE(query("SELECT count(*) FROM seasons") == 2);
         REQUIRE(query("SELECT first_game_id FROM seasons WHERE id = 2") == SeasonGames + 2);
@@ -4676,14 +4676,14 @@ TEST_CASE("the ladder")
             REQUIRE(entry.mmr() == 600 - (10 * i));
             REQUIRE(entry.games() == SeasonGames);
         }
-        // the bands of 59 players: the champion, Diamond to the place ceil(2% * 59) = 2, Platinum to 6, Gold to 18,
+        // the bands of 59 players: the champion, Diamond to the place ceil(2% * 59) = 2, Platinum to 6, Gold to 21,
         // Silver to 36, Bronze
         const auto leagueAt = [&](const int place) { return board.top(place - 1).league(); };
         REQUIRE(leagueAt(1) == LEAGUE_CHAMPION);
         REQUIRE(leagueAt(2) == LEAGUE_DIAMOND);
         REQUIRE((leagueAt(3) == LEAGUE_PLATINUM and leagueAt(6) == LEAGUE_PLATINUM));
-        REQUIRE((leagueAt(7) == LEAGUE_GOLD and leagueAt(18) == LEAGUE_GOLD));
-        REQUIRE((leagueAt(19) == LEAGUE_SILVER and leagueAt(36) == LEAGUE_SILVER));
+        REQUIRE((leagueAt(7) == LEAGUE_GOLD and leagueAt(21) == LEAGUE_GOLD));
+        REQUIRE((leagueAt(22) == LEAGUE_SILVER and leagueAt(36) == LEAGUE_SILVER));
         REQUIRE(leagueAt(37) == LEAGUE_BRONZE);
         REQUIRE(board.top(0).awards().awards_size() == 1);
         REQUIRE(board.top(0).awards().awards(0).league() == LEAGUE_CHAMPION);
@@ -4697,7 +4697,7 @@ TEST_CASE("the ladder")
             cutoffs
             == std::vector<std::tuple<League, std::int32_t, std::int32_t>>{
                 {LEAGUE_SILVER, 36, 250},
-                {LEAGUE_GOLD, 18, 430},
+                {LEAGUE_GOLD, 21, 400},
                 {LEAGUE_PLATINUM, 6, 550},
                 {LEAGUE_DIAMOND, 2, 590},
                 {LEAGUE_CHAMPION, 1, 600}});

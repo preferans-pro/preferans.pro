@@ -118,7 +118,7 @@ FIRST_SEASON_ID = 1
 # The leagues of a finished season, as `leagueForPlace` in common/common.hpp: a season ranks everyone who has played
 # a game in it; place 1 is the champion, then each league goes to the place that is its share
 # of the ranked players (rounded up), the rest are bronze. Their names are the names of `League` in proto/pref.proto.
-LEAGUE_BANDS = (("diamond", 2), ("platinum", 10), ("gold", 30), ("silver", 60))
+LEAGUE_BANDS = (("diamond", 2), ("platinum", 10), ("gold", 34), ("silver", 60))
 LEAGUES = ("bronze", "silver", "gold", "platinum", "diamond", "champion")  # the lowest first
 ALL_SEASONS = "all"
 # The games of a season are the ones with the IDs in [first, last): a season starts with its first game and ends where

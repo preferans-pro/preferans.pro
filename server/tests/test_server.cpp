@@ -693,7 +693,7 @@ TEST_CASE("seasons")
         REQUIRE(seasonMmr(data, "alice", 1) == 90); // the finished season is kept
         const auto awarded = Awards{{1, 1, LEAGUE_CHAMPION, 3}};
         REQUIRE(awardsOf("alice") == awarded);
-        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}});
+        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_GOLD, 3}});
         REQUIRE(awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}});
 
         play(3, {-20, -40, 60});
@@ -733,13 +733,11 @@ TEST_CASE("seasons")
         // of three: the champion, then the top 60% (rounded up: 2 places), then the rest
         REQUIRE(
             awardsOf("alice")
-            == Awards{{1, 1, LEAGUE_CHAMPION, 3}, {2, 2, LEAGUE_SILVER, 3}, {3, 1, LEAGUE_CHAMPION, 3}});
-        REQUIRE(
-            awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}, {2, 1, LEAGUE_CHAMPION, 3}, {3, 2, LEAGUE_SILVER, 3}});
+            == Awards{{1, 1, LEAGUE_CHAMPION, 3}, {2, 2, LEAGUE_GOLD, 3}, {3, 1, LEAGUE_CHAMPION, 3}});
+        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_GOLD, 3}, {2, 1, LEAGUE_CHAMPION, 3}, {3, 2, LEAGUE_GOLD, 3}});
         REQUIRE(
             awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}, {2, 3, LEAGUE_BRONZE, 3}, {3, 3, LEAGUE_BRONZE, 3}});
-        REQUIRE(
-            latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_BRONZE}});
+        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_CHAMPION}, {"bob", LEAGUE_GOLD}, {"carol", LEAGUE_BRONZE}});
         REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("alice")) == 2);
         REQUIRE(championTitles(seasonAwardsByPlayerId(data).at("carol")) == 0);
     }
@@ -754,7 +752,7 @@ TEST_CASE("seasons")
         }
         startNewSeason(data, 5000);
         REQUIRE(awardsOf("alice") == Awards{{1, 1, LEAGUE_CHAMPION, 3}});
-        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_SILVER, 3}});
+        REQUIRE(awardsOf("bob") == Awards{{1, 2, LEAGUE_GOLD, 3}});
         REQUIRE(awardsOf("carol") == Awards{{1, 3, LEAGUE_BRONZE, 3}});
     }
 
@@ -763,8 +761,7 @@ TEST_CASE("seasons")
         playRanked({-100, -30, 130});
         REQUIRE(rng::none_of(seasonStandings(data, 1), equalTo(std::string{"dave"}), &SeasonStanding::playerId));
         startNewSeason(data, 5000);
-        REQUIRE(
-            latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_SILVER}, {"carol", LEAGUE_CHAMPION}});
+        REQUIRE(latestLeagues() == Leagues{{"alice", LEAGUE_BRONZE}, {"bob", LEAGUE_GOLD}, {"carol", LEAGUE_CHAMPION}});
     }
 
     SECTION("players with equal MMR share a place and a league")
@@ -1002,14 +999,14 @@ TEST_CASE("leagues by the place")
     using Leagues = std::vector<League>;
     REQUIRE(leagues(1) == Leagues{LEAGUE_CHAMPION});
     REQUIRE(leagues(2) == Leagues{LEAGUE_CHAMPION, LEAGUE_SILVER});
-    REQUIRE(leagues(3) == Leagues{LEAGUE_CHAMPION, LEAGUE_SILVER, LEAGUE_BRONZE});
+    REQUIRE(leagues(3) == Leagues{LEAGUE_CHAMPION, LEAGUE_GOLD, LEAGUE_BRONZE});
     REQUIRE(
         leagues(10)
         == Leagues{
             LEAGUE_CHAMPION,
             LEAGUE_GOLD,
             LEAGUE_GOLD,
-            LEAGUE_SILVER,
+            LEAGUE_GOLD,
             LEAGUE_SILVER,
             LEAGUE_SILVER,
             LEAGUE_BRONZE,
@@ -1018,26 +1015,26 @@ TEST_CASE("leagues by the place")
             LEAGUE_BRONZE});
     const auto count
         = [&](const std::int32_t ranked, const League league) { return rng::count(leagues(ranked), league); };
-    // of 50: 1 champion, 1 in Diamond (2%), 5 to the 10%, 15 to the 30%, 30 to the 60%
+    // of 50: 1 champion, Diamond to place 1, Platinum to 5, Gold to 17, Silver to 30
     REQUIRE(count(50, LEAGUE_CHAMPION) == 1);
     REQUIRE(count(50, LEAGUE_DIAMOND) == 0);
     REQUIRE(count(50, LEAGUE_PLATINUM) == 4);
-    REQUIRE(count(50, LEAGUE_GOLD) == 10);
-    REQUIRE(count(50, LEAGUE_SILVER) == 15);
+    REQUIRE(count(50, LEAGUE_GOLD) == 12);
+    REQUIRE(count(50, LEAGUE_SILVER) == 13);
     REQUIRE(count(50, LEAGUE_BRONZE) == 20);
-    // of 3000: places 2-60 Diamond, to 300 Platinum, to 900 Gold, to 1800 Silver
+    // of 3000: places 2-60 Diamond, to 300 Platinum, to 1020 Gold, to 1800 Silver
     REQUIRE(count(3000, LEAGUE_CHAMPION) == 1);
     REQUIRE(count(3000, LEAGUE_DIAMOND) == 59);
     REQUIRE(count(3000, LEAGUE_PLATINUM) == 240);
-    REQUIRE(count(3000, LEAGUE_GOLD) == 600);
-    REQUIRE(count(3000, LEAGUE_SILVER) == 900);
+    REQUIRE(count(3000, LEAGUE_GOLD) == 720);
+    REQUIRE(count(3000, LEAGUE_SILVER) == 780);
     REQUIRE(count(3000, LEAGUE_BRONZE) == 1200);
     REQUIRE(leagueForPlace(0, 3) == LEAGUE_NONE);
     REQUIRE(leagueForPlace(4, 3) == LEAGUE_NONE);
 
     SECTION("players who share a place across the edge of a league share the better one")
     {
-        // of ten at 100, 90, ..., 10: the champion, Gold to the place 3, Silver to the place 6
+        // of ten at 100, 90, ..., 10: the champion, Gold to place 4, Silver to place 6
         auto standings = std::vector<SeasonStanding>{};
         for (auto i = 0; i < 10; ++i) {
             standings.push_back(
@@ -1047,14 +1044,14 @@ TEST_CASE("leagues by the place")
                  .games = 1,
                  .place = 0});
         }
-        REQUIRE(seasonLeagues(rankedStandings(standings)).at("p3") == LEAGUE_SILVER);
-        // the places 3 and 4 level: both are the place 3, in Gold
-        standings[2].mmr = 75;
-        standings[3].mmr = 75;
+        REQUIRE(seasonLeagues(rankedStandings(standings)).at("p4") == LEAGUE_SILVER);
+        // the places 4 and 5 level: both share place 4, in Gold
+        standings[3].mmr = 65;
+        standings[4].mmr = 65;
         const auto result = seasonLeagues(rankedStandings(standings));
-        REQUIRE(result.at("p2") == LEAGUE_GOLD);
         REQUIRE(result.at("p3") == LEAGUE_GOLD);
-        REQUIRE(result.at("p4") == LEAGUE_SILVER);
+        REQUIRE(result.at("p4") == LEAGUE_GOLD);
+        REQUIRE(result.at("p5") == LEAGUE_SILVER);
     }
 }
 
