@@ -49,6 +49,7 @@ h3 { font-size: 19px; margin: 24px 0 6px; }
   text-decoration: none;
 }
 .play:hover { background: var(--line); color: var(--text); }
+.play-note { margin: -16px 0 24px; color: var(--muted); font-size: 15px; }
 ul, ol { padding-left: 24px; }
 li { margin: 4px 0; }
 .features { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }

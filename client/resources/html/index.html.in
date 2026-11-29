@@ -199,6 +199,19 @@
       }
 
       var language = pickLanguage();
+      // A link of the pages around the game (`?signup`) opens the sign-up, unless the player is logged in already (the
+      // client decides). It is taken off the address, so that a reload doesn't open it again.
+      var signUp = (function () {
+        var params = new URLSearchParams(window.location.search);
+        if (!params.has("signup")) { return false; }
+        params.delete("signup");
+        var query = params.toString();
+        try {
+          history.replaceState(null, "", window.location.pathname + (query ? "?" + query : "") + window.location.hash);
+        } catch (e) {
+        }
+        return true;
+      })();
       var loadingTexts = {
         english: { loading: "Loading game...", remaining: "Loading game... {n} remaining",
                    logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
@@ -361,7 +374,8 @@
             setLoadingStatus(loadingTexts.remaining.replace("{n}", left));
           }
         },
-        arguments: ["--url=@CMAKE_WEBSOCKET_URL@", "--language=" + language, "--color-scheme=dracula"],
+        arguments: ["--url=@CMAKE_WEBSOCKET_URL@", "--language=" + language, "--color-scheme=dracula"]
+          .concat(signUp ? ["--sign-up"] : []),
       };
       window.onerror = function () {
         setLoadingStatus(loadingTexts.failed);

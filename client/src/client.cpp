@@ -1023,7 +1023,7 @@ struct SignUp {
     bool areTermsAccepted{};
 };
 
-// What the toolbar's last button asks: to log out in the lobby, to leave the game during one
+// What the toolbar's last button asks: to log out in the lobby, to abandon the game during one
 enum class LogoutMode { LogOut, AbandonGame };
 
 namespace roundedWindowUi {
@@ -15393,14 +15393,16 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 
 constexpr auto usage = R"(
 Usage:
-    client [--url=<url>] [--language=<name>] [--color-scheme=<name>]
+    client [--url=<url>] [--language=<name>] [--color-scheme=<name>] [--sign-up]
 
 Options:
     -h --help               Show this screen.
     --url=<url>             WebSocket URL [default: ws://0.0.0.0:8080]
     --language=<name>       Language to use [default: english]. Options: english, ukrainian, russian
     --color-scheme=<name>   Color scheme to use [default: dracula]
-                            Options: dracula, genesis, amber, dark, cyber, jungle, lavanda, bluish)";
+                            Options: dracula, genesis, amber, dark, cyber, jungle, lavanda, bluish
+    --sign-up               Open the sign-up, unless the player is logged in already (a link of the pages around the
+                            game))";
 } // namespace
 
 auto setMicStatus(std::string status, const bool isError) -> void
@@ -15487,6 +15489,8 @@ int main(const int argc, const char* const argv[])
     if (not std::empty(ctx.myPlayerId) and not std::empty(ctx.authToken)) {
         ctx.isLoginInProgress = true;
         pref::setupWebsocket();
+    } else if (args.at("--sign-up").asBool()) {
+        ctx.signUp.show(); // the pages around the game send the ones who come to play, mostly without an account
     }
     emscripten_set_main_loop_arg(pref::updateDrawFrame, nullptr, pref::FramesPerSecond, true);
     emscripten_websocket_deinitialize();

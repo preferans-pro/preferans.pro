@@ -299,7 +299,7 @@ enum class GameLang : std::size_t {
     PREF_X(HalfWhist, PREF_HALF_WHIST, "Піввіста", "Полвиста")                                                         \
     PREF_X(IfSeasonEndedNow, "If the season ended now: {}", "Якби сезон скінчився: {}", "Если б сезон закончился: {}") \
     PREF_X(Jungle, "Jungle", "Джунглі", "Джунгли")                                                                     \
-    PREF_X(Ladder, "LADDER", "ТАБЛИЦЯ ЛІДЕРІВ", "ТАБЛИЦА ЛИДЕРОВ")                                                                       \
+    PREF_X(Ladder, "LADDER", "ЛІДЕРИ", "ЛИДЕРЫ")                                                                       \
     PREF_X(Language, "Language", "Мова", "Язык")                                                                       \
     PREF_X(Lavanda, "Lavanda", "Лаванда", "Лаванда")                                                                   \
     PREF_X(LeagueBronze, "Bronze", "Бронза", "Бронза")                                                                 \
@@ -307,7 +307,7 @@ enum class GameLang : std::size_t {
     PREF_X(LeagueDiamond, "Diamond", "Діамант", "Алмаз")                                                               \
     PREF_X(LeagueGold, "Gold", "Золото", "Золото")                                                                     \
     PREF_X(LeagueLead, "You lead the season: {}", "Ви лідер сезону: {}", "Вы лидер сезона: {}")                        \
-    PREF_X(LeagueNext, "You're {} — +{} MMR to {}", "У вас {} — +{} MMR до {}", "У вас {} — +{} MMR до {}")            \
+    PREF_X(LeagueNext, "You're {} — +{} rating to {}", "У вас {} — +{} рейтингу до {}", "У вас {} — +{} MMR до {}")            \
     PREF_X(LeagueNow, "You're {} now", "Зараз у вас {}", "Сейчас у вас {}")                                           \
     PREF_X(LeaguePlatinum, "Platinum", "Платина", "Платина")                                                           \
     PREF_X(LeagueSilver, "Silver", "Срібло", "Серебро")                                                                \
@@ -321,7 +321,7 @@ enum class GameLang : std::size_t {
         "Гра закінчиться для всіх з результатами зіграних роздач.",                                                    \
         "Игра закончится для всех с результатами сыгранных сдач.")                                                     \
     PREF_X(AbandonPenaltyForMe, "On top of them, you will get:", "Понад них ви отримаєте:", "Сверх них вы получите:")  \
-    PREF_X(NoMmrPenalty, "There is no MMR penalty.", "Штрафу в MMR не буде.", "Штрафа в MMR не будет.")              \
+    PREF_X(NoMmrPenalty, "There is no rating penalty.", "Штрафу до рейтингу не буде.", "Штрафа в MMR не будет.")              \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
     PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                             \
     PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \
@@ -385,7 +385,7 @@ enum class GameLang : std::size_t {
     PREF_X(LoginFailed, "Login failed.", "Не вдалося увійти.", "Не удалось войти.")                                    \
     PREF_X(LoggingIn, "Logging in...", "Вхід...", "Вход...")                                                           \
     PREF_X(Lost, "Lost", "Поразка", "Поражение")                                                                       \
-    PREF_X(MMR, "MMR", "РЕЙТИНГ", "РЕЙТИНГ")                                                                           \
+    PREF_X(MMR, "RATING", "РЕЙТИНГ", "РЕЙТИНГ")                                                                           \
     PREF_X(Miser, PREF_MISER, "Мізéр", "Мизéр")                                                                        \
     PREF_X(MisereCanBeOutbidBy, "Misère can be outbid by", "Мізер перебивається", "Мизер перебивается")                \
     PREF_X(MisereWithoutTalon, "Misère without talon —", "Мізер без прикупу —", "Мизер без прикупа —")                 \
@@ -488,8 +488,8 @@ enum class GameLang : std::size_t {
         "Ваш час ходу та бонусний час вичерпано.",                                                                     \
         "Ваше время хода и бонусное время истекли.")                                                                   \
     PREF_X(PlayerLostOnTime, "{} lost on time.", "{} програв(ла) за часом.", "{} проиграл(а) по времени.")             \
-    PREF_X(MmrPenalty, "−{} MMR", "−{} MMR", "−{} MMR")                                                                \
-    PREF_X(MmrBonus, "+{} MMR", "+{} MMR", "+{} MMR")                                                                  \
+    PREF_X(MmrPenalty, "−{} rating", "−{} рейтингу", "−{} MMR")                                                                \
+    PREF_X(MmrBonus, "+{} rating", "+{} рейтингу", "+{} MMR")                                                                  \
     PREF_X(                                                                                                            \
         PenaltyAfterDealsForPlayer,                                                                                    \
         "The game is over with the results of the deals played. On top of them, {} gets:",                            \
@@ -578,7 +578,7 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarUnmuteVoice, "Unmute voice chat", "Увімкнути звук голосового чату", "Включить звук голосового чата") \
     PREF_X(ToolbarMuteMic, "Mute microphone", "Вимкнути мікрофон", "Выключить микрофон") \
     PREF_X(ToolbarUnmuteMic, "Unmute microphone", "Увімкнути мікрофон", "Включить микрофон") \
-    PREF_X(ToolbarLadder, "Ladder", "Таблиця лідерів", "Таблица лидеров") \
+    PREF_X(ToolbarLadder, "Ladder", "Лідери", "Лидеры") \
     PREF_X(ShowTimeOfDay, "Show time of day", "Показувати час доби", "Показывать время суток")                         \
     PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \
