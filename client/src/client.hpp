@@ -581,7 +581,8 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarUnmuteMic, "Unmute microphone", "Увімкнути мікрофон", "Включить микрофон") \
     PREF_X(ToolbarLadder, "Ladder", "Лідери", "Лидеры") \
     PREF_X(ShowTimeOfDay, "Show time of day", "Показувати час доби", "Показывать время суток")                         \
-    PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
+    PREF_X(ShowPingAndFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")     \
+    PREF_X(ShowFps, "Show FPS", "Показувати част. кадрів", "Показывать част. кадров")                                  \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \
     PREF_X(Sochi, "Sochi", "Сочинка", "Сочинка")                                                                       \
     PREF_X(SoundEffects, "Sound effects", "Звукові ефекти", "Звуковые эффекты")                                        \

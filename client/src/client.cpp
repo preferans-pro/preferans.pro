@@ -14112,7 +14112,8 @@ using namespace roundedWindowUi;
     const r::Rectangle& box,
     const std::span<const GameText> choices,
     int selected,
-    const std::function<void(int, const r::Rectangle&)>& drawBelow = {}) -> int
+    const std::function<void(int, const r::Rectangle&)>& drawBelow = {},
+    const bool enabled = true) -> int
 {
     constexpr auto gap = 6.f;
     const auto count = static_cast<int>(choices.size());
@@ -14120,7 +14121,7 @@ using namespace roundedWindowUi;
     const auto cellAt = [&](const int i) {
         return r::Rectangle{box.x + static_cast<float>(i) * (cellW + gap), box.y, cellW, box.height};
     };
-    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+    if (enabled and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
         for (auto i = 0; i < count; ++i) {
             if (hovered(cellAt(i))) {
                 selected = i;
@@ -14130,9 +14131,9 @@ using namespace roundedWindowUi;
     }
     for (auto i = 0; i < count; ++i) {
         const auto cell = cellAt(i);
-        const auto isHovered = hovered(cell);
+        const auto isHovered = enabled and hovered(cell);
         const auto isSelected = i == selected;
-        const auto paint = controlPaint(BUTTON, pointerState(isHovered, isSelected));
+        const auto paint = controlPaint(BUTTON, enabled ? pointerState(isHovered, isSelected) : STATE_DISABLED);
         surface(cell, 10.f, paint.fill, paint.border);
         const auto labelH = drawBelow ? layout::ControlH : cell.height;
         label(
@@ -14154,9 +14155,10 @@ constexpr auto DeckSampleGap = 8.f;
 constexpr auto DeckSampleH = LastTrickOrTalonCardH + 14.f; // below the name, down to the mark of the selected choice
 
 // The sample cards of the deck (once its package is there: they are fetched as the settings open), in the middle of
-// `box`, in the language of the cards
-auto drawDeckSample(const std::string_view deck, const r::Rectangle& box) -> void
+// `box`, in the language of the cards; faded when the choice is disabled
+auto drawDeckSample(const std::string_view deck, const r::Rectangle& box, const bool enabled) -> void
 {
+    const auto tint = enabled ? WHITE : Fade(WHITE, 0.4f);
     if (not cardPackReady(deck == "atlas")) { return; }
     const auto scale = std::min(cardScale() * SmallCard::DrawnScale, 1.f); // as the small cards are made
     const auto count = static_cast<float>(DeckSampleCards.size());
@@ -14165,7 +14167,7 @@ auto drawDeckSample(const std::string_view deck, const r::Rectangle& box) -> voi
     for (const auto name : DeckSampleCards) {
         const auto& texture
             = scaledTexture(handCardResourcePath(name, deck, isEnglishCardLanguage()), {CardWidth, CardHeight}, scale);
-        drawScaledTexture(texture, {x, box.y, LastTrickOrTalonCardW, LastTrickOrTalonCardH});
+        drawScaledTexture(texture, {x, box.y, LastTrickOrTalonCardW, LastTrickOrTalonCardH}, tint);
         x += LastTrickOrTalonCardW + DeckSampleGap;
     }
 }
@@ -14230,22 +14232,24 @@ constexpr auto SchemeListH = static_cast<float>(SchemeRows * SchemeStep + 2 * Sc
     return selected;
 }
 
-[[nodiscard]] auto drawSwitch(const r::Rectangle& row, const GameText text, bool& enabled) -> bool
+// A switch of `isOn`; with `isEnabled` false it is shown disabled and can't be switched.
+[[nodiscard]] auto drawSwitch(const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled = true)
+    -> bool
 {
-    const auto isHovered = hovered(row);
+    const auto isHovered = isEnabled and hovered(row);
     const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
-    if (clicked) { enabled = not enabled; }
+    if (clicked) { isOn = not isOn; }
     constexpr auto w = 52.f;
     constexpr auto h = 28.f;
     const auto middleY = row.y + row.height * 0.5f;
     const auto track = r::Rectangle{row.x + row.width - 8.f - w, middleY - h * 0.5f, w, h};
-    const auto toggle = controlPaint(TOGGLE, pointerState(isHovered, enabled));
+    const auto toggle = controlPaint(TOGGLE, isEnabled ? pointerState(isHovered, isOn) : STATE_DISABLED);
     surface(track, h * 0.5f, toggle.fill, toggle.border);
-    smooth::fillCircle({track.x + (enabled ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
+    smooth::fillCircle({track.x + (isOn ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
     label(
         {row.x + 8.f, row.y, track.x - row.x - 20.f, row.height},
         ctx().localizeText(text),
-        controlPaint(LABEL, pointerState(isHovered)).text);
+        controlPaint(LABEL, isEnabled ? pointerState(isHovered) : STATE_DISABLED).text);
     return clicked;
 }
 
@@ -14301,31 +14305,36 @@ auto drawSettingsMenu() -> void
     const auto langChoice = drawChoices(drawPanel(lang, GameText::Language, palette), langs, menu.langIdSelect);
     const auto schemeChoice = drawSchemeList(
         drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
+    // the deck, the time of day and the sound effects are of the game: disabled until a player logs in, as PROFILE is
+    const auto isLoggedIn = ctx().isLoggedIn;
     const auto deckChoice = drawChoices(
-        drawPanel(deck, GameText::Deck, palette), decks, menu.deckIdSelect, [&](const int i, const auto& box) {
-            drawDeckSample(i == 0 ? "atlas" : "poker", box);
-        });
+        drawPanel(deck, GameText::Deck, palette),
+        decks,
+        menu.deckIdSelect,
+        [&](const int i, const auto& box) { drawDeckSample(i == 0 ? "atlas" : "poker", box, isLoggedIn); },
+        isLoggedIn);
     const auto toggles = drawPanel(other, GameText::Other, palette);
     const auto fpsRow = r::Rectangle{toggles.x, toggles.y, toggles.width, switchH};
     const auto timeRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
     const auto soundRow = r::Rectangle{toggles.x, toggles.y + (switchH + 2.f) * 2.f, toggles.width, switchH};
     r::Rectangle{toggles.x + 8.f, toggles.y + switchH, toggles.width - 16.f, 2.f}.Draw(palette.line);
     r::Rectangle{toggles.x + 8.f, toggles.y + switchH * 2.f + 2.f, toggles.width - 16.f, 2.f}.Draw(palette.line);
-    if (drawSwitch(fpsRow, GameText::ShowFps, menu.showPingAndFps)) {
+    // the ping is named only once a player is logged in
+    if (drawSwitch(fpsRow, isLoggedIn ? GameText::ShowPingAndFps : GameText::ShowFps, menu.showPingAndFps)) {
         if (menu.showPingAndFps) {
             saveToLocalStorage("show_ping_and_fps", "true");
         } else {
             removeFromLocalStorage("show_ping_and_fps");
         }
     }
-    if (drawSwitch(timeRow, GameText::ShowTimeOfDay, menu.showTimeOfDay)) {
+    if (drawSwitch(timeRow, GameText::ShowTimeOfDay, menu.showTimeOfDay, isLoggedIn)) {
         if (menu.showTimeOfDay) {
             removeFromLocalStorage("show_time_of_day");
         } else {
             saveToLocalStorage("show_time_of_day", "false");
         }
     }
-    if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects)) {
+    if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects, isLoggedIn)) {
         if (menu.soundEffects) {
             removeFromLocalStorage("sound_effects");
         } else {
