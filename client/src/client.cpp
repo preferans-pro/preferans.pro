@@ -487,6 +487,36 @@ auto drawRankAndSuitText(
 [[nodiscard]] auto getGuiColor(const int property) -> r::Color
 { return getGuiColor(DEFAULT, property); }
 
+// The relative luminance of a color and the contrast of two (as WCAG defines them)
+[[nodiscard]] auto luminance(const Color color) -> float
+{
+    const auto linear = [](const unsigned char channel) {
+        const auto value = static_cast<float>(channel) / 255.f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    return 0.2126f * linear(color.r) + 0.7152f * linear(color.g) + 0.0722f * linear(color.b);
+}
+
+[[nodiscard]] auto contrast(const float a, const float b) -> float
+{ return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
+
+// Text that is meant to be dim but read (the agreements, notes, hints, placeholders, friends who are away): the
+// disabled text color of the scheme, brought toward its normal one as far as it takes to stand out of the background,
+// which the disabled color of some schemes (Amber, Dark) hardly does
+[[nodiscard]] auto mutedTextColor(const int control, const r::Color under = getGuiColor(BACKGROUND_COLOR)) -> r::Color
+{
+    static constexpr auto minContrast = 4.5f; // what WCAG asks of text
+    static constexpr auto steps = 10;
+    const auto background = luminance(under);
+    const auto muted = getGuiColor(control, TEXT_COLOR_DISABLED);
+    const auto normal = getGuiColor(control, TEXT_COLOR_NORMAL);
+    for (auto step = 0; step < steps; ++step) {
+        const auto color = ColorLerp(muted, normal, static_cast<float>(step) / static_cast<float>(steps));
+        if (contrast(luminance(color), background) >= minContrast) { return color; }
+    }
+    return normal;
+}
+
 [[nodiscard]] auto getGuiButtonBorderWidth() noexcept -> float
 { return getStyle(BUTTON, BORDER_WIDTH); }
 
@@ -609,8 +639,9 @@ inline constexpr auto LineGap = 8.f; // between two lines of text
 inline constexpr auto PanelPad = 12.f; // from the edge of a panel in a window to its content
 
 // Widths of the windows
-inline constexpr auto NarrowW = 464.f; // a panel at the side (voice volume, friends)
-inline constexpr auto DialogW = 552.f; // a form or a question (login, sign-up, confirmations, settings, phrases)
+// a form or a question (login, sign-up, confirmations), and the windows and panels of the columns at the sides
+// (settings, profile, phrases, voice volume, ladder, friends)
+inline constexpr auto DialogW = 552.f;
 inline constexpr auto WideW = 870.f; // a window with more to tell (announcements)
 inline constexpr auto ButtonW = 280.f; // a button that isn't as wide as its window (the terms, an announcement)
 
@@ -685,7 +716,7 @@ struct SettingsMenu {
     std::string loadedDeck = "atlas";
     std::string loadedLang;
     bool showPingAndFps{};
-    bool showCurrentTime = true;
+    bool showTimeOfDay = true;
     bool music = true;
     bool soundEffects = true;
     r::Vector2 grabOffset{};
@@ -1065,12 +1096,14 @@ struct ProfileWindow {
 
     bool isVisible{};
     r::Rectangle box{}; // where the window is, as it was drawn last
-    // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
+    // moved by its title bar (see `windowTable`); placed where the settings are whenever it is shown from them, as
+    // their child, then where the player leaves it
     bool isPlaced{};
     bool moving{};
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos{};
-    float windowBoxW{};
+    r::Vector2 placedPos{}; // where it was placed: moved from there, it takes the settings along when it goes back
+    static constexpr auto windowBoxW = SettingsMenu::windowBoxW; // it opens in their place
     Field activeField = Field::NewName;
     TextField newName;
     TextField currentPassword;
@@ -1089,6 +1122,7 @@ struct ProfileWindow {
     {
         hide();
         isVisible = true;
+        isPlaced = false;
         newName.set(name);
         activeField = Field::NewName;
         avatarNotice = {};
@@ -1587,7 +1621,7 @@ inline constexpr auto ClockIconSize = static_cast<int>(VirtualH / 42.f); // the 
 struct VoiceVolumeMenu {
     bool isVisible{};
     r::Rectangle box;
-    static constexpr auto windowBoxW = layout::NarrowW;
+    static constexpr auto windowBoxW = layout::DialogW; // as the settings, the profile and the phrases
     bool moving{};
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos = layout::leftColumn();
@@ -6387,6 +6421,10 @@ auto drawChrome(
     const Palette* colors = nullptr) -> bool
 { return drawChrome(id, box, ctx().localizeText(title), icon, close, colors); }
 
+// A back button over the badge of a window drawn by `drawChrome`, for a window opened from another one (the profile
+// from the settings): true when it is clicked
+[[nodiscard]] auto drawBackButton(WindowId id, const r::Rectangle& box, bool isEnabled) -> bool;
+
 [[nodiscard]] auto messageArea(const r::Rectangle& box) -> r::Rectangle
 {
     constexpr auto pad = layout::Pad;
@@ -6636,12 +6674,12 @@ auto drawAgreements(const float reservedTop) -> float
             withGuiStyle(
                 LABEL,
                 TEXT_COLOR_NORMAL,
-                GuiGetStyle(LABEL, isRowHovered ? TEXT_COLOR_FOCUSED : TEXT_COLOR_DISABLED),
+                ColorToInt(isRowHovered ? getGuiColor(LABEL, TEXT_COLOR_FOCUSED) : mutedTextColor(LABEL)),
                 [&] { GuiLabel(nameLabelRect, name.data()); });
             withGuiStyle(
                 LABEL,
                 TEXT_COLOR_NORMAL,
-                GuiGetStyle(LABEL, isRowHovered ? TEXT_COLOR_FOCUSED : TEXT_COLOR_DISABLED),
+                ColorToInt(isRowHovered ? getGuiColor(LABEL, TEXT_COLOR_FOCUSED) : mutedTextColor(LABEL)),
                 [&] { GuiLabel(valueLabelRect, value.data()); });
             isTooltipVisible = isTooltipVisible or isRowHovered;
             if (isRowHovered) { hoveredTooltipText = tooltipText; }
@@ -7137,7 +7175,7 @@ auto drawLoginHint(
             y += lineH + lineGap;
         }
     }
-    if (hasOther) { drawLine(other, y, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED)); }
+    if (hasOther) { drawLine(other, y, mutedTextColor(TEXTBOX)); }
 }
 
 // A text field (`TextField`, typed in with `editTextField` while it is active): a password is shown as stars unless the
@@ -7204,7 +7242,11 @@ auto drawInputField(
     }
     if (std::empty(text)) {
         font.DrawText(
-            ctx().localizeText(placeholder), pos, fontSize, FontSpacing, getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED));
+            ctx().localizeText(placeholder),
+            pos,
+            fontSize,
+            FontSpacing,
+            mutedTextColor(TEXTBOX, getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
     } else {
         const auto visible = shown.substr(offset(first), offset(last) - offset(first));
         font.DrawText(visible, pos, fontSize, FontSpacing, getGuiColor(TEXTBOX, TEXT + state * 3));
@@ -7505,7 +7547,7 @@ struct TermsStyle {
 {
     switch (kind) {
     case TermsLine::Kind::Heading: return yellowColor();
-    case TermsLine::Kind::Note: return getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED);
+    case TermsLine::Kind::Note: return mutedTextColor(TEXTBOX);
     case TermsLine::Kind::Title:
     case TermsLine::Kind::Text:
     case TermsLine::Kind::Item: break;
@@ -8117,7 +8159,8 @@ auto drawCenteredLines(
     return y;
 }
 
-// A penalty of MMR as the windows of the end of a game tell it: large, after the sign of the window
+// A penalty of MMR as the windows of the end of a game tell it: large, alone on its line (the sign of the window is in
+// its title already)
 [[nodiscard]] auto mmrPenaltyText(const std::int32_t penalty) -> std::string
 { return fmt::format(fmt::runtime(ctx().localizeText(GameText::MmrPenalty)), penalty); }
 
@@ -8125,25 +8168,18 @@ auto drawCenteredLines(
 { return ctx().fontM.MeasureText(mmrPenaltyText(penalty), ctx().fontSizeM(), FontSpacing).y; }
 
 // Draws it centered in `box` at `y`, in `color` (red for the one who pays it); returns where it ends
-auto drawMmrPenalty(
-    const char* icon, const std::int32_t penalty, const r::Color color, const r::Rectangle& box, const float y) -> float
+auto drawMmrPenalty(const std::int32_t penalty, const r::Color color, const r::Rectangle& box, const float y) -> float
 {
     const auto text = mmrPenaltyText(penalty);
     const auto& font = ctx().fontM;
     const auto size = ctx().fontSizeM();
     const auto extent = font.MeasureText(text, size, FontSpacing);
-    const auto& icons = ctx().fontAwesome;
-    const auto iconSize = static_cast<float>(icons.baseSize);
-    const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
-    const auto iconGap = extent.y * 0.3f;
-    const auto rowX = box.x + (box.width - (iconExtent.x + iconGap + extent.x)) * 0.5f;
-    icons.DrawText(icon, {rowX, y + (extent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, color);
-    font.DrawText(text, {rowX + iconExtent.x + iconGap, y}, size, FontSpacing, color);
+    font.DrawText(text, {box.x + (box.width - extent.x) * 0.5f, y}, size, FontSpacing, color);
     return y + extent.y;
 }
 
 // The question before abandoning a game: whether to, that the game ends for everyone with the deals played, and what
-// it costs in a match, large and red with the sign of leaving, as the window after it tells the others (nothing in a
+// it costs in a match, large and red, as the window after it tells the others (nothing in a
 // party)
 struct AbandonQuestion {
     std::vector<ColoredLine> question;
@@ -8310,7 +8346,7 @@ auto drawLogoutMessage() -> void
             y = drawCenteredLines(font, fontSize, question.question, rect, y, lineH) + roundedWindowUi::Gap;
             y = drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
             if (question.penalty > 0) {
-                drawMmrPenalty(LeaveGameIcon, question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
+                drawMmrPenalty(question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
             }
             return clickedBox;
         }
@@ -8618,12 +8654,13 @@ auto drawProfileWindow() -> void
     constexpr auto panelOverhead = PanelHeadingH + PanelPad;
     const auto height = HeaderH + 4.f * Gap + 3.f * panelOverhead + avatarH + nameH + passwordH + actionH + Pad;
     if (not std::exchange(window.isPlaced, true)) {
-        // In the left column, with room for all three notices to appear without moving the window.
+        // Where the settings are, with room for all three notices to appear without moving the window.
         const auto maxHeight = height + 3.f * (lineH + Gap) - hintH(avatarHint) - hintH(nameHint) - hintH(passwordHint);
-        const auto top = layout::leftColumn();
-        window.windowBoxPos = r::Vector2{top.x, std::min(top.y, VirtualH - layout::Margin - maxHeight)};
+        const auto& settings = ctx().settingsMenu.windowBoxPos;
+        window.windowBoxPos = r::Vector2{
+            settings.x, std::max(layout::TopY, std::min(settings.y, VirtualH - layout::Margin - maxHeight))};
+        window.placedPos = window.windowBoxPos;
     }
-    window.windowBoxW = std::max(LoginWindowWidth, agreementsWidth()); // fixed across languages
     window.box = r::Rectangle{window.windowBoxPos.x, window.windowBoxPos.y, window.windowBoxW, height};
     const auto& box = window.box;
 
@@ -8671,6 +8708,15 @@ auto drawProfileWindow() -> void
     const auto close = window.isPending() ? CloseButton::Disabled : CloseButton::Enabled;
     if (drawChrome(WindowId::Profile, box, GameText::ProfileTitle, ProfileIcon, close, &palette)) {
         window.hide();
+        return;
+    }
+    // back to the settings, in place of the badge, as the close button is: not while something is unanswered
+    if (drawBackButton(WindowId::Profile, box, not window.isPending())) {
+        auto& settings = ctx().settingsMenu;
+        // moved: the settings come back where it is
+        if (window.windowBoxPos != window.placedPos) { settings.windowBoxPos = window.windowBoxPos; }
+        window.hide();
+        settings.isVisible = true;
         return;
     }
     const auto mousePos = r::Mouse::GetPosition();
@@ -8832,7 +8878,7 @@ auto drawGameOverWindow() -> void
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = width - pad * 2.f;
     // Who ran out or left, and how the game ends: with the deals played, and in a match with the penalty on top of
-    // them, which is said before it and ends the window, large with the sign of the window (red for the one who pays
+    // them, which is said before it and ends the window, large (red for the one who pays
     // it), so that nothing after it reads as the whole result. The name, wherever it is, in yellow: it is what matters.
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     const auto leadFormat = std::invoke([&] {
@@ -8874,7 +8920,7 @@ auto drawGameOverWindow() -> void
     y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH);
     if (hasPenalty) {
         // red for the one who pays it; the others lose nothing, and a glance at red would tell them otherwise
-        y = drawMmrPenalty(icon, window.penalty, isMine ? redColor() : color, window.rect, y + penaltyGap);
+        y = drawMmrPenalty(window.penalty, isMine ? redColor() : color, window.rect, y + penaltyGap);
     }
     y += layout::Gap;
     static constexpr auto buttonW = layout::ButtonW;
@@ -9184,7 +9230,7 @@ auto showAwardsTooltip(const r::Rectangle& badgeRect, const SeasonAwards& awards
 }
 
 // The friends panel, at the right of the lobby (drawFriendsPanel)
-inline constexpr auto FriendsPanelW = layout::NarrowW;
+inline constexpr auto FriendsPanelW = layout::DialogW; // as the settings, in the same column
 
 inline constexpr auto ConnectionBadgeBorder = 1.5f;
 inline constexpr auto ConnectionBadgePadX = 8.f;
@@ -9201,7 +9247,7 @@ inline constexpr auto ConnectionBadgePadX = 8.f;
 
 // The status is centered on the seat's X when it fits and kept within the given edges: a yellow pill with dark text (or
 // light, on the dark yellow of a light scheme), as the time of a turn that runs out, parted from what is under it by a
-// rim of the background.
+// rim of the background. While the countdown is held (by a pause), it is dimmed as the clock is (clockLook).
 auto drawConnectionBadge(
     const std::string& text, const r::Vector2 top, const float left, const float right, const float padY = 4.f) -> void
 {
@@ -9213,7 +9259,9 @@ auto drawConnectionBadge(
     const auto height = natural.y + padY * 2.f;
     const auto box
         = r::Rectangle{std::clamp(top.x - width * 0.5f, left, std::max(left, right - width)), top.y, width, height};
-    const auto fill = yellowColor();
+    const auto isHeld = ctx().gamePause.reconnectHeldAt.has_value();
+    const auto fill = isHeld ? r::Color{Fade(yellowColor(), 0.55f)} : yellowColor();
+    const auto ink = isHeld ? r::Color{Fade(textColorOn(yellowColor()), 0.7f)} : textColorOn(yellowColor());
     smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, getGuiColor(BACKGROUND_COLOR));
     smooth::fillRoundedRectangle(box, 1.f, fill);
     font.DrawText(
@@ -9221,7 +9269,7 @@ auto drawConnectionBadge(
         {box.x + ConnectionBadgePadX, box.y + (height - natural.y * scale) * 0.5f},
         size * scale,
         FontSpacing * scale,
-        textColorOn(fill));
+        ink);
 }
 
 // The answer of a player to the ready check: a round mark on the edge of their circle at the lower right, or at the
@@ -9700,10 +9748,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 and rows[rowIndex - 1].kind == Incoming;
             if (i > 0 and (row.kind == IncomingHeading or row.kind == OutgoingHeading or isFirstOfFriends)) {
                 DrawLineEx(
-                    {bounds.x + pad, rowTop},
-                    {bounds.x + rightEdge, rowTop},
-                    1.f,
-                    Fade(getGuiColor(LABEL, TEXT_COLOR_DISABLED), 0.6f));
+                    {bounds.x + pad, rowTop}, {bounds.x + rightEdge, rowTop}, 1.f, Fade(mutedTextColor(LABEL), 0.6f));
             }
             switch (row.kind) {
             case IncomingHeading: {
@@ -9744,7 +9789,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     {pendingX, centerY - pendingH * 0.5f},
                     ctx().fontSizeS(),
                     FontSpacing,
-                    getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                    mutedTextColor(LABEL));
                 if (drawRowButton(button, CrossMark, GameText::CancelFriendRequest, isMouse)) {
                     sendCancelFriendRequest(request.id);
                 }
@@ -9764,7 +9809,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     smooth::line(
                         {dot.x - halfSlash, dot.y + halfSlash}, {dot.x + halfSlash, dot.y - halfSlash}, 1.5f, color);
                 } else {
-                    smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                    smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, mutedTextColor(LABEL));
                 }
                 const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not isOnline);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
@@ -9781,11 +9826,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     const auto statusW = ctx().fontS.MeasureText(status, size, FontSpacing).x;
                     const auto scale = std::min(1.f, nameW / statusW);
                     ctx().fontS.DrawText(
-                        status,
-                        {nameX, centerY + 1.f},
-                        size * scale,
-                        FontSpacing * scale,
-                        getGuiColor(LABEL, TEXT_COLOR_DISABLED));
+                        status, {nameX, centerY + 1.f}, size * scale, FontSpacing * scale, mutedTextColor(LABEL));
                 } else if (f.status == FriendStatus::OFFLINE) {
                     const auto age = f.lastSeenAgo ? formatFriendLastSeen(*f.lastSeenAgo)
                                                    : ctx().localizeText(GameText::LastSeenNever);
@@ -9805,7 +9846,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     static constexpr auto lineGap = 2.f;
                     const auto nameY = centerY - (nameH + ageH + lineGap) * 0.5f;
                     const auto ageY = nameY + nameH + lineGap;
-                    const auto color = getGuiColor(LABEL, TEXT_COLOR_DISABLED);
+                    const auto color = mutedTextColor(LABEL);
                     font.DrawText(name, {left, nameY}, nameSize * nameScale, FontSpacing * nameScale, color);
                     font.DrawText(age, {left, ageY}, ageSize * ageScale, FontSpacing * ageScale, color);
                 } else {
@@ -9957,7 +9998,7 @@ auto drawFindFriendsWindow() -> void
             {inner.x + (inner.width - pathW) * 0.5f, y + (lineH + hintGap) * 2.f},
             fontSize,
             FontSpacing,
-            getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED));
+            mutedTextColor(TEXTBOX));
     }
     if (hint != GameText::None) {
         if (hint != GameText::SearchRules) { drawLoginHint({inner.x, y, inner.width, contentH}, LoginHint{hint}); }
@@ -10498,7 +10539,7 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
             ctx().tooltip = ctx().localizeText(
                 hasNoBonus         ? GameText::NoBonusTimeLeft
                     : look.isBonus ? GameText::BonusTimeRunning
-                                   : GameText::BonusTimeForGame);
+                                   : GameText::BonusTime);
         }
     }
     return withCircleMarkRim(box);
@@ -12098,8 +12139,22 @@ auto drawFullScreenButton() -> void
         [&] { ctx().window.ToggleFullscreen(); });
 }
 
+// Pressed while the settings or the profile, their child, is open; a press closes either (the profile not while
+// something is unanswered, as its close button)
 auto drawSettingsButton() -> void
-{ drawMenuButton(ctx().settingsMenu, 2, SettingsIcon, GameText::ToolbarSettings); }
+{
+    auto& menu = ctx().settingsMenu;
+    auto& profile = ctx().profileWindow;
+    withGuiState(STATE_PRESSED, menu.isVisible or profile.isVisible, [&] {
+        drawToolbarButton(2, SettingsIcon, GameText::ToolbarSettings, [&] {
+            if (profile.isVisible) {
+                if (not profile.isPending()) { profile.hide(); }
+            } else {
+                menu.isVisible = not menu.isVisible;
+            }
+        });
+    });
+}
 
 auto drawVirtualKeyboardButton() -> void
 {
@@ -12163,7 +12218,6 @@ auto drawLogoutButton() -> void
             mode == LogoutMode::LeaveGame ? LeaveGameIcon : LogoutIcon,
             mode == LogoutMode::LeaveGame ? GameText::ToolbarLeaveGame : GameText::ToolbarLogOut,
             [&] {
-                ctx().settingsMenu.isVisible = false;
                 ctx().logoutMessage.isVisible = true;
                 ctx().logoutMessage.mode = mode;
                 ctx().logoutMessage.windowBoxPos
@@ -12295,18 +12349,6 @@ constexpr auto TitleOffset = Pad + BadgeSize + 16.f;
 constexpr auto TitleEndGap = 12.f;
 constexpr auto TitleScale = 0.75f;
 constexpr auto TitleSpacing = 2.f;
-
-[[nodiscard]] auto luminance(const Color color) -> float
-{
-    const auto linear = [](const unsigned char channel) {
-        const auto value = static_cast<float>(channel) / 255.f;
-        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
-    };
-    return 0.2126f * linear(color.r) + 0.7152f * linear(color.g) + 0.0722f * linear(color.b);
-}
-
-[[nodiscard]] auto contrast(const float a, const float b) -> float
-{ return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
 
 [[nodiscard]] auto controlPaint(const int control, const GuiState state) -> ControlPaint
 {
@@ -12566,13 +12608,15 @@ auto label(
 [[nodiscard]] auto closeRect(const r::Vector2& pos, const float width) -> r::Rectangle
 { return {pos.x + width - Pad - CloseSize, pos.y + (HeaderH - CloseSize) * 0.5f, CloseSize, CloseSize}; }
 
-[[nodiscard]] auto titleDragRect(const r::Vector2& pos, const float width) -> r::Rectangle
-{ return {pos.x, pos.y, closeRect(pos, width).x - pos.x, HeaderH}; }
+[[nodiscard]] auto backRect(const r::Vector2& pos) -> r::Rectangle
+{ return {pos.x + Pad, pos.y + (HeaderH - BadgeSize) * 0.5f, BadgeSize, BadgeSize}; }
 
-[[nodiscard]] auto preferredHeaderWidth(const std::string& title) -> float
+// the title bar without its buttons: the close button, and the back button where there is one (`drawBackButton`), so
+// that a press on them doesn't move the window, which takes no click then
+[[nodiscard]] auto titleDragRect(const r::Vector2& pos, const float width, const bool hasBack = false) -> r::Rectangle
 {
-    const auto width = ctx().fontM.MeasureText(title, ctx().fontSizeM() * TitleScale, TitleSpacing).x;
-    return TitleOffset + width + TitleEndGap + CloseSize + Pad;
+    const auto left = hasBack ? backRect(pos).x + BadgeSize : pos.x;
+    return {left, pos.y, closeRect(pos, width).x - left, HeaderH};
 }
 
 auto paintChrome(const r::Rectangle& box, const Palette& palette) -> void
@@ -12635,6 +12679,20 @@ auto drawChrome(
     return false;
 }
 
+auto drawBackButton(const WindowId id, const r::Rectangle& box, const bool isEnabled) -> bool
+{
+    const auto back = backRect({box.x, box.y});
+    const auto isHovered = isEnabled and hovered(id, back);
+    const auto button = controlPaint(BUTTON, isEnabled ? pointerState(isHovered) : STATE_DISABLED);
+    surface(back, 12.f, button.fill, button.border);
+    const auto x = back.x + back.width * 0.5f - 2.f;
+    const auto y = back.y + back.height * 0.5f;
+    smooth::line({x + 4.f, y - 7.f}, {x - 3.f, y}, 2.5f, button.text);
+    smooth::line({x - 3.f, y}, {x + 4.f, y + 7.f}, 2.5f, button.text);
+    if (isHovered) { ctx().tooltip = ctx().localizeText(GameText::ToolbarSettings); }
+    return isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+}
+
 } // namespace roundedWindowUi
 
 [[nodiscard]] auto isVoiceVolumeShown() -> bool
@@ -12692,7 +12750,7 @@ auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const
         : hovered and not menu.draggedPlayer ? STATE_FOCUSED
                                              : STATE_NORMAL;
     const auto valueText = fmt::format("{}%", value);
-    const Color textColor = getGuiColor(LABEL, muted ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
+    const Color textColor = muted ? mutedTextColor(LABEL) : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     font.DrawText(shownLabel, {row.x, row.y}, fontSize, FontSpacing, textColor);
     font.DrawText(valueText, {row.x + row.width - measure(valueText), row.y}, fontSize, FontSpacing, textColor);
 
@@ -13069,16 +13127,10 @@ constexpr auto SchemeListH = static_cast<float>(SchemeRows * SchemeStep + 2 * Sc
             smooth::line({x - 2.f, midY + 5.f}, {x + 7.f, midY - 5.f}, 2.5f, paint.text);
         }
     }
-    constexpr auto railW = 8.f;
-    const auto rail = r::Rectangle{
-        box.x + box.width - (scrollW + railW) * 0.5f, box.y + 3.f, railW, box.height - 2.f * borderW - 6.f};
-    const auto thumbH = rail.height * static_cast<float>(SchemeRows) / static_cast<float>(count);
-    const auto thumbY = rail.y + (rail.height - thumbH) * static_cast<float>(first) / (count - SchemeRows);
-    const auto scrollBounds = r::Rectangle{box.x + box.width - scrollW, box.y, scrollW, box.height - 2.f * borderW};
-    const auto overScroll = ownsMouse(WindowId::Settings) and r::Mouse::GetPosition().CheckCollision(scrollBounds);
-    const auto thumb = controlPaint(SLIDER, pointerState(overScroll)).border;
-    surface(rail, railW * 0.5f, getGuiColor(BUTTON, BASE_COLOR_NORMAL));
-    surface({rail.x, thumbY, railW, thumbH}, railW * 0.5f, thumb);
+    // the bar as in the other lists (`drawList`)
+    const auto bar = r::Rectangle{box.x + box.width - scrollW, box.y, scrollW, box.height - 2.f * borderW};
+    const auto thumbH = box.height * static_cast<float>(SchemeRows) / static_cast<float>(count);
+    paintVerticalScrollBar(bar, thumbH, static_cast<float>(first) / static_cast<float>(count - SchemeRows));
     return selected;
 }
 
@@ -13147,7 +13199,6 @@ auto drawSettingsMenu() -> void
         menu.isVisible = false;
         return;
     }
-    ctx().logoutMessage.isVisible = false;
 
     constexpr auto langs = std::array{GameText::English, GameText::Ukrainian, GameText::Russian};
     constexpr auto decks = std::array{GameText::Atlas, GameText::Poker};
@@ -13168,11 +13219,11 @@ auto drawSettingsMenu() -> void
             removeFromLocalStorage("show_ping_and_fps");
         }
     }
-    if (drawSwitch(timeRow, GameText::ShowCurrentTime, menu.showCurrentTime)) {
-        if (menu.showCurrentTime) {
-            removeFromLocalStorage("show_current_time");
+    if (drawSwitch(timeRow, GameText::ShowTimeOfDay, menu.showTimeOfDay)) {
+        if (menu.showTimeOfDay) {
+            removeFromLocalStorage("show_time_of_day");
         } else {
-            saveToLocalStorage("show_current_time", "false");
+            saveToLocalStorage("show_time_of_day", "false");
         }
     }
     if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects)) {
@@ -13989,7 +14040,6 @@ auto drawLeaderboard(const Leaderboard& board) -> void
 {
     static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
-    static constexpr auto gap = rowH * 0.8f;
     static constexpr auto maxVisibleRows = 10;
     static constexpr auto captionH = rowH * 0.8f;
     auto& menu = ctx().ladderMenu;
@@ -14027,26 +14077,9 @@ auto drawLeaderboard(const Leaderboard& board) -> void
         const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
         const auto topCaption = ctx().localizeText(GameText::TopOfSeason);
         const auto tableCaption = ctx().localizeText(GameText::YourTable);
-        auto textW = std::max(
-            {measureGuiText(footer).x,
-             measureGuiText(empty).x,
-             measureGuiText(topCaption).x,
-             measureGuiText(tableCaption).x});
-        auto mmrW = 0.f;
-        for (const auto& row : rv::concat(top, table)) {
-            textW = std::max(
-                textW,
-                barRoom
-                    + measureGuiText(row.place).x
-                    + measureGuiText(row.name).x
-                    + leagueBadgeRoom(row.badge, badgeGap));
-            mmrW = std::max(mmrW, measureGuiText(row.mmr).x);
-        }
         const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
-        const auto contentW = textW + gap + mmrW;
-        // as wide as the settings, in the same column; wider when a name needs it
-        const auto windowW = std::max(
-            {SettingsMenu::windowBoxW, roundedWindowUi::preferredHeaderWidth(title), contentW + pad * 2.f + rowH});
+        // as wide as the settings, in the same column: the names are short (`MaxPlayerNameLength`)
+        constexpr auto windowW = SettingsMenu::windowBoxW;
         const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
         const auto windowH = roundedWindowUi::HeaderH
             + pad * 2.f
@@ -14218,16 +14251,8 @@ auto drawLadder() -> void
                  .badge = makeLeagueBadge(ctx().fontS, getGuiTextSize(), player.awards),
                  .awards = player.awards});
         }
-        auto leftColW = 0.f;
-        auto mmrColW = 0.f;
-        for (const auto& [left, mmr, _, badge, awards] : rows) {
-            leftColW = std::max(leftColW, measureGuiText(left).x + leagueBadgeRoom(badge, badgeGap));
-            mmrColW = std::max(mmrColW, measureGuiText(mmr).x);
-        }
-        const auto titleW = roundedWindowUi::preferredHeaderWidth(title);
-        static constexpr auto textSlack = 24.f;
-        const auto contentW = (leftColW + textSlack) + gap + (mmrColW + textSlack * 0.5f);
-        const auto windowW = std::max({SettingsMenu::windowBoxW, titleW, contentW + pad + rightPad});
+        // as wide as the settings, in the same column: the names are short (`MaxPlayerNameLength`)
+        constexpr auto windowW = SettingsMenu::windowBoxW;
         const auto rowCount = static_cast<float>(std::size(rows));
         const auto windowH = roundedWindowUi::HeaderH + pad * 2.f + rowH * rowCount;
         const auto windowBox = menu.placeWindowBox(windowW, windowH);
@@ -14715,7 +14740,7 @@ auto drawPingAndFps() -> void
     drawPing({fpsX, y}, font, fontSize, fontSpacing);
 }
 
-// Whether the browser writes the time of day with AM and PM (asked once): the current time is written as the player is
+// Whether the browser writes the time of day with AM and PM (asked once): the time of day is written as the player is
 // used to
 [[nodiscard]] auto usesTwelveHourClock() -> bool
 {
@@ -14736,7 +14761,7 @@ auto drawPingAndFps() -> void
 }
 
 // The time of day of the player's computer (the browser's time zone), hours and minutes
-[[nodiscard]] auto currentTimeText() -> std::string
+[[nodiscard]] auto timeOfDayText() -> std::string
 {
     const auto now = std::time(nullptr);
     auto local = std::tm{};
@@ -14760,20 +14785,20 @@ auto drawPingAndFps() -> void
 [[nodiscard]] auto isTableShown() -> bool;
 
 // The clocks: a chip in the upper row of the toolbar, before its right buttons, of the height and the colors of the
-// buttons. It shows the current time of the player, in the lobby and at the table, and at the table the time of the
+// buttons. It shows the time of day of the player, in the lobby and at the table, and at the table the time of the
 // game too, without its pauses: while the game is paused it stands still, dimmed, with the pause sign instead of the
 // stopwatch, and after the end of the game it keeps the time of the whole game. Hovering a clock tells which it is.
-// The current time can be hidden in the settings; the chip then holds only the time of the game, if any.
+// The time of day can be hidden in the settings; the chip then holds only the time of the game, if any.
 auto drawClocks() -> void
 {
     if (not ctx().isLoggedIn) { return; }
     const auto now = ctx().window.GetTime();
     const auto& clock = ctx().gameClock;
     const auto showsGame = isTableShown() and clock.hasState;
-    const auto showsTime = ctx().settingsMenu.showCurrentTime;
+    const auto showsTime = ctx().settingsMenu.showTimeOfDay;
     if (not showsTime and not showsGame) { return; }
     const auto isPaused = showsGame and ctx().gamePause.id != 0;
-    const auto timeText = currentTimeText();
+    const auto timeText = timeOfDayText();
     const auto gameText = showsGame ? gameTimeText(clock.seconds(now)) : std::string{};
 
     const auto& font = ctx().fontM;
@@ -14818,13 +14843,13 @@ auto drawClocks() -> void
         return sceneOwnsMouse() and mouse.CheckCollision(r::Rectangle{left, box.y, right - left, box.height});
     };
 
-    // where the time of the game begins, and where its hover begins: the left edge of the chip without the current time
+    // where the time of the game begins, and where its hover begins: the left edge of the chip without the time of day
     auto gameLeft = box.x + padX;
     auto gameHoverLeft = box.x;
     if (showsTime) {
         const auto timeRight = drawClock(box.x + padX, ClockIcon, Fade(textColor, 0.7f), timeText, textColor);
         if (hovers(box.x, timeRight + (showsGame ? dividerGap : padX))) {
-            ctx().tooltip = ctx().localizeText(GameText::CurrentTime);
+            ctx().tooltip = ctx().localizeText(GameText::TimeOfDay);
         }
         if (not showsGame) { return; }
         const auto dividerX = timeRight + dividerGap;
@@ -14882,14 +14907,15 @@ struct WindowDrag {
     r::Vector2* grabOffset{};
     r::Vector2* windowBoxPos{};
     float windowBoxW{};
+    bool hasBack{}; // a back button at the left of the title bar (`drawBackButton`)
 };
 
-[[nodiscard]] auto windowDrag(auto& window) -> WindowDrag
-{ return {&window.moving, &window.grabOffset, &window.windowBoxPos, window.windowBoxW}; }
+[[nodiscard]] auto windowDrag(auto& window, const bool hasBack = false) -> WindowDrag
+{ return {&window.moving, &window.grabOffset, &window.windowBoxPos, window.windowBoxW, hasBack}; }
 
 // The title bar of a window, without its close button: where it is grabbed to be moved
 [[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
-{ return roundedWindowUi::titleDragRect(*drag.windowBoxPos, drag.windowBoxW); }
+{ return roundedWindowUi::titleDragRect(*drag.windowBoxPos, drag.windowBoxW, drag.hasBack); }
 
 // A window of the client, as the window stack sees it (see `windowTable`)
 struct WindowEntry {
@@ -15068,7 +15094,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .takesKeys = true, // the fields, Tab, Enter
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().profileWindow); }},
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().profileWindow, true); }},
     {.id = WindowId::DeleteAccount,
      .isOpen = [] { return ctx().deleteAccountWindow.isVisible; },
      .draw = [](float) { drawDeleteAccountWindow(); },
@@ -15434,7 +15460,7 @@ int main(const int argc, const char* const argv[])
     ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) == "true";
     ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) == "true";
     ctx.settingsMenu.showPingAndFps = not std::empty(pref::loadFromLocalStorage("show_ping_and_fps"));
-    ctx.settingsMenu.showCurrentTime = std::empty(pref::loadFromLocalStorage("show_current_time"));
+    ctx.settingsMenu.showTimeOfDay = std::empty(pref::loadFromLocalStorage("show_time_of_day"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
     ctx.settingsMenu.soundEffects = std::empty(pref::loadFromLocalStorage("sound_effects"));
     const auto args = docopt::docopt(pref::usage, {std::next(argv), std::next(argv, argc)});

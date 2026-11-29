@@ -54,7 +54,7 @@ inline constexpr auto VoiceVolumeIcon = "\uf1de"; // sliders
 inline constexpr auto KeyboardIcon = "";
 inline constexpr auto LeaveGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto PauseIcon = ""; // pause and resume the game
-inline constexpr auto ClockIcon = "\uf017"; // clock: the current time
+inline constexpr auto ClockIcon = "\uf017"; // clock: the time of day
 inline constexpr auto StopwatchIcon = "\uf2f2"; // stopwatch: the time of the game
 inline constexpr auto HourglassIcon = "\uf252"; // hourglass-half: the bonus time of a player
 inline constexpr auto HourglassEndIcon = "\uf253"; // hourglass-end: no bonus time left, lost on time
@@ -457,7 +457,7 @@ enum class GameLang : std::size_t {
     PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \
     PREF_X(GameTime, "Game time", "Час гри", "Время игры")                                                             \
     PREF_X(GameTimePaused, "Game time (paused)", "Час гри (пауза)", "Время игры (пауза)")                              \
-    PREF_X(CurrentTime, "Current time", "Поточний час", "Текущее время")                                               \
+    PREF_X(TimeOfDay, "Time of day", "Час доби", "Время суток")                                                        \
     PREF_X(GamePausedBy, "Paused — {}", "Пауза — {}", "Пауза — {}")                                                    \
     PREF_X(PausedBy, "Paused by {}", "Пауза від {}", "Паузу поставил(а) {}")                                           \
     PREF_X(PausedByYou, "You paused the game", "Ви призупинили гру", "Вы поставили игру на паузу")                      \
@@ -465,8 +465,8 @@ enum class GameLang : std::size_t {
     PREF_X(NoPausesLeft, "You’ve used all 3 pauses", "Ви використали всі 3 паузи", "Вы использовали все 3 паузы")       \
     PREF_X(ResumeGame, "Resume game", "Продовжити гру", "Продолжить игру")                                              \
     PREF_X(ResumeIn, "Resume in {} s", "Продовжити через {} с", "Продолжить через {} с")                                \
-    PREF_X(TurnTime, "Time for this turn", "Час на цей хід", "Время на этот ход")                                      \
-    PREF_X(BonusTimeForGame, "Bonus time for the whole game", "Бонусний час на всю гру", "Бонусное время на всю игру")\
+    PREF_X(TurnTime, "Turn time", "Час ходу", "Время хода")                                                            \
+    PREF_X(BonusTime, "Bonus time", "Бонусний час", "Бонусное время")                                                  \
     PREF_X(NoBonusTimeLeft, "No bonus time left", "Бонусного часу не залишилося", "Бонусного времени не осталось")     \
     PREF_X(                                                                                                            \
         BonusTimeRunning,                                                                                              \
@@ -578,7 +578,7 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarMuteMic, "Mute microphone", "Вимкнути мікрофон", "Выключить микрофон") \
     PREF_X(ToolbarUnmuteMic, "Unmute microphone", "Увімкнути мікрофон", "Включить микрофон") \
     PREF_X(ToolbarLadder, "Leaderboard", "Таблиця лідерів", "Таблица лидеров") \
-    PREF_X(ShowCurrentTime, "Show current time", "Показувати поточний час", "Показывать текущее время")                \
+    PREF_X(ShowTimeOfDay, "Show time of day", "Показувати час доби", "Показывать время суток")                         \
     PREF_X(ShowFps, "Show Ping & FPS", "Показувати пінг та част. кадрів", "Показывать пинг и част. кадров")            \
     PREF_X(SlidingPassing, "Sliding passing", "Ковзні розпаси", "Скользящие распасы")                                  \
     PREF_X(Sochi, "Sochi", "Сочинка", "Сочинка")                                                                       \
