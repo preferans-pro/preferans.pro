@@ -2628,7 +2628,7 @@ auto storePasswordCredential(const PlayerNameView name, const std::string_view p
             try {
                 const name = UTF8ToString($0);
                 const credential = new PasswordCredential({ id: name, name: name, password: UTF8ToString($1) });
-                navigator.credentials.store(credential).catch(() => {});
+                navigator.credentials.store(credential).catch(function() {});
             } catch (_) {}
         },
         nameStr.c_str(),
@@ -2651,7 +2651,7 @@ auto requestPasswordCredential() -> void
                                  [credential.id, credential.password]);
                 }
             })
-            .catch(() => {});
+            .catch(function() {});
     });
     // clang-format on
 }
@@ -13085,14 +13085,44 @@ auto drawMenuButton(auto& menu, const int pos, const char* icon, const GameText 
     });
 }
 
+// The fullscreen of the page (the Fullscreen API) or of the browser (F11, its menu), which the page can't leave
+enum class Fullscreen { None, Page, Browser };
+
+[[nodiscard]] auto fullscreenMode() -> Fullscreen
+{
+    switch (EM_ASM_INT({
+        if (document.fullscreenElement) { return 1; }
+        const covers
+            = Math.abs(window.innerWidth - screen.width) <= 1 && Math.abs(window.innerHeight - screen.height) <= 1;
+        return covers || matchMedia("(display-mode: fullscreen)").matches ? 2 : 0;
+    })) {
+    case 1: return Fullscreen::Page;
+    case 2: return Fullscreen::Browser;
+    default: return Fullscreen::None;
+    }
+}
+
+// The whole page goes fullscreen, not the canvas (raylib's `ToggleFullscreen`): the canvas fills the page and follows
+// the size of the window, and raylib's state of the fullscreen misses the browser's own
 auto drawFullScreenButton() -> void
 {
-    const auto fullscreen = ctx().window.IsFullscreen();
-    drawToolbarButton(
-        1,
-        fullscreen ? ExitFullScreenIcon : EnterFullScreenIcon,
-        fullscreen ? GameText::ToolbarExitFullscreen : GameText::ToolbarEnterFullscreen,
-        [&] { ctx().window.ToggleFullscreen(); });
+    const auto mode = fullscreenMode();
+    const auto isBrowser = mode == Fullscreen::Browser;
+    withGuiState(STATE_DISABLED, isBrowser, [&] {
+        drawToolbarButton(
+            1,
+            mode == Fullscreen::None ? EnterFullScreenIcon : ExitFullScreenIcon,
+            mode == Fullscreen::None ? GameText::ToolbarEnterFullscreen
+                : isBrowser          ? GameText::ToolbarBrowserFullscreen
+                                     : GameText::ToolbarExitFullscreen,
+            [&] {
+                if (mode == Fullscreen::Page) {
+                    EM_ASM({ document.exitFullscreen().catch(function(){}); });
+                } else {
+                    EM_ASM({ document.documentElement.requestFullscreen().catch(function(){}); });
+                }
+            });
+    });
 }
 
 // Pressed while the settings or the profile, their child, is open; a press closes either (the profile not while

@@ -565,6 +565,7 @@ enum class GameLang : std::size_t {
     PREF_X(VoiceVolumeTitle, "VOICE VOLUME", "ГУЧНІСТЬ ГОЛОСУ", "ГРОМКОСТЬ ГОЛОСА")                                    \
     PREF_X(ToolbarEnterFullscreen, "Enter fullscreen", "На весь екран", "На весь экран") \
     PREF_X(ToolbarExitFullscreen, "Exit fullscreen", "Вийти з повноекранного режиму", "Выйти из полноэкранного режима") \
+    PREF_X(ToolbarBrowserFullscreen, "Exit fullscreen in the browser", "Вийдіть з повноекранного режиму в браузері", "Выйдите из полноэкранного режима в браузере") \
     PREF_X(ToolbarSettings, "Settings", "Налаштування", "Настройки") \
     PREF_X(ToolbarKeyboard, "On-screen keyboard", "Екранна клавіатура", "Экранная клавиатура") \
     PREF_X(ToolbarScoreboard, "Scoreboard", "Таблиця результатів", "Таблица результатов") \
