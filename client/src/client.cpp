@@ -1581,6 +1581,13 @@ struct FriendsPanel {
     std::size_t firstRow{}; // the row the shown rows start with
     std::map<PlayerId, double> invited; // invited or asked, and when: they haven't answered yet
     std::optional<PlayerId> friendToRemove;
+    // the confirmation of the removal, moved by its title bar (see `windowTable`); placed when it is opened
+    struct RemoveConfirmation {
+        static constexpr auto windowBoxW = roundedWindowUi::MessageBoxW;
+        bool moving{};
+        r::Vector2 grabOffset{};
+        r::Vector2 windowBoxPos{};
+    } removeConfirmation;
     double requestedAt = -RefreshPeriod;
 
     auto clear() -> void
@@ -1617,7 +1624,13 @@ struct FindFriendsWindow {
     std::string sentQuery; // the latest one sent, which the results are of
     std::optional<std::vector<FoundUserEntry>> results; // none until they come
     std::size_t firstRow{}; // the result the shown rows start with
-    r::Rectangle windowBox{};
+    r::Rectangle windowBox{}; // where it was drawn last
+    // moved by its title bar (see `windowTable`); placed when it is first shown, then where the player leaves it
+    bool isPlaced{};
+    bool moving{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{};
+    float windowBoxW{};
 
     auto show() -> void
     {
@@ -10228,6 +10241,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto isHovered = isMouse and mousePos.CheckCollision({bounds.x, rowTop, panelW, rowH});
                 if (isHovered and drawRowButton(secondButton, CrossMark, GameText::RemoveFromFriends, isMouse)) {
                     panel.friendToRemove = f.id;
+                    const auto popUp = lobbyPopUpRect();
+                    panel.removeConfirmation.windowBoxPos = r::Vector2{popUp.x, popUp.y};
                     raiseWindow(WindowId::RemoveFriend);
                     break;
                 }
@@ -10252,6 +10267,17 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     });
 }
 
+// Where the confirmation of REMOVE FRIEND is: opened where the lobby's pop-ups are (`lobbyPopUpRect`, as tall), then
+// where the player moves it
+[[nodiscard]] auto removeFriendRect() -> r::Rectangle
+{
+    auto rect = lobbyPopUpRect();
+    const auto pos = ctx().friendsPanel.removeConfirmation.windowBoxPos;
+    rect.x = pos.x;
+    rect.y = pos.y;
+    return rect;
+}
+
 auto drawRemoveFriendConfirmation() -> void
 {
     auto& panel = ctx().friendsPanel;
@@ -10264,7 +10290,7 @@ auto drawRemoveFriendConfirmation() -> void
     const auto message = fmt::format(fmt::runtime(ctx().localizeText(GameText::ConfirmRemoveFriend)), target->name);
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::RemoveButton), ctx().localizeText(GameText::CancelButton));
-    const auto rect = lobbyPopUpRect();
+    const auto rect = removeFriendRect();
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         const auto textWidth = measureGuiText(message).x;
         const auto availableWidth = rect.width - (layout::Pad + 4.f) * 2.f;
@@ -10347,9 +10373,12 @@ auto drawFindFriendsWindow() -> void
     // the window is as tall whatever it shows: what is shown is in the middle of the space under the field
     const auto contentH = std::max(rulesH, listH);
     const auto height = roundedWindowUi::HeaderH + pad + fieldH + layout::Gap + contentH + pad;
-    // over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear
+    // first over the players of the lobby and just above their buttons (FIND MATCH, PLAY), which stay clear; then where
+    // the player moves it by its title bar
     const auto width = LoginWindowWidth;
-    const auto box = r::Rectangle{formPos(width, height), r::Vector2{width, height}};
+    if (not std::exchange(window.isPlaced, true)) { window.windowBoxPos = formPos(width, height); }
+    window.windowBoxW = width;
+    const auto box = r::Rectangle{window.windowBoxPos, r::Vector2{width, height}};
     window.windowBox = box;
     const auto inner = r::Rectangle{box.x + pad, box.y, box.width - pad * 2.f, box.height};
     if (roundedWindowUi::drawChrome(WindowId::FindFriends, box, GameText::FindFriendsTitle, HandshakeIcon)) {
@@ -16133,13 +16162,14 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
      .isOpen
      = [] { return ctx().isLoggedIn and not ctx().isGameStarted and ctx().friendsPanel.friendToRemove.has_value(); },
      .draw = [](float) { drawRemoveFriendConfirmation(); },
-     .rect = [] { return lobbyPopUpRect(); },
+     .rect = [] { return removeFriendRect(); },
      .close =
          [] {
              ctx().friendsPanel.friendToRemove.reset();
              return true;
          },
-     .takesKeys = true},
+     .takesKeys = true,
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().friendsPanel.removeConfirmation); }},
     {.id = WindowId::FindFriends,
      .isOpen = [] { return ctx().findFriendsWindow.isVisible; },
      .draw = [](float) { drawFindFriendsWindow(); },
@@ -16149,7 +16179,8 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              ctx().findFriendsWindow.hide();
              return true;
          },
-     .takesKeys = true}, // the query, Enter
+     .takesKeys = true, // the query, Enter
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().findFriendsWindow); }},
     {.id = WindowId::Profile,
      .isOpen = [] { return ctx().profileWindow.isVisible; },
      .draw = [](float) { drawProfileWindow(); },
