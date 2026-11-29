@@ -214,6 +214,38 @@ foreach(deck atlas poker simple)
     add_dependencies(client ${deck}_cards)
 endforeach()
 
+# index.data gets subsets of the fonts with only the glyphs the client loads: the lists of src/glyphs/ (client.cpp
+# doesn't compile when they differ from what it loads; subset_font.py checks the subsets). The originals stay in
+# resources/fonts/, which Prefbuff and Prefadmin serve as they are.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import fontTools" RESULT_VARIABLE fonttools_status
+                OUTPUT_QUIET ERROR_QUIET)
+if(NOT fonttools_status EQUAL 0)
+    message(FATAL_ERROR "The client build requires fontTools (python-fonttools) to subset the fonts")
+endif()
+set(PREF_FONT_SUBSETS)
+function(pref_font_subset font glyphs packed) # [family: the new name of a font whose license reserves its name]
+    set(subset "${CMAKE_CURRENT_BINARY_DIR}/font-subsets/${packed}") # not under */fonts: excluded below
+    add_custom_command(
+        OUTPUT "${subset}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/font-subsets"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/subset_font.py"
+                "${PROJECT_SOURCE_DIR}/resources/fonts/${font}" "${PROJECT_SOURCE_DIR}/src/glyphs/${glyphs}"
+                "${subset}" ${ARGN}
+        DEPENDS "${PROJECT_SOURCE_DIR}/subset_font.py" "${PROJECT_SOURCE_DIR}/resources/fonts/${font}"
+                "${PROJECT_SOURCE_DIR}/src/glyphs/${glyphs}"
+        COMMENT "Subsetting ${font}"
+        VERBATIM
+    )
+    target_link_options(client PRIVATE "SHELL:--preload-file '${subset}@/resources/fonts/${packed}'")
+    set_property(TARGET client APPEND PROPERTY LINK_DEPENDS "${subset}") # a new subset packs index.data again
+    set(PREF_FONT_SUBSETS ${PREF_FONT_SUBSETS} "${subset}" PARENT_SCOPE)
+endfunction()
+pref_font_subset(DejaVuSans.ttf text.txt DejaVuSans.ttf)
+pref_font_subset(Font-Awesome-7-Free-Solid-900.otf icons.txt icons.otf "Preferans Icons")
+add_custom_target(font_subsets DEPENDS ${PREF_FONT_SUBSETS})
+add_dependencies(client font_subsets)
+
 # The sounds of the game (not those of the lobby), fetched after the deck. Some aren't in git: the ones that are there
 # (the glob configures again when one is added or removed)
 set(PREF_GAME_SOUNDS game_about_to_start.mp3 game_started.mp3 deal_cards.wav place_card.mp3 collect_trick.mp3
@@ -267,6 +299,8 @@ target_link_options(
     "SHELL:--exclude-file '*/cards/simple'"
     "SHELL:--exclude-file '*/cards/favicon.png'" # favicon.ico, next to the game
     "SHELL:--exclude-file '*/images'" # the README's
+    "SHELL:--exclude-file '*/fonts/*.ttf'" # the subsets instead (pref_font_subset)
+    "SHELL:--exclude-file '*/fonts/*.otf'"
     ${game_sound_excludes}
     -lwebsocket.js
 )

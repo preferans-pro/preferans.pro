@@ -54,6 +54,7 @@ bool guiOwnsMouse = true;
 #include <list>
 #include <mdspan>
 #include <numbers>
+#include <numeric>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -10954,16 +10955,6 @@ struct PlayerNameLayout {
     return {anchor, pictureInnerEdgeX};
 }
 
-[[nodiscard]] auto getCodepoint(const char* text) -> int
-{
-    auto codepointSize = 0;
-    return GetCodepoint(text, &codepointSize);
-}
-
-template<typename... Args>
-[[nodiscard]] auto makeCodepoints(const Args&... args) -> auto
-{ return std::array{getCodepoint(args)...}; }
-
 [[nodiscard]] auto isOpenNonPassGame() -> bool
 {
     const auto whistsCount = rng::count_if(players(), equalTo(std::string_view{PREF_WHIST}), &Player::whistingChoice);
@@ -11936,64 +11927,195 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
     }
 }
 
-[[nodiscard]] auto makeCodepoints() -> std::vector<int>
+// The code point of a UTF-8 character
+[[nodiscard]] constexpr auto codepointOf(const std::string_view character) -> int
 {
-    const auto ascii = rv::closed_iota(0x20, 0x7E); // space..~
-    const auto cyrillic = rv::closed_iota(0x0410, 0x044F); // А..я
-    const auto extras = makeCodepoints( // clang-format off
+    const auto byte = [&](const std::size_t i) { return static_cast<int>(static_cast<unsigned char>(character[i])); };
+    const auto first = byte(0);
+    if (first < 0x80) { return first; }
+    const auto size = first >= 0xF0 ? 4uz : first >= 0xE0 ? 3uz : 2uz;
+    auto codepoint = first & (0x7F >> size);
+    for (auto i = 1uz; i < size; ++i) { codepoint = (codepoint << 6) | (byte(i) & 0x3F); }
+    return codepoint;
+}
+
+[[nodiscard]] consteval auto codepoints(const auto&... characters)
+{ return std::array{codepointOf(characters)...}; }
+
+template<int First, int Last>
+[[nodiscard]] consteval auto closedRange()
+{
+    auto result = std::array<int, Last - First + 1>{};
+    std::iota(result.begin(), result.end(), First);
+    return result;
+}
+
+template<std::size_t... Sizes>
+[[nodiscard]] consteval auto concat(const std::array<int, Sizes>&... arrays)
+{
+    auto result = std::array<int, (Sizes + ...)>{};
+    auto out = result.begin();
+    ((out = rng::copy(arrays, out).out), ...);
+    return result;
+}
+
+// The glyphs each font loads: raylib draws only these, any other character as `?`. Every list `loadFonts` passes to
+// raylib is one of these constants.
+inline constexpr auto TextCodepoints = concat(
+    closedRange<0x20, 0x7E>(), // space..~
+    closedRange<0x0410, 0x044F>(), // А..я
+    codepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
         "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", "−", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
-        PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10
-    ); // clang-format on
-    return rv::concat(ascii, cyrillic, extras) | rng::to_vector;
-}
+        PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10)); // clang-format on
+// The cards of the game (`cardNameCodepoint`)
+inline constexpr auto CardCodepoints = std::array{
+#define PREF_X(PREF_CARD_NAME) PREF_CARD_NAME##_CARD,
+    PREF_CARDS
+#undef PREF_X
+};
+inline constexpr auto LargeTextCodepoints = concat(
+    TextCodepoints, CardCodepoints, codepoints(PREF_MOUSE_FACE, PREF_COW_FACE, PREF_CAT_FACE, PREF_MONKEY_FACE));
+inline constexpr auto ToolbarIconCodepoints = codepoints(
+    ScoreSheetIcon,
+    SettingsIcon,
+    EnterFullScreenIcon,
+    ExitFullScreenIcon,
+    PhrasesIcon,
+    ScoreboardIcon,
+    LadderIcon,
+    StatIcon,
+    LogoutIcon,
+    AbandonGameIcon,
+    HandshakeIcon,
+    RemoveFriendIcon,
+    PauseIcon,
+    MicOnIcon,
+    MicOffIcon,
+    VoiceOnIcon,
+    VoiceOffIcon,
+    VoiceVolumeIcon,
+    KeyboardIcon,
+    LoginIcon,
+    SignUpIcon,
+    ProfileIcon,
+    DeleteAccountIcon,
+    TermsIcon,
+    ConfirmIcon,
+    AnnouncementIcon,
+    WarningIcon,
+    HourglassIcon,
+    HourglassEndIcon);
+inline constexpr auto ArrowIconCodepoints = std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon};
+inline constexpr auto EyeIconCodepoints = codepoints(EyeSlashIcon, EyeIcon);
+inline constexpr auto LeagueIconCodepoints = codepoints(LeagueIcon, DiamondLeagueIcon, ChampionIcon);
+inline constexpr auto ClockIconCodepoints = codepoints(ClockIcon, StopwatchIcon, PauseIcon);
+inline constexpr auto TimeIconCodepoints = codepoints(HourglassIcon, HourglassEndIcon);
 
-[[nodiscard]] auto makeCodepointsLarge() -> std::vector<int>
+// The fonts in index.data are subsets with only these glyphs, made by the build from the lists of src/glyphs/ (see
+// client/CMakeLists.txt). The client doesn't compile when a list differs from the constants above.
+
+// Not constexpr: a constant evaluation that gets here stops the build
+auto malformedGlyphList() -> void
 {
-    const auto codepoints = makeCodepoints();
-    const auto cards = rv::closed_iota(PREF_ACE_OF_SPADES_CARD, PREF_KING_OF_CLUBS_CARD);
-    const auto avatars = makeCodepoints(PREF_MOUSE_FACE, PREF_COW_FACE, PREF_CAT_FACE, PREF_MONKEY_FACE);
-    return rv::concat(codepoints, cards, avatars) | rng::to_vector;
 }
 
-[[nodiscard]] auto makeAwesomeCodepoints()
+// The code points of a glyph list, sorted and unique: hex code points and ranges (`0410-044F`), separated by spaces;
+// '#' starts a comment (the grammar of subset_font.py and of pyftsubset's --unicodes-file)
+[[nodiscard]] constexpr auto parseGlyphList(const std::string_view text) -> std::vector<int>
 {
-    return makeCodepoints(
-        ScoreSheetIcon,
-        SettingsIcon,
-        EnterFullScreenIcon,
-        ExitFullScreenIcon,
-        PhrasesIcon,
-        ScoreboardIcon,
-        LadderIcon,
-        StatIcon,
-        LogoutIcon,
-        AbandonGameIcon,
-        HandshakeIcon,
-        RemoveFriendIcon,
-        PauseIcon,
-        MicOnIcon,
-        MicOffIcon,
-        VoiceOnIcon,
-        VoiceOffIcon,
-        VoiceVolumeIcon,
-        KeyboardIcon,
-        LoginIcon,
-        SignUpIcon,
-        ProfileIcon,
-        DeleteAccountIcon,
-        TermsIcon,
-        ConfirmIcon,
-        AnnouncementIcon,
-        WarningIcon,
-        HourglassIcon,
-        HourglassEndIcon);
+    const auto digit = [](const char c) {
+        if (c >= '0' and c <= '9') { return c - '0'; }
+        if (c >= 'A' and c <= 'F') { return c - 'A' + 10; }
+        if (c >= 'a' and c <= 'f') { return c - 'a' + 10; }
+        return -1;
+    };
+    auto result = std::vector<int>{};
+    auto i = 0uz;
+    const auto number = [&] {
+        const auto start = i;
+        auto value = 0;
+        for (; i < std::size(text) and digit(text[i]) >= 0; ++i) { value = value * 16 + digit(text[i]); }
+        if (i == start) { malformedGlyphList(); }
+        return value;
+    };
+    while (i < std::size(text)) {
+        if (text[i] == '#') {
+            while (i < std::size(text) and text[i] != '\n') { ++i; }
+        } else if (text[i] == ' ' or text[i] == '\n' or text[i] == '\r' or text[i] == '\t') {
+            ++i;
+        } else {
+            const auto first = number();
+            auto last = first;
+            if (i < std::size(text) and text[i] == '-') {
+                ++i;
+                last = number();
+            }
+            for (auto codepoint = first; codepoint <= last; ++codepoint) { result.push_back(codepoint); }
+        }
+    }
+    std::ranges::sort(result);
+    result.erase(std::ranges::unique(result).begin(), result.end());
+    return result;
 }
 
-[[nodiscard]] auto makeAwesomeLargeCodepoints()
-{ return std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon}; }
+[[nodiscard]] constexpr auto sortedUnion(const std::initializer_list<std::span<const int>> lists) -> std::vector<int>
+{
+    auto result = std::vector<int>{};
+    for (const auto list : lists) { result.insert(result.end(), list.begin(), list.end()); }
+    std::ranges::sort(result);
+    result.erase(std::ranges::unique(result).begin(), result.end());
+    return result;
+}
+
+// The first code point of `of` that isn't in `in` (sorted), or 0
+[[nodiscard]] constexpr auto firstNotIn(const std::vector<int>& of, const std::vector<int>& in) -> int
+{
+    const auto it
+        = std::ranges::find_if(of, [&](const int codepoint) { return not std::ranges::binary_search(in, codepoint); });
+    return it == std::ranges::end(of) ? 0 : *it;
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wc23-extensions"
+[[nodiscard]] constexpr auto textGlyphList() -> std::vector<int>
+{
+    static constexpr char list[] = {
+#embed "glyphs/text.txt"
+    };
+    return parseGlyphList({list, sizeof(list)});
+}
+
+[[nodiscard]] constexpr auto iconGlyphList() -> std::vector<int>
+{
+    static constexpr char list[] = {
+#embed "glyphs/icons.txt"
+    };
+    return parseGlyphList({list, sizeof(list)});
+}
+#pragma GCC diagnostic pop
+
+[[nodiscard]] constexpr auto loadedText() -> std::vector<int>
+{ return sortedUnion({TextCodepoints, LargeTextCodepoints}); }
+
+[[nodiscard]] constexpr auto loadedIcons() -> std::vector<int>
+{
+    return sortedUnion(
+        {ToolbarIconCodepoints,
+         ArrowIconCodepoints,
+         EyeIconCodepoints,
+         LeagueIconCodepoints,
+         ClockIconCodepoints,
+         TimeIconCodepoints});
+}
+
+// A failure shows the code point (in decimal) that is missing
+static_assert(firstNotIn(loadedText(), textGlyphList()) == 0, "a text font loads a glyph glyphs/text.txt lacks");
+static_assert(firstNotIn(textGlyphList(), loadedText()) == 0, "glyphs/text.txt has a glyph no text font loads");
+static_assert(firstNotIn(loadedIcons(), iconGlyphList()) == 0, "an icon font loads a glyph glyphs/icons.txt lacks");
+static_assert(firstNotIn(iconGlyphList(), loadedIcons()) == 0, "glyphs/icons.txt has a glyph no icon font loads");
 
 // A font of a few icons, its glyphs in one row of the atlas. raylib guesses the size of an atlas by the area of the
 // glyphs, and an icon is wider than a letter: of the shield, the gem and the crown in the size of a badge, the crown
@@ -12051,13 +12173,14 @@ auto loadFonts() -> void
     static constexpr auto FontSizeXL = static_cast<int>(VirtualH / 6.f);
     static constexpr auto FontSizeEye = static_cast<int>(FontSizeXL * 0.15f); // the size the eye is drawn in
     const auto fontPath = fonts("DejaVuSans.ttf");
-    const auto fontAwesomePath = fonts("Font-Awesome-7-Free-Solid-900.otf");
-    auto codepoints = makeCodepoints();
-    auto codepointsLarge = makeCodepointsLarge();
-    auto awesomeCodepoints = makeAwesomeCodepoints();
-    auto awesomeLargeCodepoints = makeAwesomeLargeCodepoints();
-    auto eyeCodepoints = std::array{EyeIconHex, EyeSlashIconHex};
-    auto leagueCodepoints = makeCodepoints(LeagueIcon, DiamondLeagueIcon, ChampionIcon);
+    const auto fontAwesomePath = fonts("icons.otf"); // the subset of Font Awesome (client/CMakeLists.txt)
+    // copies: raylib takes them as `int*`. Only the constants of the glyph lists: the subsets have no other glyph
+    auto codepoints = TextCodepoints;
+    auto codepointsLarge = LargeTextCodepoints;
+    auto awesomeCodepoints = ToolbarIconCodepoints;
+    auto awesomeLargeCodepoints = ArrowIconCodepoints;
+    auto eyeCodepoints = EyeIconCodepoints;
+    auto leagueCodepoints = LeagueIconCodepoints;
     ctx().fontS = LoadFontEx(fontPath.c_str(), FontSizeS, std::data(codepoints), std::ssize(codepoints));
     ctx().fontM = LoadFontEx(fontPath.c_str(), FontSizeM, std::data(codepoints), std::ssize(codepoints));
     ctx().fontL = LoadFontEx(fontPath.c_str(), FontSizeL, std::data(codepointsLarge), std::ssize(codepointsLarge));
@@ -12079,11 +12202,11 @@ auto loadFonts() -> void
         *font = loadIconFont(fontAwesomePath, badgeSize, leagueCodepoints);
         SetTextureFilter(font->texture, TEXTURE_FILTER_BILINEAR);
     }
-    auto clockCodepoints = makeCodepoints(ClockIcon, StopwatchIcon, PauseIcon);
+    auto clockCodepoints = ClockIconCodepoints;
     ctx().fontClockIcons = loadIconFont(fontAwesomePath, ClockIconSize, clockCodepoints);
     SetTextureFilter(ctx().fontClockIcons.texture, TEXTURE_FILTER_BILINEAR);
     // as the badge of the league, 0.8 of the text beside them
-    auto timeCodepoints = makeCodepoints(HourglassIcon, HourglassEndIcon);
+    auto timeCodepoints = TimeIconCodepoints;
     const auto timeIconSize = static_cast<int>(std::lround(static_cast<float>(FontSizeS) * 0.8f));
     ctx().fontTimeIcons = loadIconFont(fontAwesomePath, timeIconSize, timeCodepoints);
     SetTextureFilter(ctx().fontTimeIcons.texture, TEXTURE_FILTER_BILINEAR);

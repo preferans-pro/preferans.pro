@@ -1,0 +1,17 @@
+# The glyphs of DejaVuSans.ttf the client loads (`TextCodepoints`, `LargeTextCodepoints` in client.cpp, which doesn't
+# compile when they differ): hex code points or ranges, as pyftsubset's --unicodes-file reads them; '#' starts a comment
+0020-007E # ASCII
+0410-044F # А..я
+0401 0451 0490 0491 0404 0454 0406 0456 0407 0457 # Ё ё Ґ ґ Є є І і Ї ї
+00E8 00E9 # è é
+2660 2663 2665 2666 # ♠ ♣ ♥ ♦
+2019 2014 201C 201D 00AB 00BB 2192 2212 00D7 # ’ — “ ” « » → − ×
+232B 21EA 21E7 23CE 21B9 2423 # ⌫ ⇪ ⇧ ⏎ ↹ ␣
+2713 2717 2026 # ✓ ✗ …
+2776-277F # ❶..❿
+# the large font only: the 32 cards (`CardCodepoints`) and the avatars
+1F0A7-1F0AB 1F0AD 1F0AE 1F0A1 # spades 7..J Q K A
+1F0B7-1F0BB 1F0BD 1F0BE 1F0B1 # hearts
+1F0C7-1F0CB 1F0CD 1F0CE 1F0C1 # diamonds
+1F0D7-1F0DB 1F0DD 1F0DE 1F0D1 # clubs
+1F42D 1F42E 1F431 1F435 # 🐭 🐮 🐱 🐵

@@ -39,6 +39,7 @@ RUN pacman -S --noconfirm \
     openssh \
     pkgfile \
     python \
+    python-fonttools \
     python-protobuf \
     python-pytest \
     python-pytest-asyncio \

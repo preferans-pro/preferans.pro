@@ -1,0 +1,8 @@
+# The glyphs of Font-Awesome-7-Free-Solid-900.otf the client loads (the `*IconCodepoints` of client.cpp, which doesn't
+# compile when they differ): hex code points or ranges, as pyftsubset's --unicodes-file reads them; '#' starts a comment
+F681 F013 F065 F066 F075 F00B F091 F201 F08B F52B F2B5 F503 F04C F3C9 F539 F2A0 F3DD F1DE F11C F2F6
+F234 F007 F235 F15C F00C F0A1 F071 F252 F253 # the toolbar and the windows
+F112 F064 F3BE # the arrows
+F070 F06E # the eye
+F3ED F3A5 F521 # the leagues
+F017 F2F2 # the clocks

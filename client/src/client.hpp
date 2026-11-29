@@ -72,9 +72,7 @@ inline constexpr auto TermsIcon = "\uf15c"; // file-lines
 inline constexpr auto ConfirmIcon = "\uf00c"; // check
 inline constexpr auto AnnouncementIcon = "\uf0a1"; // bullhorn
 inline constexpr auto WarningIcon = "\uf071"; // triangle-exclamation
-inline constexpr auto EyeIconHex = 0xf070;
-inline constexpr auto EyeSlashIconHex = 0xf06e;
-// The marks of the friends' buttons, glyphs of the fonts of the text (see `makeCodepoints`)
+// The marks of the friends' buttons, glyphs of the fonts of the text (see `TextCodepoints`)
 inline constexpr auto CheckMark = "✓"; // accept a friend request
 inline constexpr auto CrossMark = "✗"; // decline, withdraw a request, remove a friend
 inline constexpr auto Ellipsis = "…"; // a friend request that waits for an answer
