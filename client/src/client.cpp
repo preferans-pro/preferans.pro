@@ -925,6 +925,9 @@ inline constexpr auto LeftX = Margin;
 inline constexpr auto RightX = VirtualW - Margin;
 inline constexpr auto TopY = BorderMargin + ToolbarButtonSize + Gap;
 inline constexpr auto BottomY = VirtualH - BorderMargin - ToolbarButtonSize - Gap;
+// Half of a column between the toolbars, for one of two windows that are open at once, one under the other with `Gap`
+// at least between them (the ladder and the phrases)
+inline constexpr auto RightHalfH = (BottomY - TopY - Gap) * 0.5f;
 
 // A window at the left or the right column, its top under the toolbar at the top
 [[nodiscard]] constexpr auto leftColumn() noexcept -> r::Vector2
@@ -1016,6 +1019,19 @@ struct ScoreSheetMenu {
     }
 };
 
+namespace phrases_layout {
+// the list of the phrases, with its border, as many as are shown
+[[nodiscard]] constexpr auto listH(const float phrases, const float border) noexcept -> float
+{ return phrases * (layout::ListRowH + layout::ListRowGap) + border * 4.f; }
+
+// the window of the phrases: the text typed, the list (in one panel), SEND under them
+[[nodiscard]] constexpr auto windowBoxH(const float listH) noexcept -> float
+{
+    using namespace layout;
+    return HeaderH + Pad + PanelPad + ControlH + Gap + listH + PanelPad + Gap + ControlH + Pad;
+}
+} // namespace phrases_layout
+
 struct PhrasesMenu {
     static constexpr auto windowBoxW = layout::DialogW;
     static constexpr auto ListViewW = windowBoxW - (layout::Pad + layout::PanelPad) * 2.f;
@@ -1026,18 +1042,17 @@ struct PhrasesMenu {
     std::map<PlayerId, std::string> text;
     r::Vector2 grabOffset{};
     bool moving{};
-    static constexpr auto VisiblePhrases = 7.f; // the rest scroll
-    // the list of the phrases, with its border, as many as are shown
-    [[nodiscard]] static constexpr auto listH(const float phrases, const float border) noexcept -> float
-    { return phrases * (layout::ListRowH + layout::ListRowGap) + border * 4.f; }
-    // the text typed, the list (in one panel), SEND under them
-    [[nodiscard]] static constexpr auto windowBoxH(const float listH) noexcept -> float
-    {
-        using namespace layout;
-        return HeaderH + Pad + PanelPad + ControlH + Gap + listH + PanelPad + Gap + ControlH + Pad;
-    }
+    static constexpr auto DefaultBorder = 2.f; // `BORDER_WIDTH` of the default style
+    // As many phrases as fit in half the right column (the rest scroll): the window, above the toolbar at the bottom,
+    // and the ladder, under the toolbar at the top, are as tall at most and both fit in the column. The list shows
+    // whole rows only, so what is left of the half goes into the space between the two windows.
+    static constexpr auto VisiblePhrases = static_cast<float>(static_cast<int>(
+        (layout::RightHalfH - phrases_layout::windowBoxH(0.f) - DefaultBorder * 4.f)
+        / (layout::ListRowH + layout::ListRowGap)));
+    static constexpr auto MaxWindowBoxH
+        = phrases_layout::windowBoxH(phrases_layout::listH(VisiblePhrases, DefaultBorder));
     // in the right column, above the toolbar at the bottom: under the settings, which are at the top of it
-    r::Vector2 windowBoxPos{layout::RightX - windowBoxW, layout::BottomY - windowBoxH(listH(VisiblePhrases, 2.f))};
+    r::Vector2 windowBoxPos{layout::RightX - windowBoxW, layout::BottomY - MaxWindowBoxH};
     r::Rectangle windowBox{};
 };
 
@@ -1055,6 +1070,8 @@ struct Scoreboard {
 
 struct LadderMenu {
     static constexpr auto ToolbarIndex = 2;
+    // as tall as the phrases at most, so that both fit in the right column at once
+    static constexpr auto MaxWindowBoxH = PhrasesMenu::MaxWindowBoxH;
     float windowBoxW{};
     bool isVisible{};
     // The standings of everyone in the current season, asked for when the window opens and after every deal while it
@@ -5150,7 +5167,9 @@ auto handlePlayerLeft(const Message& msg) -> void
                .rect = {}};
         return;
     }
-    if (ctx().isGameStarted) {
+    // Only one who leaves a game still on abandons it: after its end (a player of a match ran out of time, say), the
+    // others leave on their own, and the window of that end stays
+    if (ctx().isGameStarted and not ctx().isGameOver) {
         ctx().gameOverWindow
             = {.isVisible = true,
                .reason = GameOverWindow::Reason::Abandoned,
@@ -8428,7 +8447,8 @@ struct ColoredRun {
 using ColoredLine = std::vector<ColoredRun>;
 
 // `format` with `name` for its "{}", in lines of `width` at most (broken between the words), in `color` but for the
-// words of the name, which are in `nameColor`, wherever the lines break
+// words of the name, which are in `nameColor`, wherever the lines break; then the runs of `tail`, if any, in their
+// colors, never broken
 [[nodiscard]] auto wrapWithName(
     const r::Font& font,
     const float fontSize,
@@ -8436,7 +8456,8 @@ using ColoredLine = std::vector<ColoredRun>;
     const std::string_view name,
     const r::Color color,
     const r::Color nameColor,
-    const float width) -> std::vector<ColoredLine>
+    const float width,
+    const ColoredLine& tail = {}) -> std::vector<ColoredLine>
 {
     const auto namePos = format.find("{}");
     auto runs = ColoredLine{};
@@ -8461,6 +8482,7 @@ using ColoredLine = std::vector<ColoredRun>;
         }
     }
     if (std::empty(words.back())) { words.pop_back(); }
+    if (not std::empty(tail)) { words.push_back(tail); }
     const auto textOf = [](const ColoredLine& line) {
         auto result = std::string{};
         for (const auto& run : line) { result += run.text; }
@@ -8519,35 +8541,20 @@ auto drawCenteredLines(
     return y;
 }
 
-// A change of MMR (a penalty, negative, or a share of one) as the windows of the end of a game tell it: large, alone
-// on its line (the sign of the window is in its title already)
-[[nodiscard]] auto mmrChangeText(const std::int32_t change) -> std::string
+// A change of MMR (a penalty, negative, or a share of one) as the windows of the end of a game tell it, in `color`
+// (red for the one who pays it), at the end of the text that announces it, with its period in `textColor`
+[[nodiscard]] auto mmrChangeRuns(const std::int32_t change, const r::Color color, const r::Color textColor)
+    -> ColoredLine
 {
     const auto text = change < 0 ? GameText::MmrPenalty : GameText::MmrBonus;
-    return fmt::format(fmt::runtime(ctx().localizeText(text)), std::abs(change));
-}
-
-[[nodiscard]] auto mmrChangeHeight(const std::int32_t change) -> float
-{ return ctx().fontM.MeasureText(mmrChangeText(change), ctx().fontSizeM(), FontSpacing).y; }
-
-// Draws it centered in `box` at `y`, in `color` (red for the one who pays it); returns where it ends
-auto drawMmrChange(const std::int32_t change, const r::Color color, const r::Rectangle& box, const float y) -> float
-{
-    const auto text = mmrChangeText(change);
-    const auto& font = ctx().fontM;
-    const auto size = ctx().fontSizeM();
-    const auto extent = font.MeasureText(text, size, FontSpacing);
-    font.DrawText(text, {box.x + (box.width - extent.x) * 0.5f, y}, size, FontSpacing, color);
-    return y + extent.y;
+    return {{fmt::format(fmt::runtime(ctx().localizeText(text)), std::abs(change)), color}, {".", textColor}};
 }
 
 // The question before abandoning a game: whether to, that the game ends for everyone with the deals played, and what
-// it costs in a match, large and red, as the window after it tells the others (nothing in a
-// party)
+// it costs in a match, in red, as the window after it tells the others (nothing in a party)
 struct AbandonQuestion {
     std::vector<ColoredLine> question;
     std::vector<ColoredLine> lines;
-    std::int32_t penalty{};
     float height{};
 };
 
@@ -8559,22 +8566,18 @@ struct AbandonQuestion {
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = LogoutMessage::windowBoxW - layout::Pad * 2.f;
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
-    const auto wrap = [&](const GameText text) {
-        return wrapWithName(font, fontSize, ctx().localizeText(text), {}, color, color, textW);
+    const auto wrap = [&](const GameText text, const ColoredLine& tail = {}) {
+        return wrapWithName(font, fontSize, ctx().localizeText(text), {}, color, color, textW, tail);
     };
     auto result = AbandonQuestion{};
-    result.penalty = ctx().partyKind == PartyKind::MATCH ? AbandonmentPenalty : 0;
+    const auto penalty = ctx().partyKind == PartyKind::MATCH ? AbandonmentPenalty : 0;
     result.question = wrap(GameText::AbandonGameQuestion);
     result.lines = wrap(GameText::AbandonEndsGame);
-    const auto last = wrap(result.penalty > 0 ? GameText::AbandonPenaltyForMe : GameText::NoMmrPenalty);
+    const auto last = penalty > 0 ? wrap(GameText::AbandonPenaltyForMe, mmrChangeRuns(-penalty, redColor(), color))
+                                  : wrap(GameText::NoMmrPenalty);
     result.lines.insert(std::end(result.lines), std::begin(last), std::end(last));
     const auto lines = static_cast<float>(std::size(result.question) + std::size(result.lines));
-    result.height = HeaderH
-        + layout::Pad * 2.f
-        + lineH * lines
-        + Gap * 2.f
-        + (result.penalty > 0 ? Gap * 0.5f + mmrChangeHeight(-result.penalty) : 0.f)
-        + layout::ControlH;
+    result.height = HeaderH + layout::Pad * 2.f + lineH * lines + Gap * 2.f + layout::ControlH;
     return result;
 }
 
@@ -8707,10 +8710,7 @@ auto drawLogoutMessage() -> void
             const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
             auto y = rect.y + roundedWindowUi::HeaderH + layout::Pad;
             y = drawCenteredLines(font, fontSize, question.question, rect, y, lineH) + roundedWindowUi::Gap;
-            y = drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
-            if (question.penalty > 0) {
-                drawMmrChange(-question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
-            }
+            drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
             return clickedBox;
         }
         // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
@@ -9248,18 +9248,20 @@ auto drawGameOverWindow() -> void
     static constexpr auto pad = layout::Pad;
     static constexpr auto rowH = layout::ControlH;
     static constexpr auto width = layout::DialogW;
-    // A match punishes the one who ran out or left, who is told so; a party of friends doesn't, and everyone is told
-    // the same of the one who ran out. The one who leaves is told that they did, in a party too: they chose it.
+    // A match punishes the one who ran out or left, who is told so; a party of friends doesn't. Each one is told who
+    // ran out or left: "you" to that one, their name to the others.
     const auto isAbandoned = window.reason == GameOverWindow::Reason::Abandoned;
     const auto icon = isAbandoned ? AbandonGameIcon : HourglassEndIcon;
     const auto hasPenalty = window.penalty > 0;
-    const auto isMine = window.playerId == ctx().myPlayerId and (hasPenalty or isAbandoned);
+    const auto isMe = window.playerId == ctx().myPlayerId;
+    // the change of MMR in a match is the viewer's own penalty
+    const auto isMine = isMe and (hasPenalty or isAbandoned);
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = width - pad * 2.f;
     // Who ran out or left, and how the game ends: with the deals played, and in a match with what it changes on top of
-    // them, which is said before it and ends the window, large: the penalty, red, to the one who pays it; to each of
+    // them, which ends the text after what says it: the penalty, red, to the one who pays it; to each of
     // the others their share of it, green (the game stays zero-sum), so that nothing after it reads as the whole
     // result. The name, wherever it is, in yellow: it is what matters.
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
@@ -9267,44 +9269,40 @@ auto drawGameOverWindow() -> void
     const auto change = isMine or not hasBonus ? -window.penalty : window.bonus;
     const auto changeColor = isMine ? redColor() : hasBonus ? greenColor() : color;
     const auto leadFormat = std::invoke([&] {
-        if (isMine) { return isAbandoned ? GameText::YouAbandonedTheGame : GameText::YourTimeRanOut; }
-        if (isAbandoned) { return GameText::PlayerAbandonedTheGame; }
-        return hasPenalty ? GameText::PlayerLostOnTime : GameText::PlayerTimeRanOut;
+        if (isAbandoned) { return isMe ? GameText::YouAbandonedTheGame : GameText::PlayerAbandonedTheGame; }
+        if (hasPenalty) { return isMe ? GameText::YouLostOnTime : GameText::PlayerLostOnTime; }
+        return isMe ? GameText::YourTimeRanOut : GameText::PlayerTimeRanOut;
     });
     const auto endFormat = std::invoke([&] {
         if (not hasPenalty) { return GameText::GameEndsWithCurrentResults; }
         return isMine or hasBonus ? GameText::MmrAfterDealsForMe : GameText::PenaltyAfterDealsForPlayer;
     });
-    const auto wrap = [&](const GameText text) {
-        return wrapWithName(font, fontSize, ctx().localizeText(text), window.playerName, color, yellowColor(), textW);
+    const auto wrap = [&](const GameText text, const ColoredLine& tail = {}) {
+        return wrapWithName(
+            font, fontSize, ctx().localizeText(text), window.playerName, color, yellowColor(), textW, tail);
     };
     const auto leadLines = wrap(leadFormat);
-    const auto endLines = wrap(endFormat);
+    const auto endLines = hasPenalty ? wrap(endFormat, mmrChangeRuns(change, changeColor, color)) : wrap(endFormat);
     const auto lines
         = [&](const std::vector<ColoredLine>& part) { return lineH * static_cast<float>(std::size(part)); };
-    const auto penaltyGap = layout::Gap * 0.5f;
-    const auto penaltyH = hasPenalty ? penaltyGap + mmrChangeHeight(change) : 0.f;
-    const auto height = roundedWindowUi::HeaderH
-        + pad * 2.f
-        + layout::Gap * 2.f
-        + lines(leadLines)
-        + lines(endLines)
-        + penaltyH
-        + rowH;
-    window.rect = r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
-    const auto title = isAbandoned ? GameText::GameOver
-        : isMine                   ? GameText::YouLostOnTimeTitle
-        : hasPenalty               ? GameText::LostOnTimeTitle
-                                   : GameText::TimeIsUpTitle;
+    const auto height
+        = roundedWindowUi::HeaderH + pad * 2.f + layout::Gap * 2.f + lines(leadLines) + lines(endLines) + rowH;
+    // At the table it stands over the upper part of the score sheet, clear of the final results around its middle:
+    // centered a quarter of the sheet down. In the lobby where its pop-ups are.
+    const auto sheet = scoreSheetRect();
+    const auto pos = ctx().isGameStarted
+        ? r::Vector2{sheet.x + (sheet.width - width) * 0.5f, sheet.y + sheet.height * 0.25f - height * 0.5f}
+        : dialogPos(width, height);
+    window.rect = r::Rectangle{pos, r::Vector2{width, height}};
+    // the title is the same for everyone at the table, the icon tells why the game is over
+    const auto title = GameText::GameOver;
     if (roundedWindowUi::drawChrome(WindowId::GameOver, window.rect, title, icon)) {
         window.isVisible = false;
         return;
     }
     auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
     y = drawCenteredLines(font, fontSize, leadLines, window.rect, y, lineH) + layout::Gap;
-    y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH);
-    if (hasPenalty) { y = drawMmrChange(change, changeColor, window.rect, y + penaltyGap); }
-    y += layout::Gap;
+    y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH) + layout::Gap;
     static constexpr auto buttonW = layout::ButtonW;
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
     const auto isOk = withGuiFont(ctx().fontS, [&] {
@@ -14042,14 +14040,14 @@ auto drawPhrasesMenu() -> void
     }
     const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
     const auto phrasesToShow = std::min(PhrasesMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
-    const auto phrasesListViewH = PhrasesMenu::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
+    const auto phrasesListViewH = phrases_layout::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
     // SEND under the panel, as wide as the window's content, as PROFILE in the settings
     const auto sendButton = r::Rectangle{
         menu.windowBoxPos.x + Pad,
         phrasesListView.y + phrasesListViewH + PanelPad + Gap,
         PhrasesMenu::windowBoxW - Pad * 2.f,
         layout::ControlH};
-    const auto height = PhrasesMenu::windowBoxH(phrasesListViewH);
+    const auto height = phrases_layout::windowBoxH(phrasesListViewH);
     menu.windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, PhrasesMenu::windowBoxW, height};
     const auto palette = currentPalette();
     if (drawChrome(WindowId::Phrases, menu.windowBox, GameText::Phrases, PhrasesIcon, CloseButton::Enabled, &palette)) {
@@ -15148,7 +15146,6 @@ auto drawLadderStandings(const LadderStandings& board) -> void
 {
     static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
-    static constexpr auto maxVisibleRows = 10;
     static constexpr auto captionH = rowH * 0.8f;
     auto& menu = ctx().ladderMenu;
     withGuiFont(ctx().fontS, [&] {
@@ -15185,18 +15182,20 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         const auto empty = std::empty(top) ? ctx().localizeText(GameText::NobodyRanked) : std::string{};
         const auto topCaption = ctx().localizeText(GameText::TopOfSeason);
         const auto tableCaption = ctx().localizeText(GameText::YourTable);
-        const auto visibleTop = std::clamp(static_cast<int>(std::ssize(top)), 1, maxVisibleRows);
         // as wide as the settings, in the same column: the names are short (`MaxPlayerNameLength`)
         constexpr auto windowW = SettingsMenu::windowBoxW;
         const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
-        const auto windowH = roundedWindowUi::HeaderH
+        const auto restH = roundedWindowUi::HeaderH
             + pad * 2.f
             + captionH
-            + rowH * static_cast<float>(visibleTop)
             + rowH * 0.5f
             + captionH
             + rowH * static_cast<float>(std::ssize(table))
             + footerH;
+        // the best of the season scroll in what is left of `MaxWindowBoxH`, a row at least
+        const auto allTopH = rowH * static_cast<float>(std::max(1z, std::ssize(top)));
+        const auto topH = std::clamp(LadderMenu::MaxWindowBoxH - restH, rowH, allTopH);
+        const auto windowH = restH + topH;
         const auto windowBox = menu.placeWindowBox(windowW, windowH);
         if (roundedWindowUi::drawChrome(WindowId::Ladder, windowBox, title, LadderIcon)) {
             menu.isVisible = false;
@@ -15254,9 +15253,8 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         const auto captionY = windowBox.y + roundedWindowUi::HeaderH + pad;
         drawCaption(topCaption, captionY);
         const auto topY = captionY + captionH;
-        const auto panel
-            = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, rowH * static_cast<float>(visibleTop)};
-        if (std::ssize(top) > maxVisibleRows) {
+        const auto panel = r::Rectangle{left - pad * 0.5f, topY, right - left + pad, topH};
+        if (topH < allTopH) {
             const auto content
                 = r::Rectangle{panel.x, panel.y, panel.width - rowH, rowH * static_cast<float>(std::ssize(top))};
             roundedWindowUi::drawScrollPanel(panel, content, menu.scroll, menu.scrollView);
@@ -15285,7 +15283,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         }
         EndScissorMode();
         // the footer under a line: where the player stands in the season
-        auto y = topY + rowH * static_cast<float>(visibleTop);
+        auto y = topY + topH;
         if (not std::empty(footer)) {
             y += rowH * 0.25f;
             DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
@@ -15934,7 +15932,11 @@ auto drawClocks() -> void
     const auto left = leftButtons == 0
         ? BorderMargin
         : toolbarButtonRect(leftButtons, false, false).x + ToolbarButtonSize + ToolbarButtonGap;
-    const auto box = r::Rectangle{left, BorderMargin, width, ToolbarButtonSize};
+    // with the voice controls, the chip ends in line with the windows of the left column under it (the voice volume),
+    // its clocks in the middle
+    const auto boxW = ctx().hasSubscription ? std::max(width, layout::LeftX + layout::DialogW - left) : width;
+    const auto box = r::Rectangle{left, BorderMargin, boxW, ToolbarButtonSize};
+    const auto contentX = box.x + (boxW - width) * 0.5f + padX;
 
     const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
@@ -15957,12 +15959,13 @@ auto drawClocks() -> void
         return sceneOwnsMouse() and mouse.CheckCollision(r::Rectangle{left, box.y, right - left, box.height});
     };
 
-    // where the time of the game begins, and where its hover begins: the left edge of the chip without the time of day
-    auto gameLeft = box.x + padX;
+    // where the time of the game begins, and where its hover begins: the start of the clocks and the left edge of the
+    // chip without the time of day
+    auto gameLeft = contentX;
     auto gameHoverLeft = box.x;
     if (showsTime) {
-        const auto timeRight = drawClock(box.x + padX, ClockIcon, Fade(textColor, 0.7f), timeText, textColor);
-        if (hovers(box.x, timeRight + (showsGame ? dividerGap : padX))) {
+        const auto timeRight = drawClock(contentX, ClockIcon, Fade(textColor, 0.7f), timeText, textColor);
+        if (hovers(box.x, showsGame ? timeRight + dividerGap : box.x + box.width)) {
             ctx().tooltip = ctx().localizeText(GameText::TimeOfDay);
         }
         if (not showsGame) { return; }

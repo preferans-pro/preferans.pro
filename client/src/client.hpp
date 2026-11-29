@@ -479,15 +479,9 @@ enum class GameLang : std::size_t {
         "If the turn time runs out, you lose on time",                                                                 \
         "Якщо час ходу вичерпається, ви програєте за часом",                                                           \
         "Если время хода истечёт, вы проиграете по времени")                                                           \
-    PREF_X(YouLostOnTimeTitle, "YOU LOST ON TIME", "ВИ ПРОГРАЛИ ЗА ЧАСОМ", "ВЫ ПРОИГРАЛИ ПО ВРЕМЕНИ")                  \
-    PREF_X(LostOnTimeTitle, "LOST ON TIME", "ПРОГРАШ ЗА ЧАСОМ", "ПРОИГРЫШ ПО ВРЕМЕНИ")                                 \
-    PREF_X(TimeIsUpTitle, "TIME IS UP", "ЧАС ВИЧЕРПАНО", "ВРЕМЯ ВЫШЛО")                                                 \
     PREF_X(PlayerTimeRanOut, "{}’s time ran out.", "Час гравця {} вичерпано.", "Время игрока {} истекло.")              \
-    PREF_X(                                                                                                            \
-        YourTimeRanOut,                                                                                                \
-        "Your turn time and bonus time ran out.",                                                                      \
-        "Ваш час ходу та бонусний час вичерпано.",                                                                     \
-        "Ваше время хода и бонусное время истекли.")                                                                   \
+    PREF_X(YouLostOnTime, "You lost on time.", "Ви програли за часом.", "Вы проиграли по времени.")                         \
+    PREF_X(YourTimeRanOut, "Your time ran out.", "Ваш час вичерпано.", "Ваше время истекло.")                          \
     PREF_X(PlayerLostOnTime, "{} lost on time.", "{} програв(ла) за часом.", "{} проиграл(а) по времени.")             \
     PREF_X(MmrPenalty, "−{} MMR", "−{} рейтингу", "−{} рейтинга")                                                                \
     PREF_X(MmrBonus, "+{} MMR", "+{} рейтингу", "+{} рейтинга")                                                                  \
