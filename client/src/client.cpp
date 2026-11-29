@@ -1116,19 +1116,6 @@ struct AvatarTexture {
     std::optional<r::Texture> texture;
 };
 
-struct PlayerLeftPopUp {
-    bool isVisible{};
-    std::string playerName;
-    double visibleUntil{};
-
-    auto clear() -> void
-    {
-        isVisible = {};
-        playerName = {};
-        visibleUntil = {};
-    }
-};
-
 struct MiserCardsPanel {
     bool isVisible{};
     std::vector<CardName> remaining;
@@ -1509,13 +1496,17 @@ struct TimeControl {
     { notice = {.title = title, .text = text, .isWarning = isWarning, .since = now, .until = now + 4.0}; }
 };
 
-// The player who lost on time, and what it cost them, told to everyone at the table (LostOnTime) until they close it
-struct LostOnTimeWindow {
+// A game that ends before its last deal, because a player has run out of time (LostOnTime) or has left it
+// (PlayerLeft), told to everyone at the table until they close it: who, and what it costs them in a match
+struct GameOverWindow {
+    enum class Reason : std::uint8_t { LostOnTime, Left };
+
     bool isVisible{};
+    Reason reason = Reason::LostOnTime;
     PlayerId playerId;
     PlayerName playerName;
     std::int32_t penalty{};
-    r::Rectangle rect; // where it is, see `drawLostOnTimeWindow`
+    r::Rectangle rect; // where it is, see `drawGameOverWindow`
 };
 
 struct GameInput {
@@ -1548,8 +1539,7 @@ enum class WindowId : std::uint8_t {
     FindFriends, // the search of users to ask to be friends, opened from the friends panel
     Profile, // the avatar, the name and the password of the player, opened from the settings
     TalonDiscard, // the confirmation of the discard, or of going down three tricks
-    PlayerLeft,
-    LostOnTime, // a player has run out of time: the game is over
+    GameOver, // a player has run out of time or has left: the game is over
     PartyPopUp, // an invitation to a party, or a notice about the party
     Announcement, // of the administrators: to everyone, or a message or a warning to the player
     Count,
@@ -1829,7 +1819,6 @@ struct Context {
     LoginTerms loginTerms;
     // the player has just accepted the terms of use at a login: the login is asked for again, saying so
     bool acceptTermsOnLogin{};
-    PlayerLeftPopUp playerLeftPopUp;
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
     PartyKind partyKind = PartyKind::PARTY; // a party, or solo players who look for a match
@@ -1850,7 +1839,7 @@ struct Context {
     GamePause gamePause;
     GameClock gameClock;
     TimeControl timeControl;
-    LostOnTimeWindow lostOnTimeWindow;
+    GameOverWindow gameOverWindow;
     GameInput gameInput;
     WindowStack windows;
     Ping ping;
@@ -4835,10 +4824,25 @@ auto handlePlayerLeft(const Message& msg) -> void
     ctx().gameInput = {};
     const auto playerId = std::string{playerLeft->player_id()};
     PREF_DD(playerId);
+    // The one who left a game is told so too (with what it costs them), and their next table tells them the rest
+    if (playerId == ctx().myPlayerId) {
+        ctx().gameOverWindow
+            = {.isVisible = true,
+               .reason = GameOverWindow::Reason::Left,
+               .playerId = playerId,
+               .playerName = ctx().myPlayer().name,
+               .penalty = playerLeft->mmr_penalty(),
+               .rect = {}};
+        return;
+    }
     if (ctx().isGameStarted) {
-        ctx().playerLeftPopUp.isVisible = true;
-        ctx().playerLeftPopUp.playerName = std::move(ctx().player(playerId).name);
-        ctx().playerLeftPopUp.visibleUntil = ctx().window.GetTime() + 3.0; // show for 3s
+        ctx().gameOverWindow
+            = {.isVisible = true,
+               .reason = GameOverWindow::Reason::Left,
+               .playerId = playerId,
+               .playerName = ctx().player(playerId).name,
+               .penalty = playerLeft->mmr_penalty(),
+               .rect = {}};
     }
     // The cached snapshot may still place the departing player at this table.
     for (auto& f : ctx().friendsPanel.friends) {
@@ -5179,7 +5183,7 @@ auto handleDealCards(const Message& msg) -> void
         waitFor(3s, [isSameGame] {
             if (not isSameGame()) { return; }
             ctx().isGameStarted = true;
-            ctx().lostOnTimeWindow.isVisible = false; // of the game before
+            ctx().gameOverWindow.isVisible = false; // of the game before
             resetReadyCheck();
             playSound(ctx().sound.gameStarted);
             playSound(ctx().sound.dealCards);
@@ -5575,13 +5579,15 @@ auto handleLostOnTime(const Message& msg) -> void
     if (control.playerId == playerId) { control.turnLeft = 0.0; }
     control.notice = {};
     const auto it = ctx().players.find(playerId);
-    ctx().lostOnTimeWindow
+    ctx().gameOverWindow
         = {.isVisible = true,
+           .reason = GameOverWindow::Reason::LostOnTime,
            .playerId = playerId,
            .playerName = it != std::end(ctx().players) ? it->second.name : PlayerName{},
            .penalty = lost->mmr_penalty(),
            .rect = {}};
-    if (playerId == ctx().myPlayerId) { playSound(ctx().sound.noBonusTimeLeft); }
+    // the one who ran out hears it in a match only, where it costs them
+    if (playerId == ctx().myPlayerId and lost->mmr_penalty() > 0) { playSound(ctx().sound.noBonusTimeLeft); }
 }
 
 auto handleGameState(const Message& msg) -> void
@@ -7981,12 +7987,171 @@ auto drawLoginTerms(const float reservedTop) -> void
     return {sheet.x, sheet.y, sheetS, sheetS};
 }
 
+// A run of a line of text in one color
+struct ColoredRun {
+    std::string text;
+    r::Color color;
+};
+using ColoredLine = std::vector<ColoredRun>;
+
+// `format` with `name` for its "{}", in lines of `width` at most (broken between the words), in `color` but for the
+// words of the name, which are in `nameColor`, wherever the lines break
+[[nodiscard]] auto wrapWithName(
+    const r::Font& font,
+    const float fontSize,
+    const std::string_view format,
+    const std::string_view name,
+    const r::Color color,
+    const r::Color nameColor,
+    const float width) -> std::vector<ColoredLine>
+{
+    const auto namePos = format.find("{}");
+    auto runs = ColoredLine{};
+    if (namePos == std::string_view::npos) {
+        runs.push_back({std::string{format}, color});
+    } else {
+        runs.push_back({std::string{format.substr(0, namePos)}, color});
+        runs.push_back({std::string{name}, nameColor});
+        runs.push_back({std::string{format.substr(namePos + 2)}, color});
+    }
+    // the words, each one made of the runs of its letters
+    auto words = std::vector<ColoredLine>{{}};
+    for (const auto& [text, runColor] : runs) {
+        for (const auto c : text) {
+            if (c == ' ') {
+                if (not std::empty(words.back())) { words.emplace_back(); }
+                continue;
+            }
+            auto& word = words.back();
+            if (std::empty(word) or word.back().color != runColor) { word.push_back({{}, runColor}); }
+            word.back().text += c;
+        }
+    }
+    if (std::empty(words.back())) { words.pop_back(); }
+    const auto textOf = [](const ColoredLine& line) {
+        auto result = std::string{};
+        for (const auto& run : line) { result += run.text; }
+        return result;
+    };
+    auto result = std::vector<ColoredLine>{};
+    auto line = ColoredLine{};
+    for (const auto& word : words) {
+        auto candidate = line;
+        if (not std::empty(candidate)) { candidate.push_back({" ", color}); }
+        candidate.insert(std::end(candidate), std::begin(word), std::end(word));
+        if (not std::empty(line) and font.MeasureText(textOf(candidate), fontSize, FontSpacing).x > width) {
+            result.push_back(std::move(line));
+            line = word;
+        } else {
+            line = std::move(candidate);
+        }
+    }
+    if (not std::empty(line)) { result.push_back(std::move(line)); }
+    // the neighbouring runs of one color are drawn as one
+    for (auto& each : result) {
+        auto merged = ColoredLine{};
+        for (auto& run : each) {
+            if (not std::empty(merged) and merged.back().color == run.color) {
+                merged.back().text += run.text;
+            } else {
+                merged.push_back(std::move(run));
+            }
+        }
+        each = std::move(merged);
+    }
+    return result;
+}
+
+// The lines of `part` centered in `box`, from `y` on, each run in its color; returns where they end
+auto drawCenteredLines(
+    const r::Font& font,
+    const float fontSize,
+    const std::vector<ColoredLine>& part,
+    const r::Rectangle& box,
+    float y,
+    const float lineH) -> float
+{
+    for (const auto& line : part) {
+        auto lineW = 0.f;
+        for (const auto& run : line) { lineW += font.MeasureText(run.text, fontSize, FontSpacing).x; }
+        // the spacing between the runs, as between the letters of one text
+        lineW += FontSpacing * static_cast<float>(std::ssize(line) - 1);
+        auto x = box.x + (box.width - lineW) * 0.5f;
+        for (const auto& [text, runColor] : line) {
+            font.DrawText(text, {x, y}, fontSize, FontSpacing, runColor);
+            x += font.MeasureText(text, fontSize, FontSpacing).x + FontSpacing;
+        }
+        y += lineH;
+    }
+    return y;
+}
+
+// A penalty of MMR as the windows of the end of a game tell it: large, after the sign of the window
+[[nodiscard]] auto mmrPenaltyText(const std::int32_t penalty) -> std::string
+{ return fmt::format(fmt::runtime(ctx().localizeText(GameText::MmrPenalty)), penalty); }
+
+[[nodiscard]] auto mmrPenaltyHeight(const std::int32_t penalty) -> float
+{ return ctx().fontM.MeasureText(mmrPenaltyText(penalty), ctx().fontSizeM(), FontSpacing).y; }
+
+// Draws it centered in `box` at `y`, in `color` (red for the one who pays it); returns where it ends
+auto drawMmrPenalty(
+    const char* icon, const std::int32_t penalty, const r::Color color, const r::Rectangle& box, const float y) -> float
+{
+    const auto text = mmrPenaltyText(penalty);
+    const auto& font = ctx().fontM;
+    const auto size = ctx().fontSizeM();
+    const auto extent = font.MeasureText(text, size, FontSpacing);
+    const auto& icons = ctx().fontAwesome;
+    const auto iconSize = static_cast<float>(icons.baseSize);
+    const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
+    const auto iconGap = extent.y * 0.3f;
+    const auto rowX = box.x + (box.width - (iconExtent.x + iconGap + extent.x)) * 0.5f;
+    icons.DrawText(icon, {rowX, y + (extent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, color);
+    font.DrawText(text, {rowX + iconExtent.x + iconGap, y}, size, FontSpacing, color);
+    return y + extent.y;
+}
+
+// The question before abandoning a game: whether to, that the game ends for everyone with the deals played, and what
+// it costs in a match, large and red with the sign of leaving, as the window after it tells the others (nothing in a
+// party)
+struct AbandonQuestion {
+    std::vector<ColoredLine> question;
+    std::vector<ColoredLine> lines;
+    std::int32_t penalty{};
+    float height{};
+};
+
+[[nodiscard]] auto abandonQuestion() -> AbandonQuestion
+{
+    using namespace roundedWindowUi;
+    const auto& font = ctx().fontS;
+    const auto fontSize = ctx().fontSizeS();
+    const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto textW = LogoutMessage::windowBoxW - layout::Pad * 2.f;
+    const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto wrap = [&](const GameText text) {
+        return wrapWithName(font, fontSize, ctx().localizeText(text), {}, color, color, textW);
+    };
+    auto result = AbandonQuestion{};
+    result.penalty = ctx().partyKind == PartyKind::MATCH ? AbandonmentPenalty : 0;
+    result.question = wrap(GameText::AbandonGameQuestion);
+    result.lines = wrap(GameText::AbandonEndsGame);
+    const auto last = wrap(result.penalty > 0 ? GameText::AbandonPenaltyForMe : GameText::NoMmrPenalty);
+    result.lines.insert(std::end(result.lines), std::begin(last), std::end(last));
+    const auto lines = static_cast<float>(std::size(result.question) + std::size(result.lines));
+    result.height = HeaderH
+        + layout::Pad * 2.f
+        + lineH * lines
+        + Gap * 2.f
+        + (result.penalty > 0 ? Gap * 0.5f + mmrPenaltyHeight(result.penalty) : 0.f)
+        + layout::ControlH;
+    return result;
+}
+
 [[nodiscard]] auto logoutMessageRect() noexcept -> r::Rectangle
 {
     auto rect = makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos);
-    if (ctx().logoutMessage.mode == LogoutMode::LeaveGame and ctx().partyKind == PartyKind::MATCH) {
-        rect.height += ctx().fontSizeS() * 1.5f; // one extra line for the penalty
-    }
+    if (ctx().logoutMessage.mode == LogoutMode::LeaveGame) { rect.height = abandonQuestion().height; }
     return rect;
 }
 
@@ -8026,8 +8191,8 @@ auto drawLoginTerms(const float reservedTop) -> void
     return rect;
 }
 
-// where `drawPlayerLeftPopUp` draws it
-[[nodiscard]] auto playerLeftPopUpRect() noexcept -> r::Rectangle
+// Where a message box goes at the table: where its decisions are
+[[nodiscard]] auto tableMessageBoxRect() noexcept -> r::Rectangle
 {
     return makeMessageBoxRectFromTopLeft(
         layout::tableQuestion(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH));
@@ -8070,7 +8235,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     clearGamePause();
     ctx().leavesMatch = false;
     ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
-    ctx().lostOnTimeWindow = {};
+    ctx().gameOverWindow = {};
     ctx().sound.stopAllMusic();
     ctx().clear();
     ctx().scoreSheet.clear();
@@ -8098,16 +8263,35 @@ auto drawLogoutMessage() -> void
         return;
     }
     const auto isLeaving = message.mode == LogoutMode::LeaveGame;
+    const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        const auto title = isLeaving ? GameText::LeaveGameTitle : GameText::LogOut;
-        const auto leaveText
-            = ctx().partyKind == PartyKind::MATCH ? GameText::LeaveMatchConfirm : GameText::LeaveGameConfirm;
-        const auto text = ctx().localizeText(isLeaving ? leaveText : GameText::LogOutOfTheAccount);
-        const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
+        if (isLeaving) {
+            // the text drawn by hand, the buttons by the message box, which is given no text
+            const auto rect = logoutMessageRect();
+            const auto clickedBox = roundedWindowUi::drawMessageBox(
+                WindowId::Logout, rect, GameText::LeaveGameTitle, {}, buttons, LeaveGameIcon);
+            if (clickedBox == 0) { return clickedBox; } // closed
+            const auto question = abandonQuestion();
+            const auto& font = ctx().fontS;
+            const auto fontSize = ctx().fontSizeS();
+            const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+            auto y = rect.y + roundedWindowUi::HeaderH + layout::Pad;
+            y = drawCenteredLines(font, fontSize, question.question, rect, y, lineH) + roundedWindowUi::Gap;
+            y = drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
+            if (question.penalty > 0) {
+                drawMmrPenalty(LeaveGameIcon, question.penalty, redColor(), rect, y + roundedWindowUi::Gap * 0.5f);
+            }
+            return clickedBox;
+        }
         // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
         return withGuiStyle(DEFAULT, TEXT_LINE_SPACING, static_cast<int>(getGuiTextSize() * 1.5f), [&] {
             return roundedWindowUi::drawMessageBox(
-                WindowId::Logout, logoutMessageRect(), title, text, buttons, isLeaving ? LeaveGameIcon : LogoutIcon);
+                WindowId::Logout,
+                logoutMessageRect(),
+                GameText::LogOut,
+                std::string{ctx().localizeText(GameText::LogOutOfTheAccount)},
+                buttons,
+                LogoutIcon);
         });
     });
     if (clicked == PREF_NO_CLICK) { return; }
@@ -8585,66 +8769,59 @@ auto drawProfileWindow() -> void
     }
 }
 
-auto drawPlayerLeftPopUp() -> void
+// The property of a label whose color the name of the player whose turn it is takes, in the scheme
+[[nodiscard]] auto turnNameColorProperty() -> int
 {
-    // Enter is OK, Escape closes it as well (see `windowTable`)
-    if (hasKeyboard(WindowId::PlayerLeft) and r::Keyboard::IsKeyPressed(KEY_ENTER)) {
-        ctx().playerLeftPopUp.isVisible = false;
-    }
-    if (not ctx().playerLeftPopUp.isVisible or not ctx().isLoggedIn) { return; }
-    if (ctx().window.GetTime() >= ctx().playerLeftPopUp.visibleUntil) {
-        ctx().playerLeftPopUp.clear();
-        return;
-    }
-    const auto message
-        = fmt::format("{} {}", ctx().playerLeftPopUp.playerName, ctx().localizeText(GameText::PlayerLeftTheGame));
-    const auto clicked = withGuiFont(ctx().fontS, [&] {
-        return roundedWindowUi::drawMessageBox(
-            WindowId::PlayerLeft,
-            playerLeftPopUpRect(),
-            GameText::GameOver,
-            message,
-            ctx().localizeText(GameText::Ok),
-            LeaveGameIcon);
-    });
-    if (clicked == PREF_NO_CLICK) { return; }
-    ctx().playerLeftPopUp.clear();
+    const auto& scheme = ctx().settingsMenu.loadedColorScheme;
+    if (scheme == "dracula") { return TEXT_COLOR_FOCUSED; }
+    if (scheme == "jungle") { return TEXT_COLOR_PRESSED; }
+    if (scheme == "lavanda") { return BASE_COLOR_FOCUSED; }
+    if (scheme == "bluish") { return TEXT_COLOR_PRESSED; }
+    return BASE_COLOR_PRESSED;
 }
 
-// Who has lost on time, to everyone at the table: what it costs them in a match (nothing more in a party), and that
-// the game ends with the deals played so far. OK under it; Enter and Escape close it too.
-auto drawLostOnTimeWindow() -> void
+// Who has lost on time or left the game, to everyone at the table: what it costs them in a match (nothing in a party),
+// and that the game ends with the deals played so far. OK under it; Enter and Escape close it too.
+auto drawGameOverWindow() -> void
 {
-    auto& window = ctx().lostOnTimeWindow;
-    if (hasKeyboard(WindowId::LostOnTime) and r::Keyboard::IsKeyPressed(KEY_ENTER)) { window.isVisible = false; }
+    auto& window = ctx().gameOverWindow;
+    if (hasKeyboard(WindowId::GameOver) and r::Keyboard::IsKeyPressed(KEY_ENTER)) { window.isVisible = false; }
     if (not window.isVisible or not ctx().isLoggedIn) { return; }
     static constexpr auto pad = layout::Pad;
     static constexpr auto rowH = layout::ControlH;
     static constexpr auto width = layout::DialogW;
-    const auto isMine = window.playerId == ctx().myPlayerId;
+    // A match punishes the one who ran out or left, who is told so; a party of friends doesn't, and everyone is told
+    // the same of the one who ran out. The one who leaves is told that they did, in a party too: they chose it.
+    const auto isLeft = window.reason == GameOverWindow::Reason::Left;
+    const auto icon = isLeft ? LeaveGameIcon : HourglassEndIcon;
     const auto hasPenalty = window.penalty > 0;
+    const auto isMine = window.playerId == ctx().myPlayerId and (hasPenalty or isLeft);
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
     const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto textW = width - pad * 2.f;
-    const auto lead = isMine
-        ? ctx().localizeText(GameText::YourTimeRanOut)
-        : fmt::format(fmt::runtime(ctx().localizeText(GameText::PlayerLostOnTime)), window.playerName);
-    const auto leadLines = wrapText(font, fontSize, lead, textW);
-    const auto endLines = wrapText(font, fontSize, ctx().localizeText(GameText::GameEndsWithCurrentResults), textW);
-    // the penalty in a match: large and red, with the hourglass, what it is on top of under it
-    const auto penaltyText = fmt::format(fmt::runtime(ctx().localizeText(GameText::LostOnTimePenalty)), window.penalty);
-    const auto noteLines = wrapText(font, fontSize, ctx().localizeText(GameText::LostOnTimePenaltyNote), textW);
-    const auto& penaltyFont = ctx().fontM;
-    const auto penaltySize = ctx().fontSizeM();
-    const auto penaltyExtent = penaltyFont.MeasureText(penaltyText, penaltySize, FontSpacing);
-    const auto& icons = ctx().fontAwesome;
-    const auto iconSize = static_cast<float>(icons.baseSize);
-    const auto iconExtent = icons.MeasureText(HourglassEndIcon, iconSize, 0.f);
-    const auto iconGap = penaltyExtent.y * 0.3f;
+    // Who ran out or left, and how the game ends: with the deals played, and in a match with the penalty on top of
+    // them, which is said before it and ends the window, large with the sign of the window (red for the one who pays
+    // it), so that nothing after it reads as the whole result. The name, wherever it is, in yellow: it is what matters.
+    const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto leadFormat = std::invoke([&] {
+        if (isMine) { return isLeft ? GameText::YouLeftTheGame : GameText::YourTimeRanOut; }
+        if (isLeft) { return GameText::PlayerLeftTheGame; }
+        return hasPenalty ? GameText::PlayerLostOnTime : GameText::PlayerTimeRanOut;
+    });
+    const auto endFormat = std::invoke([&] {
+        if (not hasPenalty) { return GameText::GameEndsWithCurrentResults; }
+        return isMine ? GameText::PenaltyAfterDealsForMe : GameText::PenaltyAfterDealsForPlayer;
+    });
+    const auto wrap = [&](const GameText text) {
+        return wrapWithName(font, fontSize, ctx().localizeText(text), window.playerName, color, yellowColor(), textW);
+    };
+    const auto leadLines = wrap(leadFormat);
+    const auto endLines = wrap(endFormat);
     const auto lines
-        = [&](const std::vector<std::string>& part) { return lineH * static_cast<float>(std::size(part)); };
-    const auto penaltyH = hasPenalty ? layout::Gap + penaltyExtent.y + lines(noteLines) : 0.f;
+        = [&](const std::vector<ColoredLine>& part) { return lineH * static_cast<float>(std::size(part)); };
+    const auto penaltyGap = layout::Gap * 0.5f;
+    const auto penaltyH = hasPenalty ? penaltyGap + mmrPenaltyHeight(window.penalty) : 0.f;
     const auto height = roundedWindowUi::HeaderH
         + pad * 2.f
         + layout::Gap * 2.f
@@ -8653,33 +8830,21 @@ auto drawLostOnTimeWindow() -> void
         + penaltyH
         + rowH;
     window.rect = r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
-    const auto title = isMine ? GameText::YouLostOnTimeTitle : GameText::LostOnTimeTitle;
-    if (roundedWindowUi::drawChrome(WindowId::LostOnTime, window.rect, title, HourglassEndIcon)) {
+    const auto title = isLeft ? GameText::GameOver
+        : isMine              ? GameText::YouLostOnTimeTitle
+        : hasPenalty          ? GameText::LostOnTimeTitle
+                              : GameText::TimeIsUpTitle;
+    if (roundedWindowUi::drawChrome(WindowId::GameOver, window.rect, title, icon)) {
         window.isVisible = false;
         return;
     }
-    const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
-    const auto drawCentered = [&](const std::vector<std::string>& part, const r::Color lineColor) {
-        for (const auto& line : part) {
-            const auto lineW = font.MeasureText(line, fontSize, FontSpacing).x;
-            font.DrawText(line, {window.rect.x + (width - lineW) * 0.5f, y}, fontSize, FontSpacing, lineColor);
-            y += lineH;
-        }
-    };
-    drawCentered(leadLines, color);
+    y = drawCenteredLines(font, fontSize, leadLines, window.rect, y, lineH) + layout::Gap;
+    y = drawCenteredLines(font, fontSize, endLines, window.rect, y, lineH);
     if (hasPenalty) {
-        y += layout::Gap;
-        const auto rowW = iconExtent.x + iconGap + penaltyExtent.x;
-        const auto rowX = window.rect.x + (width - rowW) * 0.5f;
-        icons.DrawText(
-            HourglassEndIcon, {rowX, y + (penaltyExtent.y - iconExtent.y) * 0.5f}, iconSize, 0.f, redColor());
-        penaltyFont.DrawText(penaltyText, {rowX + iconExtent.x + iconGap, y}, penaltySize, FontSpacing, redColor());
-        y += penaltyExtent.y;
-        drawCentered(noteLines, Fade(color, 0.75f));
+        // red for the one who pays it; the others lose nothing, and a glance at red would tell them otherwise
+        y = drawMmrPenalty(icon, window.penalty, isMine ? redColor() : color, window.rect, y + penaltyGap);
     }
-    y += layout::Gap;
-    drawCentered(endLines, color);
     y += layout::Gap;
     static constexpr auto buttonW = layout::ButtonW;
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
@@ -9821,9 +9986,9 @@ auto drawFindFriendsWindow() -> void
 [[nodiscard]] auto isLeaveRefusal() -> bool
 { return ctx().partyNotice.title == GameText::LeaveGameTitle; }
 
-// at the table there is no place between the title and the players: as the pop-up of a player who has left
+// at the table there is no place between the title and the players: where its decisions are
 [[nodiscard]] auto partyPopUpRect() -> r::Rectangle
-{ return ctx().isGameStarted ? playerLeftPopUpRect() : lobbyPopUpRect(); }
+{ return ctx().isGameStarted ? tableMessageBoxRect() : lobbyPopUpRect(); }
 
 auto drawPartyPopUp(const std::string& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
     -> int
@@ -10199,18 +10364,19 @@ auto drawClockRing(const ClockLook& look, const r::Vector2 center, const float r
 // The rim of the background around a mark on the circle of a player, which parts it from the circle under it
 inline constexpr auto CircleMarkRim = 3.f;
 
-// Where a mark on the circle of a player goes (their time, the pause): on the top edge of the circle, centered over
-// it, but not over the middle of the gap to the name beside it (`nameSide`: -1 at the left, 1 at the right), and on the
-// screen. It stays off the cards, which are under the names.
-[[nodiscard]] auto circleMarkBox(
-    const r::Vector2 center, const float radius, const float width, const float height, const float nameSide)
+// Where a mark on the circle of a player goes (their time, the pause): above the circle and its ring, off the picture
+// and the name beside it, centered over the circle, and on the screen, under the toolbar at the top. It stays off the
+// cards, which are under the names.
+[[nodiscard]] auto circleMarkBox(const r::Vector2 center, const float radius, const float width, const float height)
     -> r::Rectangle
 {
-    const auto reach = radius * (1.f + PlayerPictureGap / PlayerPictureSide);
-    const auto centered = center.x - width * 0.5f;
-    const auto x = nameSide > 0.f ? std::min(centered, center.x + reach - width) : std::max(centered, center.x - reach);
+    const auto x = center.x - width * 0.5f;
     const auto margin = BorderMargin * 0.5f;
-    return {std::clamp(x, margin, VirtualW - margin - width), center.y - radius - height * 0.5f, width, height};
+    // a gap of the rim between the ring and the mark, as between the mark and the toolbar
+    const auto above = center.y - playerRingOuterRadius(radius) - CircleMarkRim * 2.f - height;
+    const auto toolbarBottom = BorderMargin + ToolbarButtonSize + CircleMarkRim * 2.f;
+    const auto y = std::min(std::max(above, toolbarBottom), center.y - radius - height * 0.5f);
+    return {std::clamp(x, margin, VirtualW - margin - width), y, width, height};
 }
 
 [[nodiscard]] constexpr auto withCircleMarkRim(const r::Rectangle& box) noexcept -> r::Rectangle
@@ -10226,8 +10392,7 @@ inline constexpr auto CircleMarkRim = 3.f;
 // circle of the one who paused): their bonus time with the hourglass, dim while it isn't used, in the color of the
 // bonus while it runs, red once there is none. While they act, the time of their turn before it, in the color of the
 // ring. Hovering a part tells what it is. Returns where it is, with its rim.
-auto drawTimeBadge(const Player& player, const r::Vector2 center, const float radius, const float nameSide)
-    -> std::optional<r::Rectangle>
+auto drawTimeBadge(const Player& player, const r::Vector2 center, const float radius) -> std::optional<r::Rectangle>
 {
     const auto& control = ctx().timeControl;
     if (not control.hasState or not ctx().isGameStarted) { return {}; }
@@ -10253,7 +10418,7 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
     const auto turnW = showsTurn ? padX * 2.f + turnTextSize.x : 0.f;
     const auto bonusW = padX * 2.f + iconExtent.x + iconGap + bonusTextSize.x;
     const auto width = turnW + bonusW;
-    const auto box = circleMarkBox(center, radius, width, height, nameSide);
+    const auto box = circleMarkBox(center, radius, width, height);
     smooth::fillRoundedRectangle(withCircleMarkRim(box), 1.f, getGuiColor(BACKGROUND_COLOR));
     const auto neutralFill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto neutralText = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
@@ -10389,8 +10554,7 @@ auto drawTimeNotice() -> void
 // The mark of the player who paused the game: a pill on the top edge of their circle (where their time is otherwise,
 // see `circleMarkBox`) with the pause sign, and the seconds until their opponents may resume while the lockout lasts
 // (to everyone, the one who paused too), white on red. Hovering it tells who paused. Returns where it is, with its rim.
-auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius, const float nameSide)
-    -> std::optional<r::Rectangle>
+auto drawPauseMark(const Player& player, const r::Vector2 center, const float radius) -> std::optional<r::Rectangle>
 {
     const auto& pause = ctx().gamePause;
     if (pause.id == 0 or pause.pausedBy != player.id or ctx().isGameOver) { return {}; }
@@ -10409,7 +10573,7 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     const auto padX = (height - signW) * 0.5f;
     const auto innerGap = label.empty() ? 0.f : padX * 0.6f;
     const auto width = std::max(height, padX * 2.f + signW + innerGap + textW);
-    const auto box = circleMarkBox(center, radius, width, height, nameSide);
+    const auto box = circleMarkBox(center, radius, width, height);
     const auto fill = redColor();
     const auto mark = r::Color::White();
     // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
@@ -10433,10 +10597,9 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a ring: green while it is their turn
 // (not while the game is frozen), else yellow when they are the forehand. It takes no room beside the name, so a long
-// name doesn't push the hand aside (myNameWidth). On its top edge, the time of the player or the mark of the pause,
-// away from the name (`nameSide`: -1 at the left of the circle, 1 at the right): returns where that is, if anywhere.
-auto drawPlayerCircle(const Player& player, const r::Rectangle& dest, const float nameSide)
-    -> std::optional<r::Rectangle>
+// name doesn't push the hand aside (myNameWidth). Above it, the time of the player or the mark of the pause: returns
+// where that is, if anywhere.
+auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::optional<r::Rectangle>
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
@@ -10477,8 +10640,8 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest, const floa
         const auto thick = radius * PlayerRingThickness;
         smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
     }
-    const auto timeBadge = drawTimeBadge(player, center, radius, nameSide);
-    const auto pauseMark = drawPauseMark(player, center, radius, nameSide);
+    const auto timeBadge = drawTimeBadge(player, center, radius);
+    const auto pauseMark = drawPauseMark(player, center, radius);
     return pauseMark ? pauseMark : timeBadge;
 }
 
@@ -10489,15 +10652,7 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> PlayerNameLayout
 {
-    const auto turnColor = std::invoke([&] {
-        const auto& scheme = ctx().settingsMenu.loadedColorScheme;
-        if (scheme == "dracula") { return TEXT_COLOR_FOCUSED; }
-        if (scheme == "jungle") { return TEXT_COLOR_PRESSED; }
-        if (scheme == "jungle") { return BORDER_COLOR_PRESSED; }
-        if (scheme == "lavanda") { return BASE_COLOR_FOCUSED; }
-        if (scheme == "bluish") { return TEXT_COLOR_PRESSED; }
-        return BASE_COLOR_PRESSED;
-    });
+    const auto turnColor = turnNameColorProperty();
     const auto trick = animatedTrickCounter(player);
     const auto textSize = measureGuiText(player.name);
     // The name of an opponent is centered over their cards, at the edge of the screen. A long one is moved toward the
@@ -10526,7 +10681,7 @@ struct PlayerNameLayout {
         const auto radius = picture.width * 0.5f;
         const auto ringRadius = playerRingOuterRadius(radius);
         const auto avatarX = picture.x + radius;
-        const auto circleMark = drawPlayerCircle(player, picture, isAtRight ? -1.f : 1.f);
+        const auto circleMark = drawPlayerCircle(player, picture);
         if (player.disconnected and hasShift(shift, Shift::Vertical)) {
             // Dock the badge just above the name. Slide it away from the avatar if its rounded end would touch the
             // ring, and past the mark on top of the circle (which keeps to the other side); only lift it if the screen
@@ -14830,23 +14985,13 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .rect = [] { return talonDiscardPopUpRect(); },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().talonDiscardPopUp); }},
-    {.id = WindowId::PlayerLeft,
-     .isOpen = [] { return ctx().isLoggedIn and ctx().playerLeftPopUp.isVisible; },
-     .draw = [](float) { drawPlayerLeftPopUp(); },
-     .rect = [] { return playerLeftPopUpRect(); },
+    {.id = WindowId::GameOver,
+     .isOpen = [] { return ctx().isLoggedIn and ctx().gameOverWindow.isVisible; },
+     .draw = [](float) { drawGameOverWindow(); },
+     .rect = [] { return ctx().gameOverWindow.rect; },
      .close =
          [] {
-             ctx().playerLeftPopUp.isVisible = false;
-             return true;
-         },
-     .takesKeys = true}, // Enter is OK
-    {.id = WindowId::LostOnTime,
-     .isOpen = [] { return ctx().isLoggedIn and ctx().lostOnTimeWindow.isVisible; },
-     .draw = [](float) { drawLostOnTimeWindow(); },
-     .rect = [] { return ctx().lostOnTimeWindow.rect; },
-     .close =
-         [] {
-             ctx().lostOnTimeWindow.isVisible = false;
+             ctx().gameOverWindow.isVisible = false;
              return true;
          },
      .takesKeys = true}, // Enter is OK

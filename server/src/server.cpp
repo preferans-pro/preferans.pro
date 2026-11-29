@@ -640,7 +640,9 @@ auto clearGameState(Table& table) -> void
 
 // The seat of the player is given up in the shared state: the player is gone from the table, with the game of the
 // table, if any, and with the ready check, whose state is dropped at once, before anyone else can act on it
-auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bool penalize = false) -> task<>
+// Returns the MMR the player loses for it.
+auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bool penalize = false)
+    -> task<std::int32_t>
 {
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
@@ -651,12 +653,14 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
     table.players.erase(playerId);
     table.isClosed = isClosed;
     clearGameState(table);
-    if (penaltyGameId != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, penaltyGameId); }
-    co_await sendPlayerLeft(table, std::move(playerId));
+    const auto penalty = penaltyGameId != 0 ? AbandonmentPenalty : 0;
+    if (penalty != 0) { co_await table.shared.penalizeAbandonment(table.id, playerId, penaltyGameId, penalty); }
+    co_await sendPlayerLeft(table, std::move(playerId), penalty);
     co_await sendToAll(table, std::move(dealFinished));
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
     // solo again. After the game they have been told already.
     if (table.isMatchPlayed and isGameOn) { co_await sendLeaveMatch(table); }
+    co_return penalty;
 }
 
 // The player has run out of time: the game is over for everyone with the deals played so far, and in a match they lose
@@ -781,8 +785,14 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
         co_return moved;
     }
     // The seat is of that session still: the shared state has just checked, and gives a newer one of the player the
-    // seat at the other table. The one who leaves learns that the game is over from what the other table tells them.
-    co_await vacateSeat(table, session.playerId, moved->isClosed, std::holds_alternative<ToSolo>(target));
+    // seat at the other table. The one who leaves a game is told, as the others are, that they have left it and what it
+    // costs them; the rest they learn from what the other table tells them.
+    const auto ch = table.player(session.playerId).conn.ch;
+    // the game may have ended while the shared state was asked
+    const auto isLeavingGame = table.stage != GameStage::UNKNOWN or table.isGameStarting;
+    const auto penalty
+        = co_await vacateSeat(table, session.playerId, moved->isClosed, std::holds_alternative<ToSolo>(target));
+    if (isLeavingGame) { co_await sendToOne(ch, makePlayerLeft(table.id, session.playerId, penalty)); }
     co_await seatOpened(table);
     co_return moved;
 }

@@ -1053,8 +1053,7 @@ struct SharedState {
     // Apply the penalty to the latest score, after any deal already submitted by the table: for abandoning the game,
     // or for losing it on time.
     auto penalizeAbandonment(
-        const TableId tableId, const PlayerId playerId, const std::int32_t gameId, const std::int32_t penalty = 100)
-        -> task<>
+        const TableId tableId, const PlayerId playerId, const std::int32_t gameId, const std::int32_t penalty) -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (isStopping) { co_return; }

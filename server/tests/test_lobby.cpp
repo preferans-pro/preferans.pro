@@ -1190,6 +1190,13 @@ TEST_CASE("lobbies")
                     REQUIRE(table->phase() == TablePhase::Lobby);
                     requireSolo(anna);
                     REQUIRE(toldToLeave(anna) == 0);
+                    // the one who left is told, as the others are, that they left and what it costs them
+                    for (const auto* client : {&anna, &boris, &clara}) {
+                        const auto left = received<PlayerLeft>(*client);
+                        REQUIRE_FALSE(std::empty(left));
+                        REQUIRE(left.back().player_id() == anna.id);
+                        REQUIRE(left.back().mmr_penalty() == AbandonmentPenalty);
+                    }
                     for (const auto* client : {&boris, &clara}) {
                         REQUIRE(received<DealFinished>(*client).back().is_game_over());
                         REQUIRE(toldToLeave(*client) == 1);
@@ -2517,6 +2524,13 @@ TEST_CASE("the database")
         auto logout = makeFrom<Logout>(idOf("clara"));
         logout.set_auth_token(clients[2]->authToken);
         test.send(*clients[2], logout);
+        // the others are told what the one who abandoned the match loses
+        for (auto* client : {clients[0], clients[1]}) {
+            const auto left = received<PlayerLeft>(*client);
+            REQUIRE_FALSE(std::empty(left));
+            REQUIRE(left.back().player_id() == idOf("clara"));
+            REQUIRE(left.back().mmr_penalty() == AbandonmentPenalty);
+        }
         stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
 
         // the deal is in the database only: the server doesn't keep the deals
@@ -6120,6 +6134,9 @@ TEST_CASE("the pause holds the wait for a seat")
         logout.set_auth_token(anna.authToken);
         test.send(anna, logout);
         REQUIRE(isGameOver());
+        // a party has no penalty for leaving
+        REQUIRE(received<PlayerLeft>(clara).back().player_id() == anna.id);
+        REQUIRE(received<PlayerLeft>(clara).back().mmr_penalty() == 0);
         REQUIRE(waitUntil(test, [&] { return seatedIds(*table) == idsOf({"clara"}); }));
     }
 }

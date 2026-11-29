@@ -169,8 +169,9 @@ inline auto sendPlayerJoined(const Table& table, const PlayerSession& session) -
 inline auto sendPlayerUpdated(const Table& table, const Player& player) -> task<>
 { return sendToAll(table, makePlayerUpdated(table.id, player.id, player.name, player.avatarVersion)); }
 
-inline auto sendPlayerLeft(const Table& table, Player::Id playerId) -> task<>
-{ return sendToAll(table, makePlayerLeft(table.id, std::move(playerId))); }
+// `penalty`: what the player loses for abandoning the game, which the others are told
+inline auto sendPlayerLeft(const Table& table, Player::Id playerId, const std::int32_t penalty = 0) -> task<>
+{ return sendToAll(table, makePlayerLeft(table.id, std::move(playerId), penalty)); }
 
 // The connection of the player is gone, or they are back: the other players at the table are told, without waiting.
 // Nothing is suspended, so the state of the table can't change between what it was told and the caller's next step

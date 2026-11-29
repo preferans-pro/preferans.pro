@@ -314,19 +314,14 @@ enum class GameLang : std::size_t {
     PREF_X(LogOut, "LOG OUT", "ВИХІД", "ВЫХОД")                                                                        \
     PREF_X(LogOutOfTheAccount, "Log out of your account?", "Вийти з акаунта?", "Выйти из аккаунта?")                   \
     PREF_X(LeaveGameTitle, "ABANDON GAME", "ПОКИНУТИ ГРУ", "ПОКИНУТЬ ИГРУ")                                            \
+    PREF_X(AbandonGameQuestion, "Abandon this game?", "Покинути цю гру?", "Покинуть эту игру?")                      \
     PREF_X(                                                                                                            \
-        LeaveGameConfirm,                                                                                              \
-        "Abandon this game?\nThe game will end for everyone.\nThere is no MMR penalty.",                                \
-        "Покинути цю гру?\nГра закінчиться для всіх.\nШтрафу в MMR не буде.",                                           \
-        "Покинуть эту игру?\nИгра закончится для всех.\nШтрафа в MMR не будет.")                                         \
-    PREF_X(                                                                                                            \
-        LeaveMatchConfirm,                                                                                             \
-        "Abandon this game?\nThe game will end for everyone.\n"                                                          \
-        "You’ll lose an additional 100 MMR\non top of your deal results.",                                               \
-        "Покинути цю гру?\nГра закінчиться для всіх.\n"                                                                  \
-        "Ви втратите ще 100 MMR\nна додачу до результатів роздач.",                                                       \
-        "Покинуть эту игру?\nИгра закончится для всех.\n"                                                                \
-        "Вы потеряете ещё 100 MMR\nсверх итога сыгранных сдач.")                                                          \
+        AbandonEndsGame,                                                                                               \
+        "The game will end for everyone with the results of the deals played.",                                       \
+        "Гра закінчиться для всіх з результатами зіграних роздач.",                                                    \
+        "Игра закончится для всех с результатами сыгранных сдач.")                                                     \
+    PREF_X(AbandonPenaltyForMe, "On top of them, you will get:", "Понад них ви отримаєте:", "Сверх них вы получите:")  \
+    PREF_X(NoMmrPenalty, "There is no MMR penalty.", "Штрафу в MMR не буде.", "Штрафа в MMR не будет.")              \
     PREF_X(DeleteAccountButton, "DELETE ACCOUNT", "ВИДАЛИТИ АКАУНТ", "УДАЛИТЬ АККАУНТ")                                \
     PREF_X(DeleteAccountTitle, "DELETE ACCOUNT", "ВИДАЛЕННЯ АКАУНТА", "УДАЛЕНИЕ АККАУНТА")                             \
     PREF_X(DeleteAccountWarning, "Your account with all its data will be removed.",                                    \
@@ -485,18 +480,25 @@ enum class GameLang : std::size_t {
         "Если время хода истечёт, вы проиграете по времени")                                                           \
     PREF_X(YouLostOnTimeTitle, "YOU LOST ON TIME", "ВИ ПРОГРАЛИ ЗА ЧАСОМ", "ВЫ ПРОИГРАЛИ ПО ВРЕМЕНИ")                  \
     PREF_X(LostOnTimeTitle, "LOST ON TIME", "ПРОГРАШ ЗА ЧАСОМ", "ПРОИГРЫШ ПО ВРЕМЕНИ")                                 \
+    PREF_X(TimeIsUpTitle, "TIME IS UP", "ЧАС ВИЧЕРПАНО", "ВРЕМЯ ВЫШЛО")                                                 \
+    PREF_X(PlayerTimeRanOut, "{}’s time ran out.", "Час гравця {} вичерпано.", "Время игрока {} истекло.")              \
     PREF_X(                                                                                                            \
         YourTimeRanOut,                                                                                                \
         "Your turn time and bonus time ran out.",                                                                      \
         "Ваш час ходу та бонусний час вичерпано.",                                                                     \
         "Ваше время хода и бонусное время истекли.")                                                                   \
     PREF_X(PlayerLostOnTime, "{} lost on time.", "{} програв(ла) за часом.", "{} проиграл(а) по времени.")             \
-    PREF_X(LostOnTimePenalty, "−{} MMR", "−{} MMR", "−{} MMR")                                                         \
+    PREF_X(MmrPenalty, "−{} MMR", "−{} MMR", "−{} MMR")                                                                \
     PREF_X(                                                                                                            \
-        LostOnTimePenaltyNote,                                                                                         \
-        "on top of the results of the deals",                                                                          \
-        "на додачу до результатів роздач",                                                                             \
-        "сверх итога сыгранных сдач")                                                                                  \
+        PenaltyAfterDealsForPlayer,                                                                                    \
+        "The game is over with the results of the deals played. On top of them, {} gets:",                            \
+        "Гра закінчилася з результатами зіграних роздач. Понад них {} отримує:",                                       \
+        "Игра окончена с результатами сыгранных сдач. Сверх них {} получает:")                                         \
+    PREF_X(                                                                                                            \
+        PenaltyAfterDealsForMe,                                                                                        \
+        "The game is over with the results of the deals played. On top of them, you get:",                            \
+        "Гра закінчилася з результатами зіграних роздач. Понад них ви отримуєте:",                                     \
+        "Игра окончена с результатами сыгранных сдач. Сверх них вы получаете:")                                        \
     PREF_X(                                                                                                            \
         GameEndsWithCurrentResults,                                                                                    \
         "The game ends with the current results.",                                                                     \
@@ -514,7 +516,8 @@ enum class GameLang : std::size_t {
     PREF_X(PressCreateToSignUp, "Press Create to sign up.", "Натисніть «Створити».", "Нажмите «Создать».")             \
     PREF_X(PressEnterToLogIn, "Press Enter to log in.", "Натисніть «Увійти».", "Нажмите «Войти».")                     \
     PREF_X(PlayerName, "Name", "Ім'я", "Имя")                                                                          \
-    PREF_X(PlayerLeftTheGame, "left the game.", "покинув(а) гру.", "покинул(ла) игру.")                                \
+    PREF_X(YouLeftTheGame, "You left the game.", "Ви покинули гру.", "Вы покинули игру.")                                \
+    PREF_X(PlayerLeftTheGame, "{} left the game.", "{} покинув(ла) гру.", "{} покинул(а) игру.")                                \
     PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
     PREF_X(                                                                                                            \
         ConnectingCountdown,                                                                                           \

@@ -242,7 +242,7 @@ struct GamePause {
 struct TurnClockRules {
     std::chrono::milliseconds turn = 60s;
     std::chrono::milliseconds bonus = 5min;
-    std::int32_t penalty = 100;
+    std::int32_t penalty = AbandonmentPenalty;
 
     [[nodiscard]] auto isOn() const noexcept -> bool
     { return turn > std::chrono::milliseconds{}; }

@@ -237,6 +237,9 @@ message PlayerJoined {
 
 message PlayerLeft {
   string player_id = 1;
+  // What the player loses on top of the deals played: in a match whose game they abandoned, the MMR penalty
+  // (positive), 0 otherwise
+  int32 mmr_penalty = 2;
 }
 
 // The connection of a player at the table is gone, or the player has come back: sent to the other players at the

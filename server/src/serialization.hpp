@@ -321,11 +321,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makePlayerLeft(const TableId tableId, PlayerId playerId) -> std::string
+[[nodiscard]] inline auto makePlayerLeft(const TableId tableId, PlayerId playerId, const std::int32_t penalty = 0)
+    -> std::string
 {
-    PREF_DD(tableId, playerId);
+    PREF_DD(tableId, playerId, penalty);
     auto result = PlayerLeft{};
     result.set_player_id(std::move(playerId));
+    result.set_mmr_penalty(penalty);
     return makeMessage(result).SerializeAsString();
 }
 

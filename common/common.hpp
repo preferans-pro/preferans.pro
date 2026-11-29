@@ -214,6 +214,9 @@ inline constexpr auto WhistersCount = 2uz;
 inline constexpr auto DeclarerCount = 1uz;
 // TODO: don't hardcode `scoreTarget`
 inline constexpr auto ScoreTarget = 10;
+// The MMR a player loses on top of the deals played for abandoning the game of a match, or losing it on time: the
+// server applies it, the client tells it before
+inline constexpr auto AbandonmentPenalty = std::int32_t{100};
 
 inline constexpr auto ToString = rng::to<std::string>;
 inline constexpr auto ToLower = rv::transform([](unsigned char c) { return std::tolower(c); });
