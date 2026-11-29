@@ -14077,8 +14077,13 @@ using namespace roundedWindowUi;
 [[nodiscard]] auto hovered(const r::Rectangle& box) -> bool
 { return roundedWindowUi::hovered(WindowId::Settings, box); }
 
-// Like the previous lists, language and deck choices take effect on the press.
-[[nodiscard]] auto drawChoices(const r::Rectangle& box, const std::span<const GameText> choices, int selected) -> int
+// Like the previous lists, language and deck choices take effect on the press. With `drawBelow`, the name is at the top
+// of a choice (`layout::ControlH`) and `drawBelow` draws in the rest of it.
+[[nodiscard]] auto drawChoices(
+    const r::Rectangle& box,
+    const std::span<const GameText> choices,
+    int selected,
+    const std::function<void(int, const r::Rectangle&)>& drawBelow = {}) -> int
 {
     constexpr auto gap = 6.f;
     const auto count = static_cast<int>(choices.size());
@@ -14100,16 +14105,40 @@ using namespace roundedWindowUi;
         const auto isSelected = i == selected;
         const auto paint = controlPaint(BUTTON, pointerState(isHovered, isSelected));
         surface(cell, 10.f, paint.fill, paint.border);
+        const auto labelH = drawBelow ? layout::ControlH : cell.height;
         label(
-            {cell.x + 8.f, cell.y, cell.width - 16.f, cell.height},
+            {cell.x + 8.f, cell.y, cell.width - 16.f, labelH},
             ctx().localizeText(choices[static_cast<std::size_t>(i)]),
             paint.text,
             true);
+        if (drawBelow) { drawBelow(i, {cell.x, cell.y + labelH, cell.width, cell.height - labelH}); }
         if (isSelected) {
             r::Rectangle{cell.x + cell.width * 0.5f - 8.f, cell.y + cell.height - 5.f, 16.f, 2.f}.Draw(paint.text);
         }
     }
     return selected;
+}
+
+// The cards that show a deck in its choice: a picture card and an ace, of the size of those of the last trick
+constexpr auto DeckSampleCards = std::array<CardNameView, 2>{"king_of_spades", "ace_of_diamonds"};
+constexpr auto DeckSampleGap = 8.f;
+constexpr auto DeckSampleH = LastTrickOrTalonCardH + 14.f; // below the name, down to the mark of the selected choice
+
+// The sample cards of the deck (once its package is there: they are fetched as the settings open), in the middle of
+// `box`, in the language of the cards
+auto drawDeckSample(const std::string_view deck, const r::Rectangle& box) -> void
+{
+    if (not cardPackReady(deck == "atlas")) { return; }
+    const auto scale = std::min(cardScale() * SmallCard::DrawnScale, 1.f); // as the small cards are made
+    const auto count = static_cast<float>(DeckSampleCards.size());
+    const auto width = count * LastTrickOrTalonCardW + (count - 1.f) * DeckSampleGap;
+    auto x = box.x + (box.width - width) * 0.5f;
+    for (const auto name : DeckSampleCards) {
+        const auto& texture
+            = scaledTexture(handCardResourcePath(name, deck, isEnglishCardLanguage()), {CardWidth, CardHeight}, scale);
+        drawScaledTexture(texture, {x, box.y, LastTrickOrTalonCardW, LastTrickOrTalonCardH});
+        x += LastTrickOrTalonCardW + DeckSampleGap;
+    }
 }
 
 // Swatches use the colors of each table scheme, not the skin of the settings.
@@ -14228,7 +14257,7 @@ auto drawSettingsMenu() -> void
     };
     const auto lang = nextPanel(choiceH);
     const auto scheme = nextPanel(SchemeListH);
-    const auto deck = nextPanel(choiceH);
+    const auto deck = nextPanel(choiceH + DeckSampleH);
     const auto other = nextPanel(switchH * 3.f + 4.f);
     const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
     menu.windowBox = r::Rectangle{pos.x, pos.y, SettingsMenu::windowBoxW, profile.y + profile.height + Pad - pos.y};
@@ -14243,7 +14272,10 @@ auto drawSettingsMenu() -> void
     const auto langChoice = drawChoices(drawPanel(lang, GameText::Language, palette), langs, menu.langIdSelect);
     const auto schemeChoice = drawSchemeList(
         drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
-    const auto deckChoice = drawChoices(drawPanel(deck, GameText::Deck, palette), decks, menu.deckIdSelect);
+    const auto deckChoice = drawChoices(
+        drawPanel(deck, GameText::Deck, palette), decks, menu.deckIdSelect, [&](const int i, const auto& box) {
+            drawDeckSample(i == 0 ? "atlas" : "poker", box);
+        });
     const auto toggles = drawPanel(other, GameText::Other, palette);
     const auto fpsRow = r::Rectangle{toggles.x, toggles.y, toggles.width, switchH};
     const auto timeRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
@@ -16477,6 +16509,14 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
         EM_ASM({ window.prefLoadCardPack(UTF8ToString($0)); }, requestedDeck.c_str());
 #pragma GCC diagnostic pop
+    }
+    // the settings show both decks (`drawDeckSample`): both are fetched as they open, again after a failure
+    static auto settingsShown = false;
+    if (settingsShown != ctx().settingsMenu.isVisible) {
+        settingsShown = ctx().settingsMenu.isVisible;
+        if (settingsShown) {
+            EM_ASM({ window.prefLoadCardSamples(); });
+        }
     }
     // Keep the overlay until a frame using the displayed artwork has actually been drawn.
     static auto shownCardWait = std::string{};

@@ -540,6 +540,11 @@
         selectedCardDeck = deck;
         loadCardPack(deck, true);
       };
+      // both decks, for their samples in the settings: fetched again after a failure each time the settings open
+      window.prefLoadCardSamples = function () {
+        loadCardPack("atlas", true);
+        loadCardPack("poker", true);
+      };
       window.prefSetCardWait = function (deck) {
         if (deck !== "" && deck !== "atlas" && deck !== "poker") { return; }
         waitingCardDeck = deck;
