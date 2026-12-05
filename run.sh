@@ -5,6 +5,39 @@
 
 set -euo pipefail
 
+usage() {
+  cat <<EOF
+Usage: $0 [--no-pref-server] [--no-http-server] [--no-prefbuff] [--no-prefadmin]
+          [ip] [http-port] [ws-port] [prefbuff-port] [admin-api-port] [prefadmin-port] [cert key dh]
+
+Runs the game server, the HTTP server of the client, Prefbuff and Prefadmin;
+the --no-* options leave the named services out.
+EOF
+}
+
+run_pref_server=1
+run_http_server=1
+run_prefbuff=1
+run_prefadmin=1
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --no-pref-server) run_pref_server=0 ;;
+    --no-http-server) run_http_server=0 ;;
+    --no-prefbuff) run_prefbuff=0 ;;
+    --no-prefadmin) run_prefadmin=0 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "Unknown option: $arg" >&2; usage >&2; exit 1 ;;
+    *) args+=("$arg") ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+
+if (( run_pref_server + run_http_server + run_prefbuff + run_prefadmin == 0 )); then
+  echo "Nothing to run" >&2
+  exit 1
+fi
+
 IP_ADDRESS=${1:-0.0.0.0}
 HTTP_PORT=${2:-8000}
 WS_PORT=${3:-8080}
@@ -37,13 +70,21 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-python3 -m http.server -d ./build-dbg-client/bin -b "$IP_ADDRESS" "$HTTP_PORT" &
-pids+=("$!")
-python3 ./tools/prefbuff/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFBUFF_PORT" &
-pids+=("$!")
-python3 ./tools/prefadmin/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFADMIN_PORT" --game-server "127.0.0.1:$ADMIN_API_PORT" &
-pids+=("$!")
-./build-dbg-server/bin/server --threads=1 --admin-port="$ADMIN_API_PORT" "$IP_ADDRESS" "$WS_PORT" ./server/data/game.db "${ssl_opts[@]}" &
-pids+=("$!")
+if (( run_http_server )); then
+  python3 -m http.server -d ./build-dbg-client/bin -b "$IP_ADDRESS" "$HTTP_PORT" &
+  pids+=("$!")
+fi
+if (( run_prefbuff )); then
+  python3 ./tools/prefbuff/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFBUFF_PORT" &
+  pids+=("$!")
+fi
+if (( run_prefadmin )); then
+  python3 ./tools/prefadmin/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFADMIN_PORT" --game-server "127.0.0.1:$ADMIN_API_PORT" &
+  pids+=("$!")
+fi
+if (( run_pref_server )); then
+  ./build-dbg-server/bin/server --threads=1 --admin-port="$ADMIN_API_PORT" "$IP_ADDRESS" "$WS_PORT" ./server/data/game.db "${ssl_opts[@]+"${ssl_opts[@]}"}" &
+  pids+=("$!")
+fi
 
 wait
