@@ -5549,7 +5549,7 @@ auto handleFriends(const Message& msg) -> void
         return lhs.isOnline() == rhs.isOnline() ? lhs.name < rhs.name : lhs.isOnline();
     });
     // Keep each party together, even when a friend in it loses their connection. Its first friend sets its order.
-    // Zero is an unknown party (older servers).
+    // The friends at the player's own table come first. Zero is an unknown party (older servers).
     auto partyKeys = std::map<std::uint64_t, std::pair<bool, PlayerName>>{};
     for (const auto& f : panel.friends) {
         if (f.partyId != 0 and f.partySize > 1) { partyKeys.try_emplace(f.partyId, not f.isOnline(), f.name); }
@@ -5557,9 +5557,9 @@ auto handleFriends(const Message& msg) -> void
     rng::stable_sort(panel.friends, {}, [&](const FriendEntry& f) {
         if (f.partyId != 0 and f.partySize > 1) {
             const auto& [isAway, name] = partyKeys.at(f.partyId);
-            return std::tuple{isAway, std::string_view{name}, f.partyId};
+            return std::tuple{f.partyId != panel.viewerTableId, isAway, std::string_view{name}, f.partyId};
         }
-        return std::tuple{not f.isOnline(), std::string_view{f.name}, std::uint64_t{0}};
+        return std::tuple{true, not f.isOnline(), std::string_view{f.name}, std::uint64_t{0}};
     });
     // The server drops join requests when either side disconnects. Direct invitations wait until the friend is offline.
     std::erase_if(panel.invited, [&](const auto& entry) {
@@ -10951,44 +10951,51 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         } else {
             panel.firstRow = 0;
         }
-        // Enclose other parties in one outline; friends at our own table need none. If scrolling cuts through a
-        // party, leave that edge open so it doesn't look like a separate party at the edge of the viewport.
+        // Enclose each party in one outline, the player's own in the focus color of the scheme. If scrolling cuts
+        // through a party, leave that edge open so it doesn't look like a separate party at the edge of the viewport.
         const auto outlineLeft = bounds.x + pad * 0.3f;
         const auto outlineRight = bounds.x + panelW - (maxFirstRow > 0 ? ScrollBarWidth + 5.f : pad * 0.3f);
-        const auto outlineColor = getGuiColor(BORDER_COLOR_NORMAL);
+        const auto otherOutlineColor = r::Color{getGuiColor(BORDER_COLOR_NORMAL)};
+        const auto ownOutlineColor = r::Color{getGuiColor(BORDER_COLOR_FOCUSED)};
         const auto visibleEnd = panel.firstRow + shownRows;
         // the rows of the friends follow the requests the player has got
         const auto friendsRow
             = static_cast<std::size_t>(rng::distance(std::begin(rows), rng::find(rows, Friend, &FriendsRow::kind)));
-        for (auto first = 0uz; first < std::size(panel.friends);) {
-            const auto& f = panel.friends[first];
-            auto end = first + 1;
-            if (f.partyId == 0
-                or f.partySize <= 1
-                or f.partyId == panel.viewerTableId
-                or ctx().players.contains(f.id)) {
-                first = end;
-                continue;
-            }
-            while (end < std::size(panel.friends) and panel.friends[end].partyId == f.partyId) { ++end; }
-            const auto firstRow = friendsRow + first;
-            const auto endRow = friendsRow + end;
-            if (firstRow < visibleEnd and endRow > panel.firstRow) {
-                const auto y1 = top
-                    + rowH * static_cast<float>(std::max(firstRow, panel.firstRow) - panel.firstRow)
-                    + (firstRow >= panel.firstRow ? 3.f : 0.f);
-                const auto y2 = top
-                    + rowH * static_cast<float>(std::min(endRow, visibleEnd) - panel.firstRow)
-                    - (endRow <= visibleEnd ? 3.f : 0.f);
-                DrawLineEx({outlineLeft, y1}, {outlineLeft, y2}, 2.f, outlineColor);
-                DrawLineEx({outlineRight, y1}, {outlineRight, y2}, 2.f, outlineColor);
-                if (firstRow >= panel.firstRow) {
-                    DrawLineEx({outlineLeft, y1}, {outlineRight, y1}, 2.f, outlineColor);
+        // drawn after the rows, over the highlight of a hovered row
+        const auto drawPartyOutlines = [&] {
+            for (auto first = 0uz; first < std::size(panel.friends);) {
+                const auto& f = panel.friends[first];
+                auto end = first + 1;
+                // a friend who has just come to the table may still be listed in their old party
+                if (f.partyId == 0
+                    or f.partySize <= 1
+                    or (f.partyId != panel.viewerTableId and ctx().players.contains(f.id))) {
+                    first = end;
+                    continue;
                 }
-                if (endRow <= visibleEnd) { DrawLineEx({outlineLeft, y2}, {outlineRight, y2}, 2.f, outlineColor); }
+                while (end < std::size(panel.friends) and panel.friends[end].partyId == f.partyId) { ++end; }
+                const auto outlineColor = f.partyId == panel.viewerTableId ? ownOutlineColor : otherOutlineColor;
+                const auto firstRow = friendsRow + first;
+                const auto endRow = friendsRow + end;
+                if (firstRow < visibleEnd and endRow > panel.firstRow) {
+                    // The whole party is outlined, then clipped to the visible rows: a party cut by scrolling
+                    // stays open at that edge.
+                    static constexpr auto thick = 2.f;
+                    static constexpr auto radius = 10.f; // around the highlight of a hovered row (9)
+                    const auto rowY = [&](const std::size_t row) {
+                        return top + rowH * (static_cast<float>(row) - static_cast<float>(panel.firstRow));
+                    };
+                    const auto y1 = rowY(firstRow) + 3.f - thick * 0.5f;
+                    const auto y2 = rowY(endRow) - 3.f + thick * 0.5f;
+                    const auto x1 = outlineLeft - thick * 0.5f;
+                    const auto x2 = outlineRight + thick * 0.5f;
+                    beginClip(x1, top, x2 - x1, rowH * rowCount);
+                    strokeInsetRoundedRectangle({x1, y1, x2 - x1, y2 - y1}, radius, thick, outlineColor);
+                    EndScissorMode();
+                }
+                first = end;
             }
-            first = end;
-        }
+        };
         // the buttons move left just enough to leave room for the scroll bar
         static constexpr auto barGap = 8.f;
         const auto rightEdge = maxFirstRow > 0
@@ -11162,12 +11169,33 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto pendingX = pendingLeft(button);
                 const auto nameRight = showsPending ? std::min(secondButton.x, pendingX) : secondButton.x;
                 if (showsPending) { drawPending(pendingX, centerY, rowFill); }
-                const auto name
-                    = isInParty ? fmt::format("{} ({}/{})", f.name, f.partySize, NumberOfPlayers) : std::string{f.name};
+                const auto name = std::string{f.name};
                 const auto nameW = nameRight - nameX - pad * 0.5f;
                 const auto identityLeft = textX - pad * 0.5f;
                 const auto isIdentityHovered
                     = isMouse and mousePos.CheckCollision({identityLeft, rowTop, nameX + nameW - identityLeft, rowH});
+                // the name over a smaller line of the status, both shrunk rather than cut to fit
+                const auto drawNameAndStatus =
+                    [&](const std::string& status, const r::Color nameColor, const r::Color statusColor) {
+                        const auto& font = ctx().fontS;
+                        const auto nameSize = ctx().fontSizeS();
+                        const auto statusSize = nameSize * 0.85f;
+                        const auto nameBounds = font.MeasureText(name, nameSize, FontSpacing);
+                        const auto statusBounds = font.MeasureText(status, statusSize, FontSpacing);
+                        const auto inset = getStyle(LABEL, BORDER_WIDTH) + getStyle(LABEL, TEXT_PADDING);
+                        const auto left = nameX + inset;
+                        const auto textW = nameW - inset;
+                        const auto nameScale = nameBounds.x > textW ? textW / nameBounds.x : 1.f;
+                        const auto statusScale = statusBounds.x > textW ? textW / statusBounds.x : 1.f;
+                        const auto nameH = nameBounds.y * nameScale;
+                        const auto statusH = statusBounds.y * statusScale;
+                        static constexpr auto lineGap = 2.f;
+                        const auto nameY = centerY - (nameH + statusH + lineGap) * 0.5f;
+                        const auto statusY = nameY + nameH + lineGap;
+                        font.DrawText(name, {left, nameY}, nameSize * nameScale, FontSpacing * nameScale, nameColor);
+                        font.DrawText(
+                            status, {left, statusY}, statusSize * statusScale, FontSpacing * statusScale, statusColor);
+                    };
                 if (isDisconnected) {
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendDisconnected); }
                     GuiLabel({nameX, rowTop, nameW, rowH * 0.5f}, name.c_str());
@@ -11181,25 +11209,21 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     const auto age = f.lastSeenAgo ? formatFriendLastSeen(*f.lastSeenAgo)
                                                    : ctx().localizeText(GameText::LastSeenNever);
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOffline); }
-                    const auto& font = ctx().fontS;
-                    const auto nameSize = ctx().fontSizeS();
-                    const auto ageSize = nameSize * 0.85f;
-                    const auto nameBounds = font.MeasureText(name, nameSize, FontSpacing);
-                    const auto ageBounds = font.MeasureText(age, ageSize, FontSpacing);
-                    const auto inset = getStyle(LABEL, BORDER_WIDTH) + getStyle(LABEL, TEXT_PADDING);
-                    const auto left = nameX + inset;
-                    const auto textW = nameW - inset;
-                    // Drawing the name directly avoids ellipsis.
-                    const auto nameScale = nameBounds.x > textW ? textW / nameBounds.x : 1.f;
-                    const auto ageScale = ageBounds.x > textW ? textW / ageBounds.x : 1.f;
-                    const auto nameH = nameBounds.y * nameScale;
-                    const auto ageH = ageBounds.y * ageScale;
-                    static constexpr auto lineGap = 2.f;
-                    const auto nameY = centerY - (nameH + ageH + lineGap) * 0.5f;
-                    const auto ageY = nameY + nameH + lineGap;
                     const auto color = mutedTextColor(LABEL);
-                    font.DrawText(name, {left, nameY}, nameSize * nameScale, FontSpacing * nameScale, color);
-                    font.DrawText(age, {left, ageY}, ageSize * ageScale, FontSpacing * ageScale, color);
+                    drawNameAndStatus(age, color, color);
+                } else if (isInViewerParty) {
+                    if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendInYourParty); }
+                    drawNameAndStatus(
+                        ctx().localizeText(GameText::FriendInYourParty),
+                        getGuiColor(LABEL, TEXT_COLOR_NORMAL),
+                        ownOutlineColor);
+                } else if (isInParty) {
+                    if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendInParty); }
+                    drawNameAndStatus(
+                        fmt::format(
+                            fmt::runtime(ctx().localizeText(GameText::FriendInParty)), f.partySize, NumberOfPlayers),
+                        getGuiColor(LABEL, TEXT_COLOR_NORMAL),
+                        mutedTextColor(LABEL, rowFill));
                 } else {
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOnline); }
                     GuiLabel({nameX, rowTop, nameW, rowH}, name.c_str());
@@ -11208,6 +11232,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             }
         }
+        drawPartyOutlines();
     });
     // Declining or withdrawing erases the request; finish using the row indices first.
     if (decline) {

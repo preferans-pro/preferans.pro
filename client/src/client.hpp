@@ -425,6 +425,10 @@ enum class GameLang : std::size_t {
     PREF_X(RemoveFriendTitle, "REMOVE FRIEND", "ВИДАЛИТИ ДРУГА", "УДАЛИТЬ ДРУГА")                                      \
     PREF_X(ConfirmRemoveFriend, "Remove {} from friends?", "Видалити {} з друзів?", "Удалить {} из друзей?")          \
     PREF_X(TooltipFriendOnline, "Online", "У мережі", "В сети")                                                       \
+    PREF_X(TooltipFriendInYourParty, "Online | In your party", "У мережі | У вашій групі", "В сети | В вашей группе") \
+    PREF_X(TooltipFriendInParty, "Online | In another party", "У мережі | В іншій групі", "В сети | В другой группе") \
+    PREF_X(FriendInYourParty, "In your party", "У вашій групі", "В вашей группе")                                   \
+    PREF_X(FriendInParty, "In a party {}/{}", "У групі {}/{}", "В группе {}/{}")                                     \
     PREF_X(TooltipFriendDisconnected, "Connection lost", "Зв’язок втрачено", "Связь потеряна")                        \
     PREF_X(TooltipFriendOffline, "Offline | Last seen", "Поза мережею | Був востаннє", "Не в сети | Виден последний раз") \
     PREF_X(LastSeenNever, "never", "ніколи", "никогда")                                                               \
