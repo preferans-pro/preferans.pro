@@ -68,7 +68,8 @@ struct ToMatch {
     bool isRetry{};
 };
 struct ToSolo { }; // out of the party, or out of the match
-using MoveTarget = std::variant<ToParty, ToMatch, ToSolo>;
+struct ToPractice { }; // an unranked game on the same solo table
+using MoveTarget = std::variant<ToParty, ToMatch, ToSolo, ToPractice>;
 
 // A player has changed the table, or what their table is
 struct Moved {
@@ -1375,6 +1376,17 @@ private:
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { return error(NotSeated); }
         const auto isAlone = std::size(lobby->players) == 1;
+        if (std::holds_alternative<ToPractice>(target)) {
+            if (maintenance.on) { return error(UnderMaintenance); }
+            if (lobby->kind != PartyKind::PARTY or not isAlone) { return error(NotSolo); }
+            lobbies->setKind(tableId, PartyKind::PRACTICE);
+            dropInvitesTo(tableId);
+            notifyFriends(*lobby);
+            return Moved{.table = {}, .kind = PartyKind::PRACTICE, .playerName = {}};
+        }
+        if (lobby->kind == PartyKind::PRACTICE and not std::holds_alternative<ToSolo>(target)) {
+            return error(NotSolo);
+        }
         if (const auto* toParty = std::get_if<ToParty>(&target)) {
             // an invitation is answered once, and takes the player to the party it is to, which the one who invited
             // may have left meanwhile

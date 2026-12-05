@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Oleksandr Kozlov
 
 #include "auth.hpp"
+#include "bot_turn.hpp"
 #include "common/common.hpp"
 #include "common/proto.hpp"
 #include "game_data.hpp"
@@ -2154,6 +2155,715 @@ TEST_CASE("lobbies")
         test.send(anna, makeFrom<SpeechBubble>(anna.id));
         REQUIRE(std::size(boris.inbox) == size + 1);
     }
+}
+
+TEST_CASE("unranked practice with two bots", "[practice]")
+{
+    auto test = TestServer{};
+    auto& shared = test.server.shared;
+    test.server.clockRules.turn = 1min;
+    test.server.dealPause = 10ms;
+    addUser(shared.store.data, "anna");
+    addUser(shared.store.data, "boris");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    test.send(anna, makeFrom<StartPractice>(idOf("boris")));
+    REQUIRE(table->kind == PartyKind::PARTY);
+    test.run(shared.setMaintenance(true, "", anna.id));
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    REQUIRE(received<PartyState>(anna).back().error() == UnderMaintenance);
+    test.run(shared.setMaintenance(false, "", anna.id));
+    const auto started = shared.counters.gamesStarted.load();
+    const auto deals = shared.counters.deals.load();
+
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    REQUIRE(table->phase() == TablePhase::Game);
+    const auto practice = received<PartyState>(anna).back();
+    REQUIRE(practice.kind() == PartyKind::PRACTICE);
+    REQUIRE(practice.players_size() == 3);
+    REQUIRE(rng::count_if(practice.players(), &PPlayer::bot) == 2);
+    REQUIRE_FALSE(shared.lobbies->findOpenMatch());
+    REQUIRE(received<ReadyCheck>(anna).empty());
+    REQUIRE(received<TurnClock>(anna).empty());
+
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    REQUIRE(table->isPaused());
+    const auto turnBeforePause = PlayerId{table->whoseTurnId()};
+    test.send(anna, makeBidding(anna.id, PREF_PASS));
+    REQUIRE(table->whoseTurnId() == turnBeforePause);
+    pause.set_pause(false);
+    pause.set_pause_id(table->pause.id);
+    test.send(anna, pause);
+    settle();
+    REQUIRE_FALSE(table->isPaused());
+
+    const auto targetDeal = table->dealId + 3;
+    auto humanCardsPlayed = 0;
+    for (auto action = 0; action < 120 and table->dealId < targetDeal; ++action) {
+        if (table->practiceOffer) {
+            auto response = makeFrom<MakeOffer>(anna.id);
+            response.set_offer(Offer::OFFER_DECLINED);
+            test.send(anna, response);
+            settle();
+            continue;
+        }
+        const auto turn = PlayerId{table->whoseTurnId()};
+        const auto phase = table->stage;
+        using enum GameStage;
+        if (phase != PLAYING) { REQUIRE(turn == anna.id); }
+        switch (phase) {
+        case BIDDING: {
+            // A forged decision for a computer seat must not advance this turn.
+            test.send(anna, makeBidding("bot-1", PREF_PASS));
+            REQUIRE(table->whoseTurnId() == anna.id);
+            const auto refused = received<GamePauseState>(anna).back();
+            REQUIRE(refused.pause_id() == 0);
+            REQUIRE(refused.blocked_method() == "Bidding");
+            test.send(anna, makeBidding(anna.id, PREF_PASS));
+            break;
+        }
+        case WHISTING: {
+            auto move = makeFrom<Whisting>(anna.id);
+            move.set_choice(PREF_WHIST);
+            test.send(anna, move);
+            break;
+        }
+        case HOW_TO_PLAY: {
+            auto move = makeFrom<HowToPlay>(anna.id);
+            move.set_choice("Closed");
+            test.send(anna, move);
+            break;
+        }
+        case PLAYING: {
+            const auto& hand = table->player(turn).hand;
+            REQUIRE_FALSE(hand.empty());
+            const auto lead = not table->talon.current.empty() ? cardSuit(table->talon.current)
+                : not table->trick.empty()                     ? cardSuit(table->trick.front().name)
+                                                               : std::string{};
+            const auto suitCard = [&](std::string_view suit) {
+                return rng::find_if(hand, [&](const auto& c) { return cardSuit(c) == suit; });
+            };
+            const auto follow = lead.empty() ? hand.end() : suitCard(lead);
+            const auto trump = lead.empty() ? hand.end() : suitCard(table->trump);
+            const auto card = follow != hand.end() ? *follow : trump != hand.end() ? *trump : *hand.begin();
+            if (humanCardsPlayed == 0) {
+                test.send(anna, makePlayCard(turn, "not-a-card"));
+                REQUIRE(table->whoseTurnId() == turn);
+                REQUIRE(received<GamePauseState>(anna).back().blocked_method() == "PlayCard");
+            }
+            test.send(anna, makePlayCard(turn, card));
+            ++humanCardsPlayed;
+            break;
+        }
+        case UNKNOWN:
+        case TALON_PICKING:
+        case WITHOUT_TALON:
+        case GameStage_INT_MIN_SENTINEL_DO_NOT_USE_:
+        case GameStage_INT_MAX_SENTINEL_DO_NOT_USE_: FAIL("Unexpected practice turn");
+        }
+        settle();
+    }
+    REQUIRE(table->dealId == targetDeal);
+    REQUIRE(humanCardsPlayed >= 30);
+    const auto finished = received<DealFinished>(anna);
+    REQUIRE(finished.size() == 3);
+    REQUIRE(finished.front().score_sheet_size() == 3);
+    REQUIRE(finished.front().last_deal_score_sheet_size() == 3);
+    for (const auto& [id, score] : finished.front().score_sheet()) {
+        const auto& last = finished.front().last_deal_score_sheet().at(id);
+        CHECK(rng::equal(score.dump().values(), last.dump().values()));
+        CHECK(rng::equal(score.pool().values(), last.pool().values()));
+        REQUIRE(score.whists_size() == last.whists_size());
+        for (const auto& [target, whists] : score.whists()) {
+            CHECK(rng::equal(whists.values(), last.whists().at(target).values()));
+        }
+    }
+    REQUIRE(finished.front().last_deal_mmr().empty());
+    REQUIRE(shared.counters.gamesStarted == started);
+    REQUIRE(shared.counters.deals == deals);
+    REQUIRE(shared.store.currentSeasonGames(anna.id).games().empty());
+
+    auto& reconnected = test.auth("anna");
+    settle();
+    // the score so far comes back with the table: a practice client clears it when it reconnects
+    const auto scores = received<ScoreSheetState>(reconnected);
+    REQUIRE(scores.size() == 1);
+    CHECK(scores.back().score_sheet_size() == 3);
+    CHECK(scores.back().last_deal_score_sheet_size() == 3);
+    CHECK(scores.back().last_deal_mmr().empty());
+    const auto snapshot = received<AuthResponse>(reconnected).back();
+    REQUIRE(snapshot.kind() == PartyKind::PRACTICE);
+    REQUIRE(rng::count_if(snapshot.players(), &PPlayer::bot) == 2);
+    REQUIRE(received<TurnClock>(reconnected).empty());
+    REQUIRE_FALSE(received<DealCards>(reconnected).empty());
+    test.leaveParty(reconnected);
+    settle();
+    REQUIRE(table->phase() == TablePhase::Lobby);
+    REQUIRE(table->players.size() == 1);
+    REQUIRE(received<PartyState>(reconnected).back().kind() == PartyKind::PARTY);
+    test.send(reconnected, makeFrom<StartPractice>(reconnected.id));
+    settle();
+    REQUIRE(table->gameId == -2);
+    REQUIRE(table->phase() == TablePhase::Game);
+    test.leaveParty(reconnected);
+    settle();
+    test.findMatch(reconnected);
+    REQUIRE(table->kind == PartyKind::MATCH);
+}
+
+TEST_CASE("practice all-pass concession", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+
+    // Fix the auction's outcome on the table strand rather than depend on the bots' bids.
+    const auto prepare = [&]() -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->whoseTurnPlayerId = anna.id;
+        table->passGame.update();
+        for (auto& player : table->players | rv::values) {
+            player.bid = PREF_PASS;
+            player.tricksTaken = player.id == anna.id ? 1 : 0;
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare()));
+    const auto deal = table->dealId;
+    auto offer = makeFrom<MakeOffer>(anna.id);
+    offer.set_offer(Offer::OFFER_REQUESTED);
+
+    // Neither an offer naming a bot nor one made while paused may finish the deal.
+    const auto bot = rng::find_if(table->players | rv::values, [&](const auto& p) { return p.id != anna.id; })->id;
+    auto forged = makeFrom<MakeOffer>(bot);
+    forged.set_offer(Offer::OFFER_REQUESTED);
+    test.send(anna, forged);
+    REQUIRE(received<GamePauseState>(anna).back().blocked_method() == "MakeOffer");
+    REQUIRE(table->dealId == deal);
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    REQUIRE(table->isPaused());
+    test.send(anna, offer);
+    REQUIRE(received<GamePauseState>(anna).back().blocked_method() == "MakeOffer");
+    REQUIRE(table->dealId == deal);
+    pause.set_pause(false);
+    pause.set_pause_id(table->pause.id);
+    test.send(anna, pause);
+    REQUIRE_FALSE(table->isPaused());
+
+    const auto before = anna.inbox.size();
+    test.send(anna, offer);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->dealId == deal + 1);
+    auto offerAt = anna.inbox.size();
+    auto stateAt = anna.inbox.size();
+    auto finishedAt = anna.inbox.size();
+    for (auto i = before; i < anna.inbox.size(); ++i) {
+        if (anna.inbox[i].method() == "MakeOffer" and offerAt == anna.inbox.size()) { offerAt = i; }
+        if (anna.inbox[i].method() == "GameState" and stateAt == anna.inbox.size()) { stateAt = i; }
+        if (anna.inbox[i].method() == "DealFinished" and finishedAt == anna.inbox.size()) { finishedAt = i; }
+    }
+    REQUIRE(offerAt < stateAt);
+    REQUIRE(stateAt < finishedAt);
+    REQUIRE(finishedAt < anna.inbox.size());
+    const auto echoed = received<MakeOffer>(anna).back();
+    REQUIRE(echoed.player_id() == anna.id);
+    REQUIRE(echoed.offer() == Offer::OFFER_REQUESTED);
+    const auto states = received<GameState>(anna);
+    REQUIRE_FALSE(states.empty());
+    const auto& state = states.back();
+    const auto taken = rng::find_if(state.taken_tricks(), [&](const auto& t) { return t.player_id() == anna.id; });
+    REQUIRE(taken != state.taken_tricks().end());
+    REQUIRE(taken->taken() == 10);
+}
+
+TEST_CASE("practice last-trick contract offers", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    const auto prepare = [&](const PlayerId turn) -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->whoseTurnPlayerId = turn;
+        table->passGame.clear();
+        table->trump.clear();
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->talon.discardedCards = {"7_of_spades", "8_of_spades"};
+        table->isDeclarerFirstMiserTurn = false;
+        auto& declarer = table->player(anna.id);
+        declarer.bid = PREF_TEN;
+        declarer.hand = {"queen_of_spades"};
+        declarer.tricksTaken = 0;
+        auto& ace = table->player(bots[0]);
+        ace.bid = PREF_PASS;
+        ace.whistingChoice = PREF_WHIST;
+        ace.hand = {"ace_of_spades"};
+        ace.tricksTaken = 5;
+        auto& king = table->player(bots[1]);
+        king.bid = PREF_PASS;
+        king.whistingChoice = PREF_WHIST;
+        king.hand = {"king_of_spades"};
+        king.tricksTaken = 4;
+
+        // The other 27 cards have been played. Both exposed defenders see each
+        // other's last card; even if the declarer's unknown card is either
+        // discarded low spade, the ace wins.
+        auto past = std::vector<CardName>{"9_of_spades", "10_of_spades", "jack_of_spades"};
+        for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS}) {
+            for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                past.push_back(fmt::format("{}_of_{}", rank, suit));
+            }
+        }
+        for (auto trick = 0uz; trick < 9; ++trick) {
+            auto& entry = table->trickHistory.emplace_back();
+            for (auto seat = 0uz; seat < 3; ++seat) {
+                entry.plays.push_back({table->tableOrder[seat], past[(trick * 3) + seat]});
+            }
+            entry.winnerPlayerId = bots[trick < 5 ? 0 : 1];
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare(anna.id)));
+    const auto deal = table->dealId;
+    auto offer = makeFrom<MakeOffer>(anna.id);
+    offer.set_offer(Offer::OFFER_REQUESTED);
+    offer.set_tricks(1); // incorrectly claims the declarer takes the last trick
+    const auto beforeWrong = received<MakeOffer>(anna).size();
+    test.send(anna, offer);
+    const auto declined = received<MakeOffer>(anna);
+    REQUIRE(declined.size() == beforeWrong + 2);
+    REQUIRE(declined[beforeWrong].player_id() == anna.id);
+    REQUIRE(declined[beforeWrong].offer() == Offer::OFFER_REQUESTED);
+    REQUIRE(declined.back().offer() == Offer::OFFER_DECLINED);
+    REQUIRE(table->dealId == deal);
+    REQUIRE(received<DealFinished>(anna).empty());
+
+    offer.set_tricks(0);
+    const auto before = anna.inbox.size();
+    const auto beforeCorrect = declined.size();
+    test.send(anna, offer);
+    test.run(test.server.deals.on_empty());
+    const auto accepted = received<MakeOffer>(anna);
+    REQUIRE(accepted.size() == beforeCorrect + 3);
+    REQUIRE(accepted[beforeCorrect].player_id() == anna.id);
+    REQUIRE(accepted[beforeCorrect].offer() == Offer::OFFER_REQUESTED);
+    REQUIRE(accepted[beforeCorrect + 1].offer() == Offer::OFFER_ACCEPTED);
+    REQUIRE(accepted[beforeCorrect + 2].offer() == Offer::OFFER_ACCEPTED);
+    REQUIRE(accepted[beforeCorrect + 1].player_id() != accepted[beforeCorrect + 2].player_id());
+    auto stateAt = anna.inbox.size();
+    auto finishedAt = anna.inbox.size();
+    for (auto i = before; i < anna.inbox.size(); ++i) {
+        if (anna.inbox[i].method() == "GameState" and stateAt == anna.inbox.size()) { stateAt = i; }
+        if (anna.inbox[i].method() == "DealFinished" and finishedAt == anna.inbox.size()) { finishedAt = i; }
+    }
+    REQUIRE(stateAt < finishedAt);
+    REQUIRE(finishedAt < anna.inbox.size());
+    const auto states = received<GameState>(anna);
+    REQUIRE_FALSE(states.empty());
+    const auto& state = states.back();
+    const auto winner = rng::find_if(state.taken_tricks(), [&](const auto& t) { return t.player_id() == bots[0]; });
+    REQUIRE(winner != state.taken_tricks().end());
+    REQUIRE(winner->taken() == 6);
+    REQUIRE(table->dealId == deal + 1);
+
+    // Resume on a defender's turn to exercise a bot proposal. A new connection gets that same pending offer.
+    test.run(stdx::starts_on(table->sch, prepare(bots[0])));
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    pause.set_pause(false);
+    pause.set_pause_id(table->pause.id);
+    const auto beforeBotOffer = anna.inbox.size();
+    test.send(anna, pause);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->practiceOffer);
+    CHECK(received<MakeOffer>(anna).back().player_id() == bots[0]);
+    CHECK(received<MakeOffer>(anna).back().tricks() == 0);
+    auto revealAt = anna.inbox.size();
+    auto offerAt = anna.inbox.size();
+    for (auto i = beforeBotOffer; i < anna.inbox.size(); ++i) {
+        if (anna.inbox[i].method() == "DealCards" and revealAt == anna.inbox.size()) { revealAt = i; }
+        if (anna.inbox[i].method() == "MakeOffer" and offerAt == anna.inbox.size()) { offerAt = i; }
+    }
+    REQUIRE(revealAt < offerAt);
+    REQUIRE(received<DealCards>(anna).back().player_id() == bots[0]);
+    REQUIRE(received<DealCards>(anna).back().cards(0) == "ace_of_spades");
+    auto& reconnected = test.auth("anna");
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->practiceOffer);
+    CHECK(received<MakeOffer>(reconnected).back().offer() == Offer::OFFER_REQUESTED);
+    const auto reconnectCards = received<DealCards>(reconnected);
+    CHECK(rng::any_of(reconnectCards, [&](const DealCards& cards) {
+        return cards.player_id() == bots[0] and cards.cards_size() == 1 and cards.cards(0) == "ace_of_spades";
+    }));
+    auto decline = makeFrom<MakeOffer>(reconnected.id);
+    decline.set_offer(Offer::OFFER_DECLINED);
+    test.send(reconnected, decline);
+    test.run(test.server.deals.on_empty());
+    REQUIRE_FALSE(table->practiceOffer);
+    CHECK(received<MakeOffer>(reconnected).back().offer() == Offer::OFFER_DECLINED);
+    CHECK_FALSE(received<PlayCard>(reconnected).empty());
+}
+
+TEST_CASE("practice bot declarer offers a proved two-trick split", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto humanId = anna.id;
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(humanId));
+    test.run(test.server.deals.on_empty());
+
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != humanId) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    const auto declarerId = bots[0];
+    const auto passiveId = bots[1];
+    const auto prepare = [&]() -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->whoseTurnPlayerId = declarerId;
+        table->passGame.clear();
+        table->trump = PREF_SPADES;
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->talon.discardedCards = {"7_of_diamonds", "8_of_diamonds"};
+        table->isDeclarerFirstMiserTurn = false;
+        table->practiceOffer.reset();
+        table->botOfferedThisDeal = false;
+        table->practiceRevealedPlayer.clear();
+
+        auto& declarer = table->player(declarerId);
+        declarer.bid = PREF_SEVEN PREF_SPADE;
+        declarer.whistingChoice.clear();
+        declarer.howToPlayChoice.clear();
+        declarer.hand = {"ace_of_spades", "king_of_spades"};
+        declarer.tricksTaken = 5;
+        auto& human = table->player(humanId);
+        human.bid = PREF_PASS;
+        human.whistingChoice = PREF_WHIST;
+        human.howToPlayChoice = PREF_OPENLY;
+        human.hand = {"queen_of_spades", "jack_of_spades"};
+        human.tricksTaken = 2;
+        auto& passive = table->player(passiveId);
+        passive.bid = PREF_PASS;
+        passive.whistingChoice = PREF_PASS;
+        passive.howToPlayChoice.clear();
+        passive.hand = {"10_of_spades", "9_of_spades"};
+        passive.tricksTaken = 1;
+
+        auto past = std::vector<CardName>{"7_of_spades", "8_of_spades"};
+        for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS}) {
+            for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                if (std::string_view{suit} == PREF_DIAMONDS
+                    and (std::string_view{rank} == "7" or std::string_view{rank} == "8")) {
+                    continue;
+                }
+                past.push_back(fmt::format("{}_of_{}", rank, suit));
+            }
+        }
+        for (auto trick = 0uz; trick < 8; ++trick) {
+            auto& entry = table->trickHistory.emplace_back();
+            for (auto seat = 0uz; seat < 3; ++seat) {
+                entry.plays.push_back({table->tableOrder[seat], past[(trick * 3) + seat]});
+            }
+            entry.winnerPlayerId = trick < 5 ? declarerId : trick < 7 ? humanId : passiveId;
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare()));
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    pause.set_pause(false);
+    pause.set_pause_id(table->pause.id);
+    const auto before = anna.inbox.size();
+    test.send(anna, pause);
+    test.run(test.server.deals.on_empty());
+
+    REQUIRE(table->practiceOffer);
+    REQUIRE(table->practiceOffer->request.player_id() == declarerId);
+    REQUIRE(table->practiceOffer->request.tricks() == 2);
+    REQUIRE(table->practiceRevealedPlayer == declarerId);
+    auto revealAt = anna.inbox.size();
+    auto offerAt = anna.inbox.size();
+    for (auto i = before; i < anna.inbox.size(); ++i) {
+        if (anna.inbox[i].method() == "DealCards" and revealAt == anna.inbox.size()) { revealAt = i; }
+        if (anna.inbox[i].method() == "MakeOffer" and offerAt == anna.inbox.size()) { offerAt = i; }
+    }
+    REQUIRE(revealAt < offerAt);
+    const auto reveal = received<DealCards>(anna).back();
+    REQUIRE(reveal.player_id() == declarerId);
+    REQUIRE(reveal.cards_size() == 2);
+
+    SECTION("accept settles the exact distribution")
+    {
+        const auto deal = table->dealId;
+        auto accept = makeFrom<MakeOffer>(humanId);
+        accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(anna, accept);
+        test.run(test.server.deals.on_empty());
+        const auto states = received<GameState>(anna);
+        REQUIRE_FALSE(states.empty());
+        const auto taken = [&](const PlayerId& id) {
+            const auto& entries = states.back().taken_tricks();
+            const auto it = rng::find_if(entries, [&](const auto& entry) { return entry.player_id() == id; });
+            REQUIRE(it != entries.end());
+            return it->taken();
+        };
+        CHECK(taken(declarerId) == 7);
+        CHECK(taken(humanId) == 2);
+        CHECK(taken(passiveId) == 1);
+        CHECK(table->dealId == deal + 1);
+    }
+    SECTION("decline leaves the declarer's remaining hand open on reconnect")
+    {
+        auto decline = makeFrom<MakeOffer>(humanId);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        test.send(anna, decline);
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(table->practiceOffer);
+        REQUIRE(table->botOfferedThisDeal);
+        REQUIRE(table->practiceRevealedPlayer == declarerId);
+        const auto remaining = table->player(declarerId).hand | rng::to_vector;
+        REQUIRE_FALSE(remaining.empty());
+        auto& reconnected = test.auth("anna");
+        test.run(test.server.deals.on_empty());
+        const auto cards = received<DealCards>(reconnected);
+        const auto found = rng::find_if(cards, [&](const DealCards& hand) {
+            return hand.player_id() == declarerId
+                and std::size_t(hand.cards_size()) == remaining.size()
+                and rng::all_of(remaining, [&](const auto& card) { return rng::contains(hand.cards(), card); });
+        });
+        CHECK(found != cards.end());
+        CHECK_FALSE(table->practiceOffer);
+    }
+}
+
+namespace {
+
+// The solo player of a practice table makes a legal decision of theirs, on behalf of the hand whose turn it is: they
+// pass, whist and play closed, and play the first card that follows the rules
+auto practiceMove(TestServer& test, Client& client, const Table& table) -> void
+{
+    if (table.practiceOffer) {
+        auto response = makeFrom<MakeOffer>(client.id);
+        response.set_offer(Offer::OFFER_DECLINED);
+        test.send(client, response);
+        return;
+    }
+    using enum GameStage;
+    const auto turn = PlayerId{table.whoseTurnId()};
+    switch (table.stage) {
+    case BIDDING: test.send(client, makeBidding(turn, PREF_PASS)); return;
+    case WHISTING: {
+        auto move = makeFrom<Whisting>(turn);
+        move.set_choice(PREF_WHIST);
+        test.send(client, move);
+        return;
+    }
+    case HOW_TO_PLAY: {
+        auto move = makeFrom<HowToPlay>(turn);
+        move.set_choice("Closed");
+        test.send(client, move);
+        return;
+    }
+    case PLAYING: {
+        const auto& hand = table.player(turn).hand;
+        REQUIRE_FALSE(hand.empty());
+        const auto lead = not table.talon.current.empty() ? cardSuit(table.talon.current)
+            : not table.trick.empty()                     ? cardSuit(table.trick.front().name)
+                                                          : std::string{};
+        const auto legal = bot::legalCards(hand | rng::to_vector, lead, table.trump);
+        REQUIRE_FALSE(legal.empty());
+        test.send(client, makePlayCard(turn, legal.front()));
+        return;
+    }
+    case UNKNOWN:
+    case TALON_PICKING:
+    case WITHOUT_TALON:
+    case GameStage_INT_MIN_SENTINEL_DO_NOT_USE_:
+    case GameStage_INT_MAX_SENTINEL_DO_NOT_USE_: FAIL("not a decision of the player: " << GameStage_Name(table.stage));
+    }
+}
+
+// What a move changes: the bots have moved when this is the same, but for the player's turn
+[[nodiscard]] auto practiceProgress(const Table& table)
+{
+    auto cards = 0uz;
+    for (const auto& player : table.players | rv::values) { cards += std::size(player.hand); }
+    return std::tuple{
+        table.dealId,
+        table.stage,
+        PlayerId{table.whoseTurnId()},
+        std::size(table.trick),
+        cards,
+        table.practiceOffer.has_value(),
+        table.botOfferedThisDeal};
+}
+
+} // namespace
+
+TEST_CASE("practice goes on whatever the player does while a bot decides", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 5ms;
+    addUser(test.server.shared.store.data, "anna");
+    test.auth("anna");
+    const auto table = test.tableOf("anna");
+    const auto anna = [&] -> Client& { return test.clientOf(idOf("anna")); };
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna(), makeFrom<StartPractice>(idOf("anna")));
+    auto restarts = 0;
+    auto reconnects = 0;
+    auto pauses = 0;
+    auto deals = 0; // finished, of all the games
+    auto lastDeal = std::int32_t{};
+    const auto countDeals = [&] {
+        deals += table->dealId >= lastDeal ? table->dealId - lastDeal : table->dealId;
+        lastDeal = table->dealId;
+    };
+    for (auto round = 0; round < 200; ++round) {
+        settle();
+        INFO("round " << round);
+        countDeals();
+        // Nothing runs now: the bots have moved, so it is the turn of the player, or no game is on: the game is over,
+        // and the player goes back to the lobby and starts another, as the client does
+        if (table->stage == GameStage::UNKNOWN) {
+            test.leaveParty(anna());
+            test.send(anna(), makeFrom<StartPractice>(idOf("anna")));
+            lastDeal = 0;
+            continue;
+        }
+        REQUIRE_FALSE(table->isPaused());
+        REQUIRE(table->practiceBootstraps == 0);
+        const auto before = practiceProgress(*table);
+        practiceMove(test, anna(), *table);
+        // the bots decide now, and the player doesn't wait for them
+        switch (round % 4) {
+        case 0: {
+            auto pause = GamePauseRequest{};
+            pause.set_pause(true);
+            test.send(anna(), pause);
+            pause.set_pause(false);
+            pause.set_pause_id(received<GamePauseState>(anna()).back().pause_id());
+            test.send(anna(), pause);
+            ++pauses;
+            break;
+        }
+        case 1:
+            test.auth("anna");
+            ++reconnects;
+            break;
+        case 2:
+            if (round == 22) { // once: a game takes more moves than are left after a restart
+                test.leaveParty(anna());
+                test.send(anna(), makeFrom<StartPractice>(idOf("anna")));
+                lastDeal = 0;
+                ++restarts;
+            }
+            break;
+        default: break;
+        }
+        settle();
+        // the move of the player was taken, unless the game it was of is gone
+        if (round != 22) { REQUIRE(practiceProgress(*table) != before); }
+    }
+    settle();
+    countDeals();
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    REQUIRE(deals >= 4);
+    REQUIRE(pauses > 0);
+    REQUIRE(reconnects > 0);
+    REQUIRE(restarts > 0);
+    REQUIRE(test.server.shared.store.currentSeasonGames(idOf("anna")).games().empty());
+}
+
+TEST_CASE("a practice player who misses a message comes back for the whole state", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 5ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->stage != GameStage::UNKNOWN);
+    // the client doesn't read: its channel is full when its move is answered
+    const auto filler = makeMessage(PingPong{}).SerializeAsString();
+    while (anna.ch->try_send(sys::error_code{}, filler)) { }
+    practiceMove(test, anna, *table);
+    test.run(test.server.deals.on_empty());
+    TestServer::drain(anna);
+    CHECK(anna.closeReason == OutOfSyncReason);
+    // it reconnects, and is sent the deal again
+    auto& again = test.auth("anna");
+    test.run(test.server.deals.on_empty());
+    CHECK_FALSE(table->player(anna.id).conn.outOfSync);
+    CHECK_FALSE(received<DealCards>(again).empty());
+    CHECK_FALSE(received<GameState>(again).empty());
+    REQUIRE(table->stage != GameStage::UNKNOWN);
+    const auto before = again.inbox.size();
+    practiceMove(test, again, *table);
+    test.run(test.server.deals.on_empty());
+    CHECK(again.inbox.size() > before); // and the game goes on
+}
+
+TEST_CASE("a practice game played to its end", "[practice]")
+{
+    auto test = TestServer{};
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    // every pool is full: the deal being played is the last one
+    for (const auto& id : table->players | rv::keys) { table->scoreSheet[id].pool = {ScoreTarget}; }
+    for (auto move = 0; move < 60 and table->stage != GameStage::UNKNOWN; ++move) {
+        practiceMove(test, anna, *table);
+        settle();
+    }
+    REQUIRE(table->stage == GameStage::UNKNOWN);
+    REQUIRE(received<DealFinished>(anna).back().is_game_over());
+    REQUIRE(received<DealFinished>(anna).back().last_deal_mmr().empty());
+    REQUIRE_FALSE(received<LeaveParty>(anna).empty()); // the client goes back to the lobby
+    REQUIRE(table->players.size() == 3); // until it does
+    test.leaveParty(anna);
+    settle();
+    REQUIRE(table->players.size() == 1);
+    REQUIRE(table->kind == PartyKind::PARTY);
+    REQUIRE(test.server.shared.store.currentSeasonGames(anna.id).games().empty());
+    // and a new practice starts from there
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    REQUIRE(table->phase() == TablePhase::Game);
 }
 
 TEST_CASE("the limit of tables")

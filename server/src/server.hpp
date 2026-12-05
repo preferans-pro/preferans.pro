@@ -74,6 +74,7 @@ struct Player {
 
     Id id;
     Name name;
+    bool isBot{};
     bool subscription{}; // talks to the other players at the table who have one (voice chat)
     AvatarVersion avatarVersion{}; // of the picture of the player
     PlayerSession::Id sessionId{};
@@ -368,6 +369,9 @@ struct Table : std::enable_shared_from_this<Table> {
         passGame.clear();
         isDeclarerFirstMiserTurn = false;
         isTrustCheckTieBreakPending = false;
+        practiceOffer.reset();
+        botOfferedThisDeal = false;
+        practiceRevealedPlayer.clear();
         for (auto&& [_, p] : players) { p.clear(); }
     }
 
@@ -395,12 +399,18 @@ struct Table : std::enable_shared_from_this<Table> {
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
     bool isGameFinishing{}; // the final deal has been submitted for recording
+    // invalidates detached bot decisions when the turn changes; read by the bots' workers too, which stop a search
+    // that is no longer wanted (`bot::Turn::serial`)
+    std::atomic<std::uint64_t> botTurnSerial{};
     // A party, or solo players who look for a match: as the lobby lookup has it, which whoever changes it tells the
     // table
     PartyKind kind = PartyKind::PARTY;
     // A match whose game has started: it takes nobody anymore and starts no other game, and once the game is over
     // its players are told to leave it, each one to be solo again (`sendLeaveMatch`)
     bool isMatchPlayed{};
+    std::int32_t practiceGameId{}; // negative, never persisted; distinct within a table
+    unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
+    std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
     Player::Id whoseTurnPlayerId;
@@ -415,7 +425,18 @@ struct Table : std::enable_shared_from_this<Table> {
     Player::Id forehandId;
     std::vector<Player::Id> tableOrder;
     ScoreSheet scoreSheet;
+    // the entries and the rating changes of the last deal of the game: told again to a player who comes back
+    ScoreSheet lastDealScoreSheet;
+    std::map<Player::Id, std::int32_t> lastDealMmr;
     bool isDeclarerFirstMiserTurn{};
+    struct PracticeOffer {
+        MakeOffer request;
+        std::array<int, NumberOfPlayers> tricks;
+    };
+    std::optional<PracticeOffer> practiceOffer;
+    bool botOfferedThisDeal{};
+    Player::Id practiceRevealedPlayer;
+    bool practiceOfferFinishing{};
     bool isTrustCheckTieBreakPending{};
 
     std::int32_t gameId{};
@@ -461,6 +482,9 @@ struct Server {
     // out, so it covers more than a page reload (a laptop that wakes up, a router that restarts, a phone that changes
     // the network). It doesn't run while the game is paused. The others can leave the table sooner.
     std::chrono::seconds reconnectTimeout = 3min;
+    // How many deals the practice bots think through for a decision; none: as many as their time allows. The tests set
+    // it, to be quick and repeatable.
+    std::optional<int> botSamples;
     SharedState shared;
     // Reconnect waits belong to the server after their connections end.
     ex::async_scope reconnects;

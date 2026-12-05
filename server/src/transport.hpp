@@ -264,6 +264,8 @@ inline auto sendToMany(const std::span<const ChannelPtr> channels, std::string p
 inline constexpr auto AnotherTabConnected = std::string_view{"Another tab connected"};
 // The close of a connection whose session an administrator has ended: told why with `SessionEnded` before it
 inline constexpr auto SessionEndedReason = std::string_view{"Session ended"};
+// The close of the connection of a practice player who has missed a message: the client reconnects at once
+inline constexpr auto OutOfSyncReason = std::string_view{"Out of sync"};
 
 // Tells the connection to close its stream, with the reason
 inline auto sendClose(const ChannelPtr& ch, const std::string_view reason) -> task<>
@@ -334,9 +336,13 @@ struct Connection {
     {
         PREF_DD(tableId);
         ch = channel;
+        outOfSync = false;
     }
 
     ChannelPtr ch;
+    // A message to the player of a practice table didn't fit in the channel: the client has a gap, and the connection
+    // is being closed so that it comes back for the whole state (`sendToPracticePlayer`). Changed by the sends.
+    mutable bool outOfSync{};
     std::optional<SteadyTimer> reconnectTimer;
     // What is left of the wait while a pause holds it: the timer never expires meanwhile
     std::optional<std::chrono::steady_clock::duration> reconnectLeft;

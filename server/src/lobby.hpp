@@ -45,6 +45,7 @@ inline constexpr auto DefaultMaxTables = std::size_t{1024};
 // A party (`PartyKind::PARTY`) is entered by an invitation only, and a solo player is a party of one. The players of
 // a match (`PartyKind::MATCH`) are solo players who look for a game: it takes whoever looks for one while it has a
 // free seat, until its game starts: a match has one game, after which its players leave it.
+// A practice lobby holds only its human player here. The two bot seats exist on the table strand only.
 struct LobbyInfo {
     TableId id{};
     std::vector<PlayerId> players;

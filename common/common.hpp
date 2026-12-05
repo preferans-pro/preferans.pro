@@ -92,7 +92,8 @@ using PlayerIdent = std::tuple<
     bool /*subscription*/,
     AvatarVersion,
     bool /*disconnected*/,
-    std::optional<std::uint32_t> /*reconnect left in seconds*/>;
+    std::optional<std::uint32_t> /*reconnect left in seconds*/,
+    bool /*bot*/>;
 using PlayersIdents = std::vector<PlayerIdent>;
 using PlayersIdentsView = std::span<const PlayerIdent>;
 
@@ -494,6 +495,7 @@ PREF_DEFINE_METHOD_NAME(AuthResponse)
 PREF_DEFINE_METHOD_NAME(Bidding)
 PREF_DEFINE_METHOD_NAME(DealCards)
 PREF_DEFINE_METHOD_NAME(DealFinished)
+PREF_DEFINE_METHOD_NAME(ScoreSheetState)
 PREF_DEFINE_METHOD_NAME(DiscardTalon)
 PREF_DEFINE_METHOD_NAME(Forehand)
 PREF_DEFINE_METHOD_NAME(GamePauseRequest)
@@ -543,6 +545,7 @@ PREF_DEFINE_METHOD_NAME(UserGames)
 PREF_DEFINE_METHOD_NAME(Whisting)
 PREF_DEFINE_METHOD_NAME(AudioSignal)
 PREF_DEFINE_METHOD_NAME(FindMatch)
+PREF_DEFINE_METHOD_NAME(StartPractice)
 PREF_DEFINE_METHOD_NAME(Friends)
 PREF_DEFINE_METHOD_NAME(FriendsRequest)
 PREF_DEFINE_METHOD_NAME(SearchUsers)

@@ -78,31 +78,65 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
                    player.subscription,
                    player.avatarVersion,
                    player.conn.disconnectedAt != 0 and player.id != viewerId,
-                   player.id != viewerId ? reconnectLeftSec(player) : std::nullopt};
+                   player.id != viewerId ? reconnectLeftSec(player) : std::nullopt,
+                   player.isBot};
            })
         | rng::to_vector;
 }
 
 // Everything below reaches the players of the given table only
 
+// A practice table doesn't wait for its player's connection (its bots play on at once), so its messages are sent
+// without waiting. One that doesn't fit leaves the client with a gap in a game it replays in order: then nothing more
+// is sent, and the connection is closed as soon as there is room for that. The client reconnects and is sent the whole
+// state again (`reconnectPlayer`).
+inline auto sendToPracticePlayer(const Table& table, const Player& player, std::string payload) -> void
+{
+    const auto& ch = player.conn.ch;
+    if (not ch or player.conn.outOfSync) { return; }
+    if (trySendToOne(ch, std::move(payload)) or not ch->is_open()) { return; }
+    player.conn.outOfSync = true;
+    PREF_W("{}, playerId: {}, error: the channel is full, the connection is closed", PREF_V(table.id), player.id);
+    if (table.dealScope != nullptr) {
+        table.dealScope->spawn(
+            stdx::starts_on(table.sch, sendClose(ch, OutOfSyncReason))
+            | stdx::upon_error(Detached("sendToPracticePlayer")));
+    }
+}
+
 inline auto sendToAll(const Table& table, std::string payload) -> task<>
 {
+    if (table.kind == PartyKind::PRACTICE) {
+        for (const auto& player : players(table)) { sendToPracticePlayer(table, player, payload); }
+        co_return;
+    }
     const auto channels = players(table) //
+        | rv::filter([](const Player& player) { return not player.isBot; })
         | rv::transform([](const Player& player) { return player.conn.ch; })
         | rng::to_vector;
     co_await sendToMany(channels, std::move(payload));
 }
 
 inline auto forwardToOne(const Table& table, const Player::IdView playerId, const Message& msg) -> task<>
-{ return sendToOne(table.player(playerId).conn.ch, msg.SerializeAsString()); }
+{
+    const auto ch = table.player(playerId).conn.ch;
+    if (ch) { co_await sendToOne(ch, msg.SerializeAsString()); }
+}
 
 inline auto forwardToAll(const Table& table, const Message& msg) -> task<>
 { return sendToAll(table, msg.SerializeAsString()); }
 
 inline auto sendToAllExcept(const Table& table, std::string payload, const Player::IdView excludedId) -> task<>
 {
+    if (table.kind == PartyKind::PRACTICE) {
+        for (const auto& player : players(table)) {
+            if (player.id != excludedId) { sendToPracticePlayer(table, player, payload); }
+        }
+        co_return;
+    }
     const auto channels = pref::players(table)
         | rv::filter(notEqualTo(excludedId), &Player::id)
+        | rv::filter([](const Player& player) { return not player.isBot; })
         | rv::transform([](const Player& player) { return player.conn.ch; })
         | rng::to_vector;
     co_await sendToMany(channels, std::move(payload));
@@ -388,14 +422,16 @@ inline auto notifyGamePauseToOne(
 // without time control.
 inline auto notifyTurnClock(const Table& table) -> void
 {
-    if (not table.clockRules.isOn()) { return; }
+    if (not table.clockRules.isOn() or table.kind == PartyKind::PRACTICE) { return; }
     const auto message = makeTurnClock(table);
     for (const auto& player : players(table)) { std::ignore = trySendToOne(player.conn.ch, message); }
 }
 
 inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> void
 {
-    if (table.clockRules.isOn()) { std::ignore = trySendToOne(ch, makeTurnClock(table)); }
+    if (table.clockRules.isOn() and table.kind != PartyKind::PRACTICE) {
+        std::ignore = trySendToOne(ch, makeTurnClock(table));
+    }
 }
 
 [[nodiscard]] inline auto makeLostOnTime(const TableId tableId, const Player::IdView playerId, const MmrPenalty penalty)
@@ -456,6 +492,7 @@ inline auto sendUserGames(const Table& table, const Player::Id playerId, const C
 inline auto sendUserGames(const Table& table) -> task<>
 {
     const auto receivers = players(table)
+        | rv::filter([](const Player& player) { return not player.isBot; })
         | rv::transform([](const Player& player) { return std::pair{player.id, player.conn.ch}; })
         | rng::to_vector;
     for (const auto& [playerId, ch] : receivers) { co_await sendUserGames(table, playerId, ch); }

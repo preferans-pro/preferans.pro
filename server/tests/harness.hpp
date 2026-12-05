@@ -289,6 +289,7 @@ struct TestServer {
         server.dealPause = 0ms;
         server.clockRules.turn = 0ms; // no time control: a test that wants it sets it
         server.shared.standingsRefresh = 0ms; // a deal changes the standings at once
+        server.botSamples = 3; // the practice bots think quickly: the tests are of the table, not of the bots
     }
 
     // Runs pieces of the server to the end and collects what it has sent to the clients.

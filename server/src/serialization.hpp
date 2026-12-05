@@ -51,13 +51,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_kind(kind);
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
-    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
         p->set_disconnected(disconnected);
+        p->set_bot(bot);
         if (reconnectLeft) { p->set_reconnect_left_sec(*reconnectLeft); }
     }
     return makeMessage(result).SerializeAsString();
@@ -193,13 +194,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_name(playerName);
-    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
         p->set_disconnected(disconnected);
+        p->set_bot(bot);
         if (reconnectLeft) { p->set_reconnect_left_sec(*reconnectLeft); }
     }
     return makeMessage(result).SerializeAsString();
@@ -231,13 +233,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
     auto result = PartyState{};
     result.set_kind(kind);
-    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft] : players) {
+    for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
         p->set_player_name(name);
         p->set_subscription(subscription);
         p->set_avatar_version(avatarVersion);
         p->set_disconnected(disconnected);
+        p->set_bot(bot);
         if (reconnectLeft) { p->set_reconnect_left_sec(*reconnectLeft); }
     }
     return makeMessage(result).SerializeAsString();
@@ -542,6 +545,29 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// The scores, the last deal's entries and its rating changes, as `DealFinished` and `ScoreSheetState` have them
+template<typename Result>
+auto setScores(
+    Result& result,
+    const ScoreSheet& scoreSheet,
+    const std::map<PlayerId, std::int32_t>& lastDealMmr,
+    const ScoreSheet& lastDealScoreSheet) -> void
+{
+    const auto fill = [](auto& map, const ScoreSheet& sheet) {
+        for (const auto& [playerId, score] : sheet) {
+            auto& data = map[playerId];
+            for (const auto value : score.dump) { data.mutable_dump()->add_values(value); }
+            for (const auto value : score.pool) { data.mutable_pool()->add_values(value); }
+            for (const auto& [whistPlayerId, values] : score.whists) {
+                for (const auto value : values) { (*data.mutable_whists())[whistPlayerId].add_values(value); }
+            }
+        }
+    };
+    fill(*result.mutable_score_sheet(), scoreSheet);
+    for (const auto& [playerId, value] : lastDealMmr) { (*result.mutable_last_deal_mmr())[playerId] = value; }
+    fill(*result.mutable_last_deal_score_sheet(), lastDealScoreSheet);
+}
+
 [[nodiscard]] inline auto makeDealFinished(
     const ScoreSheet& scoreSheet,
     const std::map<PlayerId, std::int32_t>& lastDealMmr,
@@ -549,24 +575,18 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const auto isGameOver) -> std::string
 {
     auto result = DealFinished{};
-    for (const auto& [playerId, score] : scoreSheet) {
-        auto& data = (*result.mutable_score_sheet())[playerId];
-        for (const auto value : score.dump) { data.mutable_dump()->add_values(value); }
-        for (const auto value : score.pool) { data.mutable_pool()->add_values(value); }
-        for (const auto& [whistPlayerId, values] : score.whists) {
-            for (const auto value : values) { (*data.mutable_whists())[whistPlayerId].add_values(value); }
-        }
-    }
-    for (const auto& [playerId, value] : lastDealMmr) { (*result.mutable_last_deal_mmr())[playerId] = value; }
-    for (const auto& [playerId, score] : lastDealScoreSheet) {
-        auto& data = (*result.mutable_last_deal_score_sheet())[playerId];
-        for (const auto value : score.dump) { data.mutable_dump()->add_values(value); }
-        for (const auto value : score.pool) { data.mutable_pool()->add_values(value); }
-        for (const auto& [whistPlayerId, values] : score.whists) {
-            for (const auto value : values) { (*data.mutable_whists())[whistPlayerId].add_values(value); }
-        }
-    }
+    setScores(result, scoreSheet, lastDealMmr, lastDealScoreSheet);
     result.set_is_game_over(isGameOver);
+    return makeMessage(result).SerializeAsString();
+}
+
+[[nodiscard]] inline auto makeScoreSheetState(
+    const ScoreSheet& scoreSheet,
+    const std::map<PlayerId, std::int32_t>& lastDealMmr,
+    const ScoreSheet& lastDealScoreSheet) -> std::string
+{
+    auto result = ScoreSheetState{};
+    setScores(result, scoreSheet, lastDealMmr, lastDealScoreSheet);
     return makeMessage(result).SerializeAsString();
 }
 

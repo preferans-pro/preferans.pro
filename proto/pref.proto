@@ -18,6 +18,7 @@ message PPlayer {
   // the player the message is sent to.
   bool disconnected = 5;
   uint32 reconnect_left_sec = 6; // present only while disconnected
+  bool bot = 7; // a computer-controlled seat in an unranked practice game
 }
 
 // What the client of a player is: the browser (the WebAssembly build) or the desktop app
@@ -270,6 +271,7 @@ message ReadyCheck {
 enum PartyKind {
   PARTY = 0;
   MATCH = 1;
+  PRACTICE = 2;
 }
 
 // The table of the player has changed: sent to a player who came to another table (the players are the ones of that
@@ -441,6 +443,11 @@ message LeaveParty {
 message FindMatch {
   string player_id = 1;
   bool retry = 2;
+}
+
+// A solo player asks for an unranked table with two bots.
+message StartPractice {
+  string player_id = 1;
 }
 
 message Forehand {
@@ -619,6 +626,13 @@ message DealFinished {
   bool is_game_over = 2;
   map<string /*player_id*/, int32 /*last_deal_mmr*/> last_deal_mmr = 3;
   map<string /*player_id*/, ScoreData> last_deal_score_sheet = 4;
+}
+
+// The score of the game so far and of its last deal, for a player who comes back to the table
+message ScoreSheetState {
+  map<string /*player_id*/, ScoreData> score_sheet = 1;
+  map<string /*player_id*/, int32 /*last_deal_mmr*/> last_deal_mmr = 2;
+  map<string /*player_id*/, ScoreData> last_deal_score_sheet = 3;
 }
 
 message Log {
