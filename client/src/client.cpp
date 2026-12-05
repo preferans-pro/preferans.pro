@@ -12541,16 +12541,18 @@ auto saveOfferUndo() -> void
         });
 }
 
+// The top of the offer's buttons (to make one, to accept or decline one), above the hand
+inline constexpr auto OfferAnswersY = VirtualH - 364.f - layout::PrimaryH;
+
 auto drawOfferButton() -> void
 {
     const auto& requester = ctx().myPlayer();
     if (requester.whistingChoice == PREF_PASS and requester.bid == PREF_PASS and not isAllPassGame()) { return; }
 
     static constexpr auto buttonH = layout::PrimaryH;
-    static constexpr auto bottom = VirtualH - 364.f; // TOOD: make reative or calculate properly: above the hand
     static constexpr auto pad = layout::Pad;
     static constexpr auto gap = layout::Gap;
-    static constexpr auto buttonY = bottom - buttonH;
+    static constexpr auto buttonY = OfferAnswersY;
     const auto textAccept = upperText(ctx().localizeText(GameText::ACCEPT));
     const auto textDecline = upperText(ctx().localizeText(GameText::DECLINE));
     const auto acceptDeclineW = std::max(
@@ -12646,7 +12648,8 @@ auto drawOfferButton() -> void
 }
 
 // Centered on the screen, as the cards in the middle of the table, wherever the own hand begins (myHandLayout)
-[[nodiscard]] auto drawYourTurn(const r::Vector2& pos, const float gap, const PlayerId& playerId) -> float
+[[nodiscard]] auto drawYourTurn(
+    const r::Vector2& pos, const float gap, const PlayerId& playerId, const bool showOfferStatus) -> float
 {
     const auto isPlayerTurnOnBehalfOfSomeone = pref::isPlayerTurnOnBehalfOfSomeone(playerId);
     const auto text = std::invoke([&] {
@@ -12666,8 +12669,17 @@ auto drawOfferButton() -> void
             and not isPlayerTurnOnBehalfOfSomeone)) {
         return textY;
     }
-    static constexpr auto shift = 110.0f; // TOOD: make reative or calculate properly
-    const auto rect = r::Rectangle{textX + gap * 0.5f, textY - gap * 0.5f - shift, textSize.x + gap, textSize.y + gap};
+    static constexpr auto shift = 110.f;
+    auto rect = r::Rectangle{textX + gap * 0.5f, textY - gap * 0.5f - shift, textSize.x + gap, textSize.y + gap};
+    if (ctx().stage == GameStage::PLAYING) {
+        if (isPlayerTurnOnBehalfOfSomeone) {
+            // The own card can already be in the bottom slot. Reserve that space even before it arrives.
+            if (showOfferStatus) { return textY; } // the offer caption uses the same row
+            rect.y = std::max(rect.y, playSlots().bottom.y + CardHeight + CardHeight / 10.f);
+        } else if (ctx().cardsOnTable.contains(playerId)) {
+            return textY; // the played card has arrived, but the next turn has not
+        }
+    }
     if (isPlayerTurnOnBehalfOfSomeone) {
         static const auto arrowSize = ctx().fontSizeXL();
         const auto [leftOpponentId, _] = getOpponentIds();
@@ -12845,8 +12857,11 @@ auto drawMyHand() -> void
             drawCards(cardFirstLeftTopPos, player, Negative | Horizont, myHandLayout(std::size(player.hand)).gapX);
         }
     }
+    auto& offerStatus = ctx().offerStatusMessage;
+    if (offerStatus.isVisible and ctx().window.GetTime() >= offerStatus.visibleUntil) { offerStatus.clear(); }
+    const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId);
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
-    const auto yourTurnTopY = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId);
+    std::ignore = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId, hasOffer or offerStatus.isVisible);
     drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
         or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
     // above the circle, pointing down at it, past the time or the pause mark on top of it
@@ -12856,7 +12871,8 @@ auto drawMyHand() -> void
         ctx().myPlayerId,
         BubbleTail::Down,
         cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
-    static constexpr auto shift = 40.0f; // TOOD: make reative or calculate properly
+    // centered between the own card in the middle of the table and the answers to the offer (drawOfferButton), so it
+    // keeps the same distance from both, whether either is there or not
     const auto drawOfferText = [&](const PlayerNameView name, const std::string& text) {
         const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
         const auto size = getGuiTextSize();
@@ -12865,27 +12881,22 @@ auto drawMyHand() -> void
         const auto box = r::Rectangle{BorderMargin, 0.f, VirtualW - 2.f * BorderMargin, 0.f};
         const auto lines
             = wrapColoredText(font, size, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
-        const auto bottom = yourTurnTopY - shift + lineH * 0.5f;
-        drawCenteredLines(font, size, lines, box, bottom - lineH * static_cast<float>(lines.size()), lineH);
+        const auto linesH = lineH * static_cast<float>(lines.size());
+        const auto cardBottom = playSlots().bottom.y + CardHeight;
+        drawCenteredLines(font, size, lines, box, (cardBottom + OfferAnswersY - linesH) * 0.5f, lineH);
     };
-    if (ctx().offerStatusMessage.isVisible) {
-        if (ctx().window.GetTime() >= ctx().offerStatusMessage.visibleUntil) {
-            ctx().offerStatusMessage.clear();
-        } else {
-            drawOfferText(ctx().offerStatusMessage.name, ctx().localizeText(GameText::OfferDeclined));
-        }
-    }
-    if (not std::empty(ctx().offerPopUp.requesterId)) {
+    if (hasOffer) {
         const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
         drawOfferText(
             requester.name,
             isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
+    } else if (offerStatus.isVisible) {
+        drawOfferText(offerStatus.name, ctx().localizeText(GameText::OfferDeclined));
     }
     // drawDebugHorzLine(cardCenterY, "cardCenterY");
     // drawDebugDot(cardFirstLeftCenterPos, "cardFirstLeftCenterPos");
     // drawDebugDot(cardLastRightCenterPos, "cardLastRightCenterPos");
     // drawDebugVertLine(playerNameCenter.x, "playerNameCenterX");
-    // drawDebugHorzLine(yourTurnTopY, "yourTurnTopY");
     // drawDebugVertLine(VirtualW * 0.5f, "screenCenter");
     // drawDebugHorzLine(VirtualH * 0.5f, "screnCenter");
 }
