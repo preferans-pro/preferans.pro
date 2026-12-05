@@ -79,17 +79,19 @@ TEST_CASE("lobby directory")
     REQUIRE(first != second);
     REQUIRE(lobbies.size() == 2);
 
-    SECTION("a lobby takes three players at most")
+    SECTION("a lobby takes four players at most")
     {
         REQUIRE(lobbies.seat(first, "a"));
         REQUIRE(lobbies.seat(first, "b"));
         REQUIRE_FALSE(lobbies.find(first)->isFull());
         REQUIRE(lobbies.seat(first, "c"));
+        REQUIRE_FALSE(lobbies.find(first)->isFull());
+        REQUIRE(lobbies.seat(first, "d"));
         REQUIRE(lobbies.find(first)->isFull());
-        REQUIRE_FALSE(lobbies.seat(first, "d"));
-        REQUIRE(lobbies.find(first)->players == std::vector<PlayerId>{"a", "b", "c"});
-        REQUIRE_FALSE(lobbies.findByPlayer("d"));
-        REQUIRE(lobbies.seat(second, "d"));
+        REQUIRE_FALSE(lobbies.seat(first, "e"));
+        REQUIRE(lobbies.find(first)->players == std::vector<PlayerId>{"a", "b", "c", "d"});
+        REQUIRE_FALSE(lobbies.findByPlayer("e"));
+        REQUIRE(lobbies.seat(second, "e"));
     }
 
     SECTION("a player sits in one lobby")
@@ -643,17 +645,21 @@ TEST_CASE("lobbies")
             REQUIRE(annasTable->phase() == TablePhase::Game);
         }
 
-        SECTION("a party takes three players at most")
+        SECTION("a party takes four players at most")
         {
+            befriend(data, {"anna", "fedor"});
             auto& dmitri = test.auth("dmitri");
             auto& elena = test.auth("elena");
+            auto& fedor = test.auth("fedor");
             test.join(anna, boris);
+            test.join(anna, fedor);
             test.invite(anna, dmitri);
             test.invite(anna, elena); // while there is a seat
             REQUIRE(std::size(received<PartyInvite>(elena)) == 1);
             test.answer(anna, dmitri, PartyInviteState::INVITE_ACCEPTED);
-            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri"}));
-            const auto sizes = std::array{std::size(anna.inbox), std::size(boris.inbox), std::size(dmitri.inbox)};
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri", "fedor"}));
+            const auto sizes = std::array{
+                std::size(anna.inbox), std::size(boris.inbox), std::size(dmitri.inbox), std::size(fedor.inbox)};
 
             // the one who was invited in time
             const auto elenasTable = test.tableOf("elena");
@@ -667,18 +673,19 @@ TEST_CASE("lobbies")
             REQUIRE(failureOf(anna) == PartyIsFull);
             REQUIRE(std::size(received<PartyInvite>(elena)) == 1);
 
-            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri"}));
-            REQUIRE(lobbyOf("anna").players == std::vector{idOf("anna"), idOf("boris"), idOf("dmitri")});
+            REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "boris", "dmitri", "fedor"}));
+            REQUIRE(lobbyOf("anna").players == std::vector{idOf("anna"), idOf("boris"), idOf("fedor"), idOf("dmitri")});
             // the players of the party are told about the failed invitation only
             REQUIRE(std::size(anna.inbox) == sizes[0] + 1);
             REQUIRE(std::size(boris.inbox) == sizes[1]);
             REQUIRE(std::size(dmitri.inbox) == sizes[2]);
+            REQUIRE(std::size(fedor.inbox) == sizes[3]);
 
             SECTION("the seat of a player who left is free")
             {
                 test.leaveParty(boris);
                 test.join(anna, elena);
-                REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "dmitri", "elena"}));
+                REQUIRE(seatedIds(*annasTable) == idsOf({"anna", "dmitri", "elena", "fedor"}));
                 REQUIRE(annasTable->phase() == TablePhase::Seated);
             }
         }
@@ -1010,11 +1017,14 @@ TEST_CASE("lobbies")
             ask(anna, dmitri); // nor is one who looks for a match asked
             REQUIRE(failureOf(anna) == PlayerIsBusy);
 
-            test.join(boris, anna); // full
+            befriend(data, {"boris", "fedor"});
+            auto& fedor = test.auth("fedor");
+            test.join(boris, anna);
+            test.join(boris, fedor); // full (4)
             ask(elenaIn, boris);
             REQUIRE(failureOf(elenaIn) == PartyIsFull);
             REQUIRE(std::size(received<PartyInvite>(boris)) == 1);
-            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara"}));
+            REQUIRE(seatedIds(*table) == idsOf({"anna", "boris", "clara", "fedor"}));
         }
 
         SECTION("a solo friend is asked too: the one who asks comes to them")
@@ -6724,6 +6734,245 @@ auto rigDeal(Table& table) -> void
 
 } // namespace
 
+TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
+{
+    const auto four = GENERATE(false, true);
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-ranked-full-{}", ::getpid());
+    fs::create_directories(dir);
+    auto cleanup = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto path = dir / "game.db";
+    auto data = GameData{};
+    for (const auto* name : {"anna", "boris", "vera", "dima"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "vera", "dima"});
+    REQUIRE(storeGameData(path, data));
+
+    auto test = TestServer{};
+    auto& server = test.server;
+    server.shared.store.path = path;
+    server.shared.store.data = loadGameData(path);
+    server.shared.saveDelay = 0ms;
+    const auto clients = four ? test.party({"anna", "boris", "vera", "dima"}) : test.party({"anna", "boris", "vera"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    const auto order = table->tableOrder;
+    REQUIRE(order.size() == clients.size());
+    REQUIRE(table->forehandId == order[0]);
+    const auto gameId = table->gameId;
+
+    // Assign a complete deck, retaining the hands and talon that will be recorded.
+    const auto rig = [&](const std::vector<std::vector<CardName>>& wanted, const std::vector<CardName>& talon) {
+        test.run(stdx::starts_on(table->sch, stdx::just() | stdx::then([&] {
+                                                 auto available = std::set<CardName>{};
+                                                 for (const auto& id : order) {
+                                                     const auto& hand = table->player(id).hand;
+                                                     available.insert(hand.begin(), hand.end());
+                                                 }
+                                                 available.insert(table->talon.cards.begin(), table->talon.cards.end());
+                                                 REQUIRE(available.size() == 32);
+                                                 for (const auto& card : talon) { REQUIRE(available.erase(card) == 1); }
+                                                 const auto forehand = static_cast<std::size_t>(
+                                                     rng::find(order, table->forehandId) - order.begin());
+                                                 auto active = std::vector<PlayerId>{};
+                                                 for (auto i = 0uz; i < 3; ++i) {
+                                                     active.push_back(order[(forehand + i) % order.size()]);
+                                                 }
+                                                 for (const auto& hand : wanted) {
+                                                     for (const auto& card : hand) {
+                                                         REQUIRE(available.erase(card) == 1);
+                                                     }
+                                                 }
+                                                 for (const auto& id : order) { table->player(id).hand.clear(); }
+                                                 for (auto i = 0uz; i < 3; ++i) {
+                                                     auto& hand = table->player(active[i]).hand;
+                                                     hand.insert(wanted[i].begin(), wanted[i].end());
+                                                     while (hand.size() < 10) {
+                                                         REQUIRE_FALSE(available.empty());
+                                                         hand.insert(*available.begin());
+                                                         available.erase(available.begin());
+                                                     }
+                                                 }
+                                                 REQUIRE(available.empty());
+                                                 table->talon.cards = talon;
+                                                 table->pendingDealHands
+                                                     = active
+                                                     | rv::transform([&](const auto& id) {
+                                                           return std::pair{id, table->player(id).hand};
+                                                       })
+                                                     | rng::to_vector;
+                                                 table->pendingDealTalon = talon;
+                                             })));
+    };
+    const auto sendCard = [&](const PlayerId& id, const CardName& card) {
+        REQUIRE(table->whoseTurnId() == id);
+        const auto& hand = table->player(id).hand;
+        REQUIRE(hand.contains(card));
+        const auto lead = not table->talon.current.empty() ? cardSuit(table->talon.current)
+            : not table->trick.empty()                     ? cardSuit(table->trick.front().name)
+                                                           : std::string{};
+        const auto legal = bot::legalCards(hand | rng::to_vector, lead, table->trump);
+        REQUIRE(rng::contains(legal, card));
+        test.send(test.clientOf(id), makePlayCard(id, card));
+    };
+
+    // Two spades are in the talon. Forehand wins six spade tricks; the retained
+    // hearts then give the next player three tricks, and the last club goes to
+    // the third. Everybody takes a trick, so no zero-trick pool is awarded.
+    const auto retained = std::vector<std::vector<CardName>>{
+        {"9_of_spades",
+         "10_of_spades",
+         "jack_of_spades",
+         "queen_of_spades",
+         "king_of_spades",
+         "ace_of_spades",
+         "7_of_hearts",
+         "8_of_hearts",
+         "9_of_hearts",
+         "7_of_clubs"},
+        {"ace_of_hearts", "king_of_hearts", "queen_of_hearts", "8_of_clubs"},
+        {"7_of_diamonds", "8_of_diamonds", "9_of_diamonds", "ace_of_clubs"}};
+    rig(retained, {"7_of_spades", "8_of_spades"});
+    for (auto i = 0; i < 3; ++i) { test.bid(*table, PREF_PASS); }
+    REQUIRE(table->passGame.now);
+    for (auto trick = 0; trick < 10; ++trick) {
+        for (auto play = 0; play < 3; ++play) {
+            const auto id = PlayerId{table->whoseTurnId()};
+            const auto seat = static_cast<std::size_t>(rng::find(order, id) - order.begin());
+            REQUIRE(seat < 3);
+            const auto& hand = table->player(id).hand;
+            auto card = hand.end();
+            if (trick < 6 and seat != 0) {
+                card = rng::find_if(hand, [&](const auto& c) { return not rng::contains(retained[seat], c); });
+            } else if (trick < 6) {
+                card = rng::find_if(hand, [](const auto& c) { return c.ends_with("_of_spades"); });
+            } else if (trick < 9) {
+                const auto suit = seat == 2 ? "_of_diamonds" : "_of_hearts";
+                card = rng::find_if(hand, [&](const auto& c) { return c.ends_with(suit); });
+            } else {
+                card = hand.begin();
+            }
+            REQUIRE(card != hand.end());
+            sendCard(id, *card);
+        }
+        if (trick == 0) { CHECK(rng::contains(table->lastTrick, "7_of_spades"sv)); }
+        if (trick == 1) { CHECK(rng::contains(table->lastTrick, "8_of_spades"sv)); }
+    }
+    REQUIRE(table->dealId == 2);
+    const auto first = received<DealFinished>(*clients.front()).back();
+    for (auto i = 0uz; i < order.size(); ++i) {
+        const auto expected = std::array{5, 2, 0, 0}[i];
+        REQUIRE(first.last_deal_score_sheet().at(order[i]).dump().values(0) == expected);
+    }
+
+    // Every forehand makes a ten with eight trumps and the two top hearts.
+    // There are no whists or excess pool: each player reaches exactly ten.
+    for (auto deal = 0uz; deal < order.size(); ++deal) {
+        REQUIRE(table->stage == GameStage::BIDDING);
+        rig({{"7_of_spades",
+              "8_of_spades",
+              "9_of_spades",
+              "10_of_spades",
+              "jack_of_spades",
+              "queen_of_spades",
+              "king_of_spades",
+              "ace_of_spades",
+              "ace_of_hearts",
+              "king_of_hearts"},
+             {},
+             {}},
+            {"7_of_diamonds", "8_of_diamonds"});
+        const auto declarer = PlayerId{table->whoseTurnId()};
+        test.bid(*table, PREF_TEN PREF_SPADE);
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        auto discard = makeFrom<DiscardTalon>(declarer);
+        discard.set_bid(PREF_TEN PREF_SPADE);
+        discard.add_cards("7_of_diamonds");
+        discard.add_cards("8_of_diamonds");
+        test.send(test.clientOf(declarer), discard);
+        for (auto i = 0; i < 2; ++i) {
+            REQUIRE(table->stage == GameStage::WHISTING);
+            const auto id = PlayerId{table->whoseTurnId()};
+            auto whist = makeFrom<Whisting>(id);
+            whist.set_choice(PREF_WHIST);
+            test.send(test.clientOf(id), whist);
+        }
+        for (auto trick = 0; trick < 10; ++trick) {
+            for (auto play = 0; play < 3; ++play) {
+                const auto id = PlayerId{table->whoseTurnId()};
+                const auto& hand = table->player(id).hand;
+                REQUIRE_FALSE(hand.empty());
+                auto card = hand.begin();
+                if (id != declarer) {
+                    const auto lead = not table->talon.current.empty() ? cardSuit(table->talon.current)
+                        : not table->trick.empty()                     ? cardSuit(table->trick.front().name)
+                                                                       : std::string{};
+                    const auto legal = bot::legalCards(hand | rng::to_vector, lead, table->trump);
+                    REQUIRE_FALSE(legal.empty());
+                    sendCard(id, legal.front());
+                    continue;
+                } else if (trick < 8) {
+                    card = rng::find_if(hand, [](const auto& c) { return c.ends_with("_of_spades"); });
+                }
+                REQUIRE(card != hand.end());
+                sendCard(id, *card);
+            }
+        }
+    }
+    REQUIRE(table->phase() == TablePhase::Seated);
+    const auto finished = received<DealFinished>(*clients.front());
+    REQUIRE(finished.size() == order.size() + 1);
+    REQUIRE(finished.back().is_game_over());
+    REQUIRE(finished.back().score_sheet().size() == order.size());
+    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shared.saves.on_empty()));
+    const auto stored = loadGameData(path);
+    REQUIRE(stored.games_size() == 1);
+    const auto& game = stored.games(0);
+    REQUIRE(game.id() == gameId);
+    REQUIRE(game.deals_size() == static_cast<int>(order.size() + 1));
+    for (auto i = 0; i < game.deals_size(); ++i) {
+        const auto& deal = game.deals(i);
+        REQUIRE(deal.id() == i + 1);
+        REQUIRE(deal.hands_size() == 3);
+        REQUIRE(deal.tricks_size() == 3);
+        REQUIRE(deal.scores_size() == static_cast<int>(order.size()));
+        REQUIRE(deal.trick_history_size() == 10);
+        if (four) {
+            const auto& dealer = order[(static_cast<std::size_t>(i) + 3) % 4];
+            REQUIRE_FALSE(deal.hands().contains(dealer));
+            REQUIRE_FALSE(deal.tricks().contains(dealer));
+            REQUIRE(deal.scores().contains(dealer));
+            const auto& dealerScore = deal.scores().at(dealer);
+            REQUIRE(dealerScore.pool() == 0);
+            REQUIRE(dealerScore.dump() == 0);
+            REQUIRE(dealerScore.whists() == 0);
+        }
+    }
+    REQUIRE(game.deals(0).tricks().at(order[0]) == 6);
+    REQUIRE(game.deals(0).tricks().at(order[1]) == 3);
+    REQUIRE(game.deals(0).tricks().at(order[2]) == 1);
+    // With equal pools and no whists, dump 5 and 2 distribute 17 and 7
+    // against each opponent for three players, or 13 and 5 for four.
+    const auto expected = four ? std::vector<int>{-34, -2, 18, 18} : std::vector<int>{-27, 3, 24};
+    for (auto i = 0uz; i < order.size(); ++i) {
+        const auto user = userByPlayerId(stored, order[i]);
+        REQUIRE(user.has_value());
+        REQUIRE(user->get().games_size() == 1);
+        const auto& result = user->get().games(0);
+        REQUIRE(result.id() == gameId);
+        REQUIRE(result.game_type() == GameType::RANKED);
+        REQUIRE(result.pool() == 10);
+        const auto expectedDump = std::array{5, 2, 0, 0}[i];
+        REQUIRE(result.dump() == expectedDump);
+        REQUIRE(result.whists() == 0);
+        REQUIRE(result.mmr() == expected[i]);
+    }
+    stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
+}
+
 // Every table seated, ready-checked and playing a deal.
 // Hidden: `test_server "[.benchmark]"`.
 TEST_CASE("many tables", "[.benchmark]")
@@ -7587,6 +7836,62 @@ TEST_CASE("a match lost on time")
     }());
 }
 
+TEST_CASE("reconnect after defenders pass during the between-deal wait", "[reconnect]")
+{
+    const auto four = GENERATE(false, true);
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& server = test.server;
+    auto& data = server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara", "dima"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara", "dima"});
+    server.dealPause = 1s;
+    const auto clients = four ? test.party({"anna", "boris", "clara", "dima"}) : test.party({"anna", "boris", "clara"});
+    const auto table = test.tableOf("anna");
+    test.readyCheck(clients);
+    const auto declarer = PlayerId{table->whoseTurnId()};
+    test.bid(*table, "6♣");
+    test.bid(*table, PREF_PASS);
+    test.bid(*table, PREF_PASS);
+    REQUIRE(table->stage == GameStage::TALON_PICKING);
+    auto discard = makeFrom<DiscardTalon>(declarer);
+    discard.set_bid("6♣");
+    const auto& hand = table->player(declarer).hand;
+    discard.add_cards(*hand.begin());
+    discard.add_cards(*std::next(hand.begin()));
+    test.send(test.clientOf(declarer), discard);
+    for (auto i = 0; i < 2; ++i) {
+        REQUIRE(table->stage == GameStage::WHISTING);
+        const auto id = PlayerId{table->whoseTurnId()};
+        auto whist = makeFrom<Whisting>(id);
+        whist.set_choice(PREF_PASS);
+        test.send(test.clientOf(id), whist);
+    }
+    REQUIRE(waitUntil(test, [&] { return table->isDealDelayed.load(); }));
+    REQUIRE(table->betweenDeals);
+    REQUIRE(table->dealId == 1);
+    auto& again = test.auth("anna");
+    REQUIRE(table->betweenDeals);
+    const auto snapshot = received<DealCards>(again);
+    REQUIRE(snapshot.size() == 1);
+    CHECK(snapshot.front().player_id() == again.id);
+    CHECK(snapshot.front().reconnect_snapshot());
+    CHECK(snapshot.front().cards().empty());
+    const auto turns = received<PlayerTurn>(again);
+    REQUIRE_FALSE(turns.empty());
+    REQUIRE(turns.back().stage() == GameStage::UNKNOWN);
+    REQUIRE_FALSE(received<ScoreSheetState>(again).empty());
+
+    stdx::sync_wait(server.deals.on_empty());
+    TestServer::drain(again);
+    REQUIRE(table->dealId == 2);
+    REQUIRE(table->stage == GameStage::BIDDING);
+    const auto cards = received<DealCards>(again);
+    REQUIRE(cards.size() == 2);
+    CHECK_FALSE(cards.back().reconnect_snapshot());
+    REQUIRE(received<PlayerTurn>(again).back().stage() == GameStage::BIDDING);
+}
+
 // A pause holds the wait between the deals and keeps what was left of it; the next deal doesn't start during the pause
 TEST_CASE("the pause holds the wait between the deals")
 {
@@ -8080,5 +8385,644 @@ TEST_CASE("the server stops with players connected")
     SUCCEED();
 }
 #endif // PREF_SSL
+
+TEST_CASE("four-player party capacity and restrictions")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "vera", "dima", "egor"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "vera", "dima", "egor"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& vera = test.auth("vera");
+    auto& dima = test.auth("dima");
+    auto& egor = test.auth("egor");
+    const auto table = test.tableOf("anna");
+    const auto rosterOf = [](std::initializer_list<Client*> clients) {
+        auto roster = std::vector<PlayerId>{};
+        for (const auto* client : clients) { roster.push_back(client->id); }
+        rng::sort(roster);
+        return roster;
+    };
+    const auto fourRoster = rosterOf({&anna, &boris, &vera, &dima});
+
+    SECTION("game start rejects stale and mismatched directory players")
+    {
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.join(anna, dima);
+        const auto stale = std::vector<PlayerId>{anna.id, boris.id, vera.id};
+        const auto duplicate = std::vector<PlayerId>{anna.id, boris.id, vera.id, vera.id};
+        const auto reordered = std::vector<PlayerId>{dima.id, vera.id, boris.id, anna.id};
+        test.run([&]() -> task<> {
+            auto& shared = test.server.shared;
+            const auto staleResult = co_await shared.startGame(table->id, stale, 1);
+            REQUIRE_FALSE(staleResult);
+            CHECK(staleResult.error() == PlayerIsBusy);
+            const auto duplicateResult = co_await shared.startGame(table->id, duplicate, 1);
+            REQUIRE_FALSE(duplicateResult);
+            CHECK(duplicateResult.error() == PlayerIsBusy);
+            co_await exec::reschedule_coroutine_on(shared.sch);
+            const auto lobby = shared.lobbies->find(table->id);
+            REQUIRE(lobby);
+            CHECK_FALSE(lobby->inGame);
+            CHECK(shared.counters.gamesStarted == 0);
+            const auto started = co_await shared.startGame(table->id, reordered, 1);
+            REQUIRE(started);
+            CHECK(*started > 0);
+        }());
+    }
+
+    SECTION("four humans can join a party; fifth is rejected; AddBot is rejected at 3 or 4")
+    {
+        test.join(anna, boris);
+        test.join(anna, vera);
+        REQUIRE(table->players.size() == 3);
+
+        // AddBot is rejected when 3 humans are in the party
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        REQUIRE(table->players.size() == 3);
+        REQUIRE_FALSE(received<PartyState>(anna).empty());
+        CHECK(received<PartyState>(anna).back().error() == PartyIsFull);
+
+        // 4th human joins via invite
+        test.join(anna, dima);
+        REQUIRE(test.tableOf("dima") == table);
+        REQUIRE(table->players.size() == 4);
+
+        // AddBot is also rejected at 4 humans
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        REQUIRE(table->players.size() == 4);
+
+        // 5th human is rejected
+        test.invite(anna, egor);
+        const auto replies = received<PartyInviteReply>(anna);
+        REQUIRE_FALSE(replies.empty());
+        CHECK(replies.back().state() == PartyInviteState::INVITE_FAILED);
+        CHECK(replies.back().error() == PartyIsFull);
+        REQUIRE(test.tableOf("egor") != table);
+    }
+
+    SECTION("fourth human can join via join request")
+    {
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.send(dima, makePartyInvite(dima.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        REQUIRE_FALSE(received<PartyInvite>(anna).empty());
+        test.send(anna, makePartyInvite(anna.id, dima.id, PartyInviteKind::JOIN_ACCEPTED));
+        REQUIRE_FALSE(received<PartyInvite>(dima).empty());
+        test.answer(anna, dima, PartyInviteState::INVITE_ACCEPTED);
+        REQUIRE(test.tableOf("dima") == table);
+        REQUIRE(table->players.size() == 4);
+    }
+
+    SECTION("party with a bot caps at 3 players")
+    {
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        REQUIRE(table->players.size() == 2);
+        test.join(anna, boris);
+        REQUIRE(table->players.size() == 3);
+
+        // 4th human cannot be invited when a bot is in the party
+        test.invite(anna, vera);
+        const auto replies = received<PartyInviteReply>(anna);
+        REQUIRE_FALSE(replies.empty());
+        CHECK(replies.back().state() == PartyInviteState::INVITE_FAILED);
+        CHECK(replies.back().error() == PartyIsFull);
+
+        // 4th human cannot request to join either
+        test.send(vera, makePartyInvite(vera.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        const auto joinReplies = received<PartyInviteReply>(vera);
+        REQUIRE_FALSE(joinReplies.empty());
+        CHECK(joinReplies.back().state() == PartyInviteState::INVITE_FAILED);
+        CHECK(joinReplies.back().error() == PartyIsFull);
+    }
+
+    SECTION("matchmaking only seats 3 players")
+    {
+        test.send(anna, makeFrom<FindMatch>(anna.id));
+        test.send(boris, makeFrom<FindMatch>(boris.id));
+        test.send(vera, makeFrom<FindMatch>(vera.id));
+        REQUIRE(test.tableOf("boris") == table);
+        REQUIRE(test.tableOf("vera") == table);
+        REQUIRE(table->players.size() == 3);
+
+        // 4th solo player opens a new match instead of joining the 3-player match
+        test.send(dima, makeFrom<FindMatch>(dima.id));
+        const auto dimaTable = test.tableOf("dima");
+        REQUIRE(dimaTable != table);
+        REQUIRE(dimaTable->kind == PartyKind::MATCH);
+        REQUIRE(dimaTable->players.size() == 1);
+    }
+
+    SECTION("fourth player joining during ready check resets ready check states")
+    {
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->player(anna.id).readyCheckState == ReadyCheckState::ACCEPTED);
+
+        test.join(anna, dima);
+        REQUIRE(table->players.size() == 4);
+        CHECK(table->player(anna.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+        CHECK(table->player(boris.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+        CHECK(table->player(vera.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+        CHECK(table->player(dima.id).readyCheckState == ReadyCheckState::NOT_REQUESTED);
+    }
+
+    SECTION("ready answers belong to the four-player round")
+    {
+        using enum ReadyCheckState;
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED));
+        test.join(anna, dima);
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED)); // delayed three-seat answer
+        CHECK(table->player(boris.id).readyCheckState == NOT_REQUESTED);
+
+        // A request in flight from the old three-seat view cannot start a round.
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, rosterOf({&anna, &boris, &vera})));
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED)); // old client, no roster
+        auto duplicate = fourRoster;
+        duplicate.back() = duplicate.front();
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, duplicate));
+        CHECK(table->readyRoundId == 0);
+        for (auto* client : {&anna, &boris, &vera, &dima}) {
+            CHECK(table->player(client->id).readyCheckState == NOT_REQUESTED);
+        }
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
+        const auto first = table->readyRoundId;
+        REQUIRE(first != 0);
+        for (auto* client : {&anna, &boris, &vera, &dima}) {
+            const auto checks = received<ReadyCheck>(*client);
+            REQUIRE_FALSE(checks.empty());
+            CHECK(checks.back().state() == REQUESTED);
+            CHECK(checks.back().round_id() == first);
+        }
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED)); // delayed legacy answer
+        CHECK(table->player(boris.id).readyCheckState == NOT_REQUESTED);
+        test.send(boris, makeReadyCheck(boris.id, DECLINED, first));
+        CHECK(table->readyRoundId == 0);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
+        const auto second = table->readyRoundId;
+        REQUIRE(second != 0);
+        REQUIRE(second != first);
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED, first));
+        test.send(vera, makeReadyCheck(vera.id, DECLINED, first));
+        CHECK(table->readyRoundId == second);
+        CHECK(table->player(boris.id).readyCheckState == NOT_REQUESTED);
+        CHECK(table->player(vera.id).readyCheckState == NOT_REQUESTED);
+
+        auto& again = test.auth("boris");
+        const auto checks = received<ReadyCheck>(again);
+        CHECK(rng::any_of(checks, [&](const ReadyCheck& check) {
+            return check.player_id().empty() and check.state() == REQUESTED and check.round_id() == second;
+        }));
+        CHECK(rng::any_of(checks, [&](const ReadyCheck& check) {
+            return check.player_id() == anna.id and check.state() == ACCEPTED and check.round_id() == second;
+        }));
+        test.send(again, makeReadyCheck(again.id, ACCEPTED, second));
+        test.send(vera, makeReadyCheck(vera.id, ACCEPTED, second));
+        CHECK(table->phase() != TablePhase::Game);
+        test.send(dima, makeReadyCheck(dima.id, ACCEPTED, second));
+        CHECK(table->phase() == TablePhase::Game);
+    }
+
+    SECTION("four-player answers cannot approve a later legacy check")
+    {
+        using enum ReadyCheckState;
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.join(anna, dima);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
+        const auto old = table->readyRoundId;
+        REQUIRE(old != 0);
+        test.leaveParty(dima);
+        REQUIRE(table->players.size() == 3);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
+        CHECK(table->player(anna.id).readyCheckState == NOT_REQUESTED);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED));
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED, old));
+        CHECK(table->player(boris.id).readyCheckState == NOT_REQUESTED);
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED));
+        CHECK(table->player(boris.id).readyCheckState == ACCEPTED);
+    }
+
+    SECTION("four-player startup refusal identifies the ready round")
+    {
+        using enum ReadyCheckState;
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.join(anna, dima);
+        test.run(test.server.shared.setMaintenance(true, "", anna.id));
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
+        const auto round = table->readyRoundId;
+        REQUIRE(round != 0);
+        for (auto* client : {&boris, &vera, &dima}) { test.send(*client, makeReadyCheck(client->id, ACCEPTED, round)); }
+        CHECK(table->readyRoundId == 0);
+        for (auto* client : {&anna, &boris, &vera, &dima}) {
+            const auto checks = received<ReadyCheck>(*client);
+            REQUIRE_FALSE(checks.empty());
+            CHECK(checks.back().state() == DECLINED);
+            CHECK(checks.back().round_id() == round);
+        }
+    }
+
+    SECTION("three-player requests reject a mismatched supplied roster")
+    {
+        using enum ReadyCheckState;
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, rosterOf({&anna, &boris, &dima})));
+        for (auto* client : {&anna, &boris, &vera}) {
+            CHECK(table->player(client->id).readyCheckState == NOT_REQUESTED);
+        }
+        test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, rosterOf({&anna, &boris, &vera})));
+        CHECK(table->player(anna.id).readyCheckState == ACCEPTED);
+        test.send(boris, makeReadyCheck(boris.id, ACCEPTED));
+        test.send(vera, makeReadyCheck(vera.id, ACCEPTED));
+        CHECK(table->phase() == TablePhase::Game);
+    }
+
+    SECTION("party in a game rejects invites and join requests")
+    {
+        test.join(anna, boris);
+        test.join(anna, vera);
+        test.readyCheck({&anna, &boris, &vera});
+        REQUIRE(table->phase() == TablePhase::Game);
+
+        test.invite(anna, dima);
+        const auto replies = received<PartyInviteReply>(anna);
+        REQUIRE_FALSE(replies.empty());
+        CHECK(replies.back().state() == PartyInviteState::INVITE_FAILED);
+        CHECK(replies.back().error() == GameIsOn);
+
+        test.send(dima, makePartyInvite(dima.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        const auto joinReplies = received<PartyInviteReply>(dima);
+        REQUIRE_FALSE(joinReplies.empty());
+        CHECK(joinReplies.back().state() == PartyInviteState::INVITE_FAILED);
+        CHECK(joinReplies.back().error() == PlayerIsBusy);
+    }
+}
+
+TEST_CASE("four-player gameplay: sitting on the talon")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "vera", "dima"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "vera", "dima"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& vera = test.auth("vera");
+    auto& dima = test.auth("dima");
+    test.join(anna, boris);
+    test.join(anna, vera);
+    test.join(anna, dima);
+    const auto table = test.tableOf("anna");
+    REQUIRE(table->players.size() == 4);
+
+    auto byId = [&](const PlayerId& id) -> Client& {
+        for (auto* c : {&anna, &boris, &vera, &dima}) {
+            if (c->id == id) { return *c; }
+        }
+        FAIL("unknown player id " << id);
+        return anna;
+    };
+
+    const auto playActiveDeal = [&](const std::string& declarerChoice, const std::string& whistChoice) {
+        const auto& order = table->tableOrder;
+        REQUIRE(order.size() == 4);
+        const auto fh = table->forehandId;
+        const auto fhIdx = static_cast<std::size_t>(rng::find(order, fh) - order.begin());
+        const auto dealer = order[(fhIdx + 3) % 4];
+        const auto p1 = order[(fhIdx + 1) % 4];
+        const auto p2 = order[(fhIdx + 2) % 4];
+
+        // Dealer has 0 cards; the 3 active players have 10 each
+        REQUIRE(table->player(dealer).hand.empty());
+        REQUIRE(table->player(fh).hand.size() == 10);
+        REQUIRE(table->player(p1).hand.size() == 10);
+        REQUIRE(table->player(p2).hand.size() == 10);
+
+        if (declarerChoice == PREF_PASS) {
+            test.send(byId(fh), makeBidding(fh, PREF_PASS));
+            test.send(byId(p1), makeBidding(p1, PREF_PASS));
+            test.send(byId(p2), makeBidding(p2, PREF_PASS));
+            REQUIRE(table->passGame.now);
+        } else {
+            test.send(byId(fh), makeBidding(fh, declarerChoice));
+            test.send(byId(p1), makeBidding(p1, PREF_PASS));
+            test.send(byId(p2), makeBidding(p2, PREF_PASS));
+            REQUIRE(table->stage == GameStage::TALON_PICKING);
+            const auto& hand = table->player(fh).hand;
+            auto it = hand.begin();
+            const auto c0 = *it++;
+            const auto c1 = *it++;
+            auto discard = makeFrom<DiscardTalon>(fh);
+            discard.add_cards(c0);
+            discard.add_cards(c1);
+            discard.set_bid(declarerChoice);
+            test.send(byId(fh), discard);
+            if (table->stage == GameStage::WHISTING) {
+                auto w1 = makeFrom<Whisting>(p1);
+                w1.set_choice(whistChoice);
+                test.send(byId(p1), w1);
+                auto w2 = makeFrom<Whisting>(p2);
+                w2.set_choice(whistChoice);
+                test.send(byId(p2), w2);
+                if (table->stage == GameStage::HOW_TO_PLAY) {
+                    auto htp = makeFrom<HowToPlay>(p1);
+                    htp.set_choice(PREF_OPENLY);
+                    test.send(byId(p1), htp);
+                }
+            }
+        }
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        // Play all 10 tricks; dealer is never asked to play
+        for (auto trick = 0; trick < 10; ++trick) {
+            for (auto play = 0; play < 3; ++play) {
+                const auto turn = PlayerId{table->whoseTurnId()};
+                REQUIRE(turn != dealer);
+                const auto& hand = table->player(turn).hand;
+                const auto lead = not table->talon.current.empty() ? cardSuit(table->talon.current)
+                    : not table->trick.empty()                     ? cardSuit(table->trick.front().name)
+                                                                   : std::string{};
+                const auto legal = bot::legalCards(hand | rng::to_vector, lead, table->trump);
+                REQUIRE_FALSE(legal.empty());
+                test.send(byId(turn), makePlayCard(turn, legal.front()));
+            }
+        }
+    };
+
+    SECTION("the fourth pool prevents game end and all four receive zero-sum MMR")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->tableOrder.size() == 4);
+
+        // Deal 1: forehand = order[0], dealer = order[3]
+        REQUIRE(table->forehandId == table->tableOrder[0]);
+        REQUIRE(received<DealCards>(byId(table->tableOrder[3])).back().cards().empty());
+
+        // The dealer's pool alone is below target, by more than one deal can award.
+        const auto setPools = [&]() -> task<> {
+            for (const auto& id : table->tableOrder) { table->scoreSheet[id].pool = {ScoreTarget}; }
+            table->scoreSheet[table->tableOrder[3]].pool = {0};
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, setPools()));
+
+        playActiveDeal("6♠", PREF_WHIST);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        REQUIRE(table->scoreSheet.at(table->tableOrder[3]).pool.back() < ScoreTarget);
+        REQUIRE(table->forehandId == table->tableOrder[1]);
+        REQUIRE(received<DealCards>(byId(table->tableOrder[0])).back().cards().empty());
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        CHECK_FALSE(finished.back().is_game_over());
+        REQUIRE(finished.back().score_sheet().size() == 4);
+        for (const auto& id : table->tableOrder) { CHECK(finished.back().score_sheet().contains(id)); }
+
+        // Keep the fourth pool below target while the remaining forehands rotate.
+        test.run(stdx::starts_on(table->sch, setPools()));
+        playActiveDeal("6♠", PREF_WHIST);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        REQUIRE(table->forehandId == table->tableOrder[2]);
+        REQUIRE(received<DealCards>(byId(table->tableOrder[1])).back().cards().empty());
+
+        test.run(stdx::starts_on(table->sch, setPools()));
+        playActiveDeal("6♠", PREF_WHIST);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        REQUIRE(table->forehandId == table->tableOrder[3]);
+        REQUIRE(received<DealCards>(byId(table->tableOrder[2])).back().cards().empty());
+
+        // The fourth deal ends the game regardless of its random cards.
+        const auto finishPools = [&]() -> task<> {
+            for (const auto& id : table->tableOrder) { table->scoreSheet[id].pool = {ScoreTarget}; }
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, finishPools()));
+        playActiveDeal("6♠", PREF_WHIST);
+        REQUIRE(table->stage == GameStage::UNKNOWN);
+        REQUIRE(table->phase() == TablePhase::Seated);
+
+        // All 4 players have UserGame recorded and MMR sums to 0
+        test.run([&]() -> task<> {
+            co_await exec::reschedule_coroutine_on(test.server.shared.sch);
+            auto sumMmr = 0;
+            for (const auto& id : {anna.id, boris.id, vera.id, dima.id}) {
+                const auto* game = test.server.shared.store.currentSeasonGame(id, 1);
+                REQUIRE(game != nullptr);
+                sumMmr += game->mmr();
+            }
+            CHECK(sumMmr == 0);
+            const auto lobby = test.server.shared.lobbies->find(table->id);
+            REQUIRE(lobby);
+            CHECK_FALSE(lobby->inGame);
+        }());
+    }
+
+    SECTION("four-player American aid reaches the dealer's pool")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        REQUIRE(order.size() == 4);
+        const auto& declarer = order[0];
+        const auto& dealer = order[3];
+        const auto setPools = [&]() -> task<> {
+            for (const auto& id : order) { table->scoreSheet[id].pool = {ScoreTarget}; }
+            table->scoreSheet[dealer].pool = {ScoreTarget - 2};
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, setPools()));
+
+        // Six spades is Stalingrad and goes straight to play, without whisting.
+        test.send(byId(declarer), makeBidding(declarer, "6♣"));
+        test.send(byId(order[1]), makeBidding(order[1], PREF_PASS));
+        test.send(byId(order[2]), makeBidding(order[2], PREF_PASS));
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        auto it = table->player(declarer).hand.begin();
+        const auto c0 = *it++;
+        const auto c1 = *it++;
+        auto discard = makeFrom<DiscardTalon>(declarer);
+        discard.add_cards(c0);
+        discard.add_cards(c1);
+        discard.set_bid("6♣");
+        test.send(byId(declarer), discard);
+        REQUIRE(table->stage == GameStage::WHISTING);
+        for (auto i = 0; i < 3 and table->stage == GameStage::WHISTING; ++i) {
+            const auto turn = PlayerId{table->whoseTurnId()};
+            auto whist = makeFrom<Whisting>(turn);
+            whist.set_choice(PREF_PASS);
+            test.send(byId(turn), whist);
+        }
+
+        REQUIRE(table->phase() == TablePhase::Seated);
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        const auto& result = finished.back();
+        REQUIRE(result.is_game_over());
+        const auto& last = result.last_deal_score_sheet();
+        REQUIRE(last.size() == 4);
+        REQUIRE(last.at(dealer).pool().values_size() == 1);
+        CHECK(last.at(dealer).pool().values(0) == 2);
+        const auto& aidWhists = last.at(declarer).whists().at(dealer);
+        REQUIRE(aidWhists.values_size() == 1);
+        CHECK(aidWhists.values(0) == 20);
+        REQUIRE(result.last_deal_mmr().size() == 4);
+        CHECK(result.last_deal_mmr().at(declarer) == 20);
+        CHECK(result.last_deal_mmr().at(dealer) == -20);
+        CHECK(result.last_deal_mmr().at(order[1]) == 0);
+        CHECK(result.last_deal_mmr().at(order[2]) == 0);
+    }
+
+    SECTION("four-player passing round scores only 3 active players")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto dealer = table->tableOrder[3];
+        playActiveDeal(PREF_PASS, PREF_PASS);
+        REQUIRE(table->scoreSheet.at(dealer).dump.back() == 0);
+        REQUIRE(table->scoreSheet.at(dealer).pool.back() == 0);
+    }
+
+    SECTION("four-player open whist and dealer cannot make offer")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        const auto fh = order[0];
+        const auto p1 = order[1];
+        const auto p2 = order[2];
+        const auto dealer = order[3];
+
+        test.send(byId(fh), makeBidding(fh, "7♠"));
+        test.send(byId(p1), makeBidding(p1, PREF_PASS));
+        test.send(byId(p2), makeBidding(p2, PREF_PASS));
+        auto it = table->player(fh).hand.begin();
+        const auto c0 = *it++;
+        const auto c1 = *it++;
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.add_cards(c0);
+        discard.add_cards(c1);
+        discard.set_bid("7♠");
+        test.send(byId(fh), discard);
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_PASS);
+        test.send(byId(p2), w2);
+        auto htp = makeFrom<HowToPlay>(p1);
+        htp.set_choice(PREF_OPENLY);
+        test.send(byId(p1), htp);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        // Dealer receives OpenWhistPlay and cannot make an offer
+        REQUIRE_FALSE(received<OpenWhistPlay>(byId(dealer)).empty());
+        auto offer = makeFrom<MakeOffer>(dealer);
+        offer.set_offer(Offer::OFFER_REQUESTED);
+        offer.set_tricks(0);
+        test.send(byId(dealer), offer);
+        REQUIRE(table->player(dealer).offer == Offer::NO_OFFER);
+    }
+
+    SECTION("four-player reconnect for active player and dealer")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto dealer = table->tableOrder[3];
+        const auto active = table->tableOrder[0];
+        CHECK_FALSE(received<DealCards>(byId(dealer)).back().reconnect_snapshot());
+        CHECK_FALSE(received<DealCards>(byId(active)).back().reconnect_snapshot());
+        auto& dealerReconnected = test.auth(byId(dealer).name);
+        REQUIRE_FALSE(received<AuthResponse>(dealerReconnected).empty());
+        const auto dealerCards = received<DealCards>(dealerReconnected);
+        REQUIRE_FALSE(dealerCards.empty());
+        CHECK(dealerCards.back().player_id() == dealer);
+        CHECK(dealerCards.back().cards().empty());
+        CHECK(dealerCards.back().reconnect_snapshot());
+        auto& activeReconnected = test.auth(byId(active).name);
+        REQUIRE_FALSE(received<DealCards>(activeReconnected).empty());
+        CHECK(received<DealCards>(activeReconnected).back().player_id() == active);
+        CHECK(received<DealCards>(activeReconnected).back().cards().size() == 10);
+        CHECK(received<DealCards>(activeReconnected).back().reconnect_snapshot());
+    }
+
+    SECTION("four-player abandonment ends game with 0 MMR penalty")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        test.leaveParty(dima);
+        REQUIRE(table->stage == GameStage::UNKNOWN);
+        REQUIRE(table->players.size() == 3);
+        const auto left = received<PlayerLeft>(anna);
+        REQUIRE_FALSE(left.empty());
+        CHECK(left.back().mmr_penalty() == 0);
+        CHECK(left.back().mmr_bonus() == 0);
+    }
+
+    SECTION("dealer cannot pause or resume the game")
+    {
+        const auto start = std::chrono::steady_clock::now();
+        auto elapsed = std::int64_t{0};
+        table->pauseRules.now = [&] { return start + std::chrono::milliseconds{elapsed}; };
+
+        const auto makePause = [](const bool pause, const std::uint64_t id = 0) {
+            auto request = GamePauseRequest{};
+            request.set_pause(pause);
+            request.set_pause_id(id);
+            return request;
+        };
+
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        REQUIRE(order.size() == 4);
+        const auto active0 = order[0];
+        const auto active1 = order[1];
+        const auto dealer = order[3];
+
+        // Dealer cannot pause; refusal tells only the dealer and leaves the quota untouched
+        const auto active0PauseCount = std::size(received<GamePauseState>(byId(active0)));
+        const auto dealerPauseCount = std::size(received<GamePauseState>(byId(dealer)));
+        test.send(byId(dealer), makePause(true));
+        REQUIRE_FALSE(table->isPaused());
+        const auto dealerStates = received<GamePauseState>(byId(dealer));
+        REQUIRE(std::size(dealerStates) == dealerPauseCount + 1);
+        CHECK(dealerStates.back().pause_id() == 0);
+        CHECK(dealerStates.back().pauses_left() == 3);
+        CHECK(dealerStates.back().blocked_method().empty());
+        CHECK(std::size(received<GamePauseState>(byId(active0))) == active0PauseCount);
+
+        // An active player pauses the game
+        test.send(byId(active0), makePause(true));
+        REQUIRE(table->isPaused());
+        const auto pauseId = table->pause.id;
+        REQUIRE(table->pause.by == active0);
+
+        // Even after the lockout expires, the dealer cannot resume
+        elapsed += table->pauseRules.lockout.count();
+        const auto dealerStatesBeforeResume = std::size(received<GamePauseState>(byId(dealer)));
+        test.send(byId(dealer), makePause(false, pauseId));
+        REQUIRE(table->isPaused());
+        const auto dealerResumeRefusal = received<GamePauseState>(byId(dealer));
+        REQUIRE(std::size(dealerResumeRefusal) == dealerStatesBeforeResume + 1);
+        CHECK(dealerResumeRefusal.back().pause_id() == pauseId);
+
+        // Another active player can resume once the lockout is over
+        test.send(byId(active1), makePause(false, pauseId));
+        REQUIRE_FALSE(table->isPaused());
+
+        // Finish deal 1 so the dealer rotates to order[0]; the former dealer (order[3]) can now pause
+        playActiveDeal(PREF_PASS, PREF_PASS);
+        const auto newDealer = order[0];
+        test.send(byId(newDealer), makePause(true));
+        REQUIRE_FALSE(table->isPaused());
+        CHECK(received<GamePauseState>(byId(newDealer)).back().pauses_left() == 2);
+
+        test.send(byId(dealer), makePause(true));
+        REQUIRE(table->isPaused());
+        CHECK(received<GamePauseState>(byId(dealer)).back().pauses_left() == 2);
+        test.send(byId(dealer), makePause(false, table->pause.id));
+        REQUIRE_FALSE(table->isPaused());
+    }
+}
 
 } // namespace pref

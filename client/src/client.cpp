@@ -111,13 +111,19 @@ constexpr auto VoiceMutedStorageKey = "voice_muted";
 }
 
 // Keep the outline inside the painted rectangle, so adjacent pieces keep their original spacing.
-auto strokeInsetRoundedRectangle(const r::Rectangle& bounds, const float radius, const float width, const Color tint)
+auto strokeInsetRoundedRectangle(
+    const r::Rectangle& bounds, const float leftRadius, const float rightRadius, const float width, const Color tint)
     -> void
 {
     if (width <= 0.f or tint.a == 0) { return; }
-    const auto path = smooth::roundedRectanglePoints(bounds - width, radius - width * 0.5f);
+    const auto path
+        = smooth::roundedRectanglePoints(bounds - width, leftRadius - width * 0.5f, rightRadius - width * 0.5f);
     smooth::strokeClosed(path, width, tint);
 }
+
+auto strokeInsetRoundedRectangle(const r::Rectangle& bounds, const float radius, const float width, const Color tint)
+    -> void
+{ strokeInsetRoundedRectangle(bounds, radius, radius, width, tint); }
 
 enum class Shift : std::uint8_t {
     None = 1 << 0,
@@ -202,13 +208,13 @@ template<std::ranges::forward_range Range>
     return gsl::narrow_cast<int>(rng::distance(rng::begin(values), it));
 }
 
-enum class DrawPosition { Left, Right };
+enum class DrawPosition { Left, Top, Right };
 
 [[nodiscard]] constexpr auto isRight(const DrawPosition drawPosition) noexcept -> bool
 { return drawPosition == DrawPosition::Right; }
 
 [[maybe_unused]] [[nodiscard]] constexpr auto isLeft(const DrawPosition drawPosition) noexcept -> bool
-{ return not isRight(drawPosition); }
+{ return drawPosition == DrawPosition::Left; }
 
 [[nodiscard]] constexpr auto handCardGapX(const std::size_t cardCount) noexcept -> float
 {
@@ -2298,6 +2304,7 @@ struct Context {
     GameText loginNotice = GameText::None; // what the login window tells when it is shown again (an account deleted)
     mutable std::map<PlayerId, Player> players;
     std::vector<PlayerId> tableOrder;
+    std::vector<PlayerId> gameOrder;
     std::unordered_map<PlayerId, int> ladderMmr;
     std::unordered_map<PlayerId, SeasonAwards> ladderAwards;
     int season{};
@@ -2305,7 +2312,9 @@ struct Context {
     TooltipTiming tooltipTiming; // when the requested tooltip shows: once the mouse rests on what has it
     EMSCRIPTEN_WEBSOCKET_T ws{};
     int leftCardCount = 10;
+    int bottomCardCount = 10;
     int rightCardCount = 10;
+    bool pendingInitialDeal{};
     std::map<PlayerId, const Card*> cardsOnTable;
     std::vector<CardNameView> lastTrickOrTalon;
     double lastTrickOrTalonRevealStartedAt = 0.0;
@@ -2344,6 +2353,8 @@ struct Context {
     bool acceptTermsOnLogin{};
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
+    std::uint64_t readyCheckRound{};
+    std::uint64_t readyCheckHighWater{};
     PartyKind partyKind = PartyKind::PARTY;
     enum class LobbyAction { None, FindMatch, AddBot, LeavePractice };
     LobbyAction lobbyAction{};
@@ -2385,6 +2396,7 @@ struct Context {
     std::map<PlayerId, HiddenHandReflowAnimation> hiddenHandReflowAnimations;
     std::optional<MyHandDiscardAnimation> myHandDiscardAnimation;
     bool showScoreSheetAfterTrickCollection = false;
+    bool pendingDealerScoreSheet{};
     bool isGameFreezed{};
     double tick = 0.0;
     bool isGameStarted{};
@@ -2397,7 +2409,9 @@ struct Context {
     auto clear() -> void
     {
         leftCardCount = 10;
+        bottomCardCount = 10;
         rightCardCount = 10;
+        pendingInitialDeal = false;
         cardsOnTable.clear();
         lastTrickOrTalon.clear();
         lastTrickOrTalonRevealStartedAt = 0.0;
@@ -2435,6 +2449,7 @@ struct Context {
         hiddenHandReflowAnimations.clear();
         myHandDiscardAnimation.reset();
         showScoreSheetAfterTrickCollection = false;
+        pendingDealerScoreSheet = false;
         isGameFreezed = false;
         isDealFinished = false;
         isGameOver = false;
@@ -2467,8 +2482,35 @@ struct Context {
         return bid;
     }
 
+    [[nodiscard]] auto hasBots() const noexcept -> bool
+    {
+        return rng::any_of(players | rv::values, [&](const Player& player) {
+            return player.isBot and not rng::contains(departedPlayers, player.id);
+        });
+    }
+
+    [[nodiscard]] auto livePartySize() const noexcept -> std::size_t
+    { return std::size(players) - std::size(departedPlayers); }
+
+    [[nodiscard]] auto isLivePlayer(const PlayerId& id) const noexcept -> bool
+    { return players.contains(id) and not rng::contains(departedPlayers, id); }
+
+    [[nodiscard]] auto partyMaxPlayers() const noexcept -> std::size_t
+    { return partyKind == PartyKind::PARTY and not hasBots() ? MaxPlayers : MinPlayers; }
+
+    [[nodiscard]] auto canStartGame() const noexcept -> bool
+    {
+        if (isGameStarted and not gameOrder.empty()) {
+            return std::size(gameOrder) >= MinPlayers and std::size(gameOrder) <= MaxPlayers;
+        }
+        return livePartySize() >= MinPlayers and livePartySize() <= partyMaxPlayers();
+    }
+
+    [[nodiscard]] auto isPartyFull() const noexcept -> bool
+    { return livePartySize() >= partyMaxPlayers(); }
+
     [[nodiscard]] auto areAllPlayersJoined() const noexcept -> bool
-    { return std::size(players) == NumberOfPlayers; }
+    { return canStartGame(); }
 
     [[nodiscard]] auto fontSizeS() const noexcept -> float
     { return fontSize(fontS); }
@@ -2639,7 +2681,7 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
         and not ctx().isGameStarted
         and lobbyActionAvailable()
         and ctx().partyKind == PartyKind::PARTY
-        and std::size(ctx().players) < NumberOfPlayers;
+        and std::size(ctx().players) < MinPlayers;
 }
 
 auto playSound(std::optional<r::Sound>& sound) -> void
@@ -2920,25 +2962,108 @@ auto preventSilentPasswordAccess() -> void
 [[nodiscard]] auto isMyTurnOnBehalfOfSomeone() -> bool
 { return isPlayerTurnOnBehalfOfSomeone(ctx().myPlayerId); }
 
-[[nodiscard]] auto getOpponentIds() -> std::pair<PlayerId, PlayerId>
+struct TableSeats {
+    PlayerId bottom;
+    PlayerId left;
+    PlayerId right;
+    std::optional<PlayerId> top;
+};
+
+[[nodiscard]] auto tableSeatOrder() -> std::vector<PlayerId>
 {
-    assert(ctx().areAllPlayersJoined());
-    const auto& order = std::invoke([&] -> const std::vector<PlayerId>& {
-        if (std::size(ctx().tableOrder) == NumberOfPlayers and rng::contains(ctx().tableOrder, ctx().myPlayerId)) {
-            return ctx().tableOrder;
-        }
-        static auto fallbackOrder = std::vector<PlayerId>{};
-        fallbackOrder.clear();
-        fallbackOrder.reserve(NumberOfPlayers);
-        for (const auto& playerId : ctx().players | rv::keys) { fallbackOrder.push_back(playerId); }
-        return fallbackOrder;
-    });
+    const auto count = std::size(ctx().players);
+    if (ctx().isGameStarted
+        and not ctx().gameOrder.empty()
+        and rng::contains(ctx().gameOrder, ctx().myPlayerId)
+        and rng::all_of(ctx().gameOrder, [](const auto& id) { return ctx().players.contains(id); })) {
+        return ctx().gameOrder;
+    }
+    if (std::size(ctx().tableOrder) == count and rng::contains(ctx().tableOrder, ctx().myPlayerId)) {
+        return ctx().tableOrder;
+    }
+    auto fallback = std::vector<PlayerId>{};
+    fallback.reserve(count);
+    for (const auto& playerId : ctx().players | rv::keys) { fallback.push_back(playerId); }
+    return fallback;
+}
+
+[[nodiscard]] auto isFourPlayerGame() -> bool
+{ return std::size(tableSeatOrder()) == MaxPlayers; }
+
+[[nodiscard]] auto dealerId() -> std::optional<PlayerId>
+{
+    if (not isFourPlayerGame() or std::empty(ctx().forehandId)) { return std::nullopt; }
+    const auto order = tableSeatOrder();
+    const auto it = rng::find(order, ctx().forehandId);
+    if (it == order.end()) { return std::nullopt; }
+    return it == order.begin() ? order.back() : *std::prev(it);
+}
+
+[[nodiscard]] auto isDealer(const PlayerId& playerId) -> bool
+{
+    const auto dealer = dealerId();
+    return dealer and *dealer == playerId;
+}
+
+[[nodiscard]] auto getTableSeats() -> TableSeats
+{
+    assert(ctx().canStartGame());
+    const auto order = tableSeatOrder();
     const auto it = rng::find(order, ctx().myPlayerId);
     assert(it != order.end());
-    const auto selfIndex = std::distance(order.begin(), it);
-    const auto leftIndex = (selfIndex + 1) % 3;
-    const auto rightIndex = (selfIndex + 2) % 3;
-    return {order[static_cast<std::size_t>(leftIndex)], order[static_cast<std::size_t>(rightIndex)]};
+    const auto selfIndex = static_cast<std::size_t>(std::distance(order.begin(), it));
+    const auto n = std::size(order);
+    if (n == MaxPlayers) {
+        const auto hidden = dealerId().value_or(order[(selfIndex + 2) % n]);
+        auto active = std::vector<PlayerId>{};
+        active.reserve(ActivePlayers);
+        for (const auto& id : order) {
+            if (id != hidden) { active.push_back(id); }
+        }
+        const auto bottomId = hidden == ctx().myPlayerId ? order[(selfIndex + 2) % n] : ctx().myPlayerId;
+        const auto bottomIt = rng::find(active, bottomId);
+        assert(bottomIt != active.end());
+        const auto bottomIdx = static_cast<std::size_t>(std::distance(active.begin(), bottomIt));
+        return {
+            .bottom = active[bottomIdx],
+            .left = active[(bottomIdx + 1) % ActivePlayers],
+            .right = active[(bottomIdx + 2) % ActivePlayers],
+            .top = hidden,
+        };
+    }
+    return {
+        .bottom = order[selfIndex],
+        .left = order[(selfIndex + 1) % n],
+        .right = order[(selfIndex + 2) % n],
+        .top = std::nullopt,
+    };
+}
+
+[[nodiscard]] auto getOpponentIds() -> std::pair<PlayerId, PlayerId>
+{
+    const auto seats = getTableSeats();
+    return {seats.left, seats.right};
+}
+
+[[nodiscard]] auto opponentCardCount(const PlayerId& playerId) -> int
+{
+    const auto seats = getTableSeats();
+    if (playerId == seats.left) { return ctx().leftCardCount; }
+    if (playerId == seats.right) { return ctx().rightCardCount; }
+    if (playerId == seats.bottom and playerId != ctx().myPlayerId) { return ctx().bottomCardCount; }
+    return 0;
+}
+
+auto setOpponentCardCount(const PlayerId& playerId, const int count) -> void
+{
+    const auto seats = getTableSeats();
+    if (playerId == seats.left) {
+        ctx().leftCardCount = count;
+    } else if (playerId == seats.right) {
+        ctx().rightCardCount = count;
+    } else if (playerId == seats.bottom and playerId != ctx().myPlayerId) {
+        ctx().bottomCardCount = count;
+    }
 }
 
 // The last trick or the talon: small cards in the corner at the left of the own hand, centered under the column of the
@@ -3025,7 +3150,7 @@ inline constexpr auto FrameThickness = CardWidth / 45.f;
 // is the forehand.
 [[nodiscard]] auto myNameWidth() -> float
 {
-    const auto& player = ctx().myPlayer();
+    const auto& player = ctx().player(getTableSeats().bottom);
     const auto& font = ctx().fontM;
     const auto size = MeasureTextEx(font, player.name.c_str(), fontSize(font), FontSpacing);
     const auto circle = PlayerPictureSide * (1.f + PlayerRingThickness * PlayerRingOutside * 0.5f);
@@ -3072,42 +3197,44 @@ struct PlaySlots {
 
 [[nodiscard]] auto playSlots() -> const PlaySlots&
 {
-    static const PlaySlots slots = [] {
+    static const PlaySlots slots = std::invoke([] {
         static constexpr auto cardSpacing = CardWidth * 0.1f;
-        static const auto centerPos = r::Vector2{VirtualW * 0.5f, (VirtualH - MyCardBorderMarginY - CardHeight) * 0.5f};
-        static const auto topBottomX = centerPos.x - CardWidth * 0.5f;
-        static const auto leftRightY = centerPos.y - CardHeight * 0.5f;
-        static const auto topPlayPos = r::Vector2{topBottomX, centerPos.y - cardSpacing - CardHeight};
-        static const auto bottomPlayPos = r::Vector2{topBottomX, centerPos.y + cardSpacing};
-        static const auto leftPlayPos
-            = r::Vector2{centerPos.x - CardWidth * 0.5f - cardSpacing - CardWidth, leftRightY};
-        static const auto rightPlayPos = r::Vector2{centerPos.x + cardSpacing + CardWidth * 0.5f, leftRightY};
+        const auto centerPos = r::Vector2{VirtualW * 0.5f, (VirtualH - MyCardBorderMarginY - CardHeight) * 0.5f};
+        const auto topBottomX = centerPos.x - CardWidth * 0.5f;
+        const auto leftRightY = centerPos.y - CardHeight * 0.5f;
+        const auto topPlayPos = r::Vector2{topBottomX, centerPos.y - cardSpacing - CardHeight};
+        const auto bottomPlayPos = r::Vector2{topBottomX, centerPos.y + cardSpacing};
+        const auto leftPlayPos = r::Vector2{centerPos.x - CardWidth * 0.5f - cardSpacing - CardWidth, leftRightY};
+        const auto rightPlayPos = r::Vector2{centerPos.x + cardSpacing + CardWidth * 0.5f, leftRightY};
         return PlaySlots{topPlayPos, leftPlayPos, rightPlayPos, bottomPlayPos};
-    }();
+    });
     return slots;
 }
 
 [[nodiscard]] auto playedCardPosition(const PlayerId& playerId) -> std::optional<r::Vector2>
 {
-    if (std::empty(playerId) or not ctx().areAllPlayersJoined()) { return std::nullopt; }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
+    if (std::empty(playerId) or not ctx().canStartGame()) { return std::nullopt; }
+    const auto seats = getTableSeats();
     const auto& slots = playSlots();
-    if (playerId == leftOpponentId) { return slots.left; }
-    if (playerId == rightOpponentId) { return slots.right; }
-    if (playerId == ctx().myPlayerId) { return slots.bottom; }
+    if (playerId == seats.left) { return slots.left; }
+    if (playerId == seats.right) { return slots.right; }
+    if (playerId == seats.bottom) { return slots.bottom; }
     return std::nullopt;
 }
 
 [[nodiscard]] auto handAnchor(const PlayerId& playerId) -> std::optional<r::Vector2>
 {
-    if (std::empty(playerId) or not ctx().areAllPlayersJoined()) { return std::nullopt; }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
-    if (playerId == ctx().myPlayerId) {
-        return r::Vector2{
-            myHandLayout(std::size(ctx().myPlayer().hand)).left, VirtualH - CardHeight - MyCardBorderMarginY};
+    if (std::empty(playerId) or not ctx().canStartGame()) { return std::nullopt; }
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) {
+        const auto& player = ctx().player(playerId);
+        const auto count = not std::empty(player.hand)
+            ? std::size(player.hand)
+            : static_cast<std::size_t>(std::max(1, opponentCardCount(playerId)));
+        return r::Vector2{myHandLayout(count).left, VirtualH - CardHeight - MyCardBorderMarginY};
     }
-    const auto isRight = playerId == rightOpponentId;
-    const auto isLeft = playerId == leftOpponentId;
+    const auto isRight = playerId == seats.right;
+    const auto isLeft = playerId == seats.left;
     if (not isLeft and not isRight) { return std::nullopt; }
     const auto cardCount = std::max(1, isRight ? ctx().rightCardCount : ctx().leftCardCount);
     const auto totalHeight
@@ -3120,10 +3247,14 @@ struct PlaySlots {
 [[nodiscard]] auto hiddenHandTopmostCardPosition(const PlayerId& playerId, const int cardCount)
     -> std::optional<r::Vector2>
 {
-    if (std::empty(playerId) or not ctx().areAllPlayersJoined() or cardCount <= 0) { return std::nullopt; }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
-    const auto isRight = playerId == rightOpponentId;
-    const auto isLeft = playerId == leftOpponentId;
+    if (std::empty(playerId) or not ctx().canStartGame() or cardCount <= 0) { return std::nullopt; }
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) {
+        const auto [left, gapX] = myHandLayout(static_cast<std::size_t>(cardCount));
+        return r::Vector2{left + static_cast<float>(cardCount - 1) * gapX, VirtualH - CardHeight - MyCardBorderMarginY};
+    }
+    const auto isRight = playerId == seats.right;
+    const auto isLeft = playerId == seats.left;
     if (not isLeft and not isRight) { return std::nullopt; }
     const auto tricksTaken = ctx().player(playerId).tricksTaken;
     const auto cardGapY = sideHandGapY(cardCount, tricksTaken);
@@ -3257,13 +3388,17 @@ auto startHandRevealAnimation(const PlayerId& playerId) -> void
     return progress;
 }
 
-auto drawRevealingHand(const r::Vector2& pos, Player& player, const float cardGapY, const float progress) -> void
+auto drawRevealingHand(
+    const r::Vector2& pos, Player& player, const float cardGap, const float progress, const bool horizontal = false)
+    -> void
 {
     for (auto&& [i, card] : player.hand | rv::enumerate) {
         const auto visibleWidth = CardWidth * std::abs(std::cos(std::numbers::pi_v<float> * progress));
+        const auto cardPos = horizontal ? r::Vector2{pos.x + static_cast<float>(i) * cardGap, pos.y}
+                                        : r::Vector2{pos.x, pos.y + static_cast<float>(i) * cardGap};
         const auto dest = r::Rectangle{
-            pos.x + (CardWidth - std::max(visibleWidth, 0.5f)) * 0.5f,
-            pos.y + static_cast<float>(i) * cardGapY,
+            cardPos.x + (CardWidth - std::max(visibleWidth, 0.5f)) * 0.5f,
+            cardPos.y,
             std::max(visibleWidth, 0.5f),
             CardHeight};
         if (progress < 0.5f) {
@@ -3332,9 +3467,10 @@ auto drawPassGameTalon() -> void
 [[nodiscard]] auto visibleOpponentHandCardPositions(const PlayerId& playerId, const std::list<const Card*>& hand)
     -> std::map<CardNameView, r::Vector2>
 {
-    const auto [leftId, rightId] = getOpponentIds();
-    const auto isRightSide = playerId == rightId;
-    if (!isRightSide && playerId != leftId) { return {}; }
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) { return myHandCardPositions(hand); }
+    const auto isRightSide = playerId == seats.right;
+    if (!isRightSide && playerId != seats.left) { return {}; }
     const auto cardCount = std::ssize(hand);
     const auto cardGapY = sideHandGapY(cardCount, ctx().player(playerId).tricksTaken);
     const auto totalHeight = (static_cast<float>(cardCount) - 1.f) * cardGapY + CardHeight;
@@ -3358,39 +3494,37 @@ auto drawPassGameTalon() -> void
 
 [[nodiscard]] auto initialDealOrder() -> std::vector<PlayerId>
 {
-    if (!ctx().areAllPlayersJoined()) { return {}; }
-    auto order = std::invoke([&] {
-        if (std::size(ctx().tableOrder) == NumberOfPlayers) { return ctx().tableOrder; }
-        auto fallback = std::vector<PlayerId>{ctx().myPlayerId};
-        const auto [leftId, rightId] = getOpponentIds();
-        fallback.push_back(leftId);
-        fallback.push_back(rightId);
-        return fallback;
-    });
+    if (!ctx().canStartGame()) { return {}; }
+    auto order = tableSeatOrder();
     if (!std::empty(ctx().forehandId)) {
         if (const auto it = rng::find(order, ctx().forehandId); it != order.end()) { rng::rotate(order, it); }
     }
+    if (const auto dealer = dealerId()) { std::erase(order, *dealer); }
     return order;
 }
 
 auto startInitialDealAnimations() -> void
 {
-    if (!ctx().areAllPlayersJoined()) { return; }
+    if (!ctx().canStartGame()) { return; }
     const auto order = initialDealOrder();
     if (std::empty(order)) { return; }
     static constexpr auto initialDealSpeedMultiplier = 0.4;
-    const auto [leftId, rightId] = getOpponentIds();
+    const auto seats = getTableSeats();
     auto targetsByPlayer = std::map<PlayerId, std::vector<InitialDealCardAnimation>>{};
     const auto deck = initialDealDeckPosition();
     const auto dealDurationMs
         = [&](const r::Vector2& to) { return cardMotionDurationMs(deck, to) * initialDealSpeedMultiplier; };
-    const auto myPositions = myHandCardPositions(ctx().myPlayer().hand);
-    for (const auto* card : ctx().myPlayer().hand) {
-        targetsByPlayer[ctx().myPlayerId].push_back(
-            InitialDealCardAnimation{
-                card, deck, myPositions.at(card->name), 0.0, dealDurationMs(myPositions.at(card->name)), false});
+    if (not isDealer(ctx().myPlayerId)) {
+        const auto myPositions = myHandCardPositions(ctx().myPlayer().hand);
+        for (const auto* card : ctx().myPlayer().hand) {
+            targetsByPlayer[ctx().myPlayerId].push_back(
+                InitialDealCardAnimation{
+                    card, deck, myPositions.at(card->name), 0.0, dealDurationMs(myPositions.at(card->name)), false});
+        }
     }
-    for (const auto& playerId : {leftId, rightId}) {
+    auto opponentIds = std::vector<PlayerId>{seats.left, seats.right};
+    if (seats.bottom != ctx().myPlayerId) { opponentIds.push_back(seats.bottom); }
+    for (const auto& playerId : opponentIds) {
         auto& player = ctx().player(playerId);
         if (!std::empty(player.hand)) {
             const auto positions = visibleOpponentHandCardPositions(playerId, player.hand);
@@ -3401,7 +3535,7 @@ auto startInitialDealAnimations() -> void
             }
             continue;
         }
-        const auto count = playerId == leftId ? ctx().leftCardCount : ctx().rightCardCount;
+        const auto count = opponentCardCount(playerId);
         const auto positions = hiddenHandLayoutPositions(playerId, count);
         for (const auto& pos : positions) {
             targetsByPlayer[playerId].push_back(
@@ -3461,8 +3595,16 @@ auto drawInitialDealAnimation(const PlayerId& playerId) -> void
 
 [[nodiscard]] auto hiddenHandLayoutPositions(const PlayerId& playerId, const int cardCount) -> std::vector<r::Vector2>
 {
-    const auto [leftId, rightId] = getOpponentIds();
-    const auto isRightSide = playerId == rightId;
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) {
+        const auto [left, gapX] = myHandLayout(static_cast<std::size_t>(std::max(cardCount, 1)));
+        const auto y = VirtualH - CardHeight - MyCardBorderMarginY;
+        auto positions = std::vector<r::Vector2>{};
+        positions.reserve(static_cast<std::size_t>(std::max(cardCount, 0)));
+        for (auto i = 0; i < cardCount; ++i) { positions.push_back({left + static_cast<float>(i) * gapX, y}); }
+        return positions;
+    }
+    const auto isRightSide = playerId == seats.right;
     const auto tricksTaken = ctx().player(playerId).tricksTaken;
     const auto cardGapY = sideHandGapY(cardCount, tricksTaken);
     const auto totalHeight = (static_cast<float>(cardCount) - 1.f) * cardGapY + CardHeight;
@@ -3499,10 +3641,8 @@ auto startHiddenHandReflowAnimation(
     if (it == ctx().hiddenHandReflowAnimations.end()) { return std::nullopt; }
     const auto progress = static_cast<float>(
         std::clamp((emscripten_get_now() - it->second.startedAt) / it->second.durationMs, 0.0, 1.0));
-    const auto [leftId, rightId] = getOpponentIds();
-    const auto currentCardCount = playerId == leftId ? ctx().leftCardCount
-        : playerId == rightId                        ? ctx().rightCardCount
-                                                     : std::ssize(ctx().player(playerId).hand);
+    const auto currentCardCount
+        = playerId == ctx().myPlayerId ? std::ssize(ctx().player(playerId).hand) : opponentCardCount(playerId);
     if (progress >= 1.0f && currentCardCount == it->second.futureCardCount) {
         ctx().hiddenHandReflowAnimations.erase(it);
         return std::nullopt;
@@ -3661,12 +3801,13 @@ auto startVisibleHandReflowAnimation(
 
 [[nodiscard]] auto sideHandLayoutMetricsForCount(const PlayerId& playerId, const int cardCount) -> HandLayoutMetrics
 {
-    const auto [leftId, rightId] = getOpponentIds();
+    const auto seats = getTableSeats();
     const auto safeCardCount = std::max(cardCount, 1);
+    if (playerId == seats.bottom) { return myHandLayoutMetricsForCount(safeCardCount); }
     const auto totalHeight
         = (static_cast<float>(safeCardCount) - 1.f) * sideHandGapY(safeCardCount, ctx().player(playerId).tricksTaken)
         + CardHeight;
-    const auto x = playerId == rightId ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
+    const auto x = playerId == seats.right ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
     return {{x, (VirtualH - totalHeight) * 0.5f}, totalHeight};
 }
 
@@ -3860,15 +4001,23 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
 [[nodiscard]] auto hiddenHandTargetPositions(const PlayerId& playerId, const int addedCardCount)
     -> std::vector<r::Vector2>
 {
-    const auto [leftId, rightId] = getOpponentIds();
+    const auto seats = getTableSeats();
     auto& player = ctx().player(playerId);
-    const auto baseCardCount = not std::empty(player.hand)
-        ? std::ssize(player.hand)
-        : (playerId == rightId ? ctx().rightCardCount : ctx().leftCardCount);
+    const auto baseCardCount = not std::empty(player.hand) ? std::ssize(player.hand) : opponentCardCount(playerId);
     const auto finalCardCount = baseCardCount + addedCardCount;
+    if (playerId == seats.bottom) {
+        const auto [left, gapX] = myHandLayout(static_cast<std::size_t>(std::max<std::ptrdiff_t>(finalCardCount, 1)));
+        const auto y = VirtualH - CardHeight - MyCardBorderMarginY;
+        auto positions = std::vector<r::Vector2>{};
+        positions.reserve(static_cast<std::size_t>(addedCardCount));
+        for (auto i = finalCardCount - addedCardCount; i < finalCardCount; ++i) {
+            positions.push_back({left + static_cast<float>(i) * gapX, y});
+        }
+        return positions;
+    }
     const auto gapY = sideHandGapY(finalCardCount, player.tricksTaken);
     const auto totalHeight = (static_cast<float>(finalCardCount) - 1.f) * gapY + CardHeight;
-    const auto x = playerId == rightId ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
+    const auto x = playerId == seats.right ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
     const auto y = (VirtualH - totalHeight) * 0.5f;
     auto positions = std::vector<r::Vector2>{};
     positions.reserve(static_cast<std::size_t>(addedCardCount));
@@ -3880,24 +4029,32 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
 
 [[nodiscard]] auto talonDiscardTargetPosition(const PlayerId& playerId) -> r::Vector2
 {
-    if (playerId == ctx().myPlayerId) { return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f}; }
-    const auto [leftId, rightId] = getOpponentIds();
-    if (playerId == rightId) { return {VirtualW + CardWidth * 0.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
-    if (playerId == leftId) { return {-CardWidth * 1.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) { return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f}; }
+    if (playerId == seats.right) { return {VirtualW + CardWidth * 0.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
+    if (playerId == seats.left) { return {-CardWidth * 1.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
     return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f};
 }
 
 [[nodiscard]] auto hiddenHandDiscardStartPositions(const PlayerId& playerId, const int discardCount)
     -> std::vector<r::Vector2>
 {
-    const auto [leftId, rightId] = getOpponentIds();
+    const auto seats = getTableSeats();
     auto& player = ctx().player(playerId);
-    const auto cardCount = not std::empty(player.hand)
-        ? std::ssize(player.hand)
-        : (playerId == rightId ? ctx().rightCardCount : ctx().leftCardCount);
+    const auto cardCount = not std::empty(player.hand) ? std::ssize(player.hand) : opponentCardCount(playerId);
+    if (playerId == seats.bottom) {
+        const auto [left, gapX] = myHandLayout(static_cast<std::size_t>(std::max<std::ptrdiff_t>(cardCount, 1)));
+        const auto y = VirtualH - CardHeight - MyCardBorderMarginY;
+        auto positions = std::vector<r::Vector2>{};
+        positions.reserve(static_cast<std::size_t>(discardCount));
+        for (auto i = std::max<std::ptrdiff_t>(0, cardCount - discardCount); i < cardCount; ++i) {
+            positions.push_back({left + static_cast<float>(i) * gapX, y});
+        }
+        return positions;
+    }
     const auto gapY = sideHandGapY(cardCount, player.tricksTaken);
     const auto totalHeight = (static_cast<float>(cardCount) - 1.f) * gapY + CardHeight;
-    const auto x = playerId == rightId ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
+    const auto x = playerId == seats.right ? VirtualW - CardWidth - CardBorderMargin : CardBorderMargin;
     const auto y = (VirtualH - totalHeight) * 0.5f;
     auto positions = std::vector<r::Vector2>{};
     positions.reserve(static_cast<std::size_t>(discardCount));
@@ -3909,10 +4066,10 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
 
 [[nodiscard]] auto trickCollectionTargetPosition(const PlayerId& playerId) -> r::Vector2
 {
-    if (playerId == ctx().myPlayerId) { return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f}; }
-    const auto [leftId, rightId] = getOpponentIds();
-    if (playerId == rightId) { return {VirtualW + CardWidth * 0.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
-    if (playerId == leftId) { return {-CardWidth * 1.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
+    const auto seats = getTableSeats();
+    if (playerId == seats.bottom) { return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f}; }
+    if (playerId == seats.right) { return {VirtualW + CardWidth * 0.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
+    if (playerId == seats.left) { return {-CardWidth * 1.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
     return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f};
 }
 
@@ -3923,16 +4080,16 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
     const auto target = trickCollectionTargetPosition(winnerPlayerId);
     auto fromPositions = std::vector<r::Vector2>{};
     auto toPositions = std::vector<r::Vector2>{};
-    if (ctx().cardsOnTable.contains(ctx().myPlayerId)) {
+    const auto seats = getTableSeats();
+    if (ctx().cardsOnTable.contains(seats.bottom)) {
         fromPositions.push_back(slots.bottom);
         toPositions.push_back(target);
     }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
-    if (ctx().cardsOnTable.contains(leftOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.left)) {
         fromPositions.push_back(slots.left);
         toPositions.push_back(target);
     }
-    if (ctx().cardsOnTable.contains(rightOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.right)) {
         fromPositions.push_back(slots.right);
         toPositions.push_back(target);
     }
@@ -3968,16 +4125,16 @@ auto startTrickCollection(const PlayerId& winnerPlayerId, const Card* talonCard 
     const auto target = trickCollectionTargetPosition(winnerPlayerId);
     auto fromPositions = std::vector<r::Vector2>{};
     auto toPositions = std::vector<r::Vector2>{};
-    if (ctx().cardsOnTable.contains(ctx().myPlayerId)) {
+    const auto seats = getTableSeats();
+    if (ctx().cardsOnTable.contains(seats.bottom)) {
         fromPositions.push_back(slots.bottom);
         toPositions.push_back(target);
     }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
-    if (ctx().cardsOnTable.contains(leftOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.left)) {
         fromPositions.push_back(slots.left);
         toPositions.push_back(target);
     }
-    if (ctx().cardsOnTable.contains(rightOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.right)) {
         fromPositions.push_back(slots.right);
         toPositions.push_back(target);
     }
@@ -3989,10 +4146,10 @@ auto startTrickCollection(const PlayerId& winnerPlayerId, const Card* talonCard 
     const auto toCenter = positionsCenter(toPositions);
     const auto durationMs = groupedAnchorMotionDurationMs(fromPositions, toPositions);
     ctx().trickCollections.clear();
-    if (ctx().cardsOnTable.contains(ctx().myPlayerId)) {
+    if (ctx().cardsOnTable.contains(seats.bottom)) {
         ctx().trickCollections.push_back(
             TrickCollectionCard{
-                ctx().cardsOnTable.at(ctx().myPlayerId),
+                ctx().cardsOnTable.at(seats.bottom),
                 slots.bottom,
                 target,
                 fromCenter,
@@ -4000,27 +4157,15 @@ auto startTrickCollection(const PlayerId& winnerPlayerId, const Card* talonCard 
                 startedAt,
                 durationMs});
     }
-    if (ctx().cardsOnTable.contains(leftOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.left)) {
         ctx().trickCollections.push_back(
             TrickCollectionCard{
-                ctx().cardsOnTable.at(leftOpponentId),
-                slots.left,
-                target,
-                fromCenter,
-                toCenter,
-                startedAt,
-                durationMs});
+                ctx().cardsOnTable.at(seats.left), slots.left, target, fromCenter, toCenter, startedAt, durationMs});
     }
-    if (ctx().cardsOnTable.contains(rightOpponentId)) {
+    if (ctx().cardsOnTable.contains(seats.right)) {
         ctx().trickCollections.push_back(
             TrickCollectionCard{
-                ctx().cardsOnTable.at(rightOpponentId),
-                slots.right,
-                target,
-                fromCenter,
-                toCenter,
-                startedAt,
-                durationMs});
+                ctx().cardsOnTable.at(seats.right), slots.right, target, fromCenter, toCenter, startedAt, durationMs});
     }
     if (talonCard != nullptr) {
         ctx().trickCollections.push_back(
@@ -4074,11 +4219,9 @@ auto startPendingTalonTransfer() -> void
         futureHand.sort(cardLess(&Card::name));
         startMyHandReflowAnimation(futureHand, durationMs);
     } else {
-        const auto [leftId, rightId] = getOpponentIds();
-        const auto drawPosition = targetPlayerId == rightId ? DrawPosition::Right : DrawPosition::Left;
         const auto currentCardCount = not std::empty(ctx().player(targetPlayerId).hand)
             ? std::ssize(ctx().player(targetPlayerId).hand)
-            : (drawPosition == DrawPosition::Right ? ctx().rightCardCount : ctx().leftCardCount);
+            : opponentCardCount(targetPlayerId);
         startHiddenHandReflowAnimation(targetPlayerId, currentCardCount, currentCardCount + transferCount, durationMs);
     }
     const auto startedAt = emscripten_get_now();
@@ -4118,13 +4261,8 @@ auto finalizePendingTalonTransfer() -> void
     if (ctx().talonTransferPlayerId == ctx().myPlayerId) {
         ctx().myPlayer().sortCards();
     } else {
-        const auto added = std::ssize(ctx().talonTransferCards);
-        const auto [leftId, rightId] = getOpponentIds();
-        if (ctx().talonTransferPlayerId == leftId) {
-            ctx().leftCardCount += added;
-        } else if (ctx().talonTransferPlayerId == rightId) {
-            ctx().rightCardCount += added;
-        }
+        const auto added = static_cast<int>(std::ssize(ctx().talonTransferCards));
+        setOpponentCardCount(ctx().talonTransferPlayerId, opponentCardCount(ctx().talonTransferPlayerId) + added);
     }
     ctx().talonTransferCards.clear();
     ctx().talonTransferPlayerId.clear();
@@ -4199,11 +4337,8 @@ auto startHiddenTalonDiscardAnimation(const PlayerId& playerId, const int discar
 {
     if (discardCount <= 0) { return; }
     playSound(ctx().sound.discardCards);
-    const auto [leftId, rightId] = getOpponentIds();
-    const auto drawPosition = playerId == rightId ? DrawPosition::Right : DrawPosition::Left;
-    const auto currentCardCount = not std::empty(ctx().player(playerId).hand)
-        ? std::ssize(ctx().player(playerId).hand)
-        : (drawPosition == DrawPosition::Right ? ctx().rightCardCount : ctx().leftCardCount);
+    const auto currentCardCount = not std::empty(ctx().player(playerId).hand) ? std::ssize(ctx().player(playerId).hand)
+                                                                              : opponentCardCount(playerId);
     const auto target = talonDiscardTargetPosition(playerId);
     const auto fromPositions = hiddenHandDiscardStartPositions(playerId, discardCount);
     const auto toPositions = std::vector<r::Vector2>(std::size(fromPositions), target);
@@ -4334,6 +4469,13 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     auto result = ReadyCheck{};
     result.set_player_id(playerId);
     result.set_state(state);
+    if (state != ReadyCheckState::REQUESTED) {
+        result.set_round_id(ctx().readyCheckRound);
+    } else {
+        for (const auto& id : ctx().players | rv::keys) {
+            if (ctx().isLivePlayer(id)) { result.add_roster_player_id(id); }
+        }
+    }
     return result;
 }
 
@@ -4700,7 +4842,7 @@ auto nextJoinRequestId() -> std::uint64_t
 // friend who has asked
 auto sendPartyInvite(const PlayerId& friendId, const PartyInviteKind kind, const std::uint64_t joinRequestId) -> bool
 {
-    if (isPractice() or not lobbyActionAvailable()) { return false; }
+    if (isPractice() or ctx().isGameStarted or not lobbyActionAvailable()) { return false; }
     auto invite = PartyInvite{};
     invite.set_kind(kind);
     invite.set_join_request_id(joinRequestId);
@@ -4893,6 +5035,9 @@ auto setParty(const auto& response) -> void
 {
     ctx().players.clear();
     ctx().tableOrder.clear();
+    ctx().gameOrder.clear();
+    ctx().readyCheckRound = 0;
+    ctx().readyCheckHighWater = 0;
     ctx().departedPlayers.clear();
     for (const auto& p : response.players()) {
         auto playerId = std::string{p.player_id()};
@@ -4911,7 +5056,7 @@ auto setParty(const auto& response) -> void
     ctx().partyKind = response.kind();
     ctx().readyCheckPopUp.isVisible = false;
     // Parties, including ones with bots, ask from the lobby. The server asks the players of a match itself.
-    ctx().startGameButton.isVisible = ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
+    ctx().startGameButton.isVisible = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY;
 }
 
 auto updateScoreboardTable() -> void;
@@ -5298,10 +5443,15 @@ auto handleSignUpResponse(const Message& msg) -> void
 }
 
 [[nodiscard]] auto isReadyCheckSucceeded() -> bool
-{ return rng::all_of(players(), equalTo(ReadyCheckState::ACCEPTED), &Player::readyCheckState); }
+{
+    return rng::all_of(players(), [](const Player& player) {
+        return not ctx().isLivePlayer(player.id) or player.readyCheckState == ReadyCheckState::ACCEPTED;
+    });
+}
 
 auto resetReadyCheck() -> void
 {
+    ctx().readyCheckRound = 0;
     for (auto& player : players()) { player.readyCheckState = ReadyCheckState::NOT_REQUESTED; }
 }
 
@@ -5358,8 +5508,10 @@ auto evaluateReadyCheck(const PlayerId& playerId) -> void
 auto whenOfferDeclined(const PlayerId& playerId) -> void
 {
     if (ctx().player(playerId).offer != Offer::OFFER_DECLINED) { return; }
-    if (not std::empty(ctx().offerPopUp.requesterId) and ctx().offerPopUp.requesterId != playerId) {
-        ctx().player(ctx().offerPopUp.requesterId).offer = Offer::NO_OFFER;
+    if (ctx().offerPopUp.requesterId != playerId) {
+        if (const auto it = ctx().players.find(ctx().offerPopUp.requesterId); it != ctx().players.end()) {
+            it->second.offer = Offer::NO_OFFER;
+        }
     }
     ctx().offerPopUp.isVisible = false;
     ctx().offerPopUp.requesterId.clear();
@@ -5372,12 +5524,21 @@ auto handleReadyCheck(const Message& msg) -> void
     const auto playerId = std::string{readyCheck->player_id()};
     PREF_D("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(readyCheck->state()));
     if (readyCheck->state() == ReadyCheckState::REQUESTED) {
-        if (not std::empty(playerId) and not ctx().players.contains(playerId)) { return; }
+        if (not std::empty(playerId) and not ctx().isLivePlayer(playerId)) { return; }
+        if (ctx().livePartySize() == MaxPlayers and readyCheck->round_id() == 0) { return; }
+        if (readyCheck->round_id() != 0 and readyCheck->round_id() <= ctx().readyCheckHighWater) { return; }
+        if (readyCheck->round_id() != 0) { ctx().readyCheckHighWater = readyCheck->round_id(); }
         ctx().readyCheckPopUp.isVisible = playerId != ctx().myPlayerId;
         startReadyCheck(playerId);
+        ctx().readyCheckRound = readyCheck->round_id();
         return;
     }
-    if (not ctx().players.contains(playerId)) { return; }
+    if (not ctx().isLivePlayer(playerId)) { return; }
+    if (readyCheck->round_id() != 0 and readyCheck->round_id() != ctx().readyCheckRound) { return; }
+    if (ctx().livePartySize() == MaxPlayers
+        and (ctx().readyCheckRound == 0 or readyCheck->round_id() != ctx().readyCheckRound)) {
+        return;
+    }
     if (playerId == ctx().myPlayerId and readyCheck->state() == ReadyCheckState::ACCEPTED) {
         ctx().readyCheckPopUp.isVisible = false;
     }
@@ -5455,8 +5616,6 @@ auto handlePlayerJoined(const Message& msg) -> void
 {
     auto playerJoined = makeMethod<PlayerJoined>(msg);
     if (not playerJoined) { return; }
-    // the seat of one who has abandoned the game is taken while its end screen is still shown
-    removeDepartedPlayers();
     auto playerId = std::string{playerJoined->player_id()};
     auto playerName = std::string{playerJoined->player_name()};
     PREF_DD(playerId, playerName);
@@ -5466,9 +5625,25 @@ auto handlePlayerJoined(const Message& msg) -> void
     if (ctx().ladderMmr.contains(playerId)) { player.totalMmr = ctx().ladderMmr.at(playerId); }
     if (ctx().ladderAwards.contains(playerId)) { player.awards = ctx().ladderAwards.at(playerId); }
     ctx().friendsPanel.invited.erase(playerId);
-    ctx().players.insert_or_assign(std::move(playerId), std::move(player));
+    const auto wasDeparted = rng::contains(ctx().departedPlayers, playerId);
+    std::erase(ctx().departedPlayers, playerId);
+    if (wasDeparted and ctx().isGameStarted) {
+        // Keep the identity and game data shown in the results, but admit the returning seat.
+        auto& existing = ctx().players.at(playerId);
+        existing.subscription = player.subscription;
+        existing.avatarVersion = player.avatarVersion;
+        existing.readyCheckState = ReadyCheckState::NOT_REQUESTED;
+    } else {
+        ctx().players.insert_or_assign(std::move(playerId), std::move(player));
+    }
+    if (not ctx().isGameStarted and ctx().partyKind == PartyKind::PARTY) {
+        ctx().readyCheckPopUp.isVisible = false;
+        resetReadyCheck();
+    }
     // the server asks the players of a match itself
-    if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY) { ctx().startGameButton.isVisible = true; }
+    if (not ctx().isGameStarted and ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY) {
+        ctx().startGameButton.isVisible = true;
+    }
     syncAudioPeers();
 }
 
@@ -5519,8 +5694,9 @@ auto handlePlayerLeft(const Message& msg) -> void
         ctx().players.erase(playerId);
         std::erase(ctx().tableOrder, playerId);
     }
-    // nobody is asked whether they are ready until there are three again
-    ctx().startGameButton.isVisible = false;
+    // ask again when enough players remain
+    ctx().startGameButton.isVisible
+        = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY and not ctx().isGameStarted;
     ctx().readyCheckPopUp.isVisible = false;
     resetReadyCheck();
     syncAudioPeers();
@@ -5550,6 +5726,7 @@ auto showFriendsNotice(PartyNoticeText text) -> void
 [[nodiscard]] auto localizePartyError(const std::string_view error) -> std::string
 {
     if (error == "party is full") { return ctx().localizeText(GameText::PartyIsFull); }
+    if (error == "the game is on") { return ctx().localizeText(GameText::GameIsOn); }
     if (error == "player is offline") { return ctx().localizeText(GameText::PlayerIsOffline); }
     if (error == "player is busy") { return ctx().localizeText(GameText::PlayerIsBusy); }
     if (error == "invitation expired") { return ctx().localizeText(GameText::InvitationExpired); }
@@ -5561,7 +5738,7 @@ auto showFriendsNotice(PartyNoticeText text) -> void
 // A seat is free in another match: a player who waits for one looks again. The server decides whether they go.
 auto handleFindMatch(const Message&) -> void
 {
-    if (ctx().partyKind != PartyKind::MATCH or ctx().areAllPlayersJoined()) { return; }
+    if (ctx().partyKind != PartyKind::MATCH or ctx().isPartyFull()) { return; }
     PREF_D("retry");
     sendFindMatch(true);
 }
@@ -5913,7 +6090,9 @@ auto handlePartyState(const Message& msg) -> void
         ctx().scoreSheet.clear();
         ctx().isGameStarted = false;
     }
+    const auto previousHighWater = ctx().readyCheckHighWater;
     setParty(*state);
+    if (addedBot) { ctx().readyCheckHighWater = previousHighWater; }
     if (isPractice()) {
         ctx().partyPopUp = {};
         ctx().findFriendsWindow.hide();
@@ -5958,6 +6137,16 @@ auto handleForehand(const Message& msg) -> void
     auto playerId = std::string{forehand->player_id()};
     PREF_DD(playerId);
     ctx().forehandId = std::move(playerId);
+    if (isDealer(ctx().myPlayerId)) {
+        ctx().gamePause.pressedId.reset();
+        ctx().phrasesMenu.isVisible = false;
+    }
+    if (ctx().stage == GameStage::UNKNOWN and isFourPlayerGame()) {
+        ctx().leftCardCount = 10;
+        ctx().rightCardCount = 10;
+        ctx().bottomCardCount = 10;
+    }
+    if (ctx().isGameStarted and std::exchange(ctx().pendingInitialDeal, false)) { startInitialDealAnimations(); }
 }
 
 auto playGameStartedAfterCue(const std::uint64_t epoch) -> void
@@ -5980,6 +6169,20 @@ auto handleDealCards(const Message& msg) -> void
 {
     auto dealCards = makeMethod<DealCards>(msg);
     if (not dealCards) { return; }
+    if (dealCards->player_id() == ctx().myPlayerId
+        and (not ctx().isGameStarted or ctx().isGameOver or ctx().gameOrder.empty())) {
+        if (ctx().isGameOver) {
+            ++ctx().gameEpoch;
+            ctx().sound.stopAllMusic();
+            ctx().scoreSheet.clear();
+            ctx().gameOverWindow = {};
+            ctx().isGameStarted = false;
+        }
+        removeDepartedPlayers();
+        // The next game's order can arrive while the previous results are still on screen.
+        ctx().gameOrder.clear();
+        ctx().gameOrder = tableSeatOrder();
+    }
     ctx().isDealFinished = false;
     const auto playerId = std::string{dealCards->player_id()};
     const auto shouldAnimateHandReveal = not ctx().practiceReplay.awaitingSnapshot
@@ -5998,11 +6201,13 @@ auto handleDealCards(const Message& msg) -> void
     PREF_D("{}, hand: {}", PREF_V(player.id), player.hand | rv::transform(&Card::name));
     player.sortCards();
     const auto shouldAnimateInitialDeal = not ctx().practiceReplay.awaitingSnapshot
+        && not(dealCards->reconnect_snapshot() and isFourPlayerGame())
         && playerId == ctx().myPlayerId
         && ctx().stage == GameStage::UNKNOWN
         && std::empty(ctx().cardsOnTable)
-        && ctx().areAllPlayersJoined()
-        && !player.hand.empty();
+        && ctx().canStartGame()
+        && (!player.hand.empty() || isFourPlayerGame());
+    if (shouldAnimateInitialDeal) { ctx().pendingInitialDeal = true; }
     if (playerId == ctx().myPlayerId and not ctx().isGameStarted) {
         static constexpr auto GameStartDelay = 500ms;
         const auto epoch = ctx().gameEpoch;
@@ -6017,7 +6222,11 @@ auto handleDealCards(const Message& msg) -> void
             ctx().gameOverWindow.isVisible = false; // of the game before
             resetReadyCheck();
             playSound(ctx().sound.dealCards);
-            if (shouldAnimateInitialDeal and ctx().areAllPlayersJoined() and not ctx().myPlayer().hand.empty()) {
+            if (shouldAnimateInitialDeal
+                and ctx().canStartGame()
+                and (not ctx().myPlayer().hand.empty() or isFourPlayerGame())
+                and (not isFourPlayerGame() or not std::empty(ctx().forehandId))) {
+                ctx().pendingInitialDeal = false;
                 startInitialDealAnimations();
             }
             playGameStartedAfterCue(epoch);
@@ -6027,7 +6236,8 @@ auto handleDealCards(const Message& msg) -> void
                 }
             });
         });
-    } else if (shouldAnimateInitialDeal) {
+    } else if (shouldAnimateInitialDeal and (not isFourPlayerGame() or not std::empty(ctx().forehandId))) {
+        ctx().pendingInitialDeal = false;
         startInitialDealAnimations();
     }
     if (shouldAnimateHandReveal) { startHandRevealAnimation(playerId); }
@@ -6040,7 +6250,10 @@ auto closeScoreSheetAndScoreboard() -> void
 }
 
 [[nodiscard]] auto isAllPassGame() -> bool
-{ return rng::all_of(players() | rv::transform(&Player::bid), equalTo(PREF_PASS)); }
+{
+    return rng::count_if(players(), [](const Player& p) { return not isDealer(p.id) and p.bid == PREF_PASS; })
+        == static_cast<std::ptrdiff_t>(ActivePlayers);
+}
 
 auto handlePlayerTurn(const Message& msg) -> void
 {
@@ -6071,13 +6284,12 @@ auto handlePlayerTurn(const Message& msg) -> void
     ctx().bidding.passRound = passRound;
     const auto isMyTurn = pref::isMyTurn();
     if (oldStage == TALON_PICKING and ctx().stage != TALON_PICKING) {
-        const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
-        if (isDeclarer(ctx().player(leftOpponentId))) {
-            startHiddenTalonDiscardAnimation(leftOpponentId);
-            ctx().leftCardCount = 10;
-        } else if (isDeclarer(ctx().player(rightOpponentId))) {
-            startHiddenTalonDiscardAnimation(rightOpponentId);
-            ctx().rightCardCount = 10;
+        const auto seats = getTableSeats();
+        for (const auto& id : {seats.left, seats.right, seats.bottom}) {
+            if (id != ctx().myPlayerId and isDeclarer(ctx().player(id))) {
+                startHiddenTalonDiscardAnimation(id);
+                setOpponentCardCount(id, 10);
+            }
         }
     }
     // FIXME: On reconnection during talon picking, previously discarded cards are incorrectly restored to the hand
@@ -6259,7 +6471,9 @@ auto handleMakeOffer(const Message& msg) -> void
         }
         ctx().offerPopUp.isVisible = false;
         if (not std::empty(ctx().offerPopUp.requesterId) and ctx().offerPopUp.requesterId != playerId) {
-            ctx().player(ctx().offerPopUp.requesterId).offer = Offer::NO_OFFER;
+            if (const auto it = ctx().players.find(ctx().offerPopUp.requesterId); it != ctx().players.end()) {
+                it->second.offer = Offer::NO_OFFER;
+            }
             ctx().offerPopUp.requesterId.clear();
         }
         whenOfferDeclined(playerId);
@@ -6270,7 +6484,6 @@ auto handlePlayCard(const Message& msg) -> void
 {
     auto playCard = makeMethod<PlayCard>(msg);
     if (not playCard) { return; }
-    auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
     const auto& pending = ctx().gameInput.cardPlay;
@@ -6282,18 +6495,11 @@ auto handlePlayCard(const Message& msg) -> void
     PREF_DD(playerId, cardName);
     const auto revealFromBack = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand);
     const auto visibleHandBeforePlay = ctx().player(playerId).hand;
-    const auto hiddenCardCountBeforePlay = std::invoke([&] -> int {
-        if (not revealFromBack) { return 0; }
-        if (playerId == leftOpponentId) { return ctx().leftCardCount; }
-        if (playerId == rightOpponentId) { return ctx().rightCardCount; }
-        return 0;
-    });
+    const auto hiddenCardCountBeforePlay = revealFromBack ? opponentCardCount(playerId) : 0;
 
     const auto& card = getCard(cardName);
-    if (playerId == leftOpponentId) {
-        if (ctx().leftCardCount > 0) { --ctx().leftCardCount; }
-    } else if (playerId == rightOpponentId) {
-        if (ctx().rightCardCount > 0) { --ctx().rightCardCount; }
+    if (playerId != ctx().myPlayerId) {
+        if (const auto count = opponentCardCount(playerId); count > 0) { setOpponentCardCount(playerId, count - 1); }
     }
 
     ctx().player(playerId).hand |= rng::actions::remove_if(equalTo(cardName), &Card::name);
@@ -6458,32 +6664,27 @@ auto handleGameState(const Message& msg) -> void
         PREF_DD(playerId, tricksTaken);
         setPlayerTricksTaken(playerId, tricksTaken);
     }
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
     for (auto&& cardsLeft : gameState->cards_left()) {
         const auto playerId = std::string{cardsLeft.player_id()};
         auto&& cardsLeftCount = cardsLeft.count();
         PREF_DD(playerId, cardsLeftCount);
-        if (leftOpponentId == playerId) {
-            ctx().leftCardCount = std::min(cardsLeftCount, 10);
-            continue;
-        }
-        if (rightOpponentId == playerId) {
-            ctx().rightCardCount = std::min(cardsLeftCount, 10);
-            continue;
-        }
+        if (playerId != ctx().myPlayerId) { setOpponentCardCount(playerId, std::min(cardsLeftCount, 10)); }
     }
 }
 
 auto collectTrick(const TrickFinished& trickFinished) -> void
 {
     auto winnerPlayerId = PlayerId{};
+    auto totalTricks = 0;
     for (const auto& tricks : trickFinished.tricks()) {
         const auto playerId = PlayerId{tricks.player_id()};
         const auto tricksTaken = tricks.taken();
+        totalTricks += tricksTaken;
         PREF_DD(playerId, tricksTaken);
         if (ctx().player(playerId).tricksTaken != tricksTaken) { winnerPlayerId = playerId; }
     }
-    ctx().showScoreSheetAfterTrickCollection = not isPractice() and std::empty(ctx().myPlayer().hand);
+    ctx().showScoreSheetAfterTrickCollection
+        = not isPractice() and (isDealer(ctx().myPlayerId) ? totalTricks >= 10 : std::empty(ctx().myPlayer().hand));
     assert(std::size(ctx().cardsOnTable) == 3);
     ctx().pendingLastTrickOrTalon = ctx().cardsOnTable | rv::values | rv::transform(&Card::name) | rng::to_vector;
     const auto collectedTalonCard = ctx().passGameTalon.pop();
@@ -6534,6 +6735,7 @@ auto returnToLobby() -> void
     ctx().gameOverWindow = {};
     ctx().timeControl = {};
     ctx().isGameStarted = false;
+    ctx().gameOrder.clear();
     removeDepartedPlayers();
     syncAudioPeers();
     // Players of a match go back alone. If the server's LeaveParty is still in flight, its handler will send the reply.
@@ -6542,7 +6744,10 @@ auto returnToLobby() -> void
         return;
     }
     // A party member who returned early may have started a ready check while we were still at the table.
-    if (ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY and not ctx().readyCheckPopUp.isVisible) {
+    if (ctx().areAllPlayersJoined()
+        and ctx().partyKind == PartyKind::PARTY
+        and not ctx().readyCheckPopUp.isVisible
+        and ctx().myPlayer().readyCheckState != ReadyCheckState::ACCEPTED) {
         ctx().startGameButton.isVisible = true;
     }
 }
@@ -6596,12 +6801,11 @@ auto handleScoreSheetState(const Message& msg) -> void
 auto handleDealFinished(const Message& msg) -> void
 {
     const auto dealFinished = makeMethod<DealFinished>(msg);
-    // When another player leaves an ended match, the server can send DealFinished again without the scores.
-    if (not dealFinished or ctx().isGameOver) { return; }
+    // An abandonment between deals ends the game after the last deal was already reported.
+    if (not dealFinished or ctx().isGameOver or (ctx().isDealFinished and not dealFinished->is_game_over())) { return; }
     if (const auto cards = std::exchange(ctx().gameInput.downThree, std::nullopt)) {
         startMyTalonDiscardAnimation(*cards);
         removeCardsFromHand(ctx().myPlayer(), *cards);
-        ctx().myPlayer().bid = PREF_PASS;
         ctx().talonDiscardPopUp.isVisible = false;
         ctx().talonDiscardPopUp.isDownThreeTricks = false;
     }
@@ -6628,12 +6832,32 @@ auto handleDealFinished(const Message& msg) -> void
         ctx().timeControl = timeControl;
     }
     PREF_DD(ctx().isGameOver);
-    setScoreSheet(*dealFinished);
+    // An early end can omit any of the previously reported score maps.
+    if (not dealFinished->score_sheet().empty()) {
+        const auto previousSheet = ctx().scoreSheet;
+        setScoreSheet(*dealFinished);
+        if (dealFinished->last_deal_score_sheet().empty()) {
+            ctx().scoreSheet.lastDealScore = previousSheet.lastDealScore;
+        }
+        if (not isPractice() and dealFinished->last_deal_mmr().empty()) {
+            ctx().scoreSheet.lastDealResult = previousSheet.lastDealResult;
+        }
+    }
     // A game that ends before its last deal (abandoned, lost on time) shows its score sheet at once, between the deals
     // too; one that is played out shows it after the last trick is collected
     const auto isEndedEarly
         = ctx().isGameOver and (ctx().gameOverWindow.isVisible or not std::empty(ctx().departedPlayers));
-    if (isPractice() or not std::empty(ctx().myPlayer().hand) or isEndedEarly) { ctx().scoreSheet.isVisible = true; }
+    if (isPractice()
+        or not std::empty(ctx().myPlayer().hand)
+        or (isDealer(ctx().myPlayerId)
+            and not ctx().isGameFreezed
+            and std::empty(ctx().trickCollections)
+            and std::empty(ctx().movingCards))
+        or isEndedEarly) {
+        ctx().scoreSheet.isVisible = true;
+    } else if (isDealer(ctx().myPlayerId)) {
+        ctx().pendingDealerScoreSheet = true;
+    }
     // A practice game played to the end keeps its results until the player closes them; one ended by a player
     // leaving returns to the lobby after the same timeout as a game without bots.
     if (isPractice() and not isEndedEarly and ctx().areAllPlayersJoined()) { return; }
@@ -7273,11 +7497,20 @@ auto drawRectangleWithBorder(const r::Rectangle& rect, const r::Color& fillColor
     rect.DrawLines(borderColor, getGuiButtonBorderWidth());
 }
 
+inline constexpr auto RoundedButtonRadius = 15.f;
+
+auto drawRoundedButtonSurface(
+    const r::Rectangle& bounds, const Color fill, const Color border, const float leftRadius, const float rightRadius)
+    -> void
+{
+    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(bounds, leftRadius, rightRadius), fill);
+    strokeInsetRoundedRectangle(bounds, leftRadius, rightRadius, std::min(getGuiButtonBorderWidth(), 2.f), border);
+}
+
 auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, const Color border) -> void
 {
-    const auto radius = std::min(15.f, std::min(bounds.width, bounds.height) * 0.5f);
-    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(bounds, radius), fill);
-    strokeInsetRoundedRectangle(bounds, radius, std::min(getGuiButtonBorderWidth(), 2.f), border);
+    const auto radius = std::min(RoundedButtonRadius, std::min(bounds.width, bounds.height) * 0.5f);
+    drawRoundedButtonSurface(bounds, fill, border, radius, radius);
 }
 
 [[nodiscard]] auto guiButtonState(const r::Rectangle& bounds) -> GuiState
@@ -7367,6 +7600,13 @@ struct Palette {
 [[nodiscard]] auto currentPalette() -> Palette;
 [[nodiscard]] auto drawPanel(const r::Rectangle& box, GameText heading, const Palette& palette) -> r::Rectangle;
 
+auto surface(
+    const r::Rectangle& box,
+    float leftRadius,
+    float rightRadius,
+    Color fill,
+    Color border = BLANK,
+    float borderWidth = 1.5f) -> void;
 auto surface(const r::Rectangle& box, float radius, Color fill, Color border = BLANK, float borderWidth = 1.5f) -> void;
 [[nodiscard]] auto drawSwitch(WindowId id, const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true)
     -> bool;
@@ -9149,6 +9389,11 @@ auto drawLoginTerms(const float reservedTop) -> void
 
 [[nodiscard]] auto scoreSheetRect() noexcept -> r::Rectangle
 {
+    if (isFourPlayerGame()) {
+        static constexpr auto sheetS = VirtualH * 0.5f * 1.38f;
+        static constexpr auto centerY = VirtualH * 0.5f + 24.f;
+        return {VirtualW * 0.5f - sheetS * 0.5f, centerY - sheetS * 0.5f, sheetS, sheetS};
+    }
     static const auto center = r::Vector2{VirtualW * 0.5f, VirtualH * 0.5f};
     static const auto sheetS = center.y * 1.45f;
     static const auto sheet = r::Vector2{center.x - sheetS * 0.5f, center.y - sheetS * 0.5f};
@@ -10513,6 +10758,18 @@ inline constexpr auto ConnectionBadgePadX = 8.f;
 
 [[nodiscard]] auto textColorOn(r::Color fill) -> r::Color;
 
+[[nodiscard]] auto connectionBadgePaint() -> roundedWindowUi::ControlPaint
+{
+    const auto amber = yellowColor();
+    const auto ink = textColorOn(amber);
+    const auto isHeld = ctx().gamePause.reconnectHeldAt.has_value();
+    return {
+        .fill = isHeld ? r::Color{Fade(amber, 0.55f)} : amber,
+        .border = getGuiColor(BACKGROUND_COLOR),
+        .text = isHeld ? r::Color{Fade(ink, 0.7f)} : ink,
+    };
+}
+
 // The status is centered on the seat's X when it fits and kept within the given edges: a yellow pill with dark text (or
 // light, on the dark yellow of a light scheme), as the time of a turn that runs out, parted from what is under it by a
 // rim of the background. While the countdown is held (by a pause), it is dimmed as the clock is (clockLook).
@@ -10527,10 +10784,8 @@ auto drawConnectionBadge(
     const auto height = natural.y + padY * 2.f;
     const auto box
         = r::Rectangle{std::clamp(top.x - width * 0.5f, left, std::max(left, right - width)), top.y, width, height};
-    const auto isHeld = ctx().gamePause.reconnectHeldAt.has_value();
-    const auto fill = isHeld ? r::Color{Fade(yellowColor(), 0.55f)} : yellowColor();
-    const auto ink = isHeld ? r::Color{Fade(textColorOn(yellowColor()), 0.7f)} : textColorOn(yellowColor());
-    smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, getGuiColor(BACKGROUND_COLOR));
+    const auto [fill, border, ink] = connectionBadgePaint();
+    smooth::strokeRoundedRectangle(box, 1.f, ConnectionBadgeBorder, border);
     smooth::fillRoundedRectangle(box, 1.f, fill);
     font.DrawText(
         text,
@@ -10749,15 +11004,16 @@ auto drawConnectedPlayers() -> void
         }
         x += tileW + gap;
     }
-    const auto isFull = ctx().areAllPlayersJoined();
+    const auto isFull = ctx().isPartyFull();
+    const auto canStart = ctx().canStartGame();
     const auto isMatch = ctx().partyKind == PartyKind::MATCH;
     const auto playerCount = std::size(ctx().players);
     const auto hasBots = rng::any_of(players, &Player::isBot);
     // solo players who look for a match see how many of them there are
     const auto title = isPractice() ? ctx().localizeText(GameText::PracticeLabel)
         : isMatch and not isFull
-        ? fmt::format("{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), playerCount, NumberOfPlayers)
-        : hasBots ? fmt::format("{} {}/{}", ctx().localizeText(GameText::CurrentPlayers), playerCount, NumberOfPlayers)
+        ? fmt::format("{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), playerCount, MinPlayers)
+        : hasBots ? fmt::format("{} {}/{}", ctx().localizeText(GameText::CurrentPlayers), playerCount, MinPlayers)
                   : ctx().localizeText(GameText::CurrentPlayers);
     drawGuiLabelCentered(title, {centerX, y - ctx().fontSizeM()});
     ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
@@ -10772,7 +11028,7 @@ auto drawConnectedPlayers() -> void
     const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), buttonY, buttonW, buttonH};
     const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + layout::Gap, buttonW, layout::ControlH};
     if (isPractice()) { return; } // the ready check is over, and the first deal is about to be shown
-    if (not isFull) {
+    if (not canStart) {
         // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
         if (isMatch) {
             if (drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
@@ -10805,7 +11061,7 @@ auto drawConnectedPlayers() -> void
         and ctx().startGameButton.isVisible
         and (isSceneKeyPressed(KEY_ENTER) or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::PLAY)).c_str()))) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
-        startReadyCheck(ctx().myPlayerId);
+        if (ctx().livePartySize() != MaxPlayers) { startReadyCheck(ctx().myPlayerId); }
         return;
     }
     // After accepting, a player can still cancel while waiting for the others.
@@ -11285,10 +11541,12 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
     static constexpr auto botButtonRoom = addButtonGap + addButtonH;
     static constexpr auto panelW = FriendsPanelW;
-    const auto isSoloParty = ctx().partyKind == PartyKind::PARTY and std::size(ctx().players) == 1;
+    const auto isSoloParty = ctx().partyKind == PartyKind::PARTY and ctx().livePartySize() == 1;
     // the party is full, or the player looks for a match: nobody is invited
-    const auto canInvite
-        = lobbyActionAvailable() and not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
+    const auto canInvite = not ctx().isGameStarted
+        and lobbyActionAvailable()
+        and not ctx().isPartyFull()
+        and ctx().partyKind == PartyKind::PARTY;
     const auto ownBotCount = static_cast<std::uint32_t>(rng::count_if(players(), &Player::isBot));
     // only who has no party asks to be let into one
     const auto isSolo = canInvite and isSoloParty;
@@ -11377,7 +11635,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 // a friend who has just come to the table may still be listed in their old party
                 if (f.partyId == 0
                     or f.partySize <= 1
-                    or (f.partyId != panel.viewerTableId and ctx().players.contains(f.id))) {
+                    or (f.partyId != panel.viewerTableId and ctx().isLivePlayer(f.id))) {
                     first = end;
                     continue;
                 }
@@ -11550,7 +11808,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, mutedTextColor(LABEL));
                 }
                 drawRowAvatar(f, centerY, not isOnline, rowFill);
-                const auto isInViewerParty = ctx().players.contains(f.id);
+                const auto isInViewerParty = ctx().isLivePlayer(f.id);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty
                     = f.partySize > 1 and not isInViewerParty and (f.partyId == 0 or f.partyId != panel.viewerTableId);
@@ -11566,9 +11824,10 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     // Pending uses its original direction even if the friend moves into or out of a party.
                     const auto newKind = isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
                     const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
+                    const auto friendMax = f.partyBotCount > 0 ? MinPlayers : MaxPlayers;
                     const auto canSend = isReachable
                         and action.kind == newKind
-                        and (isInParty ? isSolo and f.partySize < static_cast<int>(NumberOfPlayers) : canInvite);
+                        and (isInParty ? isSolo and f.partySize < static_cast<int>(friendMax) : canInvite);
                     const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
                     drawPartyInviteButton(
                         button, rowFill, f.id, action, now, pointsAtRow, showsAction, canSend, isPending);
@@ -11627,7 +11886,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                             ctx().localizeText(
                                 botCount == 1 ? GameText::FriendInPartyWithOneBot : GameText::FriendInPartyWithBots)),
                         size,
-                        NumberOfPlayers);
+                        MinPlayers);
                     if (isIdentityHovered) { ctx().tooltip = status; }
                     drawNameAndStatus(
                         status,
@@ -11641,9 +11900,9 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                         ownOutlineColor);
                 } else if (isInParty) {
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendInParty); }
+                    const auto friendMax = f.partyBotCount > 0 ? MinPlayers : MaxPlayers;
                     drawNameAndStatus(
-                        fmt::format(
-                            fmt::runtime(ctx().localizeText(GameText::FriendInParty)), f.partySize, NumberOfPlayers),
+                        fmt::format(fmt::runtime(ctx().localizeText(GameText::FriendInParty)), f.partySize, friendMax),
                         getGuiColor(LABEL, TEXT_COLOR_NORMAL),
                         mutedTextColor(LABEL, rowFill));
                 } else {
@@ -12183,24 +12442,28 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
     }
 }
 
-auto drawBackCards(const int cardCount, const r::Vector2& pos, const float cardGapY) -> void
+auto drawBackCards(const int cardCount, const r::Vector2& pos, const float cardGap, const bool horizontal = false)
+    -> void
 {
     for (auto i = 0; i < cardCount; ++i) {
-        drawBackCard({pos.x, pos.y + static_cast<float>(i) * cardGapY, CardWidth, CardHeight});
+        const auto cardPos = horizontal ? r::Vector2{pos.x + static_cast<float>(i) * cardGap, pos.y}
+                                        : r::Vector2{pos.x, pos.y + static_cast<float>(i) * cardGap};
+        drawBackCard({cardPos.x, cardPos.y, CardWidth, CardHeight});
     }
 }
 
-auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const int cardCount, const float cardGapY)
+auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const int cardCount, const float cardGap)
     -> void
 {
     if (cardCount == 0) { return; }
     if (ctx().initialDealAnimations.contains(player.id)) { return; }
+    const auto horizontal = hasShift(shift, Shift::Horizont);
     if (std::empty(player.hand)) {
         if (const auto progress = hiddenHandReflowProgress(player.id); progress.has_value()) {
             drawAnimatedHiddenHand(player.id, *progress);
             return;
         }
-        drawBackCards(cardCount, pos, cardGapY);
+        drawBackCards(cardCount, pos, cardGap, horizontal);
         return;
     }
     if (const auto progress = visibleHandReflowProgress(player.id); progress.has_value()) {
@@ -12208,10 +12471,10 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
         return;
     }
     if (const auto progress = handRevealProgress(player.id); progress.has_value()) {
-        drawRevealingHand(pos, player, cardGapY, *progress);
+        drawRevealingHand(pos, player, cardGap, *progress, horizontal);
         return;
     }
-    drawCards(pos, player, shift, cardGapY);
+    drawCards(pos, player, shift, cardGap);
 }
 
 [[nodiscard]] auto drawGameText(const r::Vector2& pos, const std::string_view gameText, const Shift shift)
@@ -12710,15 +12973,8 @@ struct PlayerCircleMarks {
     float forehandOutset{};
 };
 
-// The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
-// circle (as in the profile) when they have none or until it comes. On its edge, a green ring while it is their turn
-// (not while the game is frozen), and the mark of the forehand on the lower edge when they are the forehand. Above
-// the picture, the time of the player or the mark of the pause. Returns the room taken by those marks.
-auto drawPlayerCircle(
-    const Player& player,
-    const r::Rectangle& dest,
-    const std::optional<r::Rectangle>& trickBounds,
-    const bool isAtRight) -> PlayerCircleMarks
+// The player's picture, or their initial until it comes or when they have no picture.
+auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
@@ -12733,7 +12989,7 @@ auto drawPlayerCircle(
         smooth::ring(center, radius - 1.f, radius, tint(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL)));
         const auto name = std::string_view{player.name};
         const auto letter = std::string{name.substr(0, nextCharacter(name, 0))};
-        const auto fontSize = ctx().fontSizeM();
+        const auto fontSize = std::min(ctx().fontSizeM(), radius * 1.4f);
         const auto letterSize = ctx().fontM.MeasureText(letter, fontSize, FontSpacing);
         ctx().fontM.DrawText(
             letter,
@@ -12742,6 +12998,20 @@ auto drawPlayerCircle(
             FontSpacing,
             tint(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
     }
+}
+
+// On the player's circle, a green ring while it is their turn and the mark of the forehand when they are the
+// forehand. Above the picture, the time of the player or the mark of the pause. Returns the room taken by those marks.
+auto drawPlayerCircle(
+    const Player& player,
+    const r::Rectangle& dest,
+    const std::optional<r::Rectangle>& trickBounds,
+    const bool isAtRight) -> PlayerCircleMarks
+{
+    const auto radius = dest.width * 0.5f;
+    const auto center = r::Vector2{dest.x + radius, dest.y + radius};
+    drawPlayerAvatar(player, dest);
+    const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
     // with the time control, the ring of the one who acts is their clock (in open whist, of the whister who plays the
     // cards of the other)
     const auto clock = ctx().timeControl.hasState ? std::optional{clockLook(player.id)} : std::nullopt;
@@ -12761,7 +13031,7 @@ auto drawPlayerCircle(
         smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
     }
     const auto forehandOutset = player.id == ctx().forehandId
-        ? drawForehandMark(center, radius, isAtRight, player.id != ctx().myPlayerId)
+        ? drawForehandMark(center, radius, isAtRight, player.id != getTableSeats().bottom)
         : 0.f;
     const auto timeBadge = drawTimeBadge(player, center, radius, trickBounds, isAtRight);
     const auto pauseMark = drawPauseMark(player, center, radius);
@@ -12780,15 +13050,16 @@ struct PlayerNameLayout {
     const auto trick = animatedTrickCounter(player);
     const auto& name = player.name;
     const auto textSize = measureGuiText(name);
-    const auto isOwn = player.id == ctx().myPlayerId;
-    const auto isAtRight = not isOwn and player.id == getOpponentIds().first;
+    const auto seats = getTableSeats();
+    const auto isBottomSeat = player.id == seats.bottom;
+    const auto isAtRight = not isBottomSeat and player.id == seats.left;
     const auto pictureSide = textSize.y * PlayerPictureSide;
     const auto pictureRadius = pictureSide * 0.5f;
     const auto pictureGap = textSize.y * PlayerPictureGap;
     // Keep an opponent's name near the center of their hand, moving it inward if the name needs room at the screen
     // edge or the circle would meet the hand's pulsing border. Move the whole group so the marks stay with it.
     const auto namePos = std::invoke([&] {
-        if (isOwn) {
+        if (isBottomSeat) {
             // drawGameText already leaves half a text height between the name and this point.
             return r::Vector2{pos.x - (myNameGap(textSize) - textSize.y * 0.5f), pos.y};
         }
@@ -12814,7 +13085,7 @@ struct PlayerNameLayout {
     const auto anchor
         = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(greenColor()), drawName) : drawName();
     const auto trickFontSize = trickCounterFontSize();
-    const auto trickY = anchor.y - CardHeight * (isOwn ? 0.15f : 0.6f) + static_cast<float>(trickFontSize);
+    const auto trickY = anchor.y - CardHeight * (isBottomSeat ? 0.15f : 0.6f) + static_cast<float>(trickFontSize);
     const auto trickBounds = std::invoke([&] -> std::optional<r::Rectangle> {
         if (trick.text.empty()) { return {}; }
         const auto size = ctx().fontL.MeasureText(trick.text, static_cast<float>(trickFontSize), FontSpacing);
@@ -12897,7 +13168,7 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto declarerId() -> std::optional<PlayerId>
 {
-    const auto it = rng::find_if(players(), [](const Player& player) { return player.bid != PREF_PASS; });
+    const auto it = rng::find_if(players(), isDeclarer);
     if (it == players().end()) { return std::nullopt; }
     return it->id;
 }
@@ -12917,7 +13188,7 @@ struct PlayerNameLayout {
 }
 
 [[nodiscard]] auto isDeclarer(const Player& player) -> bool
-{ return player.bid != PREF_PASS; }
+{ return not isDealer(player.id) and not std::empty(player.bid) and player.bid != PREF_PASS; }
 
 [[nodiscard]] auto isActiveWhister(const Player& player) -> bool
 { return player.whistingChoice == PREF_WHIST; }
@@ -12925,6 +13196,7 @@ struct PlayerNameLayout {
 [[nodiscard]] auto shouldRespondToOffer(const PlayerId& requesterId) -> bool
 {
     if (requesterId == ctx().myPlayerId) { return false; }
+    if (isDealer(ctx().myPlayerId)) { return false; }
     if (isPractice()) {
         if (isAllPassGame()) { return false; } // a concession has no answer
         const auto& requester = ctx().player(requesterId);
@@ -13045,7 +13317,7 @@ inline constexpr auto OfferAnswersY = VirtualH - 364.f - layout::PrimaryH;
 
 auto drawOfferButton() -> void
 {
-    if (not isOfferUiVisible()) { return; }
+    if (not isOfferUiVisible() or isDealer(ctx().myPlayerId)) { return; }
     const auto& requester = ctx().myPlayer();
     if (requester.whistingChoice == PREF_PASS and requester.bid == PREF_PASS and not isAllPassGame()) { return; }
 
@@ -13185,8 +13457,7 @@ auto drawOfferButton() -> void
     }
     if (isPlayerTurnOnBehalfOfSomeone) {
         static const auto arrowSize = ctx().fontSizeXL();
-        const auto [leftOpponentId, _] = getOpponentIds();
-        const auto isLeft = leftOpponentId == ctx().player(playerId).playsOnBehalfOf;
+        const auto isLeft = getOpponentIds().first == ctx().player(playerId).playsOnBehalfOf;
         const auto arrowY = rect.y + rect.height - arrowSize;
         const auto arrow = isLeft ? r::Vector2{rect.x - arrowSize, arrowY} //
                                   : r::Vector2{rect.x + rect.width, arrowY};
@@ -13343,35 +13614,63 @@ auto drawMyHand() -> void
 {
     using enum Shift;
     using enum DrawPosition;
-    auto& player = ctx().myPlayer();
-    const auto layout = currentMyHandLayoutMetrics();
+    const auto seats = getTableSeats();
+    auto& player = ctx().player(seats.bottom);
+    const auto isOwn = seats.bottom == ctx().myPlayerId;
+    const auto baseCardCount = not std::empty(player.hand) ? std::ssize(player.hand) : ctx().bottomCardCount;
+    const auto layout = isOwn ? currentMyHandLayoutMetrics()
+                              : currentSideHandLayoutMetrics(seats.bottom, static_cast<int>(baseCardCount));
     const auto cardFirstLeftTopPos = layout.firstLeftTopPos;
     const auto totalWidth = layout.totalSpan;
     const auto cardCenterY = cardFirstLeftTopPos.y + CardHeight * 0.5f;
     const auto cardFirstLeftCenterPos = r::Vector2{cardFirstLeftTopPos.x, cardCenterY};
     const auto cardLastRightCenterPos = r::Vector2{cardFirstLeftTopPos.x + totalWidth, cardCenterY};
     static constexpr auto gap = CardHeight / 27.f;
-    if (!ctx().initialDealAnimations.contains(player.id)) {
-        if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
-            drawAnimatedMyDiscardHand(player, *progress);
-        } else if (const auto reflowProgress = myHandReflowProgress(); reflowProgress.has_value()) {
-            drawAnimatedMyHandCards(player, *reflowProgress);
-        } else {
-            drawCards(cardFirstLeftTopPos, player, Negative | Horizont, myHandLayout(std::size(player.hand)).gapX);
+    if (isOwn) {
+        if (!ctx().initialDealAnimations.contains(player.id)) {
+            if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
+                drawAnimatedMyDiscardHand(player, *progress);
+            } else if (const auto reflowProgress = myHandReflowProgress(); reflowProgress.has_value()) {
+                drawAnimatedMyHandCards(player, *reflowProgress);
+            } else {
+                drawCards(cardFirstLeftTopPos, player, Negative | Horizont, myHandLayout(std::size(player.hand)).gapX);
+            }
         }
+    } else {
+        const auto cardCount = std::empty(player.hand)
+            ? hiddenHandVisualCardCount(seats.bottom, static_cast<int>(baseCardCount))
+            : visibleHandVisualCardCount(seats.bottom, static_cast<int>(baseCardCount));
+        const auto gapX = myHandLayout(static_cast<std::size_t>(std::max(cardCount, 1))).gapX;
+        drawCards(cardFirstLeftTopPos, player, Negative | Horizont, cardCount, gapX);
     }
     auto& offerStatus = ctx().offerStatusMessage;
     if (offerStatus.isVisible and ctx().window.GetTime() >= offerStatus.visibleUntil) { offerStatus.clear(); }
     const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
-    std::ignore = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId, hasOffer or offerStatus.isVisible);
+    if (isOwn) {
+        std::ignore = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId, hasOffer or offerStatus.isVisible);
+    }
     drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
         or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
-    // above the circle, pointing down at it, past the time or the pause mark on top of it
-    // above the cards too, the hovered and the chosen ones raised by a tenth of a card (drawCards)
+    auto phraseTipY = playerName.pictureTopY - gap;
+    // From the dealer's seat, the bottom hand belongs to another player. Keep their status above the circle's
+    // other marks, between the last trick and the hand, and leave the room above it to their phrases and messages.
+    if (not isOwn and player.disconnected) {
+        const auto left = lastTrickRightX() + gap;
+        const auto right = cardFirstLeftTopPos.x - handTurnAura::maxOutset() - gap;
+        if (right - left > ConnectionBadgePadX * 2.f) {
+            static constexpr auto padY = 1.f;
+            const auto text = connectionBadgeText(player);
+            const auto size = ctx().fontS.MeasureText(text, ctx().fontSizeS(), FontSpacing);
+            const auto top = phraseTipY - size.y - padY * 2.f;
+            drawConnectionBadge(text, {playerName.pictureCenter.x, top}, left, right, padY);
+            phraseTipY = top - gap;
+        }
+    }
+    // Above the circle and its marks, and above cards raised by a tenth of a card (drawCards).
     drawSpeechBubble(
-        {playerName.pictureCenter.x, playerName.pictureTopY - gap},
-        ctx().myPlayerId,
+        {playerName.pictureCenter.x, phraseTipY},
+        seats.bottom,
         BubbleTail::Down,
         cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
     // centered between the own card in the middle of the table and the answers to the offer (drawOfferButton), so it
@@ -13448,18 +13747,18 @@ auto drawLeftHand() -> void
 auto drawPlayedCards() -> void
 {
     const auto& slots = playSlots();
-    const auto [leftOpponentId, rightOpponentId] = getOpponentIds();
+    const auto seats = getTableSeats();
     drawPassGameTalon();
     drawMovingCards();
     if (std::empty(ctx().cardsOnTable)) { return; }
-    if (ctx().cardsOnTable.contains(leftOpponentId) and not isCardMoving(leftOpponentId)) {
-        drawFace(ctx().cardsOnTable.at(leftOpponentId)->faceTexture(), slots.left);
+    if (ctx().cardsOnTable.contains(seats.left) and not isCardMoving(seats.left)) {
+        drawFace(ctx().cardsOnTable.at(seats.left)->faceTexture(), slots.left);
     }
-    if (ctx().cardsOnTable.contains(rightOpponentId) and not isCardMoving(rightOpponentId)) {
-        drawFace(ctx().cardsOnTable.at(rightOpponentId)->faceTexture(), slots.right);
+    if (ctx().cardsOnTable.contains(seats.right) and not isCardMoving(seats.right)) {
+        drawFace(ctx().cardsOnTable.at(seats.right)->faceTexture(), slots.right);
     }
-    if (ctx().cardsOnTable.contains(ctx().myPlayerId) and not isCardMoving(ctx().myPlayerId)) {
-        drawFace(ctx().cardsOnTable.at(ctx().myPlayerId)->faceTexture(), slots.bottom);
+    if (ctx().cardsOnTable.contains(seats.bottom) and not isCardMoving(seats.bottom)) {
+        drawFace(ctx().cardsOnTable.at(seats.bottom)->faceTexture(), slots.bottom);
     }
 }
 
@@ -13720,9 +14019,9 @@ auto drawMiserCards() -> void
     static constexpr auto rows = 4.f;
     static const auto panelWidth = gap * (cols + 1.f) + cellSize * cols;
     static const auto panelHeight = gap * (rows + 1.f) + cellSize * rows;
-    static const auto startX = screenCenter.x - (panelWidth * 0.5f);
-    static const auto startY = BorderMargin;
-    static const auto panel = r::Rectangle{startX, startY, panelWidth, panelHeight};
+    const auto startX = screenCenter.x - (panelWidth * 0.5f);
+    const auto startY = BorderMargin;
+    const auto panel = r::Rectangle{startX, startY, panelWidth, panelHeight};
     const auto cards = buildMiserCards(ctx().miserCardsPanel.remaining, ctx().miserCardsPanel.played);
     const auto cardsView
         = std::mdspan{std::data(cards), static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)};
@@ -13828,6 +14127,8 @@ auto drawWhistingOrMiserMenu() -> void
         });
     } else if (not std::empty(playerName) and not isPassGame) {
         drawBidHeaderWithPlayerName(fmt::format("{} ", playerName));
+    } else if (isRedSuit(bidText)) {
+        drawBidHeaderWithPlayerName({});
     } else {
         withGuiFont(font, [&] {
             withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(fontSize), [&] { drawGuiLabelCentered(bidText, pos); });
@@ -14692,7 +14993,8 @@ auto drawToolbarButton(
 // A toolbar button after the upper-left ones (pause, pressed while paused, to resume), with the quota in its tooltip.
 // Who paused and the countdown are on the circle of that player (drawPauseMark). While the game is paused, a notice
 // over the table tells it, in the style of those of the clock, and is a button as well: it resumes as the toolbar
-// button does, with the cooldown until it may. It fades in as the pause begins and goes at once as it ends.
+// button does, with the cooldown until it may. It fades in as the pause begins and goes at once as it ends. The
+// sitting-out dealer cannot pause or resume (the toolbar button stays disabled, and the notice is non-interactive).
 auto drawGamePause() -> void
 {
     auto& pause = ctx().gamePause;
@@ -14700,14 +15002,19 @@ auto drawGamePause() -> void
 
     const auto now = ctx().window.GetTime();
     const auto isPaused = pause.id != 0;
+    const auto isSittingOut = isDealer(ctx().myPlayerId);
     const auto isPauser = isPaused and ctx().myPlayerId == pause.pausedBy;
     const auto seconds
         = isPaused and not isPauser ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - now))) : 0;
-    const auto available = ctx().ws and not pause.needsSnapshot and (isPaused ? seconds == 0 : pause.pausesLeft != 0);
+    const auto available = not isSittingOut
+        and ctx().ws
+        and not pause.needsSnapshot
+        and (isPaused ? seconds == 0 : pause.pausesLeft != 0);
     const auto format = [](const GameText key, const auto& value) {
         return fmt::format(fmt::runtime(ctx().localizeText(key)), value);
     };
-    const auto action = not isPaused ? ctx().localizeText(GameText::PauseGame)
+    const auto action = isSittingOut ? ctx().localizeText(GameText::YouAreDealer)
+        : not isPaused               ? ctx().localizeText(GameText::PauseGame)
         : seconds != 0               ? format(GameText::ResumeIn, seconds)
                                      : ctx().localizeText(GameText::ResumeGame);
     const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
@@ -14728,7 +15035,10 @@ auto drawGamePause() -> void
             static_cast<float>(std::clamp(shownFor / 0.2, 0.0, 1.0)),
             [&](const r::Rectangle& box) {
                 pointsAtNotice = sceneOwnsMouse() and mouse.CheckCollision(box);
-                if (pointsAtNotice) { ctx().tooltip = tooltip; }
+                if (pointsAtNotice) {
+                    ctx().tooltip = isSittingOut ? ctx().localizeText(GameText::YouAreDealer) : tooltip;
+                }
+                if (isSittingOut) { return pausePaint(STATE_NORMAL); }
                 if (available and pointsAtNotice and isPressed) {
                     pause.pressedId = pause.id;
                     pause.isNoticePressed = true;
@@ -14851,14 +15161,33 @@ auto drawScoreSheetButton() -> void
 { drawMenuButton(ctx().scoreSheet, 4, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
 
 auto drawPhrasesButton() -> void
-{ drawMenuButton(ctx().phrasesMenu, 5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages); }
+{
+    const auto isSittingOut = isDealer(ctx().myPlayerId);
+    withGuiState(STATE_DISABLED, isSittingOut, [&] {
+        withGuiState(STATE_PRESSED, not isSittingOut and ctx().phrasesMenu.isVisible, [&] {
+            drawToolbarButton(5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, [&] {
+                ctx().phrasesMenu.isVisible = not ctx().phrasesMenu.isVisible;
+            });
+        });
+    });
+    if (isSittingOut
+        and sceneOwnsMouse()
+        and r::Mouse::GetPosition().CheckCollision(toolbarButtonRect(5, true, true))) {
+        ctx().tooltip = fmt::format(
+            "{}\n{}",
+            ctx().localizeText(GameText::ToolbarPhrasesAndMessages),
+            ctx().localizeText(GameText::YouAreDealer));
+    }
+}
 
 [[nodiscard]] auto offerToolbarIndex() -> int
 { return phrasesAvailable() ? 6 : 5; }
 
 auto drawGoDownButton() -> void
 {
-    if (ctx().stage != GameStage::TALON_PICKING or not isMyTurn() or isMiser()) { return; }
+    if (isDealer(ctx().myPlayerId) or ctx().stage != GameStage::TALON_PICKING or not isMyTurn() or isMiser()) {
+        return;
+    }
     withGuiState(
         STATE_DISABLED,
         gameActionReleaseBlocked()
@@ -14878,6 +15207,7 @@ auto drawGoDownButton() -> void
 
 auto drawHandshakeOfferButton() -> void
 {
+    if (isDealer(ctx().myPlayerId)) { return; }
     if (isPractice()) {
         auto& button = ctx().offerButton;
         if (not button.isPossible) { return; }
@@ -15083,12 +15413,21 @@ constexpr auto TitleSpacing = 2.f;
     return {background, line, contrast(1.f, level) > contrast(0.f, level) ? WHITE : BLACK, title};
 }
 
+auto surface(
+    const r::Rectangle& box,
+    const float leftRadius,
+    const float rightRadius,
+    const Color fill,
+    const Color border,
+    const float borderWidth) -> void
+{
+    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(box, leftRadius, rightRadius), fill);
+    strokeInsetRoundedRectangle(box, leftRadius, rightRadius, borderWidth, border);
+}
+
 auto surface(const r::Rectangle& box, const float radius, const Color fill, const Color border, const float borderWidth)
     -> void
-{
-    smooth::fillConvexPolygon(smooth::roundedRectanglePoints(box, radius), fill);
-    strokeInsetRoundedRectangle(box, radius, borderWidth, border);
-}
+{ surface(box, radius, radius, fill, border, borderWidth); }
 
 // Paint the vertical, arrowless bars used by the client over the unchanged raygui input geometry.
 auto paintVerticalScrollBar(const r::Rectangle& bounds, const float requestedThumb, const float fraction) -> void
@@ -15535,7 +15874,7 @@ auto drawVoiceVolumeMenu() -> void
         return;
     }
 
-    auto peers = std::array<const Player*, NumberOfPlayers - 1>{};
+    auto peers = std::array<const Player*, MaxPlayers - 1>{};
     auto peerCount = 0uz;
     for (const auto& [playerId, player] : ctx().players) {
         if (playerId != ctx().myPlayerId and player.subscription and voicePeerConnected(playerId)) {
@@ -15598,29 +15937,97 @@ auto drawLadderButton() -> void
     });
 }
 
-// Keep the game mode visible even when the score sheet is open or the clocks are hidden.
-auto drawPracticeBadge() -> void
+// The upper-right status space ends at the first toolbar button and stays to the right of the table panels.
+[[nodiscard]] auto tableBadgeGutter() -> r::Rectangle
 {
-    const auto text = ctx().localizeText(GameText::PracticeLabel);
+    const auto sheet = scoreSheetRect();
+    const auto left = sheet.x + sheet.width + layout::Gap;
+    const auto button = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
+    return {left, button.y, button.x - ToolbarButtonGap - left, button.height};
+}
+
+auto drawTableStatusBadge(
+    const std::string& text, const r::Rectangle& gutter, const bool showBotMark, const Player* dealer = nullptr) -> void
+{
+    static constexpr auto padX = layout::PanelPad + layout::IconGap;
+    static constexpr auto avatarInset = 10.f;
+    const auto height = gutter.height;
+    const auto botRadius = height * 0.36f;
+    const auto botWidth = botRadius * 1.5f;
+    const auto botSpace = botWidth + layout::IconGap;
+    const auto avatarSide = height - avatarInset * 2.f;
+    const auto leadingPad = dealer ? avatarInset : padX;
+    const auto available = gutter.width - leadingPad - padX;
+    if (available <= 0.f or text.empty()) { return; }
+
     const auto& font = ctx().fontS;
     const auto size = ctx().fontSizeS();
-    const auto label = font.MeasureText(text, size, FontSpacing);
-    const auto right
-        = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true).x - ToolbarButtonGap;
-    const auto height = ToolbarButtonSize * 0.72f;
-    const auto pad = height * 0.23f;
-    const auto icon = height * 0.36f;
-    const auto width = pad * 2.f + icon * 2.f + label.x;
-    const auto box = r::Rectangle{right - width, BorderMargin + (ToolbarButtonSize - height) * 0.5f, width, height};
+    const auto reconnecting = dealer and dealer->disconnected and dealer->id != ctx().myPlayerId;
+    const auto status = reconnecting ? fmt::format("— {}", connectionBadgeText(*dealer)) : std::string{};
+    const auto joined = reconnecting ? fmt::format("{} {}", text, status) : std::string{};
+    const auto& label = reconnecting ? joined : text;
+    const auto extent = font.MeasureText(label, size, FontSpacing);
+    const auto botFits = showBotMark and extent.x + botSpace <= available;
+    const auto markInset = dealer ? avatarSide + layout::Gap : botFits ? botSpace : 0.f;
+    const auto textRoom = available - markInset;
+    if (textRoom <= 0.f or extent.x <= 0.f) { return; }
+
+    // Keep the countdown together and readable when the toolbar leaves a narrower gutter.
+    const auto stacked = reconnecting and extent.x > textRoom;
+    const auto titleSize = stacked ? font.MeasureText(text, size, FontSpacing) : extent;
+    const auto statusSize = stacked ? font.MeasureText(status, size, FontSpacing) : r::Vector2{};
+    const auto naturalWidth = std::max(titleSize.x, statusSize.x);
+    const auto scale = std::min(1.f, textRoom / naturalWidth);
+    const auto width = std::min(gutter.width, naturalWidth * scale + markInset + leadingPad + padX);
+    const auto box = r::Rectangle{gutter.x + gutter.width - width, gutter.y, width, height};
     const auto fill = getGuiColor(TEXTBOX, BASE_COLOR_NORMAL);
-    const auto border = contrastingInk(getGuiColor(BUTTON, BORDER_COLOR_FOCUSED), fill, 3.f);
-    const auto ink = contrastingInk(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL), fill);
-    const auto centerY = box.y + box.height * 0.5f;
-    smooth::fillRoundedRectangle(box, box.height * 0.5f, fill);
-    strokeInsetRoundedRectangle(box, box.height * 0.5f, 2.f, border);
-    drawBotMark({box.x + pad + icon * 0.65f, centerY}, icon, ink, fill);
-    font.DrawText(text, {box.x + pad + icon * 2.f, centerY - label.y * 0.5f}, size, FontSpacing, ink);
+    const auto [badgeFill, border, ink] = reconnecting
+        ? connectionBadgePaint()
+        : roundedWindowUi::ControlPaint{
+              .fill = fill,
+              .border = contrastingInk(getGuiColor(BUTTON, BORDER_COLOR_NORMAL), fill, 3.f),
+              .text = contrastingInk(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL), fill),
+          };
+    const auto centerY = box.y + height * 0.5f;
+    const auto contentX = box.x + leadingPad;
+    // This gutter is over the canvas. Preblend the held fill so the polygon's triangle joins don't double-blend it.
+    const auto surfaceFill = reconnecting and ctx().gamePause.reconnectHeldAt.has_value()
+        ? ColorAlphaBlend(getGuiColor(BACKGROUND_COLOR), badgeFill, WHITE)
+        : badgeFill;
+    roundedWindowUi::surface(box, height * 0.5f, RoundedButtonRadius, surfaceFill, border);
+    if (dealer) {
+        drawPlayerAvatar(*dealer, {contentX, box.y + avatarInset, avatarSide, avatarSide});
+    } else if (markInset > 0.f) {
+        drawBotMark({contentX + botWidth * 0.5f, centerY}, botRadius, ink, badgeFill);
+    }
+    const auto lineStep = (titleSize.y + layout::LineGap * 0.5f) * scale;
+    const auto textTop = centerY - (stacked ? lineStep + statusSize.y * scale : titleSize.y * scale) * 0.5f;
+    const auto textX = contentX + markInset;
+    font.DrawText(stacked ? text : label, {textX, textTop}, size * scale, FontSpacing * scale, ink);
+    if (stacked) { font.DrawText(status, {textX, textTop + lineStep}, size * scale, FontSpacing * scale, ink); }
 }
+
+// The dealer has no hand on the table, so their avatar and status go together beside the toolbar.
+auto drawDealerBadge() -> void
+{
+    if (ctx().isGameOver) { return; }
+    const auto dealer = dealerId();
+    if (not dealer) { return; }
+
+    const auto& player = ctx().player(*dealer);
+    const auto isOwn = *dealer == ctx().myPlayerId;
+    const auto reconnecting = player.disconnected and not isOwn;
+    // The sheet already names the dealer. Keep the sitting-out instruction and the reconnect warning.
+    if (ctx().scoreSheet.isVisible and not isOwn and not reconnecting) { return; }
+    const auto text = isOwn ? ctx().localizeText(GameText::YouAreDealer)
+        : reconnecting      ? fmt::format("{} ({})", player.name, ctx().localizeText(GameText::Dealer))
+                            : fmt::format("{} — {}", player.name, ctx().localizeText(GameText::Dealer));
+    drawTableStatusBadge(text, tableBadgeGutter(), false, &player);
+}
+
+// Keep the game mode visible even when the score sheet is open or the clocks are hidden.
+auto drawPracticeBadge() -> void
+{ drawTableStatusBadge(ctx().localizeText(GameText::PracticeLabel), tableBadgeGutter(), true); }
 
 auto speechBubbleCooldown() -> void
 {
@@ -16271,9 +16678,384 @@ enum class ShapeRotation {
     }
 }
 
+auto drawFourPlayerScoreSheet() -> void
+{
+    const auto seats = getTableSeats();
+    if (not seats.top) { return; }
+    const auto& leftId = seats.left;
+    const auto& topId = *seats.top;
+    const auto& rightId = seats.right;
+    const auto& bottomId = seats.bottom;
+
+    const auto thick = getGuiButtonBorderWidth();
+    const auto borderColor = getGuiColor(BORDER_COLOR_NORMAL);
+    const auto sheetColor = getGuiColor(BASE_COLOR_NORMAL);
+    const auto c = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    static const auto fSize = ctx().fontSizeS();
+    static const auto gap = fSize / 4.f;
+    static const auto& font = ctx().fontS;
+    static constexpr auto Padding = 10.0f;
+    static constexpr auto fSpace = FontSpacing;
+    static constexpr auto rotateL = 90.f;
+    static constexpr auto rotateR = 270.f;
+    const auto rl = scoreSheetRect();
+    const auto sheetS = rl.width;
+    const auto center = r::Vector2{rl.x + sheetS * 0.5f, rl.y + sheetS * 0.5f};
+    const auto radius = sheetS / 20.f;
+    static constexpr auto posm = 0.20f;
+    static constexpr auto poss = 0.36f;
+    static constexpr auto frameRadius = 22.f;
+
+    const auto rm = r::Rectangle{
+        rl.x + sheetS * posm, rl.y + sheetS * posm, sheetS * (1.f - 2.f * posm), sheetS * (1.f - 2.f * posm)};
+    const auto rs = r::Rectangle{
+        rl.x + sheetS * poss, rl.y + sheetS * poss, sheetS * (1.f - 2.f * poss), sheetS * (1.f - 2.f * poss)};
+
+    const auto cornerInset = std::max(thick, frameRadius * 0.34f);
+    const auto tlCorner = r::Vector2{rl.x + cornerInset, rl.y + cornerInset};
+    const auto trCorner = r::Vector2{rl.x + rl.width - cornerInset, rl.y + cornerInset};
+    const auto blCorner = r::Vector2{rl.x + cornerInset, rl.y + rl.height - cornerInset};
+    const auto brCorner = r::Vector2{rl.x + rl.width - cornerInset, rl.y + rl.height - cornerInset};
+
+    const auto tl0 = r::Vector2{rl.x, rl.y};
+    const auto tr0 = r::Vector2{rl.x + rl.width, rl.y};
+    const auto bl0 = r::Vector2{rl.x, rl.y + rl.height};
+    const auto br0 = r::Vector2{rl.x + rl.width, rl.y + rl.height};
+
+    const auto tl1 = r::Vector2{rm.x, rm.y};
+    const auto tr1 = r::Vector2{rm.x + rm.width, rm.y};
+    const auto bl1 = r::Vector2{rm.x, rm.y + rm.height};
+    const auto br1 = r::Vector2{rm.x + rm.width, rm.y + rm.height};
+
+    const auto tl2 = r::Vector2{rs.x, rs.y};
+    const auto tr2 = r::Vector2{rs.x + rs.width, rs.y};
+    const auto bl2 = r::Vector2{rs.x, rs.y + rs.height};
+    const auto br2 = r::Vector2{rs.x + rs.width, rs.y + rs.height};
+
+    const auto x1 = rm.x + rm.width / 3.f;
+    const auto x2 = rm.x + rm.width * 2.f / 3.f;
+    const auto y1 = rm.y + rm.height / 3.f;
+    const auto y2 = rm.y + rm.height * 2.f / 3.f;
+
+    roundedWindowUi::surface(rl, frameRadius, sheetColor);
+    strokeInsetRoundedRectangle(rl, frameRadius, thick, borderColor);
+    strokeInsetRoundedRectangle(rm, 0.f, thick, borderColor);
+    strokeInsetRoundedRectangle(rs, 0.f, thick, borderColor);
+    smooth::line(center, tlCorner, thick, borderColor);
+    smooth::line(center, trCorner, thick, borderColor);
+    smooth::line(center, blCorner, thick, borderColor);
+    smooth::line(center, brCorner, thick, borderColor);
+    smooth::fillCircle(center, radius, borderColor);
+    smooth::fillCircle(center, radius - thick, sheetColor);
+
+    // 3 whist cells per side
+    smooth::line({x1, rl.y}, {x1, rm.y}, thick, borderColor);
+    smooth::line({x2, rl.y}, {x2, rm.y}, thick, borderColor);
+    smooth::line({x1, rm.y + rm.height}, {x1, rl.y + rl.height}, thick, borderColor);
+    smooth::line({x2, rm.y + rm.height}, {x2, rl.y + rl.height}, thick, borderColor);
+    smooth::line({rl.x, y1}, {rm.x, y1}, thick, borderColor);
+    smooth::line({rl.x, y2}, {rm.x, y2}, thick, borderColor);
+    smooth::line({rm.x + rm.width, y1}, {rl.x + rl.width, y1}, thick, borderColor);
+    smooth::line({rm.x + rm.width, y2}, {rl.x + rl.width, y2}, thick, borderColor);
+
+    static const auto scoreTarget = fmt::format("{}", ScoreTarget);
+    static const auto scoreTargetSize = ctx().fontM.MeasureText(scoreTarget, ctx().fontSizeM(), fSpace);
+    ctx().fontM.DrawText(
+        scoreTarget,
+        {center.x - scoreTargetSize.x * 0.5f, center.y - scoreTargetSize.y * 0.5f},
+        ctx().fontSizeM(),
+        fSpace,
+        c);
+
+    const auto& topName = ctx().player(topId).name;
+    const auto topLabel = (not ctx().isGameOver and dealerId().has_value())
+        ? fmt::format("{} — {}", topName, ctx().localizeText(GameText::Dealer))
+        : topName;
+    const auto topLabelSize = ctx().fontM.MeasureText(topLabel, ctx().fontSizeM(), fSpace);
+    const auto contractBottomY = BorderMargin + ctx().fontSizeL() * 0.8f;
+    const auto topLabelY = (contractBottomY + rl.y - topLabelSize.y) * 0.5f;
+    ctx().fontM.DrawText(topLabel, {center.x - topLabelSize.x * 0.5f, topLabelY}, ctx().fontSizeM(), fSpace, c);
+
+    const auto formatSigned = [](const auto value) { return fmt::format("{}{}", value > 0 ? "+" : "", value); };
+    const auto valueColor = [&](const auto value) { return value < 0 ? redColor() : (value > 0 ? greenColor() : c); };
+    const auto& recordedScore = ctx().scoreSheet.score;
+    const auto isInitialScore = std::empty(recordedScore);
+    const auto& lastDealResult = ctx().scoreSheet.lastDealResult;
+    const auto showsDealResult = not isInitialScore and (not isPractice() or not std::empty(lastDealResult));
+    auto initialScore = ScoreSheet{};
+    if (isInitialScore) {
+        for (const auto& pid : {bottomId, leftId, topId, rightId}) { initialScore.try_emplace(pid); }
+    }
+    const auto& scores = isInitialScore ? initialScore : recordedScore;
+    const auto makeCumulativeValues = [](const auto& values) {
+        return values | rv::filter(notEqualTo(0)) | rv::partial_sum(std::plus{}) | rng::to_vector;
+    };
+    const auto makeValuesText = [&](const auto& values,
+                                    const auto& lastDealValues,
+                                    const r::Color highlightColor,
+                                    const bool markTarget = false) {
+        const auto cumulativeValues = makeCumulativeValues(values);
+        if (std::empty(cumulativeValues)) { return std::tuple{std::string{}, std::string{}, c}; }
+        const auto wasAddedLastDeal = not std::empty(lastDealValues) && lastDealValues.back() != 0;
+        const auto reachedTarget = markTarget && cumulativeValues.back() == ScoreTarget;
+        const auto lastText = fmt::format("{}{}", cumulativeValues.back(), reachedTarget ? ">>" : "");
+        const auto prefixValues = cumulativeValues | rv::take(static_cast<long>(std::size(cumulativeValues) - 1));
+        const auto prefixText
+            = std::empty(prefixValues) ? std::string{} : fmt::format("{}.", fmt::join(prefixValues, "."));
+        return std::tuple{prefixText, lastText, wasAddedLastDeal ? highlightColor : c};
+    };
+    const auto finalResult = calculateFinalResult(makeFinalScore(scores));
+    const auto dealResultFontSize = ctx().fontSizeS();
+    const auto dealResultGap = gap * 0.5f;
+    static const auto emptyValues = std::vector<std::int32_t>{};
+    static const auto emptyScore = Score{};
+
+    const auto drawBox = [&](const auto& values,
+                             const auto& lastVals,
+                             const r::Vector2 p0,
+                             const r::Vector2 p1,
+                             const r::Vector2 p2,
+                             const r::Vector2 p3,
+                             const TextFlow flow,
+                             const ShapeRotation rot,
+                             const bool markTarget = false) {
+        const auto [prefixText, lastText, lastColor] = makeValuesText(values, lastVals, yellowColor(), markTarget);
+        drawTextInTrapezoid(
+            font,
+            prefixText,
+            lastText,
+            p0,
+            p1,
+            p2,
+            p3,
+            ctx().fontSizeS(),
+            FontSpacing,
+            Padding,
+            flow,
+            rot,
+            c,
+            lastColor);
+    };
+
+    for (const auto& [playerId, score] : scores) {
+        const auto& lastDealScore = ctx().scoreSheet.lastDealScore.contains(playerId)
+            ? ctx().scoreSheet.lastDealScore.at(playerId)
+            : emptyScore;
+        const auto whistPair = [&](const PlayerId& target)
+            -> std::pair<const std::vector<std::int32_t>&, const std::vector<std::int32_t>&> {
+            return {
+                score.whists.contains(target) ? score.whists.at(target) : emptyValues,
+                lastDealScore.whists.contains(target) ? lastDealScore.whists.at(target) : emptyValues};
+        };
+        const auto resultInfo = std::invoke(
+            [&]() -> std::optional<std::tuple<std::string, r::Vector2, r::Color, std::string, r::Vector2, r::Color>> {
+                if (not finalResult.contains(playerId)) { return std::nullopt; }
+                const auto totalValue = finalResult.at(playerId);
+                const auto dealValue = lastDealResult.contains(playerId) ? lastDealResult.at(playerId) : 0;
+                const auto totalText = formatSigned(totalValue);
+                const auto dealText = formatSigned(dealValue);
+                return std::tuple{
+                    totalText,
+                    ctx().fontM.MeasureText(totalText, ctx().fontSizeM(), fSpace),
+                    valueColor(totalValue),
+                    dealText,
+                    ctx().fontS.MeasureText(dealText, dealResultFontSize, fSpace),
+                    valueColor(dealValue)};
+            });
+
+        if (playerId == bottomId) {
+            drawBox(
+                score.dump, lastDealScore.dump, bl2, br2, center, center, TextFlow::BottomToTop, ShapeRotation::Deg0);
+            drawBox(
+                score.pool, lastDealScore.pool, bl1, br1, br2, bl2, TextFlow::TopToBottom, ShapeRotation::Deg0, true);
+            {
+                const auto [w, lw] = whistPair(leftId);
+                drawBox(
+                    w,
+                    lw,
+                    bl0,
+                    {x1, rl.y + rl.height},
+                    {x1, rm.y + rm.height},
+                    bl1,
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg0);
+            }
+            {
+                const auto [w, lw] = whistPair(topId);
+                drawBox(
+                    w,
+                    lw,
+                    {x1, rl.y + rl.height},
+                    {x2, rl.y + rl.height},
+                    {x2, rm.y + rm.height},
+                    {x1, rm.y + rm.height},
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg0);
+            }
+            {
+                const auto [w, lw] = whistPair(rightId);
+                drawBox(
+                    w,
+                    lw,
+                    {x2, rl.y + rl.height},
+                    br0,
+                    br1,
+                    {x2, rm.y + rm.height},
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg0);
+            }
+            if (resultInfo) {
+                const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultInfo;
+                const auto totalCenter = r::Vector2{center.x, center.y + radius + totalSize.y * 0.5f};
+                ctx().fontM.DrawText(
+                    totalText,
+                    {totalCenter.x - totalSize.x * 0.5f, totalCenter.y - totalSize.y * 0.5f},
+                    ctx().fontSizeM(),
+                    fSpace,
+                    totalColor);
+                if (showsDealResult) {
+                    const auto dealCenter
+                        = r::Vector2{center.x, center.y + radius + totalSize.y + dealResultGap + dealSize.y * 0.5f};
+                    ctx().fontS.DrawText(
+                        dealText,
+                        {dealCenter.x - dealSize.x * 0.5f, dealCenter.y - dealSize.y * 0.5f},
+                        dealResultFontSize,
+                        fSpace,
+                        dealColor);
+                }
+            }
+        } else if (playerId == topId) {
+            drawBox(
+                score.dump, lastDealScore.dump, center, center, tr2, tl2, TextFlow::TopToBottom, ShapeRotation::Deg0);
+            drawBox(
+                score.pool, lastDealScore.pool, tl2, tr2, tr1, tl1, TextFlow::BottomToTop, ShapeRotation::Deg0, true);
+            {
+                const auto [w, lw] = whistPair(leftId);
+                drawBox(w, lw, tl1, {x1, rm.y}, {x1, rl.y}, tl0, TextFlow::BottomToTop, ShapeRotation::Deg0);
+            }
+            {
+                const auto [w, lw] = whistPair(bottomId);
+                drawBox(
+                    w, lw, {x1, rm.y}, {x2, rm.y}, {x2, rl.y}, {x1, rl.y}, TextFlow::BottomToTop, ShapeRotation::Deg0);
+            }
+            {
+                const auto [w, lw] = whistPair(rightId);
+                drawBox(w, lw, {x2, rm.y}, tr1, tr0, {x2, rl.y}, TextFlow::BottomToTop, ShapeRotation::Deg0);
+            }
+            if (resultInfo) {
+                const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultInfo;
+                const auto totalCenter = r::Vector2{center.x, center.y - radius - totalSize.y * 0.5f};
+                ctx().fontM.DrawText(
+                    totalText,
+                    {totalCenter.x - totalSize.x * 0.5f, totalCenter.y - totalSize.y * 0.5f},
+                    ctx().fontSizeM(),
+                    fSpace,
+                    totalColor);
+                if (showsDealResult) {
+                    const auto dealCenter
+                        = r::Vector2{center.x, center.y - radius - totalSize.y - dealResultGap - dealSize.y * 0.5f};
+                    ctx().fontS.DrawText(
+                        dealText,
+                        {dealCenter.x - dealSize.x * 0.5f, dealCenter.y - dealSize.y * 0.5f},
+                        dealResultFontSize,
+                        fSpace,
+                        dealColor);
+                }
+            }
+        } else if (playerId == leftId) {
+            drawBox(
+                score.dump, lastDealScore.dump, bl2, center, center, tl2, TextFlow::BottomToTop, ShapeRotation::Deg90);
+            drawBox(
+                score.pool, lastDealScore.pool, bl1, bl2, tl2, tl1, TextFlow::TopToBottom, ShapeRotation::Deg90, true);
+            {
+                const auto [w, lw] = whistPair(topId);
+                drawBox(w, lw, {rl.x, y1}, {rm.x, y1}, tl1, tl0, TextFlow::TopToBottom, ShapeRotation::Deg90);
+            }
+            {
+                const auto [w, lw] = whistPair(rightId);
+                drawBox(
+                    w, lw, {rl.x, y2}, {rm.x, y2}, {rm.x, y1}, {rl.x, y1}, TextFlow::TopToBottom, ShapeRotation::Deg90);
+            }
+            {
+                const auto [w, lw] = whistPair(bottomId);
+                drawBox(w, lw, bl0, bl1, {rm.x, y2}, {rl.x, y2}, TextFlow::TopToBottom, ShapeRotation::Deg90);
+            }
+            if (resultInfo) {
+                const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultInfo;
+                const auto totalCenter = center + r::Vector2{-(radius + totalSize.y * 0.5f), 0.f};
+                ctx().fontM.DrawText(
+                    totalText, totalCenter, totalSize * 0.5f, rotateL, ctx().fontSizeM(), fSpace, totalColor);
+                if (showsDealResult) {
+                    const auto dealCenter
+                        = center + r::Vector2{-(radius + totalSize.y + dealResultGap + dealSize.y * 0.5f), 0.f};
+                    ctx().fontS.DrawText(
+                        dealText, dealCenter, dealSize * 0.5f, rotateL, dealResultFontSize, fSpace, dealColor);
+                }
+            }
+        } else if (playerId == rightId) {
+            drawBox(
+                score.dump, lastDealScore.dump, center, br2, tr2, center, TextFlow::BottomToTop, ShapeRotation::Deg270);
+            drawBox(
+                score.pool, lastDealScore.pool, br2, br1, tr1, tr2, TextFlow::TopToBottom, ShapeRotation::Deg270, true);
+            {
+                const auto [w, lw] = whistPair(topId);
+                drawBox(
+                    w,
+                    lw,
+                    {rm.x + rm.width, y1},
+                    {rl.x + rl.width, y1},
+                    tr0,
+                    tr1,
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg270);
+            }
+            {
+                const auto [w, lw] = whistPair(leftId);
+                drawBox(
+                    w,
+                    lw,
+                    {rm.x + rm.width, y2},
+                    {rl.x + rl.width, y2},
+                    {rl.x + rl.width, y1},
+                    {rm.x + rm.width, y1},
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg270);
+            }
+            {
+                const auto [w, lw] = whistPair(bottomId);
+                drawBox(
+                    w,
+                    lw,
+                    br1,
+                    br0,
+                    {rl.x + rl.width, y2},
+                    {rm.x + rm.width, y2},
+                    TextFlow::TopToBottom,
+                    ShapeRotation::Deg270);
+            }
+            if (resultInfo) {
+                const auto& [totalText, totalSize, totalColor, dealText, dealSize, dealColor] = *resultInfo;
+                const auto totalCenter = center + r::Vector2{radius + totalSize.y * 0.5f, 0.f};
+                ctx().fontM.DrawText(
+                    totalText, totalCenter, totalSize * 0.5f, rotateR, ctx().fontSizeM(), fSpace, totalColor);
+                if (showsDealResult) {
+                    const auto dealCenter
+                        = center + r::Vector2{radius + totalSize.y + dealResultGap + dealSize.y * 0.5f, 0.f};
+                    ctx().fontS.DrawText(
+                        dealText, dealCenter, dealSize * 0.5f, rotateR, dealResultFontSize, fSpace, dealColor);
+                }
+            }
+        }
+    }
+}
+
 auto drawScoreSheet() -> void
 {
     if (not ctx().scoreSheet.isVisible) { return; }
+    if (isFourPlayerGame()) {
+        drawFourPlayerScoreSheet();
+        return;
+    }
 
     const auto thick = getGuiButtonBorderWidth();
     const auto borderColor = getGuiColor(BORDER_COLOR_NORMAL);
@@ -17642,7 +18424,7 @@ auto drawClocks() -> void
     const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
     const auto textColor = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
-    drawRoundedButtonSurface(box, fill, border);
+    drawRoundedButtonSurface(box, fill, border, RoundedButtonRadius, box.height * 0.5f);
 
     const auto centerY = box.y + box.height * 0.5f;
     // one clock from `x`, its parts centered on the middle of the chip; returns where it ends
@@ -17846,7 +18628,13 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().voiceVolumeMenu); }},
     {.id = WindowId::Phrases,
-     .isOpen = [] { return isTableShown() and phrasesAvailable() and ctx().phrasesMenu.isVisible; },
+     .isOpen =
+         [] {
+             return isTableShown()
+                 and phrasesAvailable()
+                 and not isDealer(ctx().myPlayerId)
+                 and ctx().phrasesMenu.isVisible;
+         },
      .draw =
          [](float) {
              if (isTableShown()) { drawPhrasesMenu(); }
@@ -18184,6 +18972,18 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
     updateTimeControl();
+    if (ctx().pendingDealerScoreSheet) {
+        if (ctx().scoreSheet.isVisible) {
+            ctx().pendingDealerScoreSheet = false;
+        } else if (
+            ctx().isDealFinished
+            and not ctx().isGameFreezed
+            and std::empty(ctx().movingCards)
+            and std::empty(ctx().trickCollections)) {
+            ctx().pendingDealerScoreSheet = false;
+            ctx().scoreSheet.isVisible = true;
+        }
+    }
     const auto waitingForCards = isTableShown() and not cardPackReady(isAtlasDeck());
     auto tableDrawn = false;
     ctx().friendsPanel.pointsAtFriendAction = false;
@@ -18223,11 +19023,11 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawRightHand();
             drawLeftHand();
             if (isInitialDealAnimating()) {
-                // Dealing cards pass in front of the names and avatars of all three players.
-                const auto [leftId, rightId] = getOpponentIds();
-                drawInitialDealAnimation(ctx().myPlayerId);
-                drawInitialDealAnimation(rightId);
-                drawInitialDealAnimation(leftId);
+                // Dealing cards pass in front of the names and avatars of all active players.
+                const auto seats = getTableSeats();
+                drawInitialDealAnimation(seats.bottom);
+                drawInitialDealAnimation(seats.right);
+                drawInitialDealAnimation(seats.left);
             }
             drawPlayedCards();
             drawTrickCollections();
@@ -18236,7 +19036,11 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawTalonDiscards();
             drawScoreSheetButton();
             drawLastTrickOrTalon();
-            if (isPractice()) { drawPracticeBadge(); }
+            if (isPractice()) {
+                drawPracticeBadge();
+            } else {
+                drawDealerBadge();
+            }
             if (phrasesAvailable()) { drawPhrasesButton(); }
             drawHandshakeOfferButton();
             drawGoDownButton();

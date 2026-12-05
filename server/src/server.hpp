@@ -75,6 +75,9 @@ struct Player {
     Id id;
     Name name;
     bool isBot{};
+    bool joinAnnounced{}; // PlayerJoined has reached the existing seats
+    std::uint64_t seatGeneration{}; // identifies this occupancy across reconnects
+    bool reconnectSnapshotPending{}; // the new channel must get its hand from the reconnect snapshot
     bool subscription{}; // talks to the other players at the table who have one (voice chat)
     AvatarVersion avatarVersion{}; // of the picture of the player
     PlayerSession::Id sessionId{};
@@ -206,9 +209,10 @@ struct PassGame {
     }
 };
 
-// The rules of the pauses of a game (as in Dota 2): any player of the table can pause the running game at once, a
-// limited number of times per game, and resume it at once; the opponents of the one who paused can resume only after
-// the lockout of that pause is over. `now` is the clock the lockout is counted by: a seam for the tests.
+// The rules of the pauses of a game (as in Dota 2): any active player of the deal can pause the running game at once,
+// a limited number of times per game, and resume it at once; the other active players can resume only after the
+// lockout of that pause is over (the sitting-out dealer in a four-player game can neither pause nor resume). `now` is
+// the clock the lockout is counted by: a seam for the tests.
 struct PauseRules {
     std::uint32_t pausesPerGame = 3;
     std::chrono::milliseconds lockout = 30s;
@@ -398,6 +402,11 @@ struct Table : std::enable_shared_from_this<Table> {
     bool dealDelayHeld{}; // a pause has stored what is left of the wait, which isn't armed again yet
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
+    std::uint64_t rosterGeneration{};
+    std::optional<SteadyTimer> rosterTimer; // wakes ready requests waiting for join announcements
+    std::optional<SteadyTimer> gameStartTimer; // wakes reconnects after startup has published the deal
+    bool betweenDeals{}; // the previous deal was cleared, and the next has not been dealt
+    std::uint64_t readyRoundId{}; // live four-human party check, or zero
     bool isGameFinishing{}; // the final deal has been submitted for recording
     // invalidates detached bot decisions when the turn changes; read by the bots' workers too, which stop a search
     // that is no longer wanted (`bot::Turn::serial`)
@@ -514,6 +523,18 @@ inline constexpr auto ThreePlayerTablePermutations = std::array<SeatingPermutati
 [[nodiscard]] constexpr auto threePlayerTablePermutation(const std::size_t gameIndex) noexcept -> SeatingPermutation
 { return ThreePlayerTablePermutations[gameIndex % std::size(ThreePlayerTablePermutations)]; }
 
+using FourPlayerSeatingPermutation = std::array<std::size_t, MaxPlayers>;
+inline constexpr auto FourPlayerTablePermutations = std::array<FourPlayerSeatingPermutation, 24>{{
+    {{0, 1, 2, 3}}, {{0, 1, 3, 2}}, {{0, 2, 1, 3}}, {{0, 2, 3, 1}}, {{0, 3, 1, 2}}, {{0, 3, 2, 1}},
+    {{1, 0, 2, 3}}, {{1, 0, 3, 2}}, {{1, 2, 0, 3}}, {{1, 2, 3, 0}}, {{1, 3, 0, 2}}, {{1, 3, 2, 0}},
+    {{2, 0, 1, 3}}, {{2, 0, 3, 1}}, {{2, 1, 0, 3}}, {{2, 1, 3, 0}}, {{2, 3, 0, 1}}, {{2, 3, 1, 0}},
+    {{3, 0, 1, 2}}, {{3, 0, 2, 1}}, {{3, 1, 0, 2}}, {{3, 1, 2, 0}}, {{3, 2, 0, 1}}, {{3, 2, 1, 0}},
+}};
+
+[[nodiscard]] constexpr auto fourPlayerTablePermutation(const std::size_t gameIndex) noexcept
+    -> FourPlayerSeatingPermutation
+{ return FourPlayerTablePermutations[gameIndex % std::size(FourPlayerTablePermutations)]; }
+
 struct Beat {
     std::string_view candidate;
     std::string_view best;
@@ -528,7 +549,10 @@ struct Beat {
     const std::vector<PlayedCard>& trick, std::string_view trump, CardNameView talonCard = {}) -> Player::Id;
 // `scoreSheet` is the score of the game before the deal
 [[nodiscard]] auto calculateDealScore(
-    const ScoreSheet& scoreSheet, const Declarer& declarer, const std::vector<Whister>& whisters) -> DealScore;
+    const ScoreSheet& scoreSheet,
+    const Declarer& declarer,
+    const std::vector<Whister>& whisters,
+    const std::optional<Player::Id>& dealerId = std::nullopt) -> DealScore;
 
 // Waits `Table::dealPause` before the next deal of the game `gameId`, as long as the game isn't paused: a pause holds
 // what is left of the wait and a resume gives it back. Returns whether the game is still on. On the strand of the

@@ -470,6 +470,7 @@ enum class GameLang : std::size_t {
     PREF_X(PartyInvitePending, "Withdraw the party invite", "Відкликати запрошення до групи", \
           "Отозвать приглашение в группу") \
     PREF_X(PartyIsFull, "The party is full.", "Група заповнена.", "Группа заполнена.")                                 \
+    PREF_X(GameIsOn, "The game is on.", "Гра триває.", "Игра продолжается.")                                            \
     PREF_X(PartyJoinRequestPending, "Join request pending\nClick to cancel request", \
           "Запит на вступ очікує відповіді\nНатисніть, щоб скасувати запит", \
           "Запрос на вступление ожидает ответа\nНажмите, чтобы отменить запрос") \
@@ -523,6 +524,8 @@ enum class GameLang : std::size_t {
     PREF_X(Passing, "Passing", "Розпаси", "Распасы")                                                                   \
     PREF_X(PassingProgression, "Passing progression", "Прогресія розпасів", "Прогрессия распасов")                     \
     PREF_X(ForehandMark, "Forehand", "Перша рука", "Первая рука")                                                      \
+    PREF_X(Dealer, "dealer", "дилер", "дилер")                                                                         \
+    PREF_X(YouAreDealer, "You're the dealer", "Ви дилер", "Вы дилер")                                                  \
     PREF_X(Phrases, "PHRASES AND MESSAGES", "ФРАЗИ ТА ПОВІДОМЛЕННЯ", "ФРАЗЫ И СООБЩЕНИЯ")                             \
     PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
     PREF_X(ShowPassword, "Show password", "Показати пароль", "Показать пароль")                                        \

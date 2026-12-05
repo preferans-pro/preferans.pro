@@ -154,10 +154,16 @@ template<typename Method>
     return result;
 }
 
-[[nodiscard]] inline auto makeReadyCheck(const Player::IdView playerId, const ReadyCheckState state) -> ReadyCheck
+[[nodiscard]] inline auto makeReadyCheck(
+    const Player::IdView playerId,
+    const ReadyCheckState state,
+    const std::uint64_t roundId = 0,
+    const std::vector<PlayerId>& roster = {}) -> ReadyCheck
 {
     auto result = makeFrom<ReadyCheck>(playerId);
     result.set_state(state);
+    result.set_round_id(roundId);
+    for (const auto& id : roster) { result.add_roster_player_id(id); }
     return result;
 }
 
@@ -417,9 +423,19 @@ struct TestServer {
     // All the players are in: one requests the ready check, the others accept it
     auto readyCheck(const std::vector<Client*>& players, const std::size_t from = 0) -> void
     {
+        auto roster = std::vector<PlayerId>{};
+        if (std::size(players) == MaxPlayers) {
+            for (const auto* player : players) { roster.push_back(player->id); }
+            rng::sort(roster);
+        }
         for (auto i = from; i < std::size(players); ++i) {
             using enum ReadyCheckState;
-            send(*players[i], makeReadyCheck(players[i]->id, i == 0 ? REQUESTED : ACCEPTED));
+            const auto roundId
+                = std::size(players) == MaxPlayers and i != 0 ? tableByPlayer(server, players[i]->id)->readyRoundId : 0;
+            send(
+                *players[i],
+                makeReadyCheck(
+                    players[i]->id, i == 0 ? REQUESTED : ACCEPTED, roundId, i == 0 ? roster : std::vector<PlayerId>{}));
         }
     }
 

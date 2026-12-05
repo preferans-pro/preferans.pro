@@ -51,10 +51,17 @@ struct LobbyInfo {
     std::vector<PlayerId> players;
     PartyKind kind = PartyKind::PARTY;
     bool isPlayed{}; // a match whose game has started: it takes nobody anymore, even with a free seat
+    bool inGame{}; // a game is currently in progress at the table: no one can join or add a bot
     std::size_t botCount{};
 
+    [[nodiscard]] auto maxPlayers() const noexcept -> std::size_t
+    { return kind == PartyKind::PARTY and botCount == 0 ? MaxPlayers : MinPlayers; }
+
     [[nodiscard]] auto isFull() const noexcept -> bool
-    { return size() >= NumberOfPlayers; }
+    { return size() >= maxPlayers(); }
+
+    [[nodiscard]] auto canStart() const noexcept -> bool
+    { return size() >= MinPlayers and size() <= maxPlayers(); }
 
     [[nodiscard]] auto size() const noexcept -> std::size_t
     { return std::size(players) + botCount; }
@@ -84,6 +91,7 @@ public:
     virtual auto setKind(TableId id, PartyKind kind) -> void = 0;
     // The game of the match starts: see `LobbyInfo::isPlayed`
     virtual auto setPlayed(TableId id) -> void = 0;
+    virtual auto setInGame(TableId id, bool inGame) -> void = 0;
     // Where a solo player who looks for a match goes: the match with a free seat that has the most players, the
     // oldest of such ones. None when a new one is to be opened.
     [[nodiscard]] virtual auto findOpenMatch() const -> std::optional<TableId> = 0;
@@ -113,7 +121,10 @@ public:
     [[nodiscard]] auto seat(const TableId id, const PlayerIdView playerId) -> bool override
     {
         const auto it = m_lobbies.find(id);
-        if (it == std::end(m_lobbies) or it->second.isFull() or m_tableIdByPlayerId.contains(playerId)) {
+        if (it == std::end(m_lobbies)
+            or it->second.inGame
+            or it->second.isFull()
+            or m_tableIdByPlayerId.contains(playerId)) {
             return false;
         }
         it->second.players.emplace_back(playerId);
@@ -135,7 +146,12 @@ public:
     [[nodiscard]] auto addBot(const TableId id) -> bool override
     {
         const auto it = m_lobbies.find(id);
-        if (it == std::end(m_lobbies) or it->second.isFull()) { return false; }
+        if (it == std::end(m_lobbies)
+            or it->second.kind != PartyKind::PARTY
+            or it->second.inGame
+            or it->second.size() >= MinPlayers) {
+            return false;
+        }
         ++it->second.botCount;
         updateOpenMatch(it->second);
         return true;
@@ -165,7 +181,10 @@ public:
     {
         const auto it = m_lobbies.find(id);
         if (it == std::end(m_lobbies)) { return; }
-        if (it->second.kind != kind) { it->second.isPlayed = false; }
+        if (it->second.kind != kind) {
+            it->second.isPlayed = false;
+            it->second.inGame = false;
+        }
         it->second.kind = kind;
         updateOpenMatch(it->second);
     }
@@ -176,6 +195,13 @@ public:
         if (it == std::end(m_lobbies)) { return; }
         it->second.isPlayed = true;
         updateOpenMatch(it->second);
+    }
+
+    auto setInGame(const TableId id, const bool inGame) -> void override
+    {
+        const auto it = m_lobbies.find(id);
+        if (it == std::end(m_lobbies)) { return; }
+        it->second.inGame = inGame;
     }
 
     // The matches with a free seat are few at a time, since whoever looks for a match fills them first: looking

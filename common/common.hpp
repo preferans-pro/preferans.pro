@@ -209,8 +209,11 @@ using CardNameView = std::string_view;
 using CardsNames = std::vector<CardName>;
 using CardsNamesView = std::span<const CardName>;
 
-// TODO: support 4 players
+// Matches and bot games use three seats; human parties can add a sitting-out dealer.
 inline constexpr auto NumberOfPlayers = 3uz;
+inline constexpr auto MinPlayers = 3uz;
+inline constexpr auto MaxPlayers = 4uz;
+inline constexpr auto ActivePlayers = 3uz;
 inline constexpr auto WhistersCount = 2uz;
 inline constexpr auto DeclarerCount = 1uz;
 // TODO: don't hardcode `scoreTarget`
@@ -406,21 +409,16 @@ template<typename Range, typename Pred, typename ProjIn = rng::identity, typenam
 [[nodiscard]] inline auto calculateFinalResult(FinalScore finalScore) -> FinalResult
 {
     if (std::empty(finalScore)) { return {}; }
-    static constexpr auto numberOfPlayers = static_cast<std::int32_t>(NumberOfPlayers);
+    const auto numberOfPlayers = static_cast<std::int32_t>(std::size(finalScore));
     static constexpr auto price = 10;
     const auto adjustByMin = [](auto& scores, const auto member) {
         const auto minScore = rng::min(scores | rv::values, std::less{}, member);
         for (auto& score : scores | rv::values) { score.*member -= minScore.*member; }
     };
-    const auto adjustScore = [&](const int score) {
-        const auto value = score * price;
-        if (value % numberOfPlayers == 0) { return 0; }
-        return ((value - price) % numberOfPlayers == 0) ? -1 : +1;
-    };
     const auto distributeWhists = [&](const auto member, const bool isDump) {
         for (auto& [playerId, score] : finalScore | rv::filter([&](auto&& kv) { return kv.second.*member != 0; })) {
-            const auto adjust = adjustScore(score.*member);
-            const int amount = ((score.*member + adjust) * price / numberOfPlayers) + (adjust * -numberOfPlayers);
+            assert(score.*member >= 0);
+            const auto amount = (score.*member * price + (numberOfPlayers / 2)) / numberOfPlayers;
             for (const auto& otherId : finalScore | rv::keys | rv::filter(notEqualTo(playerId))) {
                 auto& other = finalScore.at(otherId);
                 if (isDump) {

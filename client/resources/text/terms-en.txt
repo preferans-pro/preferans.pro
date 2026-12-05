@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 17 of 4 December 2026
+> Version 19 of 5 December 2026
 
 Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
 
@@ -24,11 +24,11 @@ Preferans is a game of memory, calculation and good company. Behave the way you 
 - If somebody breaks these rules, do not answer in kind: report it privately (see section 9).
 
 ## 3. Fair play
-- Each player can pause play up to three times per game. Everyone at the table can see who paused. That player can resume immediately; the others can resume after 30 seconds. The fair-play rules still apply while play is paused.
+- Each player can pause play up to three times per game (not while sitting out as dealer in a four-player game). Everyone at the table can see who paused. That player can resume immediately; the other active players can resume after 30 seconds. The fair-play rules still apply while play is paused.
 - During a game, do not tell anybody, by any means, which cards you hold or how to play, beyond what the rules of Preferans allow.
-- Do not team up with another player against the third one, whether by phone, through another app, with hints in your messages or by sitting in the same room.
+- Do not team up with another player against any other player, whether by phone, through another app, with hints in your messages or by sitting in the same room.
 - Do not use bots, scripts or any program that plays for you or advises you during a game.
-- Use ADD BOT in the lobby to add a built-in bot to your party. You can play with a friend and one bot or on your own with two bots. Choose PLAY when all three seats are filled. Games with any built-in bot are practice: they are not saved and do not affect your rating, league or ladder position.
+- A friends’ party can play with three or four players. Use ADD BOT in the lobby to add a built-in bot to your party. You can play with a friend and one bot or on your own with two bots; parties with bots play with three participants. Games with any built-in bot are practice: they are not saved and do not affect your rating, league or ladder position.
 - Do not exploit bugs. If you find one, report it instead (see section 9).
 - Do not manipulate the ladder: no arranged results, no losing on purpose, no playing against your own accounts.
 
@@ -40,7 +40,7 @@ To run the game, we store:
 - your name and your password, the password only as a one-way hash, never the password itself;
 - your avatar, if you have uploaded one;
 - the tokens that keep you logged in, also only as hashes;
-- your games: the deals, the bids, the cards played and the scores, together with your rating, your leagues and seasons;
+- your games: the participants, the deals, the bids, the cards played and the scores, together with your rating, your leagues and seasons; in a four-player game this includes the player sitting out each deal;
 - your list of friends, the friend requests you have sent and received, and whether you have a subscription;
 - when you created your account, and when and for how long you were logged in: the start and the length of each session, with the kind of app you used (the browser or the desktop app) and its version. We don’t store your IP address;
 - the history of your account: your previous names, and when you changed your name, your password (never the password itself) or your avatar, and when you accepted these terms;

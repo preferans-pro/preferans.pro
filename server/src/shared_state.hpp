@@ -691,7 +691,7 @@ struct SharedState {
         stats.set_matches(matches);
         auto openSeats = 0uz;
         for (const auto tableId : lobbies->openMatches()) {
-            if (const auto lobby = lobbies->find(tableId)) { openSeats += NumberOfPlayers - std::size(lobby->players); }
+            if (const auto lobby = lobbies->find(tableId)) { openSeats += MinPlayers - std::size(lobby->players); }
         }
         stats.set_open_match_seats(static_cast<std::int32_t>(openSeats));
         auto invited = 0uz;
@@ -1005,6 +1005,7 @@ struct SharedState {
             co_return error(NotFriends);
         }
         if (lobby->kind != PartyKind::PARTY) { co_return error(NotSolo); }
+        if (lobby->inGame) { co_return error(GameIsOn); }
         if (lobby->isFull()) { co_return error(PartyIsFull); }
         const auto friendTableId = lobbies->findByPlayer(friendId);
         auto table = friendTableId ? tableById(*friendTableId) : nullptr;
@@ -1044,7 +1045,7 @@ struct SharedState {
         const auto partyId = lobbies->findByPlayer(friendId);
         const auto party = partyId ? lobbies->find(*partyId) : std::nullopt;
         if (not party or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
-        if (party->kind != PartyKind::PARTY) { co_return error(PlayerIsBusy); }
+        if (party->kind != PartyKind::PARTY or party->inGame) { co_return error(PlayerIsBusy); }
         if (party->isFull()) { co_return error(PartyIsFull); }
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         auto table = tableById(*partyId);
@@ -1147,6 +1148,7 @@ struct SharedState {
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return NotSeated; }
         if (lobby->kind != PartyKind::PARTY) { co_return PlayerIsBusy; }
+        if (lobby->inGame) { co_return GameIsOn; }
         if (not lobbies->addBot(tableId)) { co_return PartyIsFull; }
         notifyFriends(*lobby);
         co_return std::string_view{};
@@ -1185,13 +1187,20 @@ struct SharedState {
     // A game of the players at the table starts. Game IDs are unique and grow across all the tables: a season is a
     // range of them. A match has one game: it takes nobody from now on, even when a seat opens.
     [[nodiscard]] auto startGame(
-        const TableId tableId, const std::vector<PlayerId>& playerIds, const std::int64_t started) -> task<std::int32_t>
+        const TableId tableId, const std::vector<PlayerId>& playerIds, const std::int64_t started)
+        -> task<std::expected<std::int32_t, std::string_view>>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (maintenance.on) { co_return 0; } // no game starts during the maintenance
-        if (const auto lobby = lobbies->find(tableId); lobby and lobby->kind == PartyKind::MATCH) {
-            lobbies->setPlayed(tableId);
+        if (maintenance.on) { co_return std::unexpected{UnderMaintenance}; }
+        const auto lobby = lobbies->find(tableId);
+        // A seat may already have been reserved here while its player is still moving to the table.
+        if (not lobby or lobby->inGame or not lobby->canStart() or not rng::is_permutation(lobby->players, playerIds)) {
+            co_return std::unexpected{PlayerIsBusy};
         }
+        lobbies->setInGame(tableId, true);
+        dropInvitesTo(tableId);
+        dropJoinRequestsTo(tableId);
+        if (lobby->kind == PartyKind::MATCH) { lobbies->setPlayed(tableId); }
         const auto gameId = store.nextGameId();
         for (const auto& playerId : playerIds) {
             store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED, started));
@@ -1199,6 +1208,12 @@ struct SharedState {
         ++counters.gamesStarted;
         store.save();
         co_return gameId;
+    }
+
+    auto endGame(const TableId tableId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        lobbies->setInGame(tableId, false);
     }
 
     // What the players have in the game by now, of the ones who have it
@@ -1317,7 +1332,7 @@ struct SharedState {
             fill(*result.add_top(), standing.playerId);
         }
         fill(*result.add_players(), playerId);
-        for (const auto& other : others | rv::take(NumberOfPlayers - 1)) {
+        for (const auto& other : others | rv::take(MaxPlayers - 1)) {
             if (other == playerId or not isShown(other)) { continue; }
             fill(*result.add_players(), other);
         }
@@ -1412,6 +1427,11 @@ private:
             return entry.first.first == playerId or entry.first.second == playerId;
         });
     }
+
+    auto dropJoinRequestsTo(const TableId tableId) -> void
+    {
+        std::erase_if(joinRequests, [&](const auto& entry) { return entry.second.recipientTable == tableId; });
+    }
     // See `move`: the seat changes, the player is filled in by the caller
     [[nodiscard]] auto moveSeat(
         const TableId tableId, const PlayerIdView playerId, const SessionId sessionId, const MoveTarget& target)
@@ -1439,6 +1459,7 @@ private:
             if (not partyId or *partyId == tableId) { return error(InvitationExpired); }
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
+            if (party->inGame) { return error(GameIsOn); }
             if (party->isFull()) { return error(PartyIsFull); }
             auto moved = changeLobby(tableId, playerId, *partyId);
             notifyFriends(*lobby);

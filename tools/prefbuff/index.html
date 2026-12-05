@@ -1644,6 +1644,7 @@
     function computeHandStatsForPlayer(playerId, gameDetailsList) {
       const suitOrder = ["♠", "♦", "♣", "♥"];
       let handsCount = 0;
+      let dealsCount = 0;
       let decisiveHandsCount = 0;
       let dealsPositive = 0;
       let dealsNegative = 0;
@@ -1692,17 +1693,20 @@
         const deals = Array.isArray(game?.deals) ? game.deals : [];
         for (const deal of deals) {
           const cards = deal?.hands?.[playerId];
-          if (!Array.isArray(cards) || cards.length === 0) continue;
-          handsCount += 1;
+          const hasHand = Array.isArray(cards) && cards.length > 0;
+          const hasScore = Object.hasOwn(deal?.scores || {}, playerId);
+          if (!hasHand && !hasScore) continue;
+          dealsCount += 1;
           const dealMmr = Number(deal?.scores?.[playerId]?.mmr || 0);
-          const isDraftDeal = dealMmr === 0;
-          if (!isDraftDeal) decisiveHandsCount += 1;
           dealsMmrSum += dealMmr;
           if (dealMmr > 0) {
             dealsPositive += 1;
           } else if (dealMmr < 0) {
             dealsNegative += 1;
           }
+          if (!hasHand) continue;
+          handsCount += 1;
+          if (dealMmr !== 0) decisiveHandsCount += 1;
           if (deal?.declarer_id === playerId) {
             addCat(declarer, dealMmr);
             if (isMiserContract(deal?.contract)) addCat(miser, dealMmr);
@@ -1768,6 +1772,7 @@
 
       return {
         handsCount,
+        dealsCount,
         decisiveHandsCount,
         dealsPositive,
         dealsNegative,
@@ -2152,25 +2157,32 @@
     }
 
     function dealRows(deal) {
-      const pids = Object.keys(deal.hands || {}).sort();
+      const pids = [...new Set([
+        ...Object.keys(deal.hands || {}),
+        ...Object.keys(deal.scores || {}),
+      ])].sort();
       const showSeparateTalonRow = allPlayersPassed(deal);
       const talonCards = Array.isArray(deal?.talon) ? deal.talon : [];
       const discardedCards = Array.isArray(deal?.discarded_cards) ? deal.discarded_cards : [];
       return pids.map(pid => {
+        const cards = deal.hands?.[pid] || [];
+        const isSittingOut = cards.length === 0;
         const rawDecision = deal.decisions?.[pid] ?? (pid === deal.declarer_id ? deal.contract : "");
-        const decision = normalizeContract(rawDecision);
-        const tricks = deal.tricks?.[pid] ?? 0;
+        const decision = isSittingOut ? "Talon" : normalizeContract(rawDecision);
+        const tricks = isSittingOut ? "-" : (deal.tricks?.[pid] ?? 0);
         const score = deal.scores?.[pid] || {};
         const dpw = `${Number(score.dump || 0)}/${Number(score.pool || 0)}/${Number(score.whists || 0)}`;
         const mmr = Number(score.mmr || 0);
         const mmrText = `${mmr > 0 ? "+" : ""}${mmr}`;
-        const cards = deal.hands[pid] || [];
         const rowTalonCards = !showSeparateTalonRow && pid === deal.declarer_id
           ? talonCards
           : [];
         const rowDiscardedCards = !showSeparateTalonRow && pid === deal.declarer_id
           ? discardedCards
           : [];
+        const cardsHtml = isSittingOut
+          ? `<span class="muted">-</span>`
+          : dealCardsHtml(cards, rowTalonCards, rowDiscardedCards);
         return `
           <tr>
             <td>${esc(nameByPlayerId(pid))}</td>
@@ -2178,7 +2190,7 @@
             <td>${esc(tricks)}</td>
             <td>${esc(dpw)}</td>
             <td class="${scoreClass(mmrText)}">${esc(mmrText)}</td>
-            <td class="cards">${dealCardsHtml(cards, rowTalonCards, rowDiscardedCards)}</td>
+            <td class="cards">${cardsHtml}</td>
           </tr>
         `;
       }).join("");
@@ -2838,7 +2850,7 @@
         { label: "Total Dur.", tip: "Combined duration of all games.", text: d => esc(d.totals.totalDuration) },
         { label: "Avg Dur.", tip: "Average duration per game.", text: d => esc(d.totals.avgDuration) },
         { section: "Deals" },
-        { label: "Deals", tip: "Total deals • positive • negative • total MMR.", value: d => d.stats.handsCount, text: d => `${d.stats.handsCount} • <span class="score-good">${d.stats.dealsPositive}</span> • <span class="score-bad">${d.stats.dealsNegative}</span> • ${mmrCell(d.stats.dealsMmrSum)}`, better: "higher" },
+        { label: "Deals", tip: "Total deals, including sitting out • positive • negative • total MMR.", value: d => d.stats.dealsCount, text: d => `${d.stats.dealsCount} • <span class="score-good">${d.stats.dealsPositive}</span> • <span class="score-bad">${d.stats.dealsNegative}</span> • ${mmrCell(d.stats.dealsMmrSum)}`, better: "higher" },
         { section: "Decisions" },
         { label: "Pass %", tip: passFamilyTip, text: d => esc(d.stats.passRatePct) },
         { label: "Pass Profit.", tip: profitTip, value: d => pctNum(d.stats.passMadePct), text: d => pctCell(d.stats.passMadePct), better: "higher" },
@@ -3067,8 +3079,8 @@
               <div class="summary-label">Games</div>
               <div class="summary-value">${totals.totalGames}</div>
             </div>
-            <div class="summary-card ${state.activeHandFilter === "hands" ? "is-active" : ""}" data-action="filter-hands" data-tip="Total number of deals.">
-              <div class="summary-label">Deals</div>
+            <div class="summary-card ${state.activeHandFilter === "hands" ? "is-active" : ""}" data-action="filter-hands" data-tip="Number of hands played, excluding deals sitting out.">
+              <div class="summary-label">Hands</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.handsCount : "-")}</div>
             </div>
             <div class="summary-card" data-tip="Net MMR change.">
@@ -3128,7 +3140,7 @@
           </div>
           ${state.activeHandFilter ? `
           <div class="section">
-            <h2>${state.activeHandFilter === "hands" ? "Deals" : (state.activeHandFilter === "akq" ? "AKQ Suited Deals" : (state.activeHandFilter === "akqj" ? "AKQJ Suited Deals" : (state.activeHandFilter === "aces3" ? "3+ Aces Deals" : (state.activeHandFilter === "miser" ? "Misère Deals" : (state.activeHandFilter === "declarer" ? "Declarer Deals" : (state.activeHandFilter === "pass" ? "Pass Deals" : (state.activeHandFilter === "passing" ? "All Pass Deals" : (state.activeHandFilter === "passingZero" ? "All Pass 0 Tricks Deals" : "Whist Deals"))))))))} • ${formatDealSplit(state.handMatches[state.activeHandFilter], state.activeHandFilter)}</h2>
+            <h2>${state.activeHandFilter === "hands" ? "Hands" : (state.activeHandFilter === "akq" ? "AKQ Suited Deals" : (state.activeHandFilter === "akqj" ? "AKQJ Suited Deals" : (state.activeHandFilter === "aces3" ? "3+ Aces Deals" : (state.activeHandFilter === "miser" ? "Misère Deals" : (state.activeHandFilter === "declarer" ? "Declarer Deals" : (state.activeHandFilter === "pass" ? "Pass Deals" : (state.activeHandFilter === "passing" ? "All Pass Deals" : (state.activeHandFilter === "passingZero" ? "All Pass 0 Tricks Deals" : "Whist Deals"))))))))} • ${formatDealSplit(state.handMatches[state.activeHandFilter], state.activeHandFilter)}</h2>
             ${(state.handMatches[state.activeHandFilter]?.length || 0) === 0 ? `<div class="empty">No matching deals found.</div>` : `
               <div class="filtered-table-wrap">
                 <table class="filtered-deals-table">

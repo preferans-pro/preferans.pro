@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from conftest import PASSWORD
+from conftest import PASSWORD, pref_pb2
 
 MISSING = '00000000-0000-0000-0000-000000000000'
 
@@ -148,6 +148,23 @@ def test_users(cli, users):
     cli('remove', '--user', a, b)
     assert {row[0] for row in query(cli, 'SELECT player_id FROM users')} == {c, d}
     assert friends_of(cli, d) == {c}
+
+
+def test_show_game_includes_sitting_dealer(cli, users):
+    a, b, c, d = users
+    deal = pref_pb2.Deal(id=1)
+    for player_id in (a, b, c):
+        deal.hands[player_id].cards.append('7_of_spades')
+    deal.scores[d].pool = 2
+    deal.scores[d].mmr = 5
+    with sqlite3.connect(cli.db) as conn:
+        conn.execute('INSERT INTO games VALUES (1)')
+        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
+
+    out = cli('show', '--game', '1').stdout
+    dealer = next(line for line in out.splitlines() if line.strip().startswith('Dave'))
+    assert [cell.strip() for cell in dealer.split('|')] == ['Dave', '', 'Sitting out', '-', '0/2/0', '+5']
+    assert all(f'{name} ' in out for name in ('Alice', 'Bob', 'Carol'))
 
 
 def test_games_and_tokens(cli, users):

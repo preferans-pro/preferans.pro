@@ -67,6 +67,14 @@ TEST_CASE("server")
         REQUIRE(threePlayerTablePermutation(1) == threePlayerTablePermutation(static_cast<std::size_t>(7)));
     }
 
+    SECTION("fourPlayerTablePermutation cycles through all 24 seatings")
+    {
+        auto seen = std::set<FourPlayerSeatingPermutation>{};
+        for (auto i = 0uz; i < 24; ++i) { seen.insert(fourPlayerTablePermutation(i)); }
+        REQUIRE(std::size(seen) == 24);
+        REQUIRE(fourPlayerTablePermutation(24) == fourPlayerTablePermutation(0));
+    }
+
     SECTION("beats")
     {
         REQUIRE_FALSE(beats({.candidate = PREF_SEVEN PREF_OF_ PREF_HEARTS, .best = PREF_EIGHT PREF_OF_ PREF_HEARTS, .leadSuit = PREF_HEARTS, .trump = PREF_SPADES}));
@@ -126,6 +134,62 @@ TEST_CASE("calculateDealScore")
     static constexpr auto de = "0-declarer";
     static constexpr auto w1 = "1-whister ";
     static constexpr auto w2 = "2-whister ";
+    static constexpr auto dl = "3-dealer  ";
+
+    SECTION("four players: dealer gets 0 on made/failed/down3/miser, and receives American aid when pool is open")
+    {
+        // Made contract: dealer gets 0
+        const auto made = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Six, .tricksTaken = 6},
+            {{.id = w1, .choice = Whist, .tricksTaken = 2}, {.id = w2, .choice = Whist, .tricksTaken = 2}},
+            std::string{dl});
+        REQUIRE(made.at(dl) == DealScoreEntry{});
+        REQUIRE(made.at(de).pool == 2);
+
+        // Failed contract: consolation only to 2 active defenders, dealer gets 0
+        const auto failed = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Six, .tricksTaken = 5},
+            {{.id = w1, .choice = Whist, .tricksTaken = 3}, {.id = w2, .choice = Whist, .tricksTaken = 2}},
+            std::string{dl});
+        REQUIRE(failed.at(dl) == DealScoreEntry{});
+        REQUIRE(failed.at(w1).whists.at(de) == 8);
+        REQUIRE(failed.at(w2).whists.at(de) == 6);
+
+        // Down three: dealer gets 0
+        const auto down3 = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Seven, .tricksTaken = 4, .isDownThreeTricks = true},
+            {{.id = w1, .choice = Pass, .tricksTaken = 0}, {.id = w2, .choice = Pass, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(down3.at(dl) == DealScoreEntry{});
+        REQUIRE(down3.at(de).dump == 12);
+
+        // Miser: dealer gets 0
+        const auto miser = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Miser, .tricksTaken = 1},
+            {{.id = w1, .choice = Whist, .tricksTaken = 9}, {.id = w2, .choice = Whist, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(miser.at(dl) == DealScoreEntry{});
+        REQUIRE(miser.at(de).dump == 10);
+
+        // American aid: de, w1, w2 have 10 in pool; dealer has 8 -> aid flows to dealer!
+        const auto sheet = ScoreSheet{
+            {de, {.dump = {}, .pool = {10}, .whists = {}}},
+            {w1, {.dump = {}, .pool = {10}, .whists = {}}},
+            {w2, {.dump = {}, .pool = {10}, .whists = {}}},
+            {dl, {.dump = {}, .pool = {8}, .whists = {}}},
+        };
+        const auto aid = calculateDealScore(
+            sheet,
+            {.id = de, .contractLevel = Six, .tricksTaken = 6},
+            {{.id = w1, .choice = Whist, .tricksTaken = 2}, {.id = w2, .choice = Whist, .tricksTaken = 2}},
+            std::string{dl});
+        REQUIRE(aid.at(dl).pool == 2);
+        REQUIRE(aid.at(de).whists.at(dl) == 20);
+    }
 
     SECTION("declarer declares miser")
     {
@@ -357,6 +421,41 @@ TEST_CASE("calculateFinalResult")
 
     SECTION("empty")
     { REQUIRE_NOTHROW(calculateFinalResult({})); }
+
+    SECTION("four players")
+    {
+        // p0 dump 4 (net +4 -> 10/player), p1 dump 1 (net +1 -> round(10/4)=3/player), p2 dump 2 (net +2 -> 5/player)
+        // p3 dump 0, pool 10 for all -> 0 pool net; verify zero-sum and half-up rounding
+        const auto result = calculateFinalResult(
+            {{"p0", {.dump = 4, .pool = 10, .whists = {{"p1", 12}}}},
+             {"p1", {.dump = 1, .pool = 10, .whists = {{"p0", 4}, {"p2", 6}}}},
+             {"p2", {.dump = 2, .pool = 10, .whists = {{"p3", 8}}}},
+             {"p3", {.dump = 0, .pool = 10, .whists = {}}}});
+
+        // Dump whists: p0 gives 10 to each of p1,p2,p3 (-30); p1 gives 3 to each (-9); p2 gives 5 to each (-15).
+        // Net dump: p0: -30+3+5 = -22; p1: -9+10+5 = +6; p2: -15+10+3 = -2; p3: +10+3+5 = +18.
+        // Direct whists: p0: +12-4 = +8; p1: +4-12+6 = -2; p2: -6+8 = +2; p3: -8.
+        REQUIRE(result.at("p0") == -14);
+        REQUIRE(result.at("p1") == 4);
+        REQUIRE(result.at("p2") == 0);
+        REQUIRE(result.at("p3") == 10);
+        REQUIRE(result.at("p0") + result.at("p1") + result.at("p2") + result.at("p3") == 0);
+    }
+
+    SECTION("four players odd dump 3")
+    {
+        // dump = 3 -> round(30 / 4) = 8 per opponent
+        const auto result = calculateFinalResult(
+            {{"p0", {.dump = 3, .pool = 0, .whists = {}}},
+             {"p1", {.dump = 0, .pool = 0, .whists = {}}},
+             {"p2", {.dump = 0, .pool = 0, .whists = {}}},
+             {"p3", {.dump = 0, .pool = 0, .whists = {}}}});
+        REQUIRE(result.at("p0") == -24);
+        REQUIRE(result.at("p1") == 8);
+        REQUIRE(result.at("p2") == 8);
+        REQUIRE(result.at("p3") == 8);
+        REQUIRE(result.at("p0") + result.at("p1") + result.at("p2") + result.at("p3") == 0);
+    }
 }
 
 TEST_CASE("makeFinalScore")

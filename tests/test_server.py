@@ -430,3 +430,68 @@ def test_cli_player_id_prefix(cli_path, tmp_path):
     # Nothing was removed
     users = run('show', '--users').stdout
     assert all(player_id in users for player_id in (alice, bob, carol))
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_four_player_party_deal(server_proc):
+    port = server_proc
+    async with AsyncExitStack() as stack:
+        clients = []
+        for i in range(4):
+            ws = await stack.enter_async_context(connect(f'ws://127.0.0.1:{port}'))
+            name = f'FourP{i}'
+            # Sign up fresh users so all 4 can join a party
+            await send_message(ws, 'SignUpRequest', pref_pb2.SignUpRequest(
+                player_name=name, password=PASSWORD))
+            login = pref_pb2.LoginResponse.FromString(
+                (await recv_until(ws, lambda m: m.method == 'LoginResponse')).payload)
+            assert login.error == ''
+            clients.append((ws, login.player_id, name))
+
+        host_ws, host_id, _ = clients[0]
+        await send_message(host_ws, 'FriendsRequest', pref_pb2.FriendsRequest(player_id=host_id))
+        await recv_until(host_ws, lambda m: m.method == 'Friends')
+        for ws, pid, _ in clients[1:]:
+            await send_message(host_ws, 'FriendRequest', pref_pb2.FriendRequest(
+                player_id=host_id, to_player_id=pid))
+            await recv_until(host_ws, lambda m: m.method == 'FriendRequestResponse')
+            await send_message(ws, 'FriendRequestReply', pref_pb2.FriendRequestReply(
+                player_id=pid, from_player_id=host_id, accept=True))
+            await recv_until(host_ws, lambda m: m.method == 'FriendsRequest')
+            await send_message(host_ws, 'PartyInvite', pref_pb2.PartyInvite(
+                from_player_id=host_id, to_player_id=pid))
+            await recv_until(ws, lambda m: m.method == 'PartyInvite')
+            await send_message(ws, 'PartyInviteReply', pref_pb2.PartyInviteReply(
+                from_player_id=host_id, to_player_id=pid,
+                state=pref_pb2.PartyInviteState.INVITE_ACCEPTED))
+            assert not pref_pb2.PartyState.FromString(
+                (await recv_until(ws, lambda m: m.method == 'PartyState')).payload).error
+            await recv_until(host_ws, lambda m: m.method == 'PlayerJoined'
+                             and pref_pb2.PlayerJoined.FromString(m.payload).player_id == pid)
+
+        await send_message(host_ws, 'ReadyCheck', pref_pb2.ReadyCheck(
+            player_id=host_id, state=pref_pb2.ReadyCheckState.REQUESTED,
+            roster_player_id=sorted(pid for _, pid, _ in clients)))
+        round_id = None
+        for ws, pid, _ in clients:
+            check = pref_pb2.ReadyCheck.FromString(
+                (await recv_until(ws, lambda m: m.method == 'ReadyCheck')).payload)
+            assert check.state == pref_pb2.ReadyCheckState.REQUESTED
+            assert check.player_id == host_id and check.round_id != 0
+            if round_id is None:
+                round_id = check.round_id
+            assert check.round_id == round_id
+            if pid != host_id:
+                await send_message(ws, 'ReadyCheck', pref_pb2.ReadyCheck(
+                    player_id=pid, state=pref_pb2.ReadyCheckState.ACCEPTED, round_id=round_id))
+
+        dealt = {}
+        for ws, pid, _ in clients:
+            dc = pref_pb2.DealCards.FromString(
+                (await recv_until(ws, lambda m: m.method == 'DealCards', timeout=5)).payload)
+            assert dc.player_id == pid
+            dealt[pid] = list(dc.cards)
+        assert sorted(len(c) for c in dealt.values()) == [0, 10, 10, 10]
+        cards = [card for hand in dealt.values() for card in hand]
+        assert len(set(cards)) == 30

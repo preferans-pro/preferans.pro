@@ -49,15 +49,17 @@
   </header>
   <main>
     <h1>Preferans rules: Sochi</h1>
-    <p class="lead">Preferans (préférence) is a three-player trick-taking card game with bidding, whists and a written
-    score, the pool. Preferans Pro plays the Sochi variant with a pool of 10. Below are the rules exactly as the game
-    applies them.</p>
+    <p class="lead">Preferans (préférence) is a trick-taking card game for three (or four in a friends' party) with
+    bidding, whists and a written score, the pool. Preferans Pro plays the Sochi variant with a pool of 10. Below are
+    the rules exactly as the game applies them.</p>
     <a class="play" href="/?lang=english&amp;signup">Play for free</a>
     <p class="play-note">A free account takes a minute; there is nothing to download.</p>
 
     <h2>Cards and the deal</h2>
     <p>A 32-card deck: seven to ace in four suits. Suits rank, for bidding: spades ♠, clubs ♣, diamonds ♦, hearts ♥,
-    then no trump. Each of the three players gets 10 cards; two cards go to the talon (the widow).</p>
+    then no trump. Each of the three active players gets 10 cards; two cards go to the talon (the widow). In a
+    four-player party, players take turns sitting on the talon (one-by-one each deal): the dealer gets no cards and
+    neither bids nor plays that deal, while the other three play as usual.</p>
 
     <h2>Bidding</h2>
     <p>Players bid in turn, each bid higher than the last, or pass. A bid is the number of tricks a player promises to
@@ -108,14 +110,16 @@
     <h2>The score: pool, dump, whists</h2>
     <ul>
       <li><b>Pool</b>. A made contract goes to the declarer's pool at its value (six 2, seven 4, eight 6, nine 8,
-      ten and misère 10). The game ends when every player has 10 in the pool.</li>
+      ten and misère 10). The game ends when every player at the table has 10 in the pool.</li>
       <li><b>American aid</b>: a player whose pool is closed passes extra points to a player whose pool isn't, and
-      writes 10 whists on them for each point passed.</li>
+      writes 10 whists on them for each point passed (including the dealer in a four-player game, if their pool isn't
+      closed yet).</li>
       <li><b>Dump</b> (the "mountain"). A declarer who falls short writes the contract value per missing trick.
       Misère: 10 per trick taken. Defenders who fall short: see responsible whist.</li>
       <li><b>Whists</b> are written on the declarer: the contract value per trick the defender takes. When the
-      declarer goes down, both other players get the <b>consolation</b>: the contract value per trick the declarer
-      missed, whether they whisted or not (except on misère and the ten).</li>
+      declarer goes down, both other active players get the <b>consolation</b>: the contract value per trick the declarer
+      missed, whether they whisted or not (except on misère and the ten). In a four-player game, the player sitting on
+      the talon writes no dump, whists or consolation on that deal.</li>
     </ul>
 
     <h2 id="passing">Passing rounds</h2>
@@ -128,8 +132,10 @@
     </ul>
 
     <h2>The final score</h2>
-    <p>When every pool is closed, the smallest dump is subtracted from every dump. Each point left is worth 10/3 whists
-    (rounded so that it divides evenly) to each of the other two players. Then all whists are netted: a player's result
+    <p>When every pool is closed, the smallest dump is subtracted from every dump. Each player's entire adjusted dump is
+    multiplied by 10 divided by the number of players, and the result is rounded to an integer once. Each opponent
+    writes that many whists on the player. For example, in a four-player game an adjusted dump of 2 gives each opponent
+    5 whists. Then all whists are netted: a player's result
     is their whists on the others minus the others' whists on them, and the results add up to zero. The game does all
     the counting: the score sheet and the result are right at the table.</p>
 
@@ -138,7 +144,8 @@
       <li>Sign up in the game (SIGN UP): just a name and a password, nothing to download. It runs in the browser on
       a computer, a tablet or a phone.</li>
       <li><b>With friends</b>: ADD FRIEND finds a player by the ID in their profile; once they accept, invite them to
-      your party with "+". When there are three of you, press PLAY.</li>
+      your party with "+". When there are three of you (or four without bots), press PLAY. Parties with bots and
+      matchmaking are limited to three players.</li>
       <li><b>With anyone</b>: FIND MATCH seats you with other players who are looking for a game.</li>
       <li>Every season has its own rating (MMR) and leagues, from Bronze to Champion.</li>
       <li>If you abandon a game in progress or fail to reconnect in time, the game ends for everyone. In matchmaking

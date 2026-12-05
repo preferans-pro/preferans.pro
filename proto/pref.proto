@@ -264,6 +264,8 @@ enum ReadyCheckState {
 message ReadyCheck {
   string player_id = 1;
   ReadyCheckState state = 2;
+  uint64 round_id = 3;
+  repeated string roster_player_id = 4;
 }
 
 // A party (possibly with bots), a match of solo players, or a practice game with bots.
@@ -466,6 +468,7 @@ message TableOrder {
 message DealCards {
   string player_id = 1;
   repeated string cards = 2;
+  bool reconnect_snapshot = 3;
 }
 
 message PlayCard {

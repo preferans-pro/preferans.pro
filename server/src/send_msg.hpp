@@ -230,8 +230,12 @@ inline auto notifyReconnectTimes(const Table& table) -> void
 }
 
 inline auto sendReadyCheckToOne(
-    const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const ReadyCheckState state) -> task<>
-{ co_await sendToOne(ch, makeReadyCheck(table.id, playerId, state)); }
+    const Table& table,
+    const ChannelPtr& ch,
+    const Player::IdView playerId,
+    const ReadyCheckState state,
+    const std::uint64_t roundId = 0) -> task<>
+{ co_await sendToOne(ch, makeReadyCheck(table.id, playerId, state, roundId)); }
 
 // The server asks everyone at the table whether they are ready: nobody has asked, so nobody is ready yet
 inline auto sendReadyCheckOfServer(const Table& table) -> task<>
@@ -242,22 +246,26 @@ inline auto sendForehand(const Table& table) -> task<>
 
 inline auto sendTableOrder(const Table& table) -> task<>
 {
-    if (std::size(table.tableOrder) != NumberOfPlayers) { co_return; }
+    if (std::size(table.tableOrder) < MinPlayers or std::size(table.tableOrder) > MaxPlayers) { co_return; }
     co_await sendToAll(table, makeTableOrder(table.id, table.tableOrder));
 }
 
 inline auto sendTableOrderToOne(const Table& table, const ChannelPtr& ch) -> task<>
 {
-    if (std::size(table.tableOrder) != NumberOfPlayers) { co_return; }
+    if (std::size(table.tableOrder) < MinPlayers or std::size(table.tableOrder) > MaxPlayers) { co_return; }
     co_await sendToOne(ch, makeTableOrder(table.id, table.tableOrder));
 }
 
 inline auto sendDealCardsExcept(const Table& table, const Player::IdView playerId, const Hand& hand) -> task<>
 { return sendToAllExcept(table, makeDealCards(table.id, playerId, hand | rng::to_vector), playerId); }
 
-inline auto sendDealCardsFor(const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const Hand& hand)
-    -> task<>
-{ co_await sendToOne(ch, makeDealCards(table.id, playerId, hand | rng::to_vector)); }
+inline auto sendDealCardsFor(
+    const Table& table,
+    const ChannelPtr& ch,
+    const Player::IdView playerId,
+    const Hand& hand,
+    const bool reconnectSnapshot = false) -> task<>
+{ co_await sendToOne(ch, makeDealCards(table.id, playerId, hand | rng::to_vector, reconnectSnapshot)); }
 
 inline auto sendPlayerTurn(const Table& table, const PlayerTurnData& playerTurn) -> task<>
 {

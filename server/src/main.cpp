@@ -146,7 +146,7 @@ auto stopLogging() -> void
     // yet
     static constexpr auto MinReserve = rlim_t{64};
     const auto reserve = std::max(MinReserve, limit.rlim_cur / 10);
-    const auto fit = limit.rlim_cur > reserve ? (limit.rlim_cur - reserve) / NumberOfPlayers : 0;
+    const auto fit = limit.rlim_cur > reserve ? (limit.rlim_cur - reserve) / MaxPlayers : 0;
     if (fit < maxTables) {
         PREF_W("the file descriptors are enough for {} tables of {}", fit, maxTables);
         return fit;
@@ -247,7 +247,7 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
                 "max tables: {} (--max-tables: {}), players at most: {}",
                 maxTables,
                 requestedMaxTables,
-                maxTables * NumberOfPlayers));
+                maxTables * MaxPlayers));
         configure(
             fmt::format(
                 "pause between the deals: {}, time to reconnect: {}, the data is written {} after a change",

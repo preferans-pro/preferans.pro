@@ -356,12 +356,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 [[nodiscard]] inline auto makeReadyCheck(
-    const TableId tableId, const PlayerIdView playerId, const ReadyCheckState state) -> std::string
+    const TableId tableId, const PlayerIdView playerId, const ReadyCheckState state, const std::uint64_t roundId = 0)
+    -> std::string
 {
     PREF_D("{}, {}, state: {}", PREF_V(tableId), PREF_V(playerId), ReadyCheckState_Name(state));
     auto result = ReadyCheck{};
     result.set_player_id(playerId);
     result.set_state(state);
+    result.set_round_id(roundId);
     return makeMessage(result).SerializeAsString();
 }
 
@@ -382,12 +384,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeDealCards(const TableId tableId, const PlayerIdView playerId, const CardsNamesView hand)
+[[nodiscard]] inline auto makeDealCards(
+    const TableId tableId, const PlayerIdView playerId, const CardsNamesView hand, const bool reconnectSnapshot = false)
     -> std::string
 {
     PREF_DD(tableId, playerId, hand);
     auto result = DealCards{};
     result.set_player_id(playerId);
+    result.set_reconnect_snapshot(reconnectSnapshot);
     for (const auto& card : hand) { result.add_cards(card); }
     return makeMessage(result).SerializeAsString();
 }

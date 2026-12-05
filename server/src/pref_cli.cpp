@@ -22,6 +22,7 @@
 #include <map>
 #include <optional>
 #include <print>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -322,18 +323,17 @@ auto showGame(const GameData& data, const Game& game) -> void
         const auto talonCells = talonSorted | rv::transform(cardCell) | rng::to_vector;
         const auto talonText = fmt::format("{}", fmt::join(talonCells, " "));
 
-        auto hands = deal.hands()
-            | rv::transform([](const auto& entry) { return std::pair{entry.first, entry.second}; })
-            | rng::to_vector;
-        rng::sort(hands, std::less{}, &decltype(hands)::value_type::first);
+        auto playerIds = std::set<std::string>{};
+        for (const auto& [playerId, _] : deal.hands()) { playerIds.insert(playerId); }
+        for (const auto& [playerId, _] : deal.scores()) { playerIds.insert(playerId); }
         auto maxNameLen = std::size_t{5};
         auto maxCardsLen = visibleLen(talonText);
         auto maxChoiceLen = std::size_t{0};
         auto maxDpwLen = std::size_t{0};
         auto maxMmrLen = std::size_t{0};
         auto rows
-            = std::vector<std::tuple<std::string, std::string, std::string, std::int32_t, std::string, std::string>>{};
-        for (const auto& [playerId, cards] : hands) {
+            = std::vector<std::tuple<std::string, std::string, std::string, std::string, std::string, std::string>>{};
+        for (const auto& playerId : playerIds) {
             const auto nameIt = userNamesById.find(playerId);
             const auto& playerName = nameIt != std::end(userNamesById) ? nameIt->second : playerId;
             maxNameLen = std::max(maxNameLen, std::size(playerName));
@@ -342,10 +342,17 @@ auto showGame(const GameData& data, const Game& game) -> void
             if (choice.empty() and playerId == deal.declarer_id()) { choice = deal.contract(); }
             const auto tricksIt = deal.tricks().find(playerId);
             const auto tricks = tricksIt != std::end(deal.tricks()) ? tricksIt->second : 0;
-            auto cardsSorted = cards.cards() | rng::to_vector;
-            rng::sort(cardsSorted, cardLess);
-            const auto cardsCells = cardsSorted | rv::transform(cardCell) | rng::to_vector;
-            auto cardsText = fmt::format("{}", fmt::join(cardsCells, " "));
+            auto tricksText = std::to_string(tricks);
+            auto cardsText = std::string{};
+            if (const auto hand = deal.hands().find(playerId); hand != std::end(deal.hands())) {
+                auto cardsSorted = hand->second.cards() | rng::to_vector;
+                rng::sort(cardsSorted, cardLess);
+                const auto cardsCells = cardsSorted | rv::transform(cardCell) | rng::to_vector;
+                cardsText = fmt::format("{}", fmt::join(cardsCells, " "));
+            } else {
+                choice = "Sitting out";
+                tricksText = "-";
+            }
             maxCardsLen = std::max(maxCardsLen, visibleLen(cardsText));
             maxChoiceLen = std::max(maxChoiceLen, std::size(choice));
             const auto scoreIt = deal.scores().find(playerId);
@@ -357,7 +364,8 @@ auto showGame(const GameData& data, const Game& game) -> void
             const auto mmrText = fmt::format("{:+d}", mmr);
             maxDpwLen = std::max(maxDpwLen, std::size(dpw));
             maxMmrLen = std::max(maxMmrLen, std::size(mmrText));
-            rows.emplace_back(std::string{playerName}, std::move(cardsText), std::move(choice), tricks, dpw, mmrText);
+            rows.emplace_back(
+                std::string{playerName}, std::move(cardsText), std::move(choice), std::move(tricksText), dpw, mmrText);
         }
         std::println("    {} | {}", fmt::format("{:<{}}", "Talon", maxNameLen), padRight(talonText, maxCardsLen));
         for (const auto& [name, cardsText, choice, tricks, dpw, mmrText] : rows) {

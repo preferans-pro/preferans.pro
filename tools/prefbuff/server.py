@@ -21,12 +21,15 @@ from urllib.parse import unquote, urlparse
 ANALYSIS_CACHE: dict[str, str] = {}
 ANALYSIS_MODEL = os.environ.get("PREFBUFF_ANALYSIS_MODEL", "claude-sonnet-4-6")
 ANALYSIS_SYSTEM_PROMPT = (
-    "You are an experienced Preferans analyst (3-player Russian variant).\n"
+    "You are an experienced Preferans analyst (Russian variant, with three or four players). "
+    "In a four-player game, three players receive hands each deal while the dealer sits out but can still score MMR.\n"
     "Input JSON: `player_name`, `season`, `stats`, `gameTotals` for the target player; "
-    "`opponents` maps other players to the same structure. All played the same deals, so comparisons are valid.\n\n"
+    "`opponents` maps other players to the same structure. Players can have different numbers of played hands, "
+    "so account for sample sizes when comparing them.\n\n"
     "`gameTotals`: `totalGames`, `totalMmr` (PRIMARY rating metric — base final conclusions on it), "
     "`gameProfitabilityPct` (positive MMR / total absolute MMR across games), `totalDump`, `totalPool`, `totalWhists`.\n\n"
-    "`stats`: `handsCount`, `dealsPositive`, `dealsNegative`, "
+    "`stats`: `handsCount` (played hands), `dealsCount` (including scored deals sitting out), "
+    "`dealsPositive`, `dealsNegative` (including sitting out), "
     "`avgHcp` (~12.5 random), "
     "`avgCardPoints` (~45 random), contract counts `declared6Count`..`declared10Count`, `miserCount`, `passingZeroTricksCount`.\n\n"
     "Categories — each object has `{count, positive, negative, mmrSum, positiveMmr, negativeAbsMmr}`:\n"

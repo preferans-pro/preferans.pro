@@ -362,26 +362,42 @@ inline auto arc(
     }
 }
 
-// The points of a rectangle with corners of the radius
-[[nodiscard]] inline auto roundedRectanglePoints(const Rectangle& rect, const float radius) -> std::vector<Vector2>
+// The points of a rectangle with corners of the left and right radii
+[[nodiscard]] inline auto roundedRectanglePoints(const Rectangle& rect, const float leftRadius, const float rightRadius)
+    -> std::vector<Vector2>
 {
-    const auto r = std::clamp(radius, 0.f, std::min(rect.width, rect.height) * 0.5f);
-    if (r <= 0.f) {
+    if (rect.width <= 0.f or rect.height <= 0.f) { return {}; }
+    auto leftR = std::clamp(leftRadius, 0.f, rect.height * 0.5f);
+    auto rightR = std::clamp(rightRadius, 0.f, rect.height * 0.5f);
+    if (leftR + rightR > rect.width) {
+        const auto scale = rect.width / (leftR + rightR);
+        leftR *= scale;
+        rightR *= scale;
+    }
+    if (leftR <= 0.f and rightR <= 0.f) {
         return {
             {rect.x, rect.y},
             {rect.x + rect.width, rect.y},
             {rect.x + rect.width, rect.y + rect.height},
             {rect.x, rect.y + rect.height}};
     }
-    const auto perCorner = std::clamp(static_cast<int>(std::ceil(r * std::numbers::pi_v<float> * 0.25f)), 3, 64);
+    struct Corner {
+        Vector2 center;
+        float radius;
+        float start;
+    };
     const auto corners = std::array{
-        std::pair{Vector2{rect.x + rect.width - r, rect.y + r}, -0.5f}, // top right, from the top
-        std::pair{Vector2{rect.x + rect.width - r, rect.y + rect.height - r}, 0.f},
-        std::pair{Vector2{rect.x + r, rect.y + rect.height - r}, 0.5f},
-        std::pair{Vector2{rect.x + r, rect.y + r}, 1.f}};
+        Corner{{rect.x + rect.width - rightR, rect.y + rightR}, rightR, -0.5f}, // top right, from the top
+        Corner{{rect.x + rect.width - rightR, rect.y + rect.height - rightR}, rightR, 0.f},
+        Corner{{rect.x + leftR, rect.y + rect.height - leftR}, leftR, 0.5f},
+        Corner{{rect.x + leftR, rect.y + leftR}, leftR, 1.f}};
     auto points = std::vector<Vector2>{};
-    points.reserve(corners.size() * static_cast<std::size_t>(perCorner + 1));
-    for (const auto& [center, start] : corners) {
+    for (const auto& [center, r, start] : corners) {
+        if (r <= 0.f) {
+            points.push_back(center);
+            continue;
+        }
+        const auto perCorner = std::clamp(static_cast<int>(std::ceil(r * std::numbers::pi_v<float> * 0.25f)), 3, 64);
         for (auto i = 0; i <= perCorner; ++i) {
             const auto angle
                 = std::numbers::pi_v<float> * (start + 0.5f * static_cast<float>(i) / static_cast<float>(perCorner));
@@ -390,6 +406,10 @@ inline auto arc(
     }
     return points;
 }
+
+// The points of a rectangle with corners of the radius
+[[nodiscard]] inline auto roundedRectanglePoints(const Rectangle& rect, const float radius) -> std::vector<Vector2>
+{ return roundedRectanglePoints(rect, radius, radius); }
 
 // The radius of the corners of raylib's rounded rectangles: `roundness` of half the shorter side
 [[nodiscard]] inline auto cornerRadius(const Rectangle& rect, const float roundness) noexcept -> float
