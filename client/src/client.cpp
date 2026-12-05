@@ -7100,6 +7100,28 @@ auto drawChrome(
     return {box.x + pad, box.y + HeaderH + pad, box.width - 2.f * pad, box.height - HeaderH - 3.f * pad - buttonH};
 }
 
+[[nodiscard]] auto messageLineHeight() noexcept -> float
+{ return ctx().fontSizeS(); }
+
+auto drawMessageLabel(r::Rectangle area, const std::string& message) -> void
+{
+    withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
+        const auto breaks = rng::count(message, '\n');
+        if (breaks == 0) {
+            GuiLabel(area, message.c_str());
+            return;
+        }
+        // Center the block but set each row ourselves, rather than using raygui's multiline spacing.
+        const auto lineH = messageLineHeight();
+        area.y -= lineH * static_cast<float>(breaks) * 0.5f;
+        for (auto&& part : message | rv::split('\n')) {
+            const auto line = part | ToString;
+            GuiLabel(area, line.c_str());
+            area.y += lineH;
+        }
+    });
+}
+
 // Keep the chrome, buttons and result codes (-1 idle, 0 close, 1 onward for buttons) for any message body.
 [[nodiscard]] auto drawMessageBoxBody(
     const WindowId id,
@@ -7137,9 +7159,8 @@ auto drawChrome(
     const std::string& buttons,
     const char* icon = nullptr) -> int
 {
-    return drawMessageBoxBody(id, box, title, buttons, icon, [&](const r::Rectangle& area) {
-        withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(area, message.c_str()); });
-    });
+    return drawMessageBoxBody(
+        id, box, title, buttons, icon, [&](const r::Rectangle& area) { drawMessageLabel(area, message); });
 }
 
 } // namespace roundedWindowUi
@@ -8957,7 +8978,7 @@ auto drawCenteredLines(
 {
     const auto& font = ctx().fontS;
     const auto size = getGuiTextSize();
-    const auto lineH = font.MeasureText("Ag", size, FontSpacing).y;
+    const auto lineH = roundedWindowUi::messageLineHeight();
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     const auto area = roundedWindowUi::messageArea(box);
     const auto lines
@@ -8994,7 +9015,7 @@ struct AbandonQuestion {
     using namespace roundedWindowUi;
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
-    const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto lineH = messageLineHeight();
     const auto textW = LogoutMessage::windowBoxW - layout::Pad * 2.f;
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     const auto wrap = [&](const GameText text, const ColoredLine& tail = {}) {
@@ -9008,7 +9029,7 @@ struct AbandonQuestion {
                                   : wrap(GameText::NoMmrPenalty);
     result.lines.insert(std::end(result.lines), std::begin(last), std::end(last));
     const auto lines = static_cast<float>(std::size(result.question) + std::size(result.lines));
-    result.height = HeaderH + layout::Pad * 2.f + lineH * lines + Gap * 2.f + layout::ControlH;
+    result.height = HeaderH + layout::Pad * 2.f + lineH * lines + Gap + layout::ControlH;
     return result;
 }
 
@@ -9130,30 +9151,30 @@ auto drawLogoutMessage() -> void
     const auto buttons = std::format("{};{}", ctx().localizeText(GameText::Yes), ctx().localizeText(GameText::No));
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         if (isAbandoning) {
-            // the text drawn by hand, the buttons by the message box, which is given no text
-            const auto rect = logoutMessageRect();
-            const auto clickedBox = roundedWindowUi::drawMessageBox(
-                WindowId::Logout, rect, GameText::AbandonGameTitle, {}, buttons, AbandonGameIcon);
-            if (clickedBox == 0) { return clickedBox; } // closed
             const auto question = abandonQuestion();
+            auto rect = makeMessageBoxRectFromTopLeft(message.windowBoxPos);
+            rect.height = question.height;
             const auto& font = ctx().fontS;
             const auto fontSize = ctx().fontSizeS();
-            const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
-            auto y = rect.y + roundedWindowUi::HeaderH + layout::Pad;
-            y = drawCenteredLines(font, fontSize, question.question, rect, y, lineH) + roundedWindowUi::Gap;
-            drawCenteredLines(font, fontSize, question.lines, rect, y, lineH);
-            return clickedBox;
-        }
-        // GuiDrawText centers lines 1.5 font sizes apart; raygui's own spacing is 15 whatever the size
-        return withGuiStyle(DEFAULT, TEXT_LINE_SPACING, static_cast<int>(getGuiTextSize() * 1.5f), [&] {
-            return roundedWindowUi::drawMessageBox(
+            const auto lineH = roundedWindowUi::messageLineHeight();
+            return roundedWindowUi::drawMessageBoxBody(
                 WindowId::Logout,
-                logoutMessageRect(),
-                GameText::LogOut,
-                std::string{ctx().localizeText(GameText::LogOutOfTheAccount)},
+                rect,
+                GameText::AbandonGameTitle,
                 buttons,
-                LogoutIcon);
-        });
+                AbandonGameIcon,
+                [&](const r::Rectangle& body) {
+                    const auto y = drawCenteredLines(font, fontSize, question.question, body, body.y, lineH);
+                    drawCenteredLines(font, fontSize, question.lines, body, y, lineH);
+                });
+        }
+        return roundedWindowUi::drawMessageBox(
+            WindowId::Logout,
+            logoutMessageRect(),
+            GameText::LogOut,
+            ctx().localizeText(GameText::LogOutOfTheAccount),
+            buttons,
+            LogoutIcon);
     });
     if (clicked == PREF_NO_CLICK) { return; }
     message.isVisible = false;
@@ -9181,7 +9202,7 @@ auto drawDeleteAccountWindow() -> void
     static constexpr auto pad = layout::Pad;
     static constexpr auto rowH = layout::ControlH;
     const auto fontSize = ctx().fontSizeS();
-    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto lineH = roundedWindowUi::messageLineHeight();
     const auto lines = std::array{GameText::DeleteAccountWarning, GameText::DeleteAccountConfirm};
     // as wide as in the language where the text is the widest, so that it doesn't change with the language
     auto textW = 0.f;
@@ -9695,7 +9716,7 @@ auto drawGameOverWindow() -> void
     const auto isMine = isMe and (hasPenalty or isAbandoned);
     const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
-    const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto lineH = roundedWindowUi::messageLineHeight();
     const auto textW = width - pad * 2.f;
     // Who ran out or left, and how the game ends: with the deals played, and in a match with what it changes on top of
     // them, which ends the text after what says it: the penalty, red, to the one who pays it; to each of
@@ -9769,9 +9790,16 @@ auto drawAnnouncementWindow() -> void
     static constexpr auto rowH = layout::ControlH;
     static constexpr auto width = layout::WideW;
     const auto fontSize = ctx().fontSizeS();
-    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto lineH = roundedWindowUi::messageLineHeight();
     const auto textW = width - pad * 2.f;
-    const auto lines = wrapText(ctx().fontS, fontSize, window.text, textW);
+    auto lines = std::vector<std::string>{};
+    for (auto&& part : window.text | rv::split('\n')) {
+        auto paragraph = part | ToString;
+        if (not paragraph.empty() and paragraph.back() == '\r') { paragraph.pop_back(); }
+        auto wrapped = wrapText(ctx().fontS, fontSize, paragraph, textW);
+        if (wrapped.empty()) { wrapped.emplace_back(); }
+        std::ranges::move(wrapped, std::back_inserter(lines));
+    }
     const auto height
         = roundedWindowUi::HeaderH + pad * 2.f + layout::Gap + lineH * static_cast<float>(std::size(lines)) + rowH;
     // a notice of the login stays above the login window, over the title if it has to
@@ -9823,8 +9851,7 @@ auto drawTalonDiscardPopUp() -> void
         constexpr auto buttonH = layout::ControlH;
         const auto box = talonDiscardPopUpRect();
         if (roundedWindowUi::drawChrome(WindowId::TalonDiscard, box, GameText::ConfirmTitle, ConfirmIcon)) { return 0; }
-        const auto label = roundedWindowUi::messageArea(box);
-        withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { GuiLabel(label, message.c_str()); });
+        roundedWindowUi::drawMessageLabel(roundedWindowUi::messageArea(box), message);
         auto button = r::Rectangle{
             box.x + pad, box.y + box.height - buttonH - pad, (box.width - 2.f * pad - layout::Gap) * 0.5f, buttonH};
         return withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
