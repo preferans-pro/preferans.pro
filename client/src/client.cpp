@@ -2669,28 +2669,22 @@ struct AnimatedTrickCounter {
 [[nodiscard]] auto animatedTrickCounter(const Player& player) -> AnimatedTrickCounter
 {
     auto& livePlayer = ctx().player(player.id);
-    if (!livePlayer.tricksTakenAnimation.has_value()) {
-        return {.text = livePlayer.tricksTaken != 0 ? fmt::format(" {}", prettifyNumber(livePlayer.tricksTaken)) : ""};
-    }
+    const auto counterText
+        = [](const int count) { return count == 0 ? std::string{} : std::string{prettifyNumber(count)}; };
+    if (!livePlayer.tricksTakenAnimation.has_value()) { return {.text = counterText(livePlayer.tricksTaken)}; }
     const auto& animation = *livePlayer.tricksTakenAnimation;
     const auto progress
         = static_cast<float>(std::clamp((emscripten_get_now() - animation.startedAt) / animation.durationMs, 0.0, 1.0));
     if (progress >= 1.0f) {
         livePlayer.tricksTakenAnimation.reset();
-        return {.text = livePlayer.tricksTaken != 0 ? fmt::format(" {}", prettifyNumber(livePlayer.tricksTaken)) : ""};
+        return {.text = counterText(livePlayer.tricksTaken)};
     }
     if (progress < 0.5f) {
         const auto phaseProgress = easeInOutCubic(progress * 2.0f);
-        return {
-            .text = animation.from != 0 ? fmt::format(" {}", prettifyNumber(animation.from)) : "",
-            .scaleX = 1.0f - phaseProgress,
-            .scaleY = 1.0f};
+        return {.text = counterText(animation.from), .scaleX = 1.0f - phaseProgress, .scaleY = 1.0f};
     }
     const auto phaseProgress = easeInOutCubic((progress - 0.5f) * 2.0f);
-    return {
-        .text = animation.to != 0 ? fmt::format(" {}", prettifyNumber(animation.to)) : "",
-        .scaleX = phaseProgress,
-        .scaleY = 1.0f};
+    return {.text = counterText(animation.to), .scaleX = phaseProgress, .scaleY = 1.0f};
 }
 
 [[nodiscard]] auto loadFromLocalStorage(const std::string_view key) -> std::string
@@ -2947,8 +2941,36 @@ inline constexpr auto PlayerRingThickness = 0.12f;
 // How much of that ring is out of the circle (drawPlayerCircle), of its thickness
 inline constexpr auto PlayerRingOutside = 0.4f;
 
+namespace handTurnAura {
+inline constexpr auto FrameInset = 18.f;
+inline constexpr auto FramePulse = 8.f;
+inline constexpr auto CornerThickness = CardWidth / 24.f;
+inline constexpr auto FrameThickness = CardWidth / 45.f;
+
+[[nodiscard]] auto maxOutset() -> float
+{
+    // Adding to a rectangle expands it by half that amount on each side.
+    return (FrameInset + FramePulse) * 0.5f + std::max(FrameThickness, CornerThickness * 0.5f) + smooth::Feather;
+}
+} // namespace handTurnAura
+
+[[nodiscard]] auto trickCounterFontSize() -> int
+{ return static_cast<int>(ctx().fontSizeL() * 0.85f); }
+
+// From the right of the own name to the first card. Keep space for the aura at its widest and for the counter
+// centered under the name, even before the first trick or while someone else is playing.
+[[nodiscard]] auto myNameGap(const r::Vector2& nameSize) -> float
+{
+    // The circled digits in the large font all have the same advance.
+    const auto trickWidth
+        = MeasureTextEx(ctx().fontL, PREF_NUMBER_10, static_cast<float>(trickCounterFontSize()), FontSpacing).x;
+    const auto trickOverhang = std::max(0.f, (trickWidth - nameSize.x) * 0.5f);
+    const auto auraGap = handTurnAura::maxOutset() + smooth::Feather; // one pixel of air after the soft edge
+    return std::max(nameSize.y * 0.5f, auraGap + trickOverhang);
+}
+
 // How wide the own name is at the left of the hand (drawPlayerName, in the default font): the circle with its ring,
-// the gap to it, the text, half of its height to the hand. The circle is there with or without a picture, and the
+// the gap to it, the text and room for the counter and aura. The circle is there with or without a picture, and the
 // ring takes its room whether it is on or not: so the hand stays where it is during the whole game, whoever's
 // turn it is, and whatever comes first of a new deal, its cards (which fly to their places in the hand at once) or who
 // is the forehand.
@@ -2958,7 +2980,7 @@ inline constexpr auto PlayerRingOutside = 0.4f;
     const auto& font = ctx().fontM;
     const auto size = MeasureTextEx(font, player.name.c_str(), fontSize(font), FontSpacing);
     const auto circle = PlayerPictureSide * (1.f + PlayerRingThickness * PlayerRingOutside * 0.5f);
-    return size.x + size.y * (0.5f + PlayerPictureGap + circle);
+    return size.x + size.y * (PlayerPictureGap + circle) + myNameGap(size);
 }
 
 struct MyHandLayout {
@@ -3186,22 +3208,13 @@ auto startHandRevealAnimation(const PlayerId& playerId) -> void
     return progress;
 }
 
-auto drawRevealingHand(const r::Vector2& pos, Player& player, const Shift shift, const float progress) -> void
+auto drawRevealingHand(const r::Vector2& pos, Player& player, const float cardGapY, const float progress) -> void
 {
-    using enum Shift;
-    // along the bottom, the hand is the own one
-    const auto cardGapX = hasShift(shift, Horizont) ? myHandLayout(std::size(player.hand)).gapX : 0.f;
-    const auto cardGapY = handCardGapY(std::size(player.hand));
-    const auto toPos = [&](const auto i) {
-        return hasShift(shift, Horizont) ? r::Vector2{pos.x + static_cast<float>(i) * cardGapX, pos.y}
-                                         : r::Vector2{pos.x, pos.y + static_cast<float>(i) * cardGapY};
-    };
     for (auto&& [i, card] : player.hand | rv::enumerate) {
-        const auto cardPos = toPos(i);
         const auto visibleWidth = CardWidth * std::abs(std::cos(std::numbers::pi_v<float> * progress));
         const auto dest = r::Rectangle{
-            cardPos.x + (CardWidth - std::max(visibleWidth, 0.5f)) * 0.5f,
-            cardPos.y,
+            pos.x + (CardWidth - std::max(visibleWidth, 0.5f)) * 0.5f,
+            pos.y + static_cast<float>(i) * cardGapY,
             std::max(visibleWidth, 0.5f),
             CardHeight};
         if (progress < 0.5f) {
@@ -6892,46 +6905,31 @@ auto drawSmoothAngledLine(const r::Vector2 start, const r::Vector2 end, const fl
     -> void
 { smooth::line(start, end, thickness, color); }
 
-auto drawGuiLabelCentered(const std::string& text, const r::Vector2& anchor) -> void
+[[nodiscard]] auto centeredGuiLabelBounds(const r::Vector2& anchor, const r::Vector2& size) -> r::Rectangle
 {
-    const auto size = measureGuiText(text);
     const auto shift = VirtualH / 135.f;
-    const auto bounds = r::Rectangle{
+    return {
         anchor.x - size.x * 0.5f - (shift * 0.5f), // shift left to center and add left padding
         anchor.y - size.y * 0.5f - (shift * 0.5f), // shift up to center and add top padding
         size.x + shift, // width = text + left + right padding
         size.y + shift // height = text + top + bottom padding
     };
-    GuiLabel(bounds, text.c_str());
 }
 
-auto drawGameTextAnimatedScale(
-    const r::Vector2& pos, const std::string_view gameText, const Shift shift, const float scaleX, const float scaleY)
-    -> std::pair<bool, r::Vector2>
+auto drawGuiLabelCentered(const std::string& text, const r::Vector2& anchor) -> void
+{ GuiLabel(centeredGuiLabelBounds(anchor, measureGuiText(text)), text.c_str()); }
+
+auto drawGuiLabelAnimatedScale(
+    const std::string& text, const r::Rectangle& bounds, const float scaleX, const float scaleY) -> void
 {
-    using enum Shift;
-    const auto text = std::string{gameText};
-    const auto textSize = measureGuiText(text);
-    const auto sign = hasShift(shift, Negative) ? -1.f : 1.f;
-    const auto shiftX = sign * (textSize.x * 0.5f + textSize.y * 0.5f);
-    const auto shiftY = sign * textSize.y;
-    const auto anchor
-        = hasShift(shift, Horizont) ? r::Vector2{pos.x + shiftX, pos.y} : r::Vector2{pos.x, pos.y + shiftY};
-    if (std::empty(gameText)) { return {false, anchor}; }
     const auto clampedScaleX = std::clamp(scaleX, 0.0f, 1.0f);
     const auto clampedScaleY = std::clamp(scaleY, 0.0f, 1.0f);
-    if (clampedScaleX <= 0.0f || clampedScaleY <= 0.0f) { return {true, anchor}; }
-    const auto draw = [&] { drawGuiLabelCentered(text, anchor); };
+    if (clampedScaleX <= 0.0f || clampedScaleY <= 0.0f) { return; }
+    const auto draw = [&] { GuiLabel(bounds, text.c_str()); };
     if (clampedScaleX >= 0.999f && clampedScaleY >= 0.999f) {
         draw();
-        return {true, anchor};
+        return;
     }
-    const auto labelShift = VirtualH / 135.f;
-    const auto bounds = r::Rectangle{
-        anchor.x - textSize.x * 0.5f - (labelShift * 0.5f),
-        anchor.y - textSize.y * 0.5f - (labelShift * 0.5f),
-        textSize.x + labelShift,
-        textSize.y + labelShift};
     const auto visibleWidth = bounds.width * clampedScaleX;
     const auto visibleHeight = bounds.height * clampedScaleY;
     const auto scissorX = bounds.x + (bounds.width - visibleWidth) * 0.5f;
@@ -6943,7 +6941,6 @@ auto drawGameTextAnimatedScale(
         std::max(1, static_cast<int>(std::ceil(visibleHeight))));
     draw();
     EndScissorMode();
-    return {true, anchor};
 }
 
 auto drawRectangleWithBorder(const r::Rectangle& rect, const r::Color& fillColor, const r::Color& borderColor) -> void
@@ -11593,27 +11590,24 @@ auto drawCardShineEffect(const Card& card, const bool isHovered, const r::Vector
 
 auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
 {
+    using namespace handTurnAura;
     if (isOfferPending() or ctx().isDealFinished) { return; };
     static constexpr auto roundness = 0.08f;
     static constexpr auto glowInset = 8.f;
-    static constexpr auto frameInset = 18.f;
-    static constexpr auto framePulse = 8.f;
     static constexpr auto speed = 2.6f;
-    static constexpr auto cornerThickness = CardWidth / 24.f;
-    static constexpr auto frameThickness = CardWidth / 45.f;
     static constexpr auto minCornerLength = CardWidth * 0.18f;
 
     const auto time = static_cast<float>(ctx().window.GetTime());
     const auto pulse = 0.5f + 0.5f * std::sin(time * speed);
     const auto breath = pulse;
     const auto glowRect = cardsRect + glowInset;
-    const auto frameRect = cardsRect + (frameInset + breath * framePulse);
+    const auto frameRect = cardsRect + (FrameInset + breath * FramePulse);
     const auto baseColor = getGuiColor(BORDER_COLOR_NORMAL);
     const auto accentColor = getGuiColor(BORDER_COLOR_NORMAL);
 
     smooth::fillRoundedRectangle(glowRect, roundness, baseColor.Alpha(0.07f + breath * 0.05f));
     smooth::fillRoundedRectangle(glowRect + 10.f, roundness, baseColor.Alpha(0.025f + breath * 0.025f));
-    smooth::strokeRoundedRectangle(frameRect, roundness, frameThickness, baseColor.Alpha(0.12f + breath * 0.10f));
+    smooth::strokeRoundedRectangle(frameRect, roundness, FrameThickness, baseColor.Alpha(0.12f + breath * 0.10f));
 
     const auto cornerLength
         = std::min(std::min(frameRect.width, frameRect.height) * (0.16f + breath * 0.06f), CardWidth * 0.62f);
@@ -11625,9 +11619,9 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
     const auto drawBracket = [&](const r::Vector2 corner, const float dirX, const float dirY) {
         const auto horizontal = r::Vector2{corner.x + dirX * std::max(cornerLength, minCornerLength), corner.y};
         const auto vertical = r::Vector2{corner.x, corner.y + dirY * std::max(cornerLength, minCornerLength)};
-        DrawLineEx(corner, horizontal, cornerThickness, bracketColor);
-        DrawLineEx(corner, vertical, cornerThickness, bracketColor);
-        smooth::fillCircle(corner, cornerThickness * 0.42f, accentColor);
+        DrawLineEx(corner, horizontal, CornerThickness, bracketColor);
+        DrawLineEx(corner, vertical, CornerThickness, bracketColor);
+        smooth::fillCircle(corner, CornerThickness * 0.42f, accentColor);
     };
     drawBracket({left, top}, 1.f, 1.f);
     drawBracket({right, top}, -1.f, 1.f);
@@ -11635,12 +11629,10 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
     drawBracket({right, bottom}, -1.f, -1.f);
 }
 
-auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
+auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const float cardGap) -> void
 {
     using enum Shift;
-    // along the bottom, the hand is the own one
-    const auto cardGapX = hasShift(shift, Horizont) ? myHandLayout(std::size(player.hand)).gapX : 0.f;
-    const auto cardGapY = handCardGapY(std::size(player.hand));
+    const auto horizontal = hasShift(shift, Horizont);
     const auto isMyHand = ctx().myPlayerId == player.id;
     const auto isTheirHand = ctx().myPlayer().playsOnBehalfOf == player.id;
     const auto isRightTurn = (isMyHand and isMyTurn() and not isSomeonePlayingOnMyBehalf())
@@ -11653,15 +11645,15 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift) -> void
         and not ctx().bidding.isVisible
         and not ctx().cardsOnTable.contains(player.id)) {
         const auto handSize = static_cast<float>(std::size(player.hand));
-        const auto cardsRect = hasShift(shift, Horizont)
-            ? r::Rectangle{pos.x, pos.y, (handSize - 1.f) * cardGapX + CardWidth, CardHeight}
-            : r::Rectangle{pos.x, pos.y, CardWidth, (handSize - 1.f) * cardGapY + CardHeight};
+        const auto cardsRect = horizontal
+            ? r::Rectangle{pos.x, pos.y, (handSize - 1.f) * cardGap + CardWidth, CardHeight}
+            : r::Rectangle{pos.x, pos.y, CardWidth, (handSize - 1.f) * cardGap + CardHeight};
         drawHandTurnAura(cardsRect);
     }
     const auto mousePos = r::Mouse::GetPosition();
     const auto toPos = [&](const auto i, const float offset = 0.f) {
-        return hasShift(shift, Horizont) ? r::Vector2{pos.x + static_cast<float>(i) * cardGapX, pos.y + offset}
-                                         : r::Vector2{pos.x + offset, pos.y + static_cast<float>(i) * cardGapY};
+        return horizontal ? r::Vector2{pos.x + static_cast<float>(i) * cardGap, pos.y + offset}
+                          : r::Vector2{pos.x + offset, pos.y + static_cast<float>(i) * cardGap};
     };
     const auto hoveredIndex = std::invoke([&] {
         if (not sceneOwnsMouse()) { return -1; } // the mouse is over a window
@@ -11730,10 +11722,10 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
         return;
     }
     if (const auto progress = handRevealProgress(player.id); progress.has_value()) {
-        drawRevealingHand(pos, player, shift, *progress);
+        drawRevealingHand(pos, player, cardGapY, *progress);
         return;
     }
-    drawCards(pos, player, shift);
+    drawCards(pos, player, shift, cardGapY);
 }
 
 [[nodiscard]] auto drawGameText(const r::Vector2& pos, const std::string_view gameText, const Shift shift)
@@ -11754,6 +11746,9 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 
 [[nodiscard]] constexpr auto playerRingOuterRadius(const float radius) -> float
 { return radius + radius * PlayerRingThickness * PlayerRingOutside; }
+
+[[nodiscard]] constexpr auto playerClockGlowOuterRadius(const float radius, const float pulse) -> float
+{ return playerRingOuterRadius(radius) + radius * PlayerRingThickness * (0.4f + 0.8f * pulse); }
 
 // The time control at the table (TimeControl): the ring of the circle of the one who acts is their clock, which
 // empties as the time goes; on top of the circle of every player a badge tells their bonus time, and the time of the
@@ -11854,7 +11849,7 @@ auto drawClockRing(const ClockLook& look, const r::Vector2 center, const float r
     }
     if (look.pulse > 0.f) {
         smooth::ring(
-            center, outer, outer + thick * (0.4f + 0.8f * look.pulse), tint(Fade(look.color, 0.45f * look.pulse)));
+            center, outer, playerClockGlowOuterRadius(radius, look.pulse), tint(Fade(look.color, 0.45f * look.pulse)));
     }
 }
 
@@ -11889,7 +11884,12 @@ inline constexpr auto CircleMarkRim = 3.f;
 // circle of the one who paused): their bonus time with the hourglass, dim while it isn't used, in the color of the
 // bonus while it runs, red once there is none. While they act, the time of their turn before it, in the color of the
 // ring. Hovering a part tells what it is. Returns where it is, with its rim.
-auto drawTimeBadge(const Player& player, const r::Vector2 center, const float radius) -> std::optional<r::Rectangle>
+auto drawTimeBadge(
+    const Player& player,
+    const r::Vector2 center,
+    const float radius,
+    const std::optional<r::Rectangle>& trickBounds,
+    const bool isAtRight) -> std::optional<r::Rectangle>
 {
     const auto& control = ctx().timeControl;
     if (not control.hasState or not ctx().isGameStarted) { return {}; }
@@ -11915,8 +11915,14 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
     const auto turnW = showsTurn ? padX * 2.f + turnTextSize.x : 0.f;
     const auto bonusW = padX * 2.f + iconExtent.x + iconGap + bonusTextSize.x;
     const auto width = turnW + bonusW;
-    const auto box = circleMarkBox(center, radius, width, height);
-    smooth::fillRoundedRectangle(withCircleMarkRim(box), 1.f, getGuiColor(BACKGROUND_COLOR));
+    auto box = circleMarkBox(center, radius, width, height);
+    if (trickBounds and CheckCollisionRecs(withCircleMarkRim(box), *trickBounds)) {
+        // Stay on the circle's side of the counter, on the same row above the picture.
+        const auto gap = CircleMarkRim * 2.f;
+        box.x = isAtRight ? trickBounds->x + trickBounds->width + gap : trickBounds->x - width - gap;
+    }
+    const auto rim = withCircleMarkRim(box);
+    smooth::fillRoundedRectangle(rim, 1.f, getGuiColor(BACKGROUND_COLOR));
     const auto neutralFill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto neutralText = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
     const auto bonusFill = look.isBonus ? look.color : neutralFill;
@@ -11955,7 +11961,7 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
                                    : GameText::BonusTime);
         }
     }
-    return withCircleMarkRim(box);
+    return rim;
 }
 
 // What the clock tells the own player in their turn, as it goes: once, that their turn is over and the bonus runs,
@@ -12158,19 +12164,31 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
     return withCircleMarkRim(box);
 }
 
-// The mark of the forehand (the first after the dealer): a round badge under their circle and its ring, off the picture
-// (as the time and the pause are above it, circleMarkBox), with two fanned cards, in the colors of the buttons of the
-// scheme. Hovering it tells what it is.
-auto drawForehandMark(const r::Vector2 center, const float radius) -> void
+// The mark of the forehand (the first after the dealer): two fanned cards in a round badge on the lower edge of
+// their picture, away from their cards. Hovering it tells what it is. Returns how far it reaches to the side.
+auto drawForehandMark(const r::Vector2 center, const float radius, const bool isAtRight, const bool isSideSeat) -> float
 {
-    const auto markRadius = std::max(radius * 0.4f, 10.f);
-    // the gap between the ring and the mark of circleMarkBox
-    const auto at = r::Vector2{center.x, center.y + playerRingOuterRadius(radius) + CircleMarkRim * 2.f + markRadius};
+    const auto markRadius = std::max(radius * 0.35f, 10.f);
     const auto rim = std::max(markRadius * 0.12f, 2.f);
+    const auto outer = markRadius + rim;
+    const auto diagonal = isSideSeat ? radius * std::numbers::sqrt2_v<float> * 0.5f : 0.f;
+    const auto x = center.x + (isAtRight ? diagonal : -diagonal);
+    auto down = isSideSeat ? diagonal : radius;
+    const auto paintedRadius = outer + smooth::Feather;
+    if (isSideSeat) {
+        // A short name can leave the mark above the hand, where the frame pulses when we play those cards.
+        // Keep clear of the largest pulse, even when the frame is not drawn.
+        const auto aura = handTurnAura::maxOutset();
+        const auto inwardX = isAtRight ? x : VirtualW - x;
+        if (inwardX - paintedRadius < CardBorderMargin + CardWidth + aura) {
+            down = std::clamp(ctx().fontSizeM() - aura - paintedRadius, 0.f, diagonal);
+        }
+    }
+    const auto at = r::Vector2{x, center.y + down};
     const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
     const auto ink = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
     // a rim of the background parts the mark from the circle under it, as for the answer to the ready check
-    smooth::fillCircle(at, markRadius + rim, getGuiColor(BACKGROUND_COLOR));
+    smooth::fillCircle(at, outer, getGuiColor(BACKGROUND_COLOR));
     smooth::fillCircle(at, markRadius, getGuiColor(BUTTON, BORDER_COLOR_NORMAL));
     smooth::fillCircle(at, markRadius - rim * 0.8f, fill);
     // a card turned by `degrees` about the middle of its lower edge, a little under the middle of the mark
@@ -12195,17 +12213,26 @@ auto drawForehandMark(const r::Vector2 center, const float radius) -> void
     smooth::fillConvexPolygon(back, Fade(ink, 0.55f));
     smooth::fillConvexPolygon(front, ink);
     smooth::strokeClosed(front, std::max(rim * 0.6f, 1.5f), fill);
-    if (sceneOwnsMouse() and CheckCollisionPointCircle(r::Mouse::GetPosition(), at, markRadius + rim)) {
+    if (sceneOwnsMouse() and CheckCollisionPointCircle(r::Mouse::GetPosition(), at, outer)) {
         ctx().tooltip = ctx().localizeText(GameText::ForehandMark);
     }
+    return diagonal + paintedRadius;
 }
+
+struct PlayerCircleMarks {
+    std::optional<r::Rectangle> above;
+    float forehandOutset{};
+};
 
 // The circle of a player beside their name, in the square: their picture, or the first letter of their name on a
 // circle (as in the profile) when they have none or until it comes. On its edge, a green ring while it is their turn
-// (not while the game is frozen), and the mark of the forehand under it when they are the forehand. Neither takes room
-// beside the name, so a long name doesn't push the hand aside (myNameWidth). Above it, the time of the player or the
-// mark of the pause: returns where that is, if anywhere.
-auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::optional<r::Rectangle>
+// (not while the game is frozen), and the mark of the forehand on the lower edge when they are the forehand. Above
+// the picture, the time of the player or the mark of the pause. Returns the room taken by those marks.
+auto drawPlayerCircle(
+    const Player& player,
+    const r::Rectangle& dest,
+    const std::optional<r::Rectangle>& trickBounds,
+    const bool isAtRight) -> PlayerCircleMarks
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
@@ -12245,10 +12272,12 @@ auto drawPlayerCircle(const Player& player, const r::Rectangle& dest) -> std::op
         const auto thick = radius * PlayerRingThickness;
         smooth::ring(center, radius - thick * (1.f - PlayerRingOutside), playerRingOuterRadius(radius), tint(*color));
     }
-    if (player.id == ctx().forehandId) { drawForehandMark(center, radius); }
-    const auto timeBadge = drawTimeBadge(player, center, radius);
+    const auto forehandOutset = player.id == ctx().forehandId
+        ? drawForehandMark(center, radius, isAtRight, player.id != ctx().myPlayerId)
+        : 0.f;
+    const auto timeBadge = drawTimeBadge(player, center, radius, trickBounds, isAtRight);
     const auto pauseMark = drawPauseMark(player, center, radius);
-    return pauseMark ? pauseMark : timeBadge;
+    return {pauseMark ? pauseMark : timeBadge, forehandOutset};
 }
 
 struct PlayerNameLayout {
@@ -12262,50 +12291,66 @@ struct PlayerNameLayout {
 {
     const auto trick = animatedTrickCounter(player);
     const auto textSize = measureGuiText(player.name);
-    // The name of an opponent is centered over their cards, at the edge of the screen. A long one is moved toward the
-    // middle, as much as it needs to stay on the screen. Its circle is on the side of the middle anyway.
+    const auto isOwn = player.id == ctx().myPlayerId;
+    const auto isAtRight = not isOwn and player.id == getOpponentIds().first;
+    const auto pictureSide = textSize.y * PlayerPictureSide;
+    const auto pictureRadius = pictureSide * 0.5f;
+    const auto pictureGap = textSize.y * PlayerPictureGap;
+    // Keep an opponent's name near the center of their hand, moving it inward if the name needs room at the screen
+    // edge or the circle would meet the hand's pulsing border. Move the whole group so the marks stay with it.
     const auto namePos = std::invoke([&] {
-        if (player.id == ctx().myPlayerId) { return pos; }
+        if (isOwn) {
+            // drawGameText already leaves half a text height between the name and this point.
+            return r::Vector2{pos.x - (myNameGap(textSize) - textSize.y * 0.5f), pos.y};
+        }
         const auto halfW = textSize.x * 0.5f;
-        if (player.id == getOpponentIds().first) { return r::Vector2{std::max(pos.x, BorderMargin + halfW), pos.y}; }
-        return r::Vector2{std::min(pos.x, VirtualW - BorderMargin - halfW), pos.y};
+        auto inwardMin = BorderMargin + halfW;
+        const auto aura = handTurnAura::maxOutset();
+        const auto aboveAura = std::max(0.f, textSize.y - aura);
+        // Fit the ring past the aura's upper inside corner, allowing for both soft edges and a pixel of air.
+        const auto ring = playerClockGlowOuterRadius(pictureRadius, 1.f) + smooth::Feather * 2.f;
+        if (aboveAura < ring) {
+            const auto besideAura = std::sqrt(ring * ring - aboveAura * aboveAura);
+            const auto circleMin = CardBorderMargin + CardWidth + aura + besideAura;
+            inwardMin = std::max(inwardMin, circleMin - (halfW + pictureGap + pictureRadius));
+        }
+        return r::Vector2{isAtRight ? std::max(pos.x, inwardMin) : std::min(pos.x, VirtualW - inwardMin), pos.y};
     });
     // The turn keeps its green name; only the ring and badge change as the time runs down.
     const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed and not ctx().isGameOver;
-    const auto drawName = [&] { return drawGameText(namePos, player.name, shift).second; };
-    auto anchor = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(greenColor()), drawName) : drawName();
-    // over the own name, or over the middle of the cards of the opponent, even when their name is moved to stay on the
-    // screen
-    const auto trickAnchor = hasShift(shift, Shift::Horizont) ? anchor : r::Vector2{pos.x, anchor.y};
-    const auto trickY = player.id != ctx().myPlayerId ? (CardHeight * 0.6f) : (CardHeight * 0.15f);
-    // in the large font, a bit smaller
-    const auto withTrickFont = [&](std::invocable auto draw) {
-        return withGuiFont(ctx().fontL, [&] {
-            return withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeL() * 0.85f), draw);
-        });
+    const auto drawName = [&] {
+        return withGuiStyle(
+            LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { return drawGameText(namePos, player.name, shift).second; });
     };
+    const auto anchor
+        = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(greenColor()), drawName) : drawName();
+    const auto trickFontSize = trickCounterFontSize();
+    const auto trickY = anchor.y - CardHeight * (isOwn ? 0.15f : 0.6f) + static_cast<float>(trickFontSize);
+    const auto trickBounds = std::invoke([&] -> std::optional<r::Rectangle> {
+        if (trick.text.empty()) { return {}; }
+        const auto size = ctx().fontL.MeasureText(trick.text, static_cast<float>(trickFontSize), FontSpacing);
+        // Keep the full label clear even while the number is animated.
+        return centeredGuiLabelBounds({anchor.x, trickY}, size);
+    });
     // the circle beside the name, on the side of the middle of the table: at the right of the name of the opponent at
     // the left, at the left of the other names (the player's own is at the left of their cards)
     auto pictureCenter = r::Vector2{};
     auto pictureTopY = 0.f;
     const auto pictureInnerEdgeX = std::invoke([&] {
-        const auto side = textSize.y * PlayerPictureSide;
-        const auto gap = textSize.y * PlayerPictureGap;
-        const auto isAtRight = player.id != ctx().myPlayerId and player.id == getOpponentIds().first;
-        const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + gap : anchor.x - textSize.x * 0.5f - gap - side;
-        const auto picture = r::Rectangle{x, anchor.y - side * 0.5f, side, side};
-        const auto radius = picture.width * 0.5f;
-        const auto ringRadius = playerRingOuterRadius(radius);
-        const auto avatarX = picture.x + radius;
-        const auto circleMark = drawPlayerCircle(player, picture);
-        pictureCenter = r::Vector2{avatarX, picture.y + radius};
+        const auto x = isAtRight ? anchor.x + textSize.x * 0.5f + pictureGap
+                                 : anchor.x - textSize.x * 0.5f - pictureGap - pictureSide;
+        const auto picture = r::Rectangle{x, anchor.y - pictureRadius, pictureSide, pictureSide};
+        const auto ringRadius = playerRingOuterRadius(pictureRadius);
+        const auto avatarX = picture.x + pictureRadius;
+        const auto [circleMark, forehandOutset] = drawPlayerCircle(player, picture, trickBounds, isAtRight);
+        pictureCenter = r::Vector2{avatarX, picture.y + pictureRadius};
         pictureTopY = circleMark ? circleMark->y : pictureCenter.y - ringRadius;
         const auto ringEdgeX = isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
         if (not player.disconnected or not hasShift(shift, Shift::Vertical)) { return ringEdgeX; }
         // The badge of an opponent whose connection is gone: on the row of the name, beyond the circle, toward the
         // middle of the table, where nothing else is (the toolbar is above, the trick counter over the cards, the time
-        // or the pause on top of the circle, the mark of the forehand under it, the cards under the name). Past the
-        // mark on top of the circle too, if it is that wide and that low.
+        // or the pause on top of the circle, the cards under the name). Past the marks on the circle if they reach
+        // into its way.
         static constexpr auto padY = 1.f;
         static constexpr auto badgeGap = 8.f;
         const auto fontSize = ctx().fontSizeS();
@@ -12314,23 +12359,30 @@ struct PlayerNameLayout {
         const auto width = natural.x + ConnectionBadgePadX * 2.f;
         const auto height = natural.y + padY * 2.f;
         const auto top = anchor.y - height * 0.5f;
+        const auto badgeOutset
+            = std::max(ringRadius + badgeGap, forehandOutset + ConnectionBadgeBorder + smooth::Feather);
         const auto isMarkBeside = circleMark and circleMark->y + circleMark->height + badgeGap > top;
         const auto innerX = std::invoke([&] {
             if (isAtRight) {
-                const auto x = ringEdgeX + badgeGap;
+                const auto x = avatarX + badgeOutset;
                 return isMarkBeside ? std::max(x, circleMark->x + circleMark->width + badgeGap) : x;
             }
-            const auto x = ringEdgeX - badgeGap;
+            const auto x = avatarX - badgeOutset;
             return isMarkBeside ? std::min(x, circleMark->x - badgeGap) : x;
         });
         const auto badgeX = isAtRight ? innerX + width * 0.5f : innerX - width * 0.5f;
         drawConnectionBadge(text, {badgeX, top}, BorderMargin, VirtualW - BorderMargin, padY);
         return isAtRight ? innerX + width + ConnectionBadgeBorder : innerX - width - ConnectionBadgeBorder;
     });
-    withTrickFont([&] {
-        drawGameTextAnimatedScale(
-            {trickAnchor.x, trickAnchor.y - trickY}, trick.text, Shift::None, trick.scaleX, trick.scaleY);
-    });
+    if (trickBounds) {
+        withGuiFont(ctx().fontL, [&] {
+            withGuiStyle(DEFAULT, TEXT_SIZE, trickFontSize, [&] {
+                withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
+                    drawGuiLabelAnimatedScale(trick.text, *trickBounds, trick.scaleX, trick.scaleY);
+                });
+            });
+        });
+    }
     return {anchor, pictureInnerEdgeX, pictureCenter, pictureTopY};
 }
 
@@ -12763,7 +12815,7 @@ auto drawMyHand() -> void
         } else if (const auto reflowProgress = myHandReflowProgress(); reflowProgress.has_value()) {
             drawAnimatedMyHandCards(player, *reflowProgress);
         } else {
-            drawCards(cardFirstLeftTopPos, player, Negative | Horizont);
+            drawCards(cardFirstLeftTopPos, player, Negative | Horizont, myHandLayout(std::size(player.hand)).gapX);
         }
     }
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
