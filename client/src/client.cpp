@@ -15741,16 +15741,17 @@ auto drawScoreSheet() -> void
 
     roundedWindowUi::surface(rl, frameRadius, sheetColor);
     strokeInsetRoundedRectangle(rl, frameRadius, thick, borderColor);
-    rs.DrawLines(borderColor, thick);
-    rm.DrawLines(borderColor, thick);
+    // Hard-edged grid lines can miss every pixel center at small window scales.
+    strokeInsetRoundedRectangle(rs, 0.f, thick, borderColor);
+    strokeInsetRoundedRectangle(rm, 0.f, thick, borderColor);
     smooth::line(center, e0, thick, borderColor);
     smooth::line(center, e6, thick, borderColor);
-    center.DrawLine(a3, thick, borderColor);
+    smooth::line(center, a3, thick, borderColor);
     smooth::fillCircle(center, radius, borderColor);
     smooth::fillCircle(center, radius - thick, sheetColor);
-    b0.DrawLine(b1, thick, borderColor);
-    b6.DrawLine(b5, thick, borderColor);
-    e3.DrawLine(d3, thick, borderColor);
+    smooth::line(b0, b1, thick, borderColor);
+    smooth::line(b6, b5, thick, borderColor);
+    smooth::line(e3, d3, thick, borderColor);
 
     static const auto scoreTarget = fmt::format("{}", ScoreTarget);
     static const auto scoreTargetSize = ctx().fontM.MeasureText(scoreTarget, ctx().fontSizeM(), fSpace);
