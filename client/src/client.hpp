@@ -173,11 +173,6 @@ inline constexpr auto PREF_ACE_OF_HEARTS_CARD = 0x1F0B1;
 #define PREF_NUMBER_09 "❾"
 #define PREF_NUMBER_10 "❿"
 
-#define PREF_MOUSE_FACE "\xF0\x9F\x90\xAD"
-#define PREF_COW_FACE "\xF0\x9F\x90\xAE"
-#define PREF_CAT_FACE "\xF0\x9F\x90\xB1"
-#define PREF_MONKEY_FACE "\xF0\x9F\x90\xB5"
-
 [[nodiscard]] constexpr auto cardNameCodepoint(const CardNameView cardName) noexcept -> int
 {
 #define PREF_X(PREF_CARD_NAME)                                                                                         \

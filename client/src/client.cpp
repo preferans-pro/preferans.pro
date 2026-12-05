@@ -10204,9 +10204,7 @@ auto drawConnectedPlayers() -> void
         if (scheme == "bluish") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(TEXT_COLOR_NORMAL)}; }
         return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(BASE_COLOR_NORMAL)};
     });
-    static constexpr auto avatars = std::array{PREF_MOUSE_FACE, PREF_MONKEY_FACE, PREF_COW_FACE, PREF_CAT_FACE};
-    const auto players = rv::zip(
-        pref::players() | rv::transform([](const auto& player) { return std::pair{player.id, player.name}; }), avatars);
+    const auto players = pref::players();
     // Every player is drawn in one size, the circle and the name, however long the name: in a tile as high as the
     // circle and the name, and as wide, unless the name with its stars is wider. The tiles stay between AGREEMENTS and
     // FRIENDS: centered on the screen, or moved toward the side with more room, or closer to each other. Only when even
@@ -10214,7 +10212,7 @@ auto drawConnectedPlayers() -> void
     // The title and the buttons stay centered on the tiles.
     const auto maxSide = std::invoke([&] {
         const auto nameH = fontName.MeasureText("Ag", fontNameSize, FontSpacing).y;
-        const auto avatarH = fontAvatar.MeasureText(PREF_MOUSE_FACE, fontAvatarSize, FontSpacing).y;
+        const auto avatarH = fontAvatar.MeasureText("Ag", fontAvatarSize, FontSpacing).y;
         return nameH + avatarH + pad * 1.5f + pad * 2.0f;
     });
     struct LobbyName {
@@ -10223,10 +10221,9 @@ auto drawConnectedPlayers() -> void
         float width{}; // with the stars beside the name
     };
     auto names = std::vector<LobbyName>{};
-    for (const auto& [player, _] : players) {
-        const auto& [id, name] = player;
-        auto badge = makeLeagueBadge(fontName, fontNameSize, ctx().player(id).awards);
-        const auto textSize = r::Vector2{fontName.MeasureText(name, fontNameSize, FontSpacing)};
+    for (const auto& player : players) {
+        auto badge = makeLeagueBadge(fontName, fontNameSize, player.awards);
+        const auto textSize = r::Vector2{fontName.MeasureText(player.name, fontNameSize, FontSpacing)};
         const auto width = textSize.x + leagueBadgeRoom(badge, fontNameSize * 0.25f);
         names.push_back({std::move(badge), textSize, width});
     }
@@ -10255,10 +10252,8 @@ auto drawConnectedPlayers() -> void
     const auto y = (VirtualH - maxSide) / 2.0f;
     auto x = startX;
     for (auto&& [i, entry] : rv::zip(players, widths) | rv::enumerate) {
-        const auto& [playerAndAvatar, tileW] = entry;
-        const auto& [player, avatar] = playerAndAvatar;
-        const auto& [id, name] = player;
-        const auto& seat = ctx().player(id);
+        const auto& [seat, tileW] = entry;
+        const auto& name = seat.name;
         const auto [rectColor, preferredInk] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
             const auto& scheme = ctx().settingsMenu.loadedColorScheme;
             const auto state = seat.readyCheckState;
@@ -10286,25 +10281,26 @@ auto drawConnectedPlayers() -> void
         const auto namePos = r::Vector2{x + (tileW - lineW) / 2.0f, y + maxSide - pad - nameSize.y};
         // under the circle, on the background of the lobby: in the color of its labels
         fontName.DrawText(name, namePos, fontNameSize, FontSpacing, getGuiColor(LABEL, TEXT_COLOR_NORMAL));
-        // the player is a circle above the name: their picture, or the animal of the seat when they have none, as large
-        // as the circle allows, on a circle filled with the color of their answer to the ready check
+        // the player is a circle above the name: their picture, or their initial on a circle filled with the color
+        // of their answer to the ready check
         const auto avatarTop = y + pad * 1.5f;
         const auto avatarSide = std::max(0.f, namePos.y - pad * 0.5f - avatarTop);
         const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
         const auto radius = avatarSide * 0.5f;
-        const auto* picture = avatarOf(id, seat.avatarVersion);
+        const auto* picture = avatarOf(seat.id, seat.avatarVersion);
         if (picture) {
             // on the background itself: a circle under it would show through its smooth edge as a rim
             drawAvatar(*picture, {center.x - radius, center.y - radius, avatarSide, avatarSide});
         } else {
             smooth::fillCircle(center, radius, rectColor);
-            // the face of the animal is round: its box fits in the square inside the circle, with a margin
-            const auto measured = fontAvatar.MeasureText(avatar, fontAvatarSize, FontSpacing);
+            const auto initial = std::string{
+                std::empty(name) ? std::string_view{"?"} : std::string_view{name}.substr(0, nextCharacter(name, 0))};
+            const auto measured = fontAvatar.MeasureText(initial, fontAvatarSize, FontSpacing);
             const auto fit = radius * std::numbers::sqrt2_v<float> * 0.95f;
             const auto size = fontAvatarSize * std::min(1.f, fit / std::max({measured.x, measured.y, 1.f}));
-            const auto avatarSize = fontAvatar.MeasureText(avatar, size, FontSpacing);
+            const auto avatarSize = fontAvatar.MeasureText(initial, size, FontSpacing);
             const auto avatarPos = r::Vector2{center.x - avatarSize.x * 0.5f, center.y - avatarSize.y * 0.5f};
-            fontAvatar.DrawText(avatar, avatarPos, size, FontSpacing, textColor);
+            fontAvatar.DrawText(initial, avatarPos, size, FontSpacing, textColor);
         }
         if (const auto state = seat.readyCheckState;
             state == ReadyCheckState::ACCEPTED or state == ReadyCheckState::DECLINED) {
@@ -10968,22 +10964,37 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto rightEdge = maxFirstRow > 0
             ? std::min(panelW - pad, panelW - static_cast<float>(ScrollBarWidth) - 1.f - barGap)
             : panelW - pad;
-        // the pictures of the friends and of the others in the requests, before the names: the names are in line when
-        // some have one
+        // All player rows share the same columns, even while a picture is still loading.
         static constexpr auto avatarS = layout::CompactH;
-        const auto hasAvatar = [](const auto& entries) {
-            return rng::any_of(entries, [](const auto& entry) { return entry.avatarVersion != 0; });
+        const auto textX = bounds.x + pad;
+        const auto avatarX = textX + dotR * 2.f + pad * 0.5f; // after the friends' status dots
+        const auto nameX = avatarX + avatarS + pad * 0.4f;
+        const auto panelFill = getGuiColor(BACKGROUND_COLOR);
+        const auto drawRowAvatar = [&](const auto& entry, const float centerY, const bool isDim, const Color under) {
+            constexpr auto radius = avatarS * 0.5f;
+            if (const auto* picture = avatarOf(entry.id, entry.avatarVersion)) {
+                drawAvatar(*picture, {avatarX, centerY - radius, avatarS, avatarS}, isDim ? Fade(WHITE, 0.5f) : WHITE);
+                return;
+            }
+            // Match the initial drawn in the profile and at the table. Blend the whole badge toward the
+            // row underneath it, as for a picture, instead of layering translucent letter and circle.
+            const auto ink = [&](const Color color) { return isDim ? ColorLerp(under, color, 0.5f) : color; };
+            const auto center = r::Vector2{avatarX + radius, centerY};
+            smooth::fillCircle(center, radius, ink(getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
+            smooth::ring(center, radius - 1.5f, radius, ink(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL)));
+            const auto name = PlayerNameView{entry.name};
+            const auto letter
+                = std::string{std::empty(name) ? std::string_view{"?"} : name.substr(0, nextCharacter(name, 0))};
+            const auto& font = ctx().fontS;
+            const auto size = avatarS * 0.72f;
+            const auto extent = font.MeasureText(letter, size, FontSpacing);
+            font.DrawText(
+                letter,
+                {center.x - extent.x * 0.5f, center.y - extent.y * 0.5f},
+                size,
+                FontSpacing,
+                ink(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
         };
-        const auto hasAvatars = hasAvatar(panel.friends) or hasAvatar(panel.incoming) or hasAvatar(panel.outgoing);
-        // the picture at `x`, if any; where the name starts
-        const auto drawRowAvatar =
-            [&](const PlayerId& id, const AvatarVersion version, const float x, const float centerY, const bool isDim) {
-                if (const auto* picture = avatarOf(id, version)) {
-                    drawAvatar(
-                        *picture, {x, centerY - avatarS * 0.5f, avatarS, avatarS}, isDim ? Fade(WHITE, 0.5f) : WHITE);
-                }
-                return x + (hasAvatars ? avatarS + pad * 0.4f : 0.f);
-            };
         const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
             withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
         };
@@ -11006,9 +11017,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             const auto button
                 = r::Rectangle{bounds.x + rightEdge - buttonS, centerY - buttonS * 0.5f, buttonS, buttonS};
             const auto secondButton = r::Rectangle{button.x - buttonGap - buttonS, button.y, buttonS, buttonS};
-            const auto textX = bounds.x + pad;
-            // the pictures of all the rows are in one column: after the place of the dot of a friend who is online
-            const auto avatarX = textX + dotR * 2.f + pad * 0.5f;
             // a line between the sections
             const auto isFirstOfFriends = (row.kind == Friend or row.kind == NoFriends)
                 and rowIndex > 0
@@ -11034,7 +11042,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             case Incoming: {
                 const auto request = panel.incoming[row.index]; // a copy: the button may take it from the list
-                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, false);
+                drawRowAvatar(request, centerY, false, panelFill);
                 GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, request.name.c_str());
                 if (drawAcceptFriendRequestButton(button, isMouse)) {
                     sendFriendRequestReply(request.id, true);
@@ -11052,7 +11060,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             case Outgoing: {
                 const auto request = panel.outgoing[row.index];
                 const auto pendingX = pendingLeft(button);
-                const auto nameX = drawRowAvatar(request.id, request.avatarVersion, avatarX, centerY, true);
+                drawRowAvatar(request, centerY, true, panelFill);
                 dimLabel({nameX, rowTop, pendingX - nameX - pad * 0.5f, rowH}, request.name);
                 drawPending(pendingX, centerY, getGuiColor(BACKGROUND_COLOR));
                 if (drawPanelFriendRequestButton(
@@ -11071,7 +11079,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     and mousePos.y < rowTop + rowH
                     and mousePos.x >= bounds.x
                     and mousePos.x < rowHitRight;
-                const auto panelFill = getGuiColor(BACKGROUND_COLOR);
                 const auto rowFill = isHovered ? ColorLerp(panelFill, getGuiColor(TEXT_COLOR_NORMAL), 0.09f)
                                                : static_cast<Color>(panelFill);
                 if (isHovered) {
@@ -11097,7 +11104,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 } else {
                     smooth::ring(dot, dotR - 0.5f, dotR + 0.5f, mutedTextColor(LABEL));
                 }
-                const auto nameX = drawRowAvatar(f.id, f.avatarVersion, avatarX, centerY, not isOnline);
+                drawRowAvatar(f, centerY, not isOnline, rowFill);
                 const auto isInViewerParty = ctx().players.contains(f.id);
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty
@@ -13336,8 +13343,7 @@ inline constexpr auto CardCodepoints = std::array{
     PREF_CARDS
 #undef PREF_X
 };
-inline constexpr auto LargeTextCodepoints = concat(
-    TextCodepoints, CardCodepoints, codepoints(PREF_MOUSE_FACE, PREF_COW_FACE, PREF_CAT_FACE, PREF_MONKEY_FACE));
+inline constexpr auto LargeTextCodepoints = concat(TextCodepoints, CardCodepoints);
 inline constexpr auto ToolbarIconCodepoints = codepoints(
     ScoreSheetIcon,
     SettingsIcon,

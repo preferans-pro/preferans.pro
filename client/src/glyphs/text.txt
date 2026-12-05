@@ -9,9 +9,8 @@
 232B 21EA 21E7 23CE 21B9 2423 # ⌫ ⇪ ⇧ ⏎ ↹ ␣
 2713 2717 2026 # ✓ ✗ …
 2776-277F # ❶..❿
-# the large font only: the 32 cards (`CardCodepoints`) and the avatars
+# the large font only: the 32 cards (`CardCodepoints`)
 1F0A7-1F0AB 1F0AD 1F0AE 1F0A1 # spades 7..J Q K A
 1F0B7-1F0BB 1F0BD 1F0BE 1F0B1 # hearts
 1F0C7-1F0CB 1F0CD 1F0CE 1F0C1 # diamonds
 1F0D7-1F0DB 1F0DD 1F0DE 1F0D1 # clubs
-1F42D 1F42E 1F431 1F435 # 🐭 🐮 🐱 🐵
