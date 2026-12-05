@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 16 of 2 December 2026
+> Version 17 of 4 December 2026
 
 Welcome to Preferans! Before you create an account, please read these terms to the end. They apply to everyone who plays here, and they keep the game fair and pleasant for all. Press ACCEPT if you agree to them. If you press DECLINE, the sign-up stops and no account is created.
 
@@ -28,7 +28,7 @@ Preferans is a game of memory, calculation and good company. Behave the way you 
 - During a game, do not tell anybody, by any means, which cards you hold or how to play, beyond what the rules of Preferans allow.
 - Do not team up with another player against the third one, whether by phone, through another app, with hints in your messages or by sitting in the same room.
 - Do not use bots, scripts or any program that plays for you or advises you during a game.
-- Choose PRACTICE WITH BOTS in the lobby to play alone against two built-in bots. Practice games are not saved and do not affect your rating, league or ladder position.
+- Use ADD BOT in the lobby to add a built-in bot to your party. You can play with a friend and one bot or on your own with two bots. Choose PLAY when all three seats are filled. Games with any built-in bot are practice: they are not saved and do not affect your rating, league or ladder position.
 - Do not exploit bugs. If you find one, report it instead (see section 9).
 - Do not manipulate the ladder: no arranged results, no losing on purpose, no playing against your own accounts.
 
@@ -47,7 +47,7 @@ To run the game, we store:
 - the decisions of the administrators about your account: warnings, suspensions with their reason and end, and the other measures of section 7.
 The administrators see this data, to run the game and to keep it fair.
 Other players see your name, rating and league in the lobby, and your avatar in the lobby and at the table. Every player of the server sees the ladder of the season: the names, ratings, places, leagues and numbers of games of its best players, yours among them once you are one; the players at your table see your place on it too. You can leave the ladder by turning off “Appear in ladder” in the Privacy section of your PROFILE: the others then see neither your row nor your place on it, though your rating and league are still seen in the lobby and at the table. Your phrases and messages are seen only by the other players at your table; the server passes them on and does not keep them.
-A player who knows your ID (your profile shows it, for you to give to your friends) can find you by it and see your name and avatar; nobody can search for you by your name. Whoever finds you can send you a friend request, and it is up to you whether to accept it. Your friends see your name and avatar in their list, and whether you are online and in a party.
+A player who knows your ID (your profile shows it, for you to give to your friends) can find you by it and see your name and avatar; nobody can search for you by your name. Whoever finds you can send you a friend request, and it is up to you whether to accept it. Your friends see your name and avatar in their list, whether you are online, and whether you are in a party with other players or bots.
 When you are offline, your friends can see how long ago you were last online, if the server knows.
 When you invite a friend to your party or ask to join theirs, they see who sent it. You can withdraw your invitation or request before they accept it.
 If your connection drops, your friends and the other players at your table can see that you are temporarily disconnected while the server holds your seat for you. If you disconnect while a matchmaking table is confirming that everyone is ready, your seat is released immediately. This exception does not apply to a friends’ party.

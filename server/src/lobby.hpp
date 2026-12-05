@@ -45,15 +45,19 @@ inline constexpr auto DefaultMaxTables = std::size_t{1024};
 // A party (`PartyKind::PARTY`) is entered by an invitation only, and a solo player is a party of one. The players of
 // a match (`PartyKind::MATCH`) are solo players who look for a game: it takes whoever looks for one while it has a
 // free seat, until its game starts: a match has one game, after which its players leave it.
-// A practice lobby holds only its human player here. The two bot seats exist on the table strand only.
+// Only human identities are indexed; bot occupancy is counted separately.
 struct LobbyInfo {
     TableId id{};
     std::vector<PlayerId> players;
     PartyKind kind = PartyKind::PARTY;
     bool isPlayed{}; // a match whose game has started: it takes nobody anymore, even with a free seat
+    std::size_t botCount{};
 
     [[nodiscard]] auto isFull() const noexcept -> bool
-    { return std::size(players) >= NumberOfPlayers; }
+    { return size() >= NumberOfPlayers; }
+
+    [[nodiscard]] auto size() const noexcept -> std::size_t
+    { return std::size(players) + botCount; }
 };
 
 // Lobby lookup and routing: which lobby a player sits in and who sits in a lobby.
@@ -72,6 +76,8 @@ public:
     // Keeps the limit of players per lobby, and a player sits in one lobby at most
     [[nodiscard]] virtual auto seat(TableId id, PlayerIdView playerId) -> bool = 0;
     virtual auto unseat(PlayerIdView playerId) -> void = 0;
+    [[nodiscard]] virtual auto addBot(TableId id) -> bool = 0;
+    virtual auto clearBots(TableId id) -> void = 0;
     [[nodiscard]] virtual auto find(TableId id) const -> std::optional<LobbyInfo> = 0;
     [[nodiscard]] virtual auto findByPlayer(PlayerIdView playerId) const -> std::optional<TableId> = 0;
     // A lobby that becomes something else isn't a played match anymore
@@ -124,6 +130,23 @@ public:
         std::erase(lobby.players, playerId);
         m_tableIdByPlayerId.erase(it);
         updateOpenMatch(lobby);
+    }
+
+    [[nodiscard]] auto addBot(const TableId id) -> bool override
+    {
+        const auto it = m_lobbies.find(id);
+        if (it == std::end(m_lobbies) or it->second.isFull()) { return false; }
+        ++it->second.botCount;
+        updateOpenMatch(it->second);
+        return true;
+    }
+
+    auto clearBots(const TableId id) -> void override
+    {
+        const auto it = m_lobbies.find(id);
+        if (it == std::end(m_lobbies)) { return; }
+        it->second.botCount = 0;
+        updateOpenMatch(it->second);
     }
 
     [[nodiscard]] auto find(const TableId id) const -> std::optional<LobbyInfo> override

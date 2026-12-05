@@ -2730,6 +2730,276 @@ auto practiceMove(TestServer& test, Client& client, const Table& table) -> void
 
 } // namespace
 
+TEST_CASE("bots join a forming party", "[practice][bot-party]")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    const auto table = test.tableOf("anna");
+
+    const auto friendOfAnna = [&] {
+        test.send(clara, makeFrom<FriendsRequest>(clara.id));
+        const auto snapshots = received<Friends>(clara);
+        REQUIRE_FALSE(snapshots.empty());
+        const auto& friends = snapshots.back();
+        const auto it = std::ranges::find(friends.friends(), anna.id, &Friend::player_id);
+        REQUIRE(it != friends.friends().end());
+        return *it;
+    };
+    const auto addBot = [&] { test.send(anna, makeFrom<AddBot>(anna.id)); };
+
+    SECTION("one bot waits for a third seat, and the next fills it")
+    {
+        addBot();
+        REQUIRE(table->kind == PartyKind::PARTY);
+        REQUIRE(table->players.size() == 2);
+        CHECK(friendOfAnna().party_size() == 2);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+
+        auto& again = test.auth("anna");
+        REQUIRE_FALSE(received<AuthResponse>(again).empty());
+        const auto snapshot = received<AuthResponse>(again).back();
+        REQUIRE(snapshot.kind() == PartyKind::PARTY);
+        REQUIRE(snapshot.players_size() == 2);
+        const auto firstBot = std::ranges::find_if(snapshot.players(), &PPlayer::bot);
+        REQUIRE(firstBot != snapshot.players().end());
+        CHECK(firstBot->player_name() == "Dealina");
+
+        test.send(again, makeFrom<AddBot>(again.id));
+        REQUIRE(table->players.size() == 3);
+        CHECK(friendOfAnna().party_size() == 3);
+        CHECK(friendOfAnna().party_bot_count() == 2);
+        test.send(again, makeFrom<AddBot>(again.id)); // capacity
+        REQUIRE(table->players.size() == 3);
+        auto& full = test.auth("anna");
+        REQUIRE_FALSE(received<AuthResponse>(full).empty());
+        const auto fullSnapshot = received<AuthResponse>(full).back();
+        REQUIRE(fullSnapshot.kind() == PartyKind::PARTY);
+        REQUIRE(rng::count_if(fullSnapshot.players(), &PPlayer::bot) == 2);
+        CHECK(rng::any_of(fullSnapshot.players(), [](const PPlayer& p) {
+            return p.bot() and p.player_name() == "Vistera";
+        }));
+        test.send(full, makeReadyCheck(full.id, ReadyCheckState::REQUESTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->kind == PartyKind::PRACTICE);
+    }
+
+    SECTION("a friend asks to join a party that already has a bot")
+    {
+        addBot();
+        test.send(boris, makePartyInvite(boris.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        const auto requests = received<PartyInvite>(anna);
+        REQUIRE_FALSE(requests.empty());
+        REQUIRE(requests.back().kind() == PartyInviteKind::JOIN_REQUEST);
+        REQUIRE(requests.back().join_request_id() == 0); // legacy clients omit this ID
+        test.send(anna, makePartyInvite(anna.id, boris.id, PartyInviteKind::JOIN_ACCEPTED));
+        const auto invitations = received<PartyInvite>(boris);
+        REQUIRE_FALSE(invitations.empty());
+        REQUIRE(invitations.back().kind() == PartyInviteKind::JOIN_ACCEPTED);
+        REQUIRE(invitations.back().join_request_id() == 0);
+        test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+        REQUIRE(test.tableOf("boris") == table);
+        REQUIRE(table->players.size() == 3);
+        REQUIRE(table->kind == PartyKind::PARTY);
+        CHECK(friendOfAnna().party_size() == 3);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+    }
+
+    SECTION("a human reconnects during a mixed ready check")
+    {
+        test.join(anna, boris);
+        addBot();
+        REQUIRE(table->players.size() == 3);
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+
+        auto& again = test.auth("boris");
+        REQUIRE(test.tableOf("boris") == table);
+        const auto checks = received<ReadyCheck>(again);
+        REQUIRE(rng::any_of(checks, [](const ReadyCheck& check) {
+            return check.player_id().empty() and check.state() == ReadyCheckState::REQUESTED;
+        }));
+        REQUIRE(rng::any_of(checks, [&](const ReadyCheck& check) {
+            return check.player_id() == anna.id and check.state() == ReadyCheckState::ACCEPTED;
+        }));
+        auto botId = PlayerId{};
+        for (const auto& player : table->players | rv::values) {
+            if (player.isBot) { botId = player.id; }
+        }
+        REQUIRE_FALSE(botId.empty());
+        REQUIRE(rng::any_of(checks, [&](const ReadyCheck& check) {
+            return check.player_id() == botId and check.state() == ReadyCheckState::ACCEPTED;
+        }));
+        test.send(again, makeReadyCheck(again.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->kind == PartyKind::PRACTICE);
+    }
+
+    SECTION("a finished mixed practice returns to the same party")
+    {
+        test.join(anna, boris);
+        addBot();
+        test.readyCheck({&anna, &boris});
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        const auto prepare = [&]() -> task<> {
+            for (const auto& id : table->players | rv::keys) { table->scoreSheet[id].pool = {ScoreTarget}; }
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, prepare()));
+        const auto annaStates = received<PartyState>(anna).size();
+        const auto borisStates = received<PartyState>(boris).size();
+        for (auto move = 0; move < 120 and table->stage != GameStage::UNKNOWN; ++move) {
+            auto& player = table->whoseTurnId() == boris.id ? boris : anna;
+            practiceMove(test, player, *table);
+            test.run(test.server.deals.on_empty());
+        }
+        REQUIRE(table->stage == GameStage::UNKNOWN);
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        REQUIRE(finished.back().is_game_over());
+        REQUIRE(table->kind == PartyKind::PARTY);
+        REQUIRE(test.tableOf("anna") == table);
+        REQUIRE(test.tableOf("boris") == table);
+        REQUIRE(table->players.size() == 3);
+        for (const auto& [client, count] : {std::pair{&anna, annaStates}, std::pair{&boris, borisStates}}) {
+            const auto states = received<PartyState>(*client);
+            REQUIRE(states.size() > count);
+            REQUIRE(states.back().kind() == PartyKind::PARTY);
+            REQUIRE(states.back().players_size() == 3);
+            CHECK(rng::count_if(states.back().players(), &PPlayer::bot) == 1);
+        }
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->kind == PartyKind::PRACTICE);
+    }
+
+    SECTION("a bot joins two friends and both humans must confirm")
+    {
+        test.join(anna, boris);
+        REQUIRE(table->players.size() == 2);
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+        CHECK(friendOfAnna().party_bot_count() == 0);
+        addBot();
+        REQUIRE(table->players.size() == 3);
+        REQUIRE(table->kind == PartyKind::PARTY);
+        CHECK(friendOfAnna().party_size() == 3);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+        const auto started = test.server.shared.counters.gamesStarted.load();
+        const auto deals = test.server.shared.counters.deals.load();
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->kind == PartyKind::PRACTICE);
+        CHECK(friendOfAnna().party_size() == 3);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+
+        {
+            auto annaBubble = makeFrom<SpeechBubble>(anna.id);
+            annaBubble.set_text("hello");
+            test.send(anna, annaBubble);
+            const auto borisBubbles = received<SpeechBubble>(boris);
+            REQUIRE(borisBubbles.size() == 1);
+            CHECK(borisBubbles.back().player_id() == anna.id);
+            CHECK(borisBubbles.back().text() == "hello");
+
+            auto borisBubble = makeFrom<SpeechBubble>(boris.id);
+            borisBubble.set_text("hi");
+            test.send(boris, borisBubble);
+            const auto annaBubbles = received<SpeechBubble>(anna);
+            REQUIRE(annaBubbles.size() == 1);
+            CHECK(annaBubbles.back().player_id() == boris.id);
+            CHECK(annaBubbles.back().text() == "hi");
+        }
+
+        // Before either human acts, no hand other than the recipient's is sent.
+        for (const auto* client : {&anna, &boris}) {
+            const auto hands = received<DealCards>(*client);
+            REQUIRE(hands.size() == 1);
+            CHECK(hands.front().player_id() == client->id);
+            CHECK(hands.front().cards_size() == 10);
+            CHECK(toSet(hands.front().cards()) == table->player(client->id).hand);
+        }
+
+        // Finish a deal, not just the ready check, before checking unranked accounting.
+        const auto targetDeal = table->dealId + 1;
+        for (auto move = 0; move < 120 and table->dealId < targetDeal; ++move) {
+            auto& player = table->whoseTurnId() == boris.id ? boris : anna;
+            practiceMove(test, player, *table);
+            test.run(test.server.deals.on_empty());
+        }
+        REQUIRE(table->dealId >= targetDeal);
+        REQUIRE_FALSE(received<DealFinished>(anna).empty());
+        CHECK(received<DealFinished>(anna).back().last_deal_mmr().empty());
+        CHECK(test.server.shared.counters.gamesStarted == started);
+        CHECK(test.server.shared.counters.deals == deals);
+        CHECK(test.server.shared.store.currentSeasonGames(anna.id).games().empty());
+        CHECK(test.server.shared.store.currentSeasonGames(boris.id).games().empty());
+
+        const auto annaStates = received<PartyState>(anna).size();
+        const auto borisStates = received<PartyState>(boris).size();
+        const auto annaInboxBefore = anna.inbox.size();
+        test.leaveParty(boris);
+        test.run(test.server.deals.on_empty());
+        REQUIRE(test.tableOf("anna") == table);
+        REQUIRE(test.tableOf("boris") != table);
+        REQUIRE(table->kind == PartyKind::PARTY);
+        REQUIRE(table->players.size() == 2);
+        std::optional<std::size_t> playerLeftIdx;
+        std::optional<std::size_t> dealFinishedIdx;
+        std::optional<std::size_t> partyStateIdx;
+        for (auto i = annaInboxBefore; i < anna.inbox.size(); ++i) {
+            const auto& msg = anna.inbox[i];
+            if (msg.method() == methodName<PlayerLeft>()) {
+                const auto left = makeMethod<PlayerLeft>(msg);
+                REQUIRE(left);
+                CHECK(left->player_id() == boris.id);
+                playerLeftIdx = i;
+            } else if (msg.method() == methodName<DealFinished>()) {
+                const auto finished = makeMethod<DealFinished>(msg);
+                REQUIRE(finished);
+                CHECK(finished->is_game_over());
+                dealFinishedIdx = i;
+            } else if (msg.method() == methodName<PartyState>()) {
+                partyStateIdx = i;
+            }
+        }
+        REQUIRE(playerLeftIdx);
+        REQUIRE(dealFinishedIdx);
+        REQUIRE(partyStateIdx);
+        CHECK(*playerLeftIdx < *dealFinishedIdx);
+        CHECK(*dealFinishedIdx < *partyStateIdx);
+        const auto annaAfter = received<PartyState>(anna);
+        REQUIRE(annaAfter.size() > annaStates);
+        REQUIRE(annaAfter.back().kind() == PartyKind::PARTY);
+        REQUIRE(annaAfter.back().players_size() == 2);
+        CHECK(rng::count_if(annaAfter.back().players(), &PPlayer::bot) == 1);
+        CHECK(friendOfAnna().party_size() == 2);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+        const auto borisAfter = received<PartyState>(boris);
+        REQUIRE(borisAfter.size() > borisStates);
+        REQUIRE(borisAfter.back().kind() == PartyKind::PARTY);
+        REQUIRE(borisAfter.back().players_size() == 1);
+        CHECK(borisAfter.back().players(0).player_id() == boris.id);
+        CHECK_FALSE(borisAfter.back().players(0).bot());
+    }
+}
+
 TEST_CASE("practice goes on whatever the player does while a bot decides", "[practice]")
 {
     auto test = TestServer{};

@@ -461,7 +461,8 @@ inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
 
 inline auto sendPlayedCards(const Table& table, const ChannelPtr& ch) -> task<>
 {
-    for (const auto& card : table.trick) { co_await sendToOne(ch, makePlayCard(table.id, card.playerId, card.name)); }
+    const auto trick = table.trick;
+    for (const auto& card : trick) { co_await sendToOne(ch, makePlayCard(table.id, card.playerId, card.name)); }
 }
 
 inline auto sendTrickFinished(const Table& table) -> task<>

@@ -389,6 +389,22 @@ auto openCardsAndLetAnotherWhisterPlay(Table& table) -> task<>
 }
 
 auto startGame(Table& table) -> task<>;
+auto setKind(Table& table, PartyKind kind) -> void;
+
+constexpr auto BotSeats = std::array{std::pair{"bot-1", "Dealina"}, std::pair{"bot-2", "Vistera"}};
+
+auto addBotSeat(Table& table) -> void
+{
+    for (const auto& [id, name] : BotSeats) {
+        if (table.players.contains(id)) { continue; }
+        auto player = Player{};
+        player.id = id;
+        player.name = name;
+        player.isBot = true;
+        table.players.emplace(id, std::move(player));
+        return;
+    }
+}
 
 // Everyone at the table has answered the ready check, and nobody is giving up the seat (see `Player::isLeaving`)
 [[nodiscard]] auto isEveryoneReady(const Table& table) -> bool
@@ -403,14 +419,15 @@ auto reconnectPlayer(
     const ChannelPtr& ch,
     const Player::IdView playerId,
     PlayerSession& session,
-    const PlayerSession::Id sessionId) -> task<>
+    const PlayerSession::Id sessionId,
+    const bool channelPrepared) -> task<>
 {
-    co_await prepareNewSession(table, playerId, session, sessionId);
-    // the player may have been removed while the previous connection was being closed
-    if (not table.isSeated(session)) { co_return; }
-    // `isLeaving` stays set here (see below): the awaits of the bootstrap may let another connection take the seat over
-    // or another answer of the ready check in
-    table.player(playerId).conn.replaceChannel(table.id, ch);
+    if (not channelPrepared) {
+        co_await prepareNewSession(table, playerId, session, sessionId);
+        // the player may have been removed while the previous connection was being closed
+        if (not table.isSeated(session)) { co_return; }
+        table.player(playerId).conn.replaceChannel(table.id, ch);
+    }
     PREF_DD(table.id, session.playerName, session.playerId, session.id);
     // the games of the season, for the scoreboard, wherever the player is: in the lobby, at a table or in a game
     co_await sendUserGames(table, Player::Id{playerId}, ch);
@@ -418,7 +435,7 @@ auto reconnectPlayer(
     if (not table.isSeated(session)) { co_return; }
     const auto players = pref::players(table);
     // the game of the match is over, and the player hasn't left it yet
-    if ((table.isMatchPlayed or table.kind == PartyKind::PRACTICE)
+    if ((table.isMatchPlayed or table.legacyPractice)
         and table.stage == GameStage::UNKNOWN
         and not table.isGameStarting) {
         co_await sendLadderToOne(table, ch);
@@ -431,7 +448,11 @@ auto reconnectPlayer(
             | rv::transform([](const Player& p) { return std::pair{p.id, p.readyCheckState}; })
             | rng::to_vector;
         // the server has asked the players of a match, and this one hasn't answered yet
-        if (isMatchReady(table) and table.player(playerId).readyCheckState == ReadyCheckState::NOT_REQUESTED) {
+        const auto partyCheck = table.kind == PartyKind::PARTY
+            and rng::any_of(readyChecks, [](const auto& check) { return check.second == ReadyCheckState::ACCEPTED; })
+            and rng::none_of(readyChecks, [](const auto& check) { return check.second == ReadyCheckState::DECLINED; });
+        if (partyCheck
+            or (isMatchReady(table) and table.player(playerId).readyCheckState == ReadyCheckState::NOT_REQUESTED)) {
             co_await sendReadyCheckToOne(table, ch, {}, ReadyCheckState::REQUESTED);
         }
         for (auto&& [id, check] : readyChecks) { co_await sendReadyCheckToOne(table, ch, id, check); }
@@ -444,7 +465,9 @@ auto reconnectPlayer(
         // does, the last one to get here. Nothing is waited for between taking the mark and the start, and the
         // player has no game to be told of (the stage is `UNKNOWN`): the deal goes to their channel once, with the
         // game. Not if the game has started meanwhile (`isMatchReady`).
-        if (std::exchange(table.player(playerId).isLeaving, false) and isMatchReady(table) and isEveryoneReady(table)) {
+        if (std::exchange(table.player(playerId).isLeaving, false)
+            and (isMatchReady(table) or table.kind == PartyKind::PARTY)
+            and isEveryoneReady(table)) {
             co_await startGame(table);
         }
         co_return;
@@ -455,16 +478,26 @@ auto reconnectPlayer(
     co_await sendLadderToOne(table, ch);
     // the player may have left or come back with one more connection while the shared state was asked
     if (not table.isSeated(session) or table.stage == GameStage::UNKNOWN) { co_return; }
-    const auto& player = table.player(playerId);
+    const auto gameId = table.gameId;
+    const auto stillPlaying
+        = [&] { return table.isSeated(session) and table.gameId == gameId and table.stage != GameStage::UNKNOWN; };
     // before the turn: the client knows the game is paused when it learns whose move it is
     notifyGamePauseToOne(table, ch, playerId);
     co_await sendTableOrderToOne(table, ch);
-    co_await sendDealCardsFor(table, ch, playerId, player.hand | rng::to<Hand>);
-    co_await sendForehand(table);
-    co_await sendPlayerTurn(table, makePlayerTurnData(table));
+    if (not stillPlaying()) { co_return; }
+    co_await sendDealCardsFor(table, ch, playerId, table.player(playerId).hand | rng::to<Hand>);
+    if (not stillPlaying()) { co_return; }
+    co_await sendToOne(ch, makeForehand(table.id, table.forehandId));
+    if (not stillPlaying()) { co_return; }
+    {
+        const auto [id, stage, minBid, canHalfWhist, passRound, talon] = makePlayerTurnData(table);
+        co_await sendToOne(ch, makePlayerTurn(table.id, id, stage, minBid, canHalfWhist, passRound, talon));
+    }
+    if (not stillPlaying()) { co_return; }
     // the clock as it is now (the turn goes on: it isn't started again)
     notifyTurnClockToOne(table, ch);
     co_await sendPlayedCards(table, ch);
+    if (not stillPlaying()) { co_return; }
     const auto bids = players
         | rv::filter(rng::not_fn(rng::empty), &Player::bid)
         | rv::transform([](const Player& p) { return std::pair{p.id, p.bid}; })
@@ -481,6 +514,7 @@ auto reconnectPlayer(
     for (auto&& [id, bid] : bids) { co_await sendBiddingToOne(table, ch, id, bid); }
     for (auto&& [id, whist] : choices) { co_await sendWhistingToOne(table, ch, id, whist); }
     for (auto&& [id, play] : howToPlay) { co_await sendHowToPlayToOne(table, ch, id, play); }
+    if (not stillPlaying()) { co_return; }
     const auto practiceDeclarer = table.kind == PartyKind::PRACTICE ? findDeclarerId(table) : std::nullopt;
     const auto practiceOpen = practiceDeclarer
         and table.stage == GameStage::PLAYING
@@ -489,41 +523,46 @@ auto reconnectPlayer(
         and isMiserOrTenGame(table.player(practiceDeclarer->get()));
     if (rng::any_of(players, equalTo(PREF_OPENLY), &Player::howToPlayChoice)
         or (practiceOpen and table.areWhistersPassAndWhist())) {
-        const auto& activeWhister = playerByWhistingChoice(table.players, WhistingChoice::Whist);
-        const auto& passiveWhister = playerByWhistingChoice(table.players, WhistingChoice::Pass);
-        co_await sendOpenWhistPlayToOne(table, ch, activeWhister.id, passiveWhister.id);
-        if (playerId == activeWhister.id) {
-            co_await sendDealCardsFor(table, ch, passiveWhister.id, passiveWhister.hand);
-        } else if (playerId == passiveWhister.id) {
-            co_await sendDealCardsFor(table, ch, activeWhister.id, activeWhister.hand);
-        } else {
-            co_await sendDealCardsFor(table, ch, passiveWhister.id, passiveWhister.hand);
-            co_await sendDealCardsFor(table, ch, activeWhister.id, activeWhister.hand);
+        const auto activeId = playerByWhistingChoice(table.players, WhistingChoice::Whist).id;
+        const auto passiveId = playerByWhistingChoice(table.players, WhistingChoice::Pass).id;
+        co_await sendOpenWhistPlayToOne(table, ch, activeId, passiveId);
+        for (const auto& id : {passiveId, activeId}) {
+            if (not stillPlaying()) { co_return; }
+            if (id != playerId) { co_await sendDealCardsFor(table, ch, id, table.player(id).hand | rng::to<Hand>); }
         }
     } else if (practiceOpen and table.areWhistersWhist()) {
-        for (const auto& p : players) {
-            if (p.id != playerId and p.bid == PREF_PASS) { co_await sendDealCardsFor(table, ch, p.id, p.hand); }
+        const auto openHands = players
+            | rv::filter(equalTo(PREF_PASS), &Player::bid)
+            | rv::transform([](const Player& p) { return std::pair{p.id, p.hand}; })
+            | rng::to_vector;
+        for (const auto& [id, hand] : openHands) {
+            if (not stillPlaying()) { co_return; }
+            if (id != playerId) { co_await sendDealCardsFor(table, ch, id, hand); }
         }
     }
+    if (not stillPlaying()) { co_return; }
     if (not table.practiceRevealedPlayer.empty() and table.practiceRevealedPlayer != playerId) {
-        const auto& revealed = table.player(table.practiceRevealedPlayer);
-        co_await sendDealCardsFor(table, ch, revealed.id, revealed.hand);
+        const auto id = table.practiceRevealedPlayer;
+        co_await sendDealCardsFor(table, ch, id, table.player(id).hand | rng::to<Hand>);
     }
+    if (not stillPlaying()) { co_return; }
     if (table.passGame.now and (table.talon.open < std::size(table.talon.cards))) {
         co_await sendOpenTalonToOne(table, ch);
     }
-    if (table.stage == GameStage::PLAYING) {
+    if (stillPlaying() and table.stage == GameStage::PLAYING) {
         if (const auto declarerId = findDeclarerId(table); declarerId) {
             const auto isMiser = table.player((*declarerId).get()).bid.contains(PREF_MIS);
-            if (isMiser) { co_await sendMiserCards(table); }
+            if (isMiser) { co_await sendMiserCardsToOne(table, ch); }
         }
     }
     // the score so far: the client has none after a reload, and a practice one starts again from the snapshot
-    if (table.stage != GameStage::UNKNOWN and not std::empty(table.scoreSheet)) {
+    if (not stillPlaying()) { co_return; }
+    if (not std::empty(table.scoreSheet)) {
         co_await sendToOne(ch, makeScoreSheetState(table.scoreSheet, table.lastDealMmr, table.lastDealScoreSheet));
     }
+    if (not stillPlaying()) { co_return; }
     co_await sendGameState(table, ch);
-    if (table.practiceOffer) {
+    if (stillPlaying() and table.practiceOffer) {
         sendToPracticePlayer(
             table, table.player(playerId), makeMessage(table.practiceOffer->request).SerializeAsString());
     }
@@ -704,6 +743,15 @@ auto clearGameState(Table& table) -> void
     for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
 }
 
+auto returnBotParty(Table& table) -> task<>
+{
+    co_await table.shared.endBotParty(table.id);
+    if (table.isClosed or table.stage != GameStage::UNKNOWN) { co_return; }
+    setKind(table, PartyKind::PARTY);
+    const auto payload = makePartyState(table.id, table.kind, playersIdents(table));
+    for (const auto& player : players(table)) { sendToPracticePlayer(table, player, payload); }
+}
+
 // The seat of the player is given up in the shared state: the player is gone from the table, with the game of the
 // table, if any, and with the ready check, whose state is dropped at once, before anyone else can act on it
 // Returns the MMR the player loses for it, and what each of the others gets of it.
@@ -711,6 +759,7 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
 {
     auto dealFinished = makeDealFinished(table.scoreSheet, {}, {}, true);
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
+    const auto practice = table.kind == PartyKind::PRACTICE;
     const auto penaltyGameId
         = penalize and table.kind == PartyKind::MATCH and table.gameStarted != 0 and not table.isGameFinishing
         ? table.gameId
@@ -728,11 +777,12 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
         : MmrPenalty{};
     co_await sendPlayerLeft(table, std::move(playerId), penalty);
     // The players who stay may not have received this game's row yet, or may still have the score before the penalty.
-    if (isGameOn) { co_await sendUserGames(table); }
+    if (isGameOn and not practice) { co_await sendUserGames(table); }
     co_await sendToAll(table, std::move(dealFinished));
     // The game of the match ends with the one who leaves, and the others don't look for another player: each one is
     // solo again. After the game they have been told already.
     if (table.isMatchPlayed and isGameOn) { co_await sendLeaveMatch(table); }
+    if (practice and not table.legacyPractice and not isClosed) { co_await returnBotParty(table); }
     co_return penalty;
 }
 
@@ -848,6 +898,7 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     auto& table = *tablePtr;
     PREF_DD(table.id, session.playerId, session.id);
     if (not table.isSeated(session)) { co_return std::unexpected{std::string{NotSeated}}; }
+    if (table.isAddingBot) { co_return std::unexpected{std::string{PlayerIsBusy}}; }
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
     if (isGameOn and not std::holds_alternative<ToSolo>(target)) { co_return std::unexpected{std::string{GameIsOn}}; }
     auto moved = co_await table.shared.move(table.id, session.playerId, session.id, target);
@@ -857,21 +908,18 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
         if (const auto* toMatch = std::get_if<ToMatch>(&target); toMatch != nullptr and toMatch->isRetry) {
             co_return moved;
         }
-        const auto wasPractice = table.kind == PartyKind::PRACTICE;
-        if (wasPractice and moved->kind == PartyKind::PARTY) {
-            std::erase_if(table.players, [](const auto& entry) { return entry.second.isBot; });
-            clearGameState(table);
+        if (moved->kind == PartyKind::PARTY and std::holds_alternative<ToSolo>(target)) {
+            if (std::erase_if(table.players, [](const auto& entry) { return entry.second.isBot; }) != 0) {
+                clearGameState(table);
+                table.legacyPractice = false;
+            }
         }
         if (table.isClosed or not table.players.contains(session.playerId)) { co_return moved; }
         setKind(table, moved->kind);
         if (moved->kind == PartyKind::PRACTICE) {
-            for (const auto* id : {"bot-1", "bot-2"}) {
-                auto player = Player{};
-                player.id = id;
-                player.name = id;
-                player.isBot = true;
-                table.players.emplace(id, std::move(player));
-            }
+            table.legacyPractice = true;
+            addBotSeat(table);
+            addBotSeat(table);
             co_await startGame(table);
         } else {
             co_await sendPartyState(table);
@@ -1209,29 +1257,55 @@ auto updateStageGame(Table& table) -> void
 
 // No game starts during the maintenance: the ready check of the players (of all, or of `only`) is over, and they are
 // told why
-auto refuseGame(Table& table, const std::optional<Player::Id> only) -> task<>
+auto refuseGame(Table& table, const std::optional<Player::Id> only, const std::string_view reason = UnderMaintenance)
+    -> task<>
 {
-    PREF_DI(table.id, UnderMaintenance);
+    PREF_DI(table.id, reason);
     for (auto& [playerId, player] : table.players) {
         if (only and playerId != *only) { continue; }
         player.readyCheckState = ReadyCheckState::NOT_REQUESTED;
         // as if they had declined: the client shows the button to ask again
         std::ignore = trySendToOne(player.conn.ch, makeReadyCheck(table.id, playerId, ReadyCheckState::DECLINED));
-        std::ignore = trySendToOne(player.conn.ch, makePartyError(table.id, std::string{UnderMaintenance}));
+        std::ignore = trySendToOne(player.conn.ch, makePartyError(table.id, std::string{reason}));
     }
     co_return;
 }
 
 auto startGame(Table& table) -> task<>
 {
-    assert(std::size(table.players) == NumberOfPlayers);
     // one more answer to the ready check may come while the game starts, or later: it starts no other game
-    if (table.isGameStarting or table.stage != GameStage::UNKNOWN) { co_return; }
+    if (table.isClosed
+        or table.isGameStarting
+        or table.stage != GameStage::UNKNOWN
+        or std::size(table.players) != NumberOfPlayers) {
+        co_return;
+    }
     table.isGameStarting = true;
     auto _ = ex::scope_guard{[&] noexcept { table.isGameStarting = false; }};
     const auto playerIds = table.players | rv::keys | rng::to_vector;
     // TODO: use UTC on the server and local time zone on the client
     const auto gameStarted = localTimeSinceEpochInSec();
+    const auto newBotParty = table.kind == PartyKind::PARTY and rng::any_of(players(table), &Player::isBot);
+    if (newBotParty) {
+        const auto humans = players(table)
+            | rv::filter([](const Player& player) { return not player.isBot; })
+            | rv::transform(&Player::id)
+            | rng::to_vector;
+        if (const auto error = co_await table.shared.startBotParty(table.id, humans); not error.empty()) {
+            co_await refuseGame(table, std::nullopt, error);
+            co_return;
+        }
+        if (table.isClosed or not rng::equal(table.players | rv::keys, playerIds) or not isEveryoneReady(table)) {
+            co_await table.shared.endBotParty(table.id);
+            // The reconnect may have finished while we were rolling back, after its own start attempt was blocked.
+            if (not table.isClosed and rng::equal(table.players | rv::keys, playerIds) and isEveryoneReady(table)) {
+                table.isGameStarting = false;
+                co_await startGame(table);
+            }
+            co_return;
+        }
+        setKind(table, PartyKind::PRACTICE);
+    }
     const auto practice = table.kind == PartyKind::PRACTICE;
     const auto gameId
         = practice ? --table.practiceGameId : co_await table.shared.startGame(table.id, playerIds, gameStarted);
@@ -1362,13 +1436,37 @@ auto joinTable(
     // Told now, before anything is waited for: the players get here one at a time, and it is the last of them who
     // makes the server ask
     const auto isLastOfMatch = changedTable != nullptr and isMatchReady(table);
-    const auto practiceBootstrap = not isNew and table.kind == PartyKind::PRACTICE;
+    const auto practiceBootstrap
+        = not isNew and (table.kind == PartyKind::PRACTICE or rng::any_of(players(table), &Player::isBot));
     if (practiceBootstrap) {
         ++table.practiceBootstraps;
         ++table.botTurnSerial;
         if (table.dealTimer) { table.dealTimer->cancel(); }
     }
-    if (changedTable != nullptr) {
+    const auto bootstrap = ex::scope_guard{[&] noexcept {
+        if (practiceBootstrap and --table.practiceBootstraps == 0) {
+            if (table.dealTimer) { table.dealTimer->cancel(); }
+            scheduleBotTurn(table);
+        }
+    }};
+    if (practiceBootstrap) {
+        co_await prepareNewSession(table, playerId, session, sessionId);
+        if (not table.isSeated(session)) { co_return PlayerSession{}; }
+        auto& player = table.player(playerId);
+        if (table.kind == PartyKind::PARTY) { player.isLeaving = true; }
+        // The response and channel replacement are one step: kind changes before this are reflected in the response,
+        // and later ones go to the new channel, after that response.
+        player.conn.replaceChannel(table.id, ch);
+        const auto idents = playersIdents(table, playerId);
+        auto payload = std::string{};
+        if (auto* loggedIn = std::get_if<LoggedIn>(&joinedAs)) {
+            payload = makeLoginResponse(
+                table.id, table.stage, table.kind, playerId, std::move(loggedIn->authToken), idents);
+        } else {
+            payload = makeAuthResponse(table.id, table.stage, table.kind, session.playerName, idents);
+        }
+        sendToPracticePlayer(table, player, std::move(payload));
+    } else if (changedTable != nullptr) {
         co_await sendPartyStateToOne(table, ch);
     } else if (auto* loggedIn = std::get_if<LoggedIn>(&joinedAs)) {
         co_await sendLoginResponse(table, ch, playerId, std::move(loggedIn->authToken));
@@ -1376,11 +1474,7 @@ auto joinTable(
         co_await sendAuthResponse(table, ch, playerId, session.playerName);
     }
     if (not isNew) {
-        co_await reconnectPlayer(table, ch, playerId, session, sessionId);
-        if (practiceBootstrap and --table.practiceBootstraps == 0) {
-            if (table.dealTimer) { table.dealTimer->cancel(); }
-            scheduleBotTurn(table);
-        }
+        co_await reconnectPlayer(table, ch, playerId, session, sessionId, practiceBootstrap);
         co_return session;
     }
     co_await sendPlayerJoined(table, session);
@@ -1623,18 +1717,25 @@ auto handleLogout(Table& table, const PlayerSession& session, const Message& msg
 
 // Returns whether the player leaves the table with their answer: a solo player who isn't ready for the match they
 // were found is solo again, and the others go on looking for one
-auto handleReadyCheck(Table& table, const Message& msg) -> task<bool>
+auto handleReadyCheck(Table& table, const PlayerSession& session, const Message& msg) -> task<bool>
 {
     const auto readyCheck = makeTableMethod<ReadyCheck>(table, msg);
-    if (not readyCheck) { co_return false; }
+    if (not readyCheck or readyCheck->player_id() != session.playerId) { co_return false; }
     const auto playerId = readyCheck->player_id();
     const auto state = readyCheck->state();
     PREF_D("{}, {}, state: {}", PREF_V(table.id), PREF_V(playerId), ReadyCheckState_Name(state));
     // a game is of three players: two aren't ready for whoever joins them later. A match has one game.
-    if (std::size(table.players) != NumberOfPlayers or table.isMatchPlayed) { co_return false; }
+    if (std::size(table.players) != NumberOfPlayers
+        or table.isMatchPlayed
+        or table.stage != GameStage::UNKNOWN
+        or table.isGameStarting) {
+        co_return false;
+    }
+    auto bots = std::vector<PlayerId>{};
     if (state == ReadyCheckState::REQUESTED) {
-        for (auto& readyCheckState : players(table) | rv::transform(&Player::readyCheckState)) {
-            readyCheckState = ReadyCheckState::NOT_REQUESTED;
+        for (auto& player : players(table)) {
+            player.readyCheckState = player.isBot ? ReadyCheckState::ACCEPTED : ReadyCheckState::NOT_REQUESTED;
+            if (player.isBot) { bots.push_back(player.id); }
         }
     }
     table.player(playerId).readyCheckState = (state == ReadyCheckState::REQUESTED) ? ReadyCheckState::ACCEPTED : state;
@@ -1646,6 +1747,14 @@ auto handleReadyCheck(Table& table, const Message& msg) -> task<bool>
         and table.stage == GameStage::UNKNOWN
         and not table.isGameStarting;
     co_await forwardToAllExcept(table, msg, playerId);
+    for (const auto& bot : bots) {
+        if (table.stage != GameStage::UNKNOWN
+            or not table.players.contains(bot)
+            or table.player(bot).readyCheckState != ReadyCheckState::ACCEPTED) {
+            break;
+        }
+        co_await sendToAll(table, makeReadyCheck(table.id, bot, ReadyCheckState::ACCEPTED));
+    }
     if (isCheckCompleted and isEveryoneReady(table)) { co_await startGame(table); }
     co_return isLeaving;
 }
@@ -1814,7 +1923,11 @@ auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
     if (*isGameOver) {
         clearGameState(table);
         // the players of a match don't play another game together: each one is solo again
-        if (table.isMatchPlayed or table.kind == PartyKind::PRACTICE) { co_await sendLeaveMatch(table); }
+        if (table.isMatchPlayed or table.legacyPractice) {
+            co_await sendLeaveMatch(table);
+        } else if (table.kind == PartyKind::PRACTICE) {
+            co_await returnBotParty(table);
+        }
         co_return;
     }
     // The wait before the next deal doesn't belong to the connection of the player who played the last card: that one
@@ -2261,6 +2374,7 @@ auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeO
 [[nodiscard]] auto tryBotPracticeOffer(
     Table& table, const bot::Turn& turn, const std::optional<std::array<int, bot::Seats>>& tricks) -> bool
 {
+    if (rng::count_if(players(table), [](const Player& p) { return not p.isBot; }) != 1) { return false; }
     if (table.botOfferedThisDeal or not practicePlayIsOpen(table) or not tricks) { return false; }
     const auto& requester = table.player(turn.ids[static_cast<std::size_t>(turn.seat)]);
     // With two opposing whisters, a declarer would need both replies. Leave that case to play.
@@ -2508,8 +2622,9 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     const auto friends = co_await server.shared.friends(session.playerId);
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
-    for (const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo] :
-         friends.friends) {
+    for (
+        const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo, partyBotCount] :
+        friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
         f->set_player_name(name);
@@ -2519,6 +2634,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
         f->set_party_size(partySize);
         f->set_party_id(partyId);
         f->set_avatar_version(avatarVersion);
+        f->set_party_bot_count(partyBotCount);
         if (lastSeenAgo) { f->set_last_seen_ago_seconds(*lastSeenAgo); }
     }
     const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
@@ -2773,6 +2889,37 @@ auto handleStartPractice(Server& server, const ChannelPtr& ch, PlayerSession& se
 {
     if (not makeSessionMethod<StartPractice>(session, msg, &StartPractice::player_id)) { co_return; }
     co_await changeTable(server, ch, session, ToPractice{});
+}
+
+auto addBotToParty(const TablePtr tablePtr, const ChannelPtr ch, const PlayerSession session) -> task<>
+{
+    auto& table = *tablePtr;
+    if (not table.isSeated(session)) { co_return; }
+    if (table.kind != PartyKind::PARTY
+        or table.stage != GameStage::UNKNOWN
+        or table.isGameStarting
+        or table.isAddingBot) {
+        co_await sendToOne(ch, makePartyError(table.id, std::string{PlayerIsBusy}));
+        co_return;
+    }
+    table.isAddingBot = true;
+    const auto error = co_await table.shared.addBot(table.id, session.playerId, session.id);
+    table.isAddingBot = false;
+    if (not error.empty()) {
+        co_await sendToOne(ch, makePartyError(table.id, std::string{error}));
+    } else if (not table.isClosed) {
+        addBotSeat(table);
+        co_await sendPartyState(table);
+    }
+}
+
+auto handleAddBot(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
+{
+    if (not makeSessionMethod<AddBot>(session, msg, &AddBot::player_id)) { co_return; }
+    if (auto table = co_await server.shared.findTable(session.tableId)) {
+        const auto sch = table->sch;
+        co_await stdx::starts_on(sch, addBotToParty(std::move(table), ch, session));
+    }
 }
 
 auto handleLeaveParty(Server& server, const ChannelPtr& ch, PlayerSession& session, const Message& msg) -> task<>
@@ -3042,6 +3189,7 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
     const auto turn = table.whoseTurnId();
     const auto& method = msg.method();
     if (method == "MakeOffer") {
+        if (rng::count_if(players(table), [](const Player& p) { return not p.isBot; }) != 1) { return false; }
         const auto offer = makeMethod<MakeOffer>(msg);
         if (not offer or offer->player_id() != session.playerId or table.stage != GameStage::PLAYING) { return false; }
         if (table.practiceOffer) {
@@ -3115,7 +3263,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
     if (method == "ReadyCheck") {
         if (table.kind == PartyKind::PRACTICE) { co_return false; }
-        co_return co_await handleReadyCheck(table, msg);
+        co_return co_await handleReadyCheck(table, session, msg);
     }
     if (method == "GamePauseRequest") { co_await handleGamePause(table, session, msg); co_return false; }
     // Nothing that moves the game forward is accepted during a pause, and none of it is kept for later: the sender is
@@ -3739,6 +3887,7 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     if (method == "PartyInviteReply") { co_await handlePartyInviteReply(server, ch, session, *msg); co_return; }
     if (method == "FindMatch") { co_await handleFindMatch(server, ch, session, *msg); co_return; }
     if (method == "StartPractice") { co_await handleStartPractice(server, ch, session, *msg); co_return; }
+    if (method == "AddBot") { co_await handleAddBot(server, ch, session, *msg); co_return; }
     if (method == "LeaveParty") { co_await handleLeaveParty(server, ch, session, *msg); co_return; }
     if (method == "DeleteAccount") { co_await handleDeleteAccount(server, ch, session, *msg); co_return; }
     // The profile of the player: their name, password and picture, and the pictures of the others

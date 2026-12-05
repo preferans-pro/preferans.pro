@@ -91,6 +91,7 @@ struct FriendData {
     TableId partyId{};
     AvatarVersion avatarVersion{};
     std::optional<std::int64_t> lastSeenAgo;
+    std::uint32_t partyBotCount{};
 };
 
 // A friend request that waits for an answer: who has asked the player, or whom the player has asked
@@ -869,7 +870,7 @@ struct SharedState {
             userByPlayerId(std::as_const(store), friendId) | OnValue([&](const User& friendUser) {
                 const auto tableId = lobbies->findByPlayer(friendId);
                 const auto lobby = tableId ? lobbies->find(*tableId) : std::nullopt;
-                const auto isParty = lobby and lobby->kind == PartyKind::PARTY;
+                const auto isParty = lobby and (lobby->kind == PartyKind::PARTY or lobby->botCount != 0);
                 const auto lastSeen = friendUser.last_seen();
                 result.friends.push_back(
                     FriendData{
@@ -878,12 +879,13 @@ struct SharedState {
                         .isOnline = tableId.has_value(),
                         .isDisconnected = tableId.has_value() and disconnectedPlayers.contains(friendId),
                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-                        .partySize = isParty ? static_cast<std::int32_t>(std::size(lobby->players)) : 0,
+                        .partySize = isParty ? static_cast<std::int32_t>(lobby->size()) : 0,
                         .partyId = isParty ? tableId.value_or(0) : 0,
                         .avatarVersion = friendUser.avatar_version(),
                         .lastSeenAgo = not tableId and lastSeen > 0
                             ? std::optional{std::max<std::int64_t>(0, now - lastSeen)}
-                            : std::nullopt});
+                            : std::nullopt,
+                        .partyBotCount = isParty ? static_cast<std::uint32_t>(lobby->botCount) : 0u});
             });
         }
         const auto requestsOf = [&](const auto& ids) {
@@ -1038,7 +1040,7 @@ struct SharedState {
             co_return error(NotFriends);
         }
         // who has a party invites, and who looks for a match has stopped looking first
-        if (lobby->kind != PartyKind::PARTY or std::size(lobby->players) != 1) { co_return error(NotSolo); }
+        if (lobby->kind != PartyKind::PARTY or lobby->size() != 1) { co_return error(NotSolo); }
         const auto partyId = lobbies->findByPlayer(friendId);
         const auto party = partyId ? lobbies->find(*partyId) : std::nullopt;
         if (not party or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
@@ -1135,6 +1137,49 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         co_return tableById(tableId);
+    }
+
+    // Reserve capacity on the same strand as incoming invitations and human seats.
+    [[nodiscard]] auto addBot(const TableId tableId, const PlayerIdView playerId, const SessionId sessionId)
+        -> task<std::string_view>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return NotSeated; }
+        if (lobby->kind != PartyKind::PARTY) { co_return PlayerIsBusy; }
+        if (not lobbies->addBot(tableId)) { co_return PartyIsFull; }
+        notifyFriends(*lobby);
+        co_return std::string_view{};
+    }
+
+    // Block moves into a live practice table without creating any game/history rows or allocating a ranked ID.
+    [[nodiscard]] auto startBotParty(const TableId tableId, const std::vector<PlayerId>& humans)
+        -> task<std::string_view>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (maintenance.on) { co_return UnderMaintenance; }
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby
+            or lobby->kind != PartyKind::PARTY
+            or lobby->botCount == 0
+            or not lobby->isFull()
+            or not rng::is_permutation(lobby->players, humans)
+            or rng::any_of(humans, [&](const auto& id) { return disconnectedPlayers.contains(id); })) {
+            co_return PlayerIsBusy;
+        }
+        lobbies->setKind(tableId, PartyKind::PRACTICE);
+        dropInvitesTo(tableId);
+        co_return std::string_view{};
+    }
+
+    auto endBotParty(const TableId tableId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (const auto lobby = lobbies->find(tableId);
+            lobby and lobby->kind == PartyKind::PRACTICE and lobby->botCount != 0) {
+            lobbies->setKind(tableId, PartyKind::PARTY);
+            notifyFriends(*lobby);
+        }
     }
 
     // A game of the players at the table starts. Game IDs are unique and grow across all the tables: a season is a
@@ -1375,7 +1420,7 @@ private:
         const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { return error(NotSeated); }
-        const auto isAlone = std::size(lobby->players) == 1;
+        const auto isAlone = lobby->size() == 1;
         if (std::holds_alternative<ToPractice>(target)) {
             if (maintenance.on) { return error(UnderMaintenance); }
             if (lobby->kind != PartyKind::PARTY or not isAlone) { return error(NotSolo); }
@@ -1441,7 +1486,8 @@ private:
                 .subscription = {},
                 .avatarVersion = {}};
         }
-        if (isAlone) {
+        if (std::size(lobby->players) == 1) {
+            lobbies->clearBots(tableId);
             lobbies->setKind(tableId, PartyKind::PARTY);
             notifyFriends(*lobby);
             return Moved{

@@ -662,7 +662,7 @@ struct Player {
     int tricksTaken{};
     int totalMmr{}; // of the current season
     SeasonAwards awards; // of the finished seasons
-    int botNumber{}; // 1 or 2 in a practice game, 0 for a human
+    bool isBot{};
     bool subscription{}; // talks to the other players who have one (voice chat); not shown
     bool disconnected{}; // temporarily gone, but still seated
     std::optional<double> reconnectDeadline; // in the local clock used by the reconnect countdown
@@ -1587,6 +1587,7 @@ struct FriendEntry {
     std::uint64_t partyId{};
     AvatarVersion avatarVersion{};
     std::optional<std::int64_t> lastSeenAgo{};
+    std::uint32_t partyBotCount{};
 
     [[nodiscard]] auto isOnline() const noexcept -> bool
     { return status == FriendStatus::ONLINE; }
@@ -1997,9 +1998,14 @@ struct GameInput {
 
 struct PracticeReplay {
     std::deque<Message> messages;
+    // The server returns the party after the final deal. Keep that transition and later lobby events off the table
+    // until this browser has shown the deal and the player has closed the results.
+    std::deque<Message> lobbyMessages;
     std::optional<TrickFinished> finishedTrick;
     double resumeAt{};
     bool awaitingSnapshot{}; // reconnect sends the table as it is now, not a series of live moves
+    bool lobbyDismissed{};
+    bool legacyLeaveRequested{};
 };
 
 // The windows of the client, which are stacked (`WindowStack`) and drawn over the scene from one table
@@ -2339,7 +2345,7 @@ struct Context {
     StartGameButton startGameButton;
     ReadyCheckPopUp readyCheckPopUp;
     PartyKind partyKind = PartyKind::PARTY;
-    enum class LobbyAction { None, FindMatch, StartPractice, LeavePractice };
+    enum class LobbyAction { None, FindMatch, AddBot, LeavePractice };
     LobbyAction lobbyAction{};
     // The game of the match is over and the server has told the player to leave it: the client does once the end
     // screen of the game is over (`handleDealFinished`)
@@ -2611,17 +2617,29 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
 [[nodiscard]] auto isPractice() -> bool
 { return ctx().partyKind == PartyKind::PRACTICE; }
 
+[[nodiscard]] auto hasOtherHuman() -> bool
+{
+    return rng::any_of(ctx().players | rv::values, [](const Player& player) {
+        return not player.isBot and player.id != ctx().myPlayerId;
+    });
+}
+
 [[nodiscard]] auto voiceAvailable() -> bool
 { return ctx().hasSubscription and not isPractice(); }
+
+[[nodiscard]] auto phrasesAvailable() -> bool
+{ return not isPractice() or hasOtherHuman(); }
 
 [[nodiscard]] auto lobbyActionAvailable() -> bool
 { return ctx().ws != 0 and ctx().lobbyAction == Context::LobbyAction::None; }
 
-[[nodiscard]] auto displayPlayerName(const Player& player) -> PlayerName
+[[nodiscard]] auto canAddBot() -> bool
 {
-    return player.botNumber != 0
-        ? fmt::format(fmt::runtime(ctx().localizeText(GameText::PracticeBotSeat)), player.botNumber)
-        : player.name;
+    return ctx().isLoggedIn
+        and not ctx().isGameStarted
+        and lobbyActionAvailable()
+        and ctx().partyKind == PartyKind::PARTY
+        and std::size(ctx().players) < NumberOfPlayers;
 }
 
 auto playSound(std::optional<r::Sound>& sound) -> void
@@ -4567,8 +4585,7 @@ auto requestAvatars() -> void
 auto sendLogout() -> void
 { sendMessage(ctx().ws, makeMessage(makeLogout(ctx().myPlayerId, ctx().authToken))); }
 
-// What is done in the lobby (PLAY, ACCEPT, DECLINE, FIND MATCH, CANCEL, LEAVE PARTY) closes the window of the
-// deletion of the account: the player has chosen to play
+// Actions to play close the window for deleting the account.
 auto closeDeleteAccountWindow() -> void
 { ctx().deleteAccountWindow.hide(); }
 
@@ -4726,17 +4743,13 @@ auto sendFindMatch(const bool isRetry = false) -> void
     }
 }
 
-auto sendStartPractice() -> void
+auto sendAddBot() -> void
 {
-    if (ctx().lobbyAction != Context::LobbyAction::None
-        or ctx().partyKind != PartyKind::PARTY
-        or std::size(ctx().players) != 1) {
-        return;
-    }
+    if (not canAddBot()) { return; }
     closeDeleteAccountWindow();
-    auto request = StartPractice{};
+    auto request = AddBot{};
     request.set_player_id(ctx().myPlayerId);
-    if (sendMessage(ctx().ws, makeMessage(request))) { ctx().lobbyAction = Context::LobbyAction::StartPractice; }
+    if (sendMessage(ctx().ws, makeMessage(request))) { ctx().lobbyAction = Context::LobbyAction::AddBot; }
 }
 
 auto sendLeaveParty() -> void
@@ -4764,6 +4777,7 @@ auto sendHowToPlay(const std::string& choice) -> bool
 
 auto sendMakeOffer(const Offer offer, const int tricks = 0) -> bool
 {
+    if (isPractice() and hasOtherHuman()) { return false; }
     const auto sent = sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks)));
     if (sent and isPractice()) { ctx().gameInput.offerInFlight = true; }
     return sent;
@@ -4867,14 +4881,14 @@ auto clearGamePause() -> void
 
 auto setPlayerConnection(Player& player, const auto& state) -> void
 {
-    player.disconnected = player.botNumber == 0 and state.disconnected();
+    player.disconnected = not player.isBot and state.disconnected();
     player.reconnectDeadline.reset();
     if (player.disconnected and state.has_reconnect_left_sec()) {
         player.reconnectDeadline = reconnectClock() + state.reconnect_left_sec();
     }
 }
 
-// The players of the table: a party, a match, or private practice.
+// The players of the table: a party (with or without bots), a match, or active practice.
 auto setParty(const auto& response) -> void
 {
     ctx().players.clear();
@@ -4883,7 +4897,7 @@ auto setParty(const auto& response) -> void
     for (const auto& p : response.players()) {
         auto playerId = std::string{p.player_id()};
         auto player = Player{playerId, std::string{p.player_name()}};
-        player.botNumber = p.bot() ? 1 : 0;
+        player.isBot = p.bot();
         player.subscription = not p.bot() and p.subscription();
         setPlayerConnection(player, p);
         player.avatarVersion = p.bot() ? 0 : p.avatar_version();
@@ -4894,14 +4908,9 @@ auto setParty(const auto& response) -> void
         }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
-    // Number them in ID order, not wire or play order, so the labels survive reconnecting and turns.
-    auto nextBot = 1;
-    for (auto& player : ctx().players | rv::values) {
-        if (player.botNumber != 0) { player.botNumber = nextBot++; }
-    }
     ctx().partyKind = response.kind();
     ctx().readyCheckPopUp.isVisible = false;
-    // The server asks the players of a match itself. Practice starts without a ready check.
+    // Parties, including ones with bots, ask from the lobby. The server asks the players of a match itself.
     ctx().startGameButton.isVisible = ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
 }
 
@@ -5364,11 +5373,14 @@ auto handleReadyCheck(const Message& msg) -> void
     PREF_D("{}, state: {}", PREF_V(playerId), ReadyCheckState_Name(readyCheck->state()));
     if (readyCheck->state() == ReadyCheckState::REQUESTED) {
         if (not std::empty(playerId) and not ctx().players.contains(playerId)) { return; }
-        ctx().readyCheckPopUp.isVisible = true;
+        ctx().readyCheckPopUp.isVisible = playerId != ctx().myPlayerId;
         startReadyCheck(playerId);
         return;
     }
     if (not ctx().players.contains(playerId)) { return; }
+    if (playerId == ctx().myPlayerId and readyCheck->state() == ReadyCheckState::ACCEPTED) {
+        ctx().readyCheckPopUp.isVisible = false;
+    }
     ctx().player(playerId).readyCheckState = readyCheck->state();
     evaluateReadyCheck(playerId);
 }
@@ -5488,7 +5500,7 @@ auto handlePlayerLeft(const Message& msg) -> void
             = {.isVisible = true,
                .reason = GameOverWindow::Reason::Abandoned,
                .playerId = playerId,
-               .playerName = displayPlayerName(ctx().player(playerId)),
+               .playerName = ctx().player(playerId).name,
                .penalty = playerLeft->mmr_penalty(),
                .bonus = playerLeft->mmr_bonus(),
                .rect = {}};
@@ -5498,6 +5510,7 @@ auto handlePlayerLeft(const Message& msg) -> void
         if (f.id == playerId and f.partyId != 0 and f.partyId == ctx().friendsPanel.viewerTableId) {
             f.partySize = 1;
             f.partyId = 0;
+            f.partyBotCount = 0;
         }
     }
     if (keepsSeatForResults) {
@@ -5553,13 +5566,13 @@ auto handleFindMatch(const Message&) -> void
     sendFindMatch(true);
 }
 
-// The game of the match is over: the server tells its players to leave it, each one to be solo again. A player who
-// still sees the end of the game leaves after it.
+// After a match or legacy solo practice, the server tells the players to leave. A bot party returns without this
+// request, via PartyState.
 auto handleLeaveParty(const Message&) -> void
 {
     if (isPractice()) {
-        // Keep the result visible until the player or the usual timer returns to the lobby.
-        if (not ctx().isGameStarted) { sendLeaveParty(); }
+        ctx().practiceReplay.legacyLeaveRequested = true;
+        if (not ctx().isGameStarted or ctx().practiceReplay.lobbyDismissed) { sendLeaveParty(); }
         return;
     }
     if (ctx().partyKind != PartyKind::MATCH) { return; }
@@ -5631,7 +5644,8 @@ auto handleFriends(const Message& msg) -> void
              .avatarVersion = f.avatar_version(),
              .lastSeenAgo = f.status() == FriendStatus::OFFLINE and f.has_last_seen_ago_seconds()
                  ? std::optional{f.last_seen_ago_seconds()}
-                 : std::nullopt});
+                 : std::nullopt,
+             .partyBotCount = f.party_bot_count()});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
@@ -5771,7 +5785,6 @@ auto handlePartyInvite(const Message& msg) -> void
     PREF_DD(fromId);
     // the friend lets the player into their party, as the player has asked: nothing to ask the player about
     if (kind == PartyInviteKind::JOIN_ACCEPTED) {
-        if (ctx().lobbyAction == Context::LobbyAction::StartPractice) { return; }
         auto& pending = ctx().friendsPanel.invited;
         if (const auto it = pending.find(fromId); it != std::end(pending)
             and it->second == FriendsPanel::PartyAction{PartyInviteKind::JOIN_REQUEST, joinRequestId}) {
@@ -5848,11 +5861,11 @@ auto handlePartyState(const Message& msg) -> void
     const auto action = std::exchange(ctx().lobbyAction, Context::LobbyAction::None);
     if (const auto& error = state->error(); not std::empty(error)) {
         PREF_DW(error);
-        if (action == Context::LobbyAction::StartPractice) {
-            const auto text = error == "server is under maintenance" or error == "server is full"
+        if (action == Context::LobbyAction::AddBot) {
+            const auto text = error == "party is full" or error == "server is under maintenance"
                 ? localizePartyError(error)
-                : ctx().localizeText(GameText::PracticeUnavailable);
-            showPartyNotice(text, GameText::PracticeTitle);
+                : ctx().localizeText(GameText::AddBotFailed);
+            showPartyNotice(text);
             return;
         }
         if (action == Context::LobbyAction::LeavePractice) {
@@ -5872,6 +5885,14 @@ auto handlePartyState(const Message& msg) -> void
     ctx().leavesMatch = false;
     const auto wasPractice = isPractice();
     PREF_D("kind: {}, players: {}", PartyKind_Name(state->kind()), state->players_size());
+    const auto addedBot = ctx().partyKind == PartyKind::PARTY
+        and state->kind() == PartyKind::PARTY
+        and static_cast<std::size_t>(state->players_size()) == std::size(ctx().players) + 1
+        and rng::any_of(state->players(),
+                        [&](const auto& p) { return p.bot() and not ctx().players.contains(PlayerId{p.player_id()}); })
+        and rng::all_of(ctx().players | rv::keys, [&](const auto& id) {
+                              return rng::any_of(state->players(), [&](const auto& p) { return p.player_id() == id; });
+                          });
     // Friends at our old table become visible as another party as soon as setParty runs. Update the cached
     // snapshot first, so it doesn't briefly include us while the server's next friends response is in flight.
     if (ctx().partyKind == PartyKind::PARTY and std::size(ctx().players) > 1) {
@@ -5879,11 +5900,14 @@ auto handlePartyState(const Message& msg) -> void
         for (auto& f : ctx().friendsPanel.friends) {
             const auto stillTogether
                 = rng::any_of(state->players(), [&](const auto& p) { return p.player_id() == f.id; });
-            if (ctx().players.contains(f.id) and not stillTogether and f.partySize == oldSize) { --f.partySize; }
+            if (ctx().players.contains(f.id) and not stillTogether and f.partySize == oldSize) {
+                --f.partySize;
+                if (f.partySize <= 1) { f.partyBotCount = 0; }
+            }
         }
     }
     // the game the player has left is over for them
-    if (ctx().isGameStarted) {
+    if (ctx().isGameStarted or wasPractice) {
         ctx().sound.stopAllMusic();
         ctx().clear();
         ctx().scoreSheet.clear();
@@ -5901,7 +5925,7 @@ auto handlePartyState(const Message& msg) -> void
         ctx().gameOverWindow = {};
         if (voiceAvailable()) { initAudioEngine(); }
     }
-    ctx().friendsPanel.invited.clear();
+    if (not addedBot) { ctx().friendsPanel.invited.clear(); }
     sendFriendsRequest();
     syncAudioPeers();
 }
@@ -5958,8 +5982,10 @@ auto handleDealCards(const Message& msg) -> void
     if (not dealCards) { return; }
     ctx().isDealFinished = false;
     const auto playerId = std::string{dealCards->player_id()};
-    const auto shouldAnimateHandReveal
-        = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand) && not dealCards->cards().empty();
+    const auto shouldAnimateHandReveal = not ctx().practiceReplay.awaitingSnapshot
+        and playerId != ctx().myPlayerId
+        and std::empty(ctx().player(playerId).hand)
+        and not dealCards->cards().empty();
     auto& player = std::invoke([&] -> Player& {
         if (playerId == ctx().myPlayerId) {
             if (ctx().isGameStarted) { playSound(ctx().sound.dealCards); }
@@ -5971,7 +5997,8 @@ auto handleDealCards(const Message& msg) -> void
     for (const auto& cardName : dealCards->cards()) { player.hand.emplace_back(&getCard(cardName)); }
     PREF_D("{}, hand: {}", PREF_V(player.id), player.hand | rv::transform(&Card::name));
     player.sortCards();
-    const auto shouldAnimateInitialDeal = playerId == ctx().myPlayerId
+    const auto shouldAnimateInitialDeal = not ctx().practiceReplay.awaitingSnapshot
+        && playerId == ctx().myPlayerId
         && ctx().stage == GameStage::UNKNOWN
         && std::empty(ctx().cardsOnTable)
         && ctx().areAllPlayersJoined()
@@ -6194,7 +6221,7 @@ auto handleMakeOffer(const Message& msg) -> void
     const auto playerId = std::string{makeOffer->player_id()};
     const auto offer = makeOffer->offer();
     if (isPractice()) {
-        if (not ctx().players.contains(playerId)) { return; }
+        if (hasOtherHuman() or not ctx().players.contains(playerId)) { return; }
         if (playerId == ctx().myPlayerId) { ctx().gameInput.offerInFlight = false; }
         // A held click belongs to the old controls, not to an answer that just appeared.
         ctx().gamePause.suppressActionRelease = true;
@@ -6223,7 +6250,7 @@ auto handleMakeOffer(const Message& msg) -> void
     }
     if (offer == Offer::OFFER_DECLINED) {
         ++ctx().gameInput.offerRevision;
-        ctx().offerStatusMessage.name = displayPlayerName(ctx().player(playerId));
+        ctx().offerStatusMessage.name = ctx().player(playerId).name;
         ctx().offerStatusMessage.visibleUntil = ctx().window.GetTime() + 1.5;
         ctx().offerStatusMessage.isVisible = true;
         if (isPractice()) {
@@ -6402,7 +6429,7 @@ auto handleLostOnTime(const Message& msg) -> void
         = {.isVisible = true,
            .reason = GameOverWindow::Reason::LostOnTime,
            .playerId = playerId,
-           .playerName = it != std::end(ctx().players) ? displayPlayerName(it->second) : PlayerName{},
+           .playerName = it != std::end(ctx().players) ? it->second.name : PlayerName{},
            .penalty = lost->mmr_penalty(),
            .bonus = lost->mmr_bonus(),
            .rect = {}};
@@ -6492,12 +6519,12 @@ auto handleTrickFinished(const Message& msg) -> void
     });
 }
 
-// Leave the end screen, either from the toolbar or when its timer expires.
+// Leave the end screen from the toolbar, or when its timer expires (games without bots and abandoned bot games).
 auto returnToLobby() -> void
 {
     if (isPractice()) {
-        // Keep the results and the practice label until the server confirms the return to a solo seat.
-        sendLeaveParty();
+        ctx().practiceReplay.lobbyDismissed = true;
+        if (ctx().practiceReplay.legacyLeaveRequested) { sendLeaveParty(); }
         return;
     }
     ++ctx().gameEpoch;
@@ -6604,8 +6631,12 @@ auto handleDealFinished(const Message& msg) -> void
     setScoreSheet(*dealFinished);
     // A game that ends before its last deal (abandoned, lost on time) shows its score sheet at once, between the deals
     // too; one that is played out shows it after the last trick is collected
-    const auto isEndedEarly = ctx().isGameOver and ctx().gameOverWindow.isVisible;
+    const auto isEndedEarly
+        = ctx().isGameOver and (ctx().gameOverWindow.isVisible or not std::empty(ctx().departedPlayers));
     if (isPractice() or not std::empty(ctx().myPlayer().hand) or isEndedEarly) { ctx().scoreSheet.isVisible = true; }
+    // A practice game played to the end keeps its results until the player closes them; one ended by a player
+    // leaving returns to the lobby after the same timeout as a game without bots.
+    if (isPractice() and not isEndedEarly and ctx().areAllPlayersJoined()) { return; }
     if (ctx().isGameOver) {
         if (ctx().areAllPlayersJoined()) {
             // A player who has already left the end screen (or logged out) isn't touched by the old timer.
@@ -6621,7 +6652,7 @@ auto handleDealFinished(const Message& msg) -> void
 auto handleSpeechBubble(const Message& msg) -> void
 {
     const auto speechBubble = makeMethod<SpeechBubble>(msg);
-    if (not speechBubble or isPractice()) { return; }
+    if (not speechBubble or not phrasesAvailable()) { return; }
     PREF_D("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
     ctx().phrasesMenu.text.insert_or_assign(std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
 }
@@ -6907,7 +6938,7 @@ auto dispatchMessage(const Message& msg) -> void
 // the next one starts. In particular a new trick can't write to cardsOnTable until the old one is collected.
 [[nodiscard]] auto isPracticeReplayMessage(const std::string_view method) -> bool
 {
-    static constexpr auto methods = std::array<std::string_view, 14>{
+    static constexpr auto methods = std::array<std::string_view, 15>{
         "Bidding",
         "DealCards",
         "DealFinished",
@@ -6919,10 +6950,29 @@ auto dispatchMessage(const Message& msg) -> void
         "OpenTalon",
         "OpenWhistPlay",
         "PlayCard",
+        "PlayerLeft",
         "PlayerTurn",
         "TrickFinished",
         "Whisting"};
     return rng::contains(methods, method);
+}
+
+[[nodiscard]] auto isPracticeLobbyMessage(const Message& msg) -> bool
+{
+    if (msg.method() == "PartyState") {
+        const auto state = makeMethod<PartyState>(msg);
+        return state and state->kind() == PartyKind::PARTY and state->error().empty();
+    }
+    static constexpr auto methods = std::array<std::string_view, 8>{
+        "CancelPartyInvite",
+        "PartyInvite",
+        "PartyInviteReply",
+        "PlayerConnectionChanged",
+        "PlayerJoined",
+        "PlayerLeft",
+        "PlayerUpdated",
+        "ReadyCheck"};
+    return not ctx().practiceReplay.lobbyMessages.empty() and rng::contains(methods, std::string_view{msg.method()});
 }
 
 auto updatePracticeReplay() -> void
@@ -6937,7 +6987,8 @@ auto updatePracticeReplay() -> void
         return;
     }
     const auto isAnimating = [&] {
-        return ctx().isGameFreezed
+        return (not ctx().isGameStarted and not ctx().myPlayer().hand.empty()) // before the first deal animation
+            or ctx().isGameFreezed
             or isInitialDealAnimating()
             or not std::empty(ctx().movingCards)
             or not std::empty(ctx().pendingTalonReveal)
@@ -6950,9 +7001,16 @@ auto updatePracticeReplay() -> void
         dispatchMessage(msg);
         if (msg.method() == "DealFinished") {
             // If the server's next deal is already queued, don't overwrite the results before they're drawn.
-            replay.resumeAt = now + 1000.0;
+            if (not ctx().isGameOver) { replay.resumeAt = now + 1000.0; }
             return;
         }
+    }
+    if (replay.messages.empty()
+        and not replay.lobbyMessages.empty()
+        and not isAnimating()
+        and (not ctx().isGameOver or replay.lobbyDismissed)) {
+        // The first message resets PracticeReplay as it installs the new party, so move the messages out first.
+        for (const auto& msg : std::exchange(replay.lobbyMessages, {})) { dispatchMessage(msg); }
     }
 }
 
@@ -6989,8 +7047,15 @@ auto onWsMessage(
 {
     assert(event);
     if (auto msg = makeMessage(*event)) {
-        if (isPractice() and not ctx().practiceReplay.awaitingSnapshot and isPracticeReplayMessage(msg->method())) {
-            ctx().practiceReplay.messages.push_back(std::move(*msg));
+        if (isPractice()
+            and ctx().lobbyAction != Context::LobbyAction::LeavePractice
+            and isPracticeLobbyMessage(*msg)) {
+            ctx().practiceReplay.lobbyMessages.push_back(std::move(*msg));
+        } else if (
+            isPractice() and not ctx().practiceReplay.awaitingSnapshot and isPracticeReplayMessage(msg->method())) {
+            if (ctx().practiceReplay.lobbyMessages.empty()) {
+                ctx().practiceReplay.messages.push_back(std::move(*msg));
+            }
         } else {
             // In particular a pause or rejected action must reach the input handler without replay delay.
             dispatchMessage(*msg);
@@ -9283,6 +9348,7 @@ struct AbandonQuestion {
     auto result = AbandonQuestion{};
     if (isPractice()) {
         result.question = wrap(GameText::PracticeLeaveQuestion);
+        if (hasOtherHuman()) { result.lines = wrap(GameText::AbandonEndsGame); }
     } else {
         const auto penalty = ctx().partyKind == PartyKind::MATCH ? AbandonmentPenalty : 0;
         result.question = wrap(GameText::AbandonGameQuestion);
@@ -10166,7 +10232,7 @@ struct LeagueBadge {
     r::Vector2 size{}; // whole pixels
 };
 
-inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pill in its texture
+inline constexpr auto BadgePillMargin = 1; // transparent pixels around the pill in its texture
 
 [[nodiscard]] auto leagueIcon(const League league) -> std::string_view
 {
@@ -10249,7 +10315,7 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
 
 // A smooth pill of the given size and colors. The shapes are drawn without anti-aliasing, which shows on a shape
 // this small, so the pill is rasterized here, with the coverage of its edge computed per pixel, once per look.
-[[nodiscard]] auto leagueBadgeTexture(
+[[nodiscard]] auto badgePillTexture(
     const int width, const int height, const r::Color rimColor, const r::Color fillColor) -> const r::Texture&
 {
     auto& textures = ctx().badgeTextures;
@@ -10260,12 +10326,12 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     };
     const auto radius = static_cast<float>(height) * 0.5f;
     const auto rimWidth = std::max(1.5f, static_cast<float>(height) / 20.f);
-    auto image = r::Image{width + LeagueBadgeMargin * 2, height + LeagueBadgeMargin * 2, BLANK};
+    auto image = r::Image{width + BadgePillMargin * 2, height + BadgePillMargin * 2, BLANK};
     for (auto y = 0; y < image.height; ++y) {
         for (auto x = 0; x < image.width; ++x) {
             // The distance from the center of the pixel to the edge of the pill, negative inside the pill
-            const auto px = static_cast<float>(x - LeagueBadgeMargin) + 0.5f;
-            const auto py = static_cast<float>(y - LeagueBadgeMargin) + 0.5f;
+            const auto px = static_cast<float>(x - BadgePillMargin) + 0.5f;
+            const auto py = static_cast<float>(y - BadgePillMargin) + 0.5f;
             const auto axisX = std::clamp(px, radius, static_cast<float>(width) - radius);
             const auto distance = std::hypot(px - axisX, py - radius) - radius;
             const auto coverage = std::clamp(0.5f - distance, 0.f, 1.f);
@@ -10295,8 +10361,8 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
     const auto fillColor = getGuiColor(BACKGROUND_COLOR);
     // Whole pixels: the texture is drawn one to one, its edge is smooth already
     const auto pos = r::Vector2{std::round(left), std::round(centerY - badge.size.y * 0.5f)};
-    leagueBadgeTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
-        .Draw(pos - static_cast<float>(LeagueBadgeMargin));
+    badgePillTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), color, fillColor)
+        .Draw(pos - static_cast<float>(BadgePillMargin));
     const auto contentW = badge.iconW
         + (std::empty(badge.crown) ? 0.f : badge.gap + badge.crownW)
         + (std::empty(badge.count) ? 0.f : badge.gap * 0.5f + badge.countW);
@@ -10318,6 +10384,37 @@ auto drawLeagueBadge(const ::Font& font, const LeagueBadge& badge, const float l
         ::DrawTextEx(font, badge.count.c_str(), {x, centerY - textH * 0.5f}, badge.fontSize, FontSpacing, titleColor);
     }
     return {pos, badge.size};
+}
+
+struct BotSeatBadge {
+    std::string text;
+    float fontSize{};
+    r::Vector2 textSize;
+    r::Vector2 size;
+};
+
+[[nodiscard]] auto makeBotSeatBadge(const ::Font& font, const float nameFontSize) -> BotSeatBadge
+{
+    const auto size = nameFontSize * 0.8f;
+    auto text = ctx().localizeText(GameText::BotBadge);
+    const auto textSize = r::Vector2{MeasureTextEx(font, text.c_str(), size, FontSpacing)};
+    const auto height = std::round(size * 1.3f);
+    return {std::move(text), size, textSize, {std::max(height, std::round(textSize.x + size * 0.8f)), height}};
+}
+
+auto drawBotSeatBadge(const ::Font& font, const BotSeatBadge& badge, const float left, const float centerY) -> void
+{
+    const auto fill = getGuiColor(BACKGROUND_COLOR);
+    const auto pos = r::Vector2{std::round(left), std::round(centerY - badge.size.y * 0.5f)};
+    badgePillTexture(static_cast<int>(badge.size.x), static_cast<int>(badge.size.y), mutedTextColor(LABEL), fill)
+        .Draw(pos - static_cast<float>(BadgePillMargin));
+    ::DrawTextEx(
+        font,
+        badge.text.c_str(),
+        {pos.x + (badge.size.x - badge.textSize.x) * 0.5f, centerY - badge.textSize.y * 0.5f},
+        badge.fontSize,
+        FontSpacing,
+        getGuiColor(LABEL, TEXT_COLOR_NORMAL));
 }
 
 // The seasons the player was ranked in, a line for each: "Season 3: Gold, 12 of 340"
@@ -10524,10 +10621,10 @@ auto drawConnectedPlayers() -> void
     });
     const auto players = pref::players();
     // Every player is drawn in one size, the circle and the name, however long the name: in a tile as high as the
-    // circle and the name, and as wide, unless the name with its stars is wider. The tiles stay between AGREEMENTS and
+    // circle and the name, and as wide, unless the name with its badge is wider. The tiles stay between AGREEMENTS and
     // FRIENDS: centered on the screen, or moved toward the side with more room, or closer to each other. Only when even
-    // that isn't enough (three very long names), the stars go on the circles, so that the names alone are side by side.
-    // The title and the buttons stay centered on the tiles.
+    // that isn't enough (three very long names), the badges go on the circles, so that the names alone are side by
+    // side. The title and the buttons stay centered on the tiles.
     const auto maxSide = std::invoke([&] {
         const auto nameH = fontName.MeasureText("Ag", fontNameSize, FontSpacing).y;
         const auto avatarH = fontAvatar.MeasureText("Ag", fontAvatarSize, FontSpacing).y;
@@ -10536,13 +10633,15 @@ auto drawConnectedPlayers() -> void
     struct LobbyName {
         LeagueBadge badge;
         r::Vector2 textSize;
-        float width{}; // with the stars beside the name
+        float width{}; // with the badge beside the name
     };
+    const auto botBadge = makeBotSeatBadge(fontName, fontNameSize);
+    const auto badgeGap = fontNameSize * 0.25f;
     auto names = std::vector<LobbyName>{};
     for (const auto& player : players) {
         auto badge = makeLeagueBadge(fontName, fontNameSize, player.awards);
-        const auto textSize = r::Vector2{fontName.MeasureText(displayPlayerName(player), fontNameSize, FontSpacing)};
-        const auto width = textSize.x + leagueBadgeRoom(badge, fontNameSize * 0.25f);
+        const auto textSize = r::Vector2{fontName.MeasureText(player.name, fontNameSize, FontSpacing)};
+        const auto width = textSize.x + (player.isBot ? badgeGap + botBadge.size.x : leagueBadgeRoom(badge, badgeGap));
         names.push_back({std::move(badge), textSize, width});
     }
     const auto roomLeft = BorderMargin + agreementsWidth() + fontSpacingX * 0.5f;
@@ -10551,16 +10650,16 @@ auto drawConnectedPlayers() -> void
     const auto gaps = static_cast<float>(std::max<std::ptrdiff_t>(std::ssize(names) - 1, 0));
     const auto minGap = fontNameSize * 0.5f; // between two names
     // the width of the tiles without their margins, which are the gap between them
-    const auto tileWidths = [&](const bool areStarsBeside) {
+    const auto tileWidths = [&](const bool areBadgesBeside) {
         return names
             | rv::transform([&](const LobbyName& lobbyName) {
-                   return std::max(maxSide - pad * 2.f, areStarsBeside ? lobbyName.width : lobbyName.textSize.x);
+                   return std::max(maxSide - pad * 2.f, areBadgesBeside ? lobbyName.width : lobbyName.textSize.x);
                })
             | rng::to_vector;
     };
     const auto sumOf = [](const std::vector<float>& widths) { return rng::fold_left(widths, 0.f, std::plus{}); };
-    const auto areStarsBeside = sumOf(tileWidths(true)) + minGap * gaps <= room;
-    const auto widths = tileWidths(areStarsBeside);
+    const auto areBadgesBeside = sumOf(tileWidths(true)) + minGap * gaps <= room;
+    const auto widths = tileWidths(areBadgesBeside);
     const auto gap = gaps > 0.f ? std::clamp((room - sumOf(widths)) / gaps, minGap, pad * 2.f + fontSpacingX) : 0.f;
     const auto totalWidth = sumOf(widths) + gap * gaps;
     const auto startX = totalWidth > room
@@ -10571,7 +10670,7 @@ auto drawConnectedPlayers() -> void
     auto x = startX;
     for (auto&& [i, entry] : rv::zip(players, widths) | rv::enumerate) {
         const auto& [seat, tileW] = entry;
-        const auto name = displayPlayerName(seat);
+        const auto& name = seat.name;
         const auto [rectColor, preferredInk] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
             const auto& scheme = ctx().settingsMenu.loadedColorScheme;
             const auto state = seat.readyCheckState;
@@ -10595,7 +10694,7 @@ auto drawConnectedPlayers() -> void
         });
         const auto textColor = contrastingInk(preferredInk, rectColor);
         const auto& [badge, nameSize, nameWithBadgeW] = names[static_cast<std::size_t>(i)];
-        const auto lineW = areStarsBeside ? nameWithBadgeW : nameSize.x;
+        const auto lineW = areBadgesBeside ? nameWithBadgeW : nameSize.x;
         const auto namePos = r::Vector2{x + (tileW - lineW) / 2.0f, y + maxSide - pad - nameSize.y};
         // under the circle, on the background of the lobby: in the color of its labels
         fontName.DrawText(name, namePos, fontNameSize, FontSpacing, getGuiColor(LABEL, TEXT_COLOR_NORMAL));
@@ -10606,7 +10705,7 @@ auto drawConnectedPlayers() -> void
         const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
         const auto radius = avatarSide * 0.5f;
         const auto* picture = avatarOf(seat.id, seat.avatarVersion);
-        if (seat.botNumber != 0) {
+        if (seat.isBot) {
             drawBotAvatar(center, radius);
         } else if (picture) {
             // on the background itself: a circle under it would show through its smooth edge as a rim
@@ -10628,22 +10727,23 @@ auto drawConnectedPlayers() -> void
                 center,
                 radius,
                 state == ReadyCheckState::ACCEPTED,
-                not areStarsBeside,
+                not areBadgesBeside,
                 picture != nullptr,
                 rectColor,
                 textColor);
         }
-        // the stars beside the name, or on the circle at its lower right
-        const auto badgeRect = areStarsBeside
-            ? drawLeagueBadge(
-                  fontName, badge, namePos.x + nameSize.x + fontNameSize * 0.25f, namePos.y + nameSize.y * 0.5f)
-            : drawLeagueBadge(
-                  fontName,
-                  badge,
-                  center.x + radius * std::numbers::sqrt2_v<float> * 0.5f - badge.size.x * 0.5f,
-                  center.y + radius * std::numbers::sqrt2_v<float> * 0.5f);
-        // Not when a window, e.g., the ladder, covers the badge
-        if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards, badge.league); }
+        // The badge beside the name, or on the circle at its lower right.
+        const auto badgeW = seat.isBot ? botBadge.size.x : badge.size.x;
+        const auto markOffset = radius * std::numbers::sqrt2_v<float> * 0.5f;
+        const auto badgeX = areBadgesBeside ? namePos.x + nameSize.x + badgeGap : center.x + markOffset - badgeW * 0.5f;
+        const auto badgeY = areBadgesBeside ? namePos.y + nameSize.y * 0.5f : center.y + markOffset;
+        if (seat.isBot) {
+            drawBotSeatBadge(fontName, botBadge, badgeX, badgeY);
+        } else {
+            const auto badgeRect = drawLeagueBadge(fontName, badge, badgeX, badgeY);
+            // Not when a window, e.g., the ladder, covers the badge.
+            if (sceneOwnsMouse()) { showAwardsTooltip(badgeRect, seat.awards, badge.league); }
+        }
         if (seat.disconnected) {
             drawConnectionBadge(connectionBadgeText(seat), {center.x, y + maxSide}, x, x + tileW);
         }
@@ -10651,12 +10751,14 @@ auto drawConnectedPlayers() -> void
     }
     const auto isFull = ctx().areAllPlayersJoined();
     const auto isMatch = ctx().partyKind == PartyKind::MATCH;
+    const auto playerCount = std::size(ctx().players);
+    const auto hasBots = rng::any_of(players, &Player::isBot);
     // solo players who look for a match see how many of them there are
     const auto title = isPractice() ? ctx().localizeText(GameText::PracticeLabel)
         : isMatch and not isFull
-        ? fmt::format(
-              "{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), std::size(ctx().players), NumberOfPlayers)
-        : ctx().localizeText(GameText::CurrentPlayers);
+        ? fmt::format("{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), playerCount, NumberOfPlayers)
+        : hasBots ? fmt::format("{} {}/{}", ctx().localizeText(GameText::CurrentPlayers), playerCount, NumberOfPlayers)
+                  : ctx().localizeText(GameText::CurrentPlayers);
     drawGuiLabelCentered(title, {centerX, y - ctx().fontSizeM()});
     ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
     // The buttons are as wide as three usual tiles, whoever comes or leaves
@@ -10669,47 +10771,24 @@ auto drawConnectedPlayers() -> void
 
     const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), buttonY, buttonW, buttonH};
     const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + layout::Gap, buttonW, layout::ControlH};
-    if (isPractice()) {
-        if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                return drawRoundedButton(mainButton, ctx().localizeText(GameText::PracticeLeaveButton).c_str());
-            })) {
-            sendLeaveParty();
-        }
-        return;
-    }
+    if (isPractice()) { return; } // the ready check is over, and the first deal is about to be shown
     if (not isFull) {
-        // Three play: a solo player looks for a match, and stops looking; two invite one more friend
+        // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
         if (isMatch) {
             if (drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
                 sendLeaveParty();
             }
-        } else if (std::size(ctx().players) == 1) {
-            const auto caption = ctx().localizeText(
-                ctx().lobbyAction == Context::LobbyAction::StartPractice ? GameText::PracticeStarting
-                                                                         : GameText::PracticeHint);
+        } else if (playerCount == 1) {
             if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
                     return drawRoundedButton(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str());
                 })) {
                 sendFindMatch();
             }
-            if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                    return drawRoundedButton(leaveButton, ctx().localizeText(GameText::PracticeButton).c_str());
-                })) {
-                sendStartPractice();
-            }
-            const auto& captionFont = ctx().fontS;
-            const auto captionSize = ctx().fontSizeS();
-            const auto size = captionFont.MeasureText(caption, captionSize, FontSpacing);
-            captionFont.DrawText(
-                caption,
-                {centerX - size.x * 0.5f, leaveButton.y + leaveButton.height + layout::Gap * 0.5f},
-                captionSize,
-                FontSpacing,
-                mutedTextColor(LABEL));
         } else {
-            drawGuiLabelCentered(
-                ctx().localizeText(GameText::InviteOneMoreFriend), {centerX, buttonY + buttonH * 0.5f});
-            if (drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str())) {
+            drawGuiLabelCentered(ctx().localizeText(GameText::FillLastSeat), {centerX, buttonY + buttonH * 0.5f});
+            if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
+                    return drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str());
+                })) {
                 sendLeaveParty();
             }
         }
@@ -10722,7 +10801,6 @@ auto drawConnectedPlayers() -> void
         sendLeaveParty();
         return;
     }
-    // FIXME: After reconnection, startGameButton is incorectly always visible
     if (not isMatch
         and ctx().startGameButton.isVisible
         and (isSceneKeyPressed(KEY_ENTER) or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::PLAY)).c_str()))) {
@@ -11173,7 +11251,7 @@ auto drawRemoveFriendButton(
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
 // player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend or
 // asks to join their party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
-// player has sent (the + turns into × on hover to withdraw one). ADD FRIEND opens the window of FIND FRIENDS.
+// player has sent (the + turns into × on hover to withdraw one). Below the group, ADD BOT fills one empty seat.
 auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
 {
     auto& panel = ctx().friendsPanel;
@@ -11205,24 +11283,28 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     static constexpr auto addButtonH = layout::ControlH;
     static constexpr auto addButtonGap = layout::Gap;
     static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
+    static constexpr auto botButtonRoom = addButtonGap + addButtonH;
     static constexpr auto panelW = FriendsPanelW;
+    const auto isSoloParty = ctx().partyKind == PartyKind::PARTY and std::size(ctx().players) == 1;
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite
         = lobbyActionAvailable() and not ctx().areAllPlayersJoined() and ctx().partyKind == PartyKind::PARTY;
+    const auto ownBotCount = static_cast<std::uint32_t>(rng::count_if(players(), &Player::isBot));
     // only who has no party asks to be let into one
-    const auto isSolo = canInvite and std::size(ctx().players) == 1;
+    const auto isSolo = canInvite and isSoloParty;
     auto decline = std::optional<PlayerId>{};
     auto withdraw = std::optional<PlayerId>{};
     withGuiFont(ctx().fontS, [&] {
         using enum FriendsRowKind;
         const auto rows = makeFriendsRows(panel);
-        // Reserve space for ADD FRIEND, then show only the whole rows that fit within the height of AGREEMENTS.
-        const auto maxRows = static_cast<std::size_t>((maxHeight - fixedHeight) / rowH);
+        // Reserve both buttons, then fit whole rows within the height of AGREEMENTS.
+        const auto maxPanelH = maxHeight - botButtonRoom;
+        const auto maxRows = static_cast<std::size_t>(std::max(0.f, (maxPanelH - fixedHeight) / rowH));
         const auto shownRows = std::min(std::size(rows), maxRows);
         const auto maxFirstRow = std::size(rows) - shownRows;
         const auto rowCount = static_cast<float>(shownRows);
-        const auto panelH = maxFirstRow > 0 ? maxHeight : fixedHeight + rowH * rowCount;
-        const auto panelY = reservedTop + (VirtualH - reservedTop - panelH) * 0.5f;
+        const auto panelH = maxFirstRow > 0 ? maxPanelH : fixedHeight + rowH * rowCount;
+        const auto panelY = reservedTop + (VirtualH - reservedTop - panelH - botButtonRoom) * 0.5f;
         const auto bounds = r::Rectangle{VirtualW - BorderMargin - panelW, panelY, panelW, panelH};
         roundedWindowUi::drawGroup(bounds, ctx().localizeText(GameText::FRIENDS));
         const auto top = bounds.y + pad;
@@ -11230,6 +11312,13 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             = r::Rectangle{bounds.x + pad, bounds.y + panelH - pad - addButtonH, panelW - pad * 2.f, addButtonH};
         if (drawRoundedButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) {
             ctx().findFriendsWindow.show();
+        }
+        const auto botButton
+            = r::Rectangle{addButton.x, bounds.y + bounds.height + addButtonGap, addButton.width, addButton.height};
+        if (withGuiState(STATE_DISABLED, not canAddBot(), [&] {
+                return drawRoundedButton(botButton, ctx().localizeText(GameText::AddBot).c_str());
+            })) {
+            sendAddBot();
         }
         const auto mousePos = r::Mouse::GetPosition();
         const auto isMouse = sceneOwnsMouse();
@@ -11465,6 +11554,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 // a friend who isn't solo is shown with how many their party has: with a friend or with a stranger
                 const auto isInParty
                     = f.partySize > 1 and not isInViewerParty and (f.partyId == 0 or f.partyId != panel.viewerTableId);
+                const auto botCount = isInViewerParty ? ownBotCount : f.partyBotCount;
                 const auto pending = panel.invited.find(f.id);
                 const auto isPending = pending != std::end(panel.invited);
                 if (not isInViewerParty and not isPending) {
@@ -11530,6 +11620,19 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOffline); }
                     const auto color = mutedTextColor(LABEL);
                     drawNameAndStatus(age, color, color);
+                } else if ((isInViewerParty or isInParty) and botCount > 0) {
+                    const auto size = isInViewerParty ? static_cast<int>(std::size(ctx().players)) : f.partySize;
+                    const auto status = fmt::format(
+                        fmt::runtime(
+                            ctx().localizeText(
+                                botCount == 1 ? GameText::FriendInPartyWithOneBot : GameText::FriendInPartyWithBots)),
+                        size,
+                        NumberOfPlayers);
+                    if (isIdentityHovered) { ctx().tooltip = status; }
+                    drawNameAndStatus(
+                        status,
+                        getGuiColor(LABEL, TEXT_COLOR_NORMAL),
+                        isInViewerParty ? ownOutlineColor : mutedTextColor(LABEL, rowFill));
                 } else if (isInViewerParty) {
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendInYourParty); }
                     drawNameAndStatus(
@@ -11821,7 +11924,7 @@ auto drawFindFriendsWindow() -> void
     return ctx().isLoggedIn
         and not ctx().isGameStarted
         and not isPractice()
-        and ctx().lobbyAction != Context::LobbyAction::StartPractice
+        and ctx().lobbyAction != Context::LobbyAction::AddBot
         and not ctx().partyPopUp.invitations.empty();
 }
 
@@ -12621,7 +12724,7 @@ auto drawPlayerCircle(
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
     // Match the faded pictures in the friends list without losing the turn ring.
     const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
-    if (player.botNumber != 0) {
+    if (player.isBot) {
         drawBotAvatar(center, radius);
     } else if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
         drawAvatar(*picture, dest, tint(WHITE));
@@ -12675,7 +12778,7 @@ struct PlayerNameLayout {
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> PlayerNameLayout
 {
     const auto trick = animatedTrickCounter(player);
-    const auto name = displayPlayerName(player);
+    const auto& name = player.name;
     const auto textSize = measureGuiText(name);
     const auto isOwn = player.id == ctx().myPlayerId;
     const auto isAtRight = not isOwn and player.id == getOpponentIds().first;
@@ -12732,6 +12835,13 @@ struct PlayerNameLayout {
         pictureCenter = r::Vector2{avatarX, picture.y + pictureRadius};
         pictureTopY = circleMark ? circleMark->y : pictureCenter.y - ringRadius;
         const auto ringEdgeX = isAtRight ? avatarX + ringRadius : avatarX - ringRadius;
+        if (player.isBot) {
+            const auto& font = ctx().fontS;
+            const auto badge = makeBotSeatBadge(font, ctx().fontSizeS());
+            const auto gap = ctx().fontSizeS() * 0.25f;
+            const auto outset = std::max(ringRadius + gap, forehandOutset);
+            drawBotSeatBadge(font, badge, isAtRight ? avatarX + outset : avatarX - outset - badge.size.x, anchor.y);
+        }
         if (not player.disconnected or not hasShift(shift, Shift::Vertical)) { return ringEdgeX; }
         // The badge of an opponent whose connection is gone: on the row of the name, beyond the circle, toward the
         // middle of the table, where nothing else is (the toolbar is above, the trick counter over the cards, the time
@@ -12865,7 +12975,8 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto canMakePracticeOffer() -> bool
 {
-    if (ctx().stage != GameStage::PLAYING
+    if (hasOtherHuman()
+        or ctx().stage != GameStage::PLAYING
         or ctx().isGameFreezed
         or ctx().isDealFinished
         or ctx().practiceReplay.awaitingSnapshot
@@ -13046,7 +13157,7 @@ auto drawOfferButton() -> void
     const auto isPlayerTurnOnBehalfOfSomeone = pref::isPlayerTurnOnBehalfOfSomeone(playerId);
     const auto text = std::invoke([&] {
         if (isPlayerTurnOnBehalfOfSomeone) {
-            const auto playerName = displayPlayerName(ctx().player(ctx().player(playerId).playsOnBehalfOf));
+            const auto& playerName = ctx().player(ctx().player(playerId).playsOnBehalfOf).name;
             return fmt::format("{} {}", ctx().localizeText(GameText::YourTurnFor), playerName);
         }
         return ctx().localizeText(GameText::YourTurn);
@@ -13280,7 +13391,7 @@ auto drawMyHand() -> void
     if (hasOffer) {
         const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
         drawOfferText(
-            displayPlayerName(requester),
+            requester.name,
             isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
     } else if (offerStatus.isVisible) {
         drawOfferText(offerStatus.name, ctx().localizeText(GameText::OfferDeclined));
@@ -13689,7 +13800,7 @@ auto drawWhistingOrMiserMenu() -> void
     const auto bid = std::empty(ranks) ? ctx().bidding.bid : BidsRank[rng::max(ranks)];
     const auto playerName = (std::empty(bid) or std::empty(ctx().bidding.playerId))
         ? std::string{}
-        : displayPlayerName(ctx().player(ctx().bidding.playerId));
+        : ctx().player(ctx().bidding.playerId).name;
     const auto isPassGame = isAllPassGame();
     const auto bidText = isPassGame and ctx().bidding.passRound != 0
         ? ctx().localizeText(GameText::Passing) + prettifyNumber(ctx().bidding.passRound)
@@ -14742,6 +14853,9 @@ auto drawScoreSheetButton() -> void
 auto drawPhrasesButton() -> void
 { drawMenuButton(ctx().phrasesMenu, 5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages); }
 
+[[nodiscard]] auto offerToolbarIndex() -> int
+{ return phrasesAvailable() ? 6 : 5; }
+
 auto drawGoDownButton() -> void
 {
     if (ctx().stage != GameStage::TALON_PICKING or not isMyTurn() or isMiser()) { return; }
@@ -14754,7 +14868,7 @@ auto drawGoDownButton() -> void
         [&] {
             withGuiState(
                 STATE_PRESSED, ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks, [&] {
-                    drawToolbarButton(6, HandshakeIcon, GameText::DownThree, [&] {
+                    drawToolbarButton(offerToolbarIndex(), HandshakeIcon, GameText::DownThree, [&] {
                         ctx().talonDiscardPopUp.isVisible = true;
                         ctx().talonDiscardPopUp.isDownThreeTricks = true;
                     });
@@ -14770,8 +14884,9 @@ auto drawHandshakeOfferButton() -> void
         const auto blocked = gameActionReleaseBlocked() or ctx().gameInput.cardPlay.has_value();
         withGuiState(STATE_DISABLED, blocked, [&] {
             withGuiState(STATE_PRESSED, not blocked and button.isVisible, [&] {
-                drawToolbarButton(
-                    6, HandshakeIcon, GameText::ToolbarMakeOffer, [&] { button.isVisible = not button.isVisible; });
+                drawToolbarButton(offerToolbarIndex(), HandshakeIcon, GameText::ToolbarMakeOffer, [&] {
+                    button.isVisible = not button.isVisible;
+                });
             });
         });
         return;
@@ -14785,7 +14900,7 @@ auto drawHandshakeOfferButton() -> void
         return;
     }
     withGuiState(STATE_DISABLED, not ctx().offerButton.isPossible, [&] {
-        drawMenuButton(ctx().offerButton, 6, HandshakeIcon, GameText::ToolbarMakeOffer);
+        drawMenuButton(ctx().offerButton, offerToolbarIndex(), HandshakeIcon, GameText::ToolbarMakeOffer);
     });
 }
 
@@ -16904,7 +17019,7 @@ auto drawLadder() -> void
         SeasonAwards awards;
     };
     auto rankedPlayers = players()
-        | rv::filter([](const Player& player) { return player.botNumber == 0; })
+        | rv::filter(std::not_fn(&Player::isBot))
         | rv::transform([](const auto& player) { return RankedPlayer{player.name, player.totalMmr, player.awards}; })
         | rng::to_vector;
     rng::sort(rankedPlayers, [](const RankedPlayer& lhs, const RankedPlayer& rhs) {
@@ -17065,7 +17180,7 @@ auto drawPing(const r::Vector2& pos, const Font& font, const float fontSize, con
     if (not voiceAvailable()) { return ids; }
     for (const auto& [playerId, player] : ctx().players) {
         if (playerId == ctx().myPlayerId
-            or player.botNumber != 0
+            or player.isBot
             or not player.subscription
             or rng::contains(ctx().departedPlayers, playerId)) {
             continue;
@@ -17731,7 +17846,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().voiceVolumeMenu); }},
     {.id = WindowId::Phrases,
-     .isOpen = [] { return isTableShown() and not isPractice() and ctx().phrasesMenu.isVisible; },
+     .isOpen = [] { return isTableShown() and phrasesAvailable() and ctx().phrasesMenu.isVisible; },
      .draw =
          [](float) {
              if (isTableShown()) { drawPhrasesMenu(); }
@@ -18121,11 +18236,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawTalonDiscards();
             drawScoreSheetButton();
             drawLastTrickOrTalon();
-            if (isPractice()) {
-                drawPracticeBadge();
-            } else {
-                drawPhrasesButton();
-            }
+            if (isPractice()) { drawPracticeBadge(); }
+            if (phrasesAvailable()) { drawPhrasesButton(); }
             drawHandshakeOfferButton();
             drawGoDownButton();
             drawGamePause();

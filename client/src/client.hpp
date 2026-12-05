@@ -402,20 +402,17 @@ enum class GameLang : std::size_t {
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \
     PREF_X(ScoreboardTitle, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
-    PREF_X(PracticeButton, "PRACTICE WITH BOTS", "ГРАТИ З БОТАМИ", "ИГРАТЬ С БОТАМИ")                                  \
-    PREF_X(PracticeHint, "Two bots. No effect on rating.", "Два боти. Без впливу на рейтинг.", "Два бота. Без влияния на рейтинг.") \
     PREF_X(PracticeLabel, "Practice — Unranked", "Тренування — без рейтингу", "Тренировка — без рейтинга")              \
     PREF_X(PracticeTitle, "PRACTICE", "ТРЕНУВАННЯ", "ТРЕНИРОВКА")                                                       \
-    PREF_X(PracticeStarting, "Starting practice...", "Починаємо тренування...", "Начинаем тренировку...")             \
-    PREF_X(PracticeUnavailable, "Could not start practice.", "Не вдалося почати тренування.", "Не удалось начать тренировку.") \
     PREF_X(PracticeLeaveFailed, "Could not leave practice.", "Не вдалося вийти з тренування.", "Не удалось выйти из тренировки.") \
-    PREF_X(PracticeLeaveButton, "BACK TO LOBBY", "ДО ЛОБІ", "В ЛОББИ")                                                 \
     PREF_X(PracticeLeaveTitle, "LEAVE PRACTICE", "ВИЙТИ З ТРЕНУВАННЯ", "ВЫЙТИ ИЗ ТРЕНИРОВКИ")                           \
     PREF_X(PracticeLeaveQuestion, "End this practice game and return to the lobby?",                                   \
         "Завершити тренування й повернутися до лобі?", "Завершить тренировку и вернуться в лобби?")                     \
-    PREF_X(PracticeBotSeat, "Bot {}", "Бот {}", "Бот {}")                                                              \
+    PREF_X(BotBadge, "Bot", "Бот", "Бот")                                                                              \
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
     PREF_X(ADDFRIEND, "ADD FRIEND", "ДОДАТИ ДРУГА", "ДОБАВИТЬ ДРУГА")                                                  \
+    PREF_X(AddBot, "ADD BOT", "ДОДАТИ БОТА", "ДОБАВИТЬ БОТА")                                                           \
+    PREF_X(AddBotFailed, "Could not add a bot.", "Не вдалося додати бота.", "Не удалось добавить бота.")               \
     PREF_X(FindFriendsTitle, "FIND FRIENDS", "ПОШУК ДРУЗІВ", "ПОИСК ДРУЗЕЙ")                                           \
     PREF_X(PlayerIdLabel, "Your ID", "Ваш ID", "Ваш ID")                                                               \
     PREF_X(FriendIdLabel, "Friend's ID", "ID друга", "ID друга")                                                       \
@@ -441,6 +438,8 @@ enum class GameLang : std::size_t {
     PREF_X(TooltipFriendInParty, "Online | In another party", "У мережі | В іншій групі", "В сети | В другой группе") \
     PREF_X(FriendInYourParty, "In your party", "У вашій групі", "В вашей группе")                                   \
     PREF_X(FriendInParty, "In a party {}/{}", "У групі {}/{}", "В группе {}/{}")                                     \
+    PREF_X(FriendInPartyWithOneBot, "In a party with a bot {}/{}", "У групі з ботом {}/{}", "В группе с ботом {}/{}")  \
+    PREF_X(FriendInPartyWithBots, "In a party with bots {}/{}", "У групі з ботами {}/{}", "В группе с ботами {}/{}")   \
     PREF_X(TooltipFriendDisconnected, "Connection lost", "Зв’язок втрачено", "Связь потеряна")                        \
     PREF_X(TooltipFriendOffline, "Offline | Last seen", "Поза мережею | Був востаннє", "Не в сети | Виден последний раз") \
     PREF_X(LastSeenNever, "never", "ніколи", "никогда")                                                               \
@@ -459,7 +458,7 @@ enum class GameLang : std::size_t {
     PREF_X(CantAddYourself, "You can't add yourself.", "Не можна додати себе.", "Нельзя добавить себя.")               \
     PREF_X(HaveAccountLogIn, "Already have an account? Press Log In.", "Вже є акаунт? Натисніть «Логін».", "Уже есть аккаунт? Нажмите «Логин».")\
     PREF_X(InvitationExpired, "The invitation is no longer valid.", "Запрошення вже недійсне.", "Приглашение уже недействительно.") \
-    PREF_X(InviteOneMoreFriend, "Invite one more friend to play", "Запросіть ще одного друга, щоб грати", "Пригласите ещё одного друга, чтобы играть") \
+    PREF_X(FillLastSeat, "Invite a friend or add a bot", "Запросіть друга або додайте бота", "Пригласите друга или добавьте бота") \
     PREF_X(InviteToParty, "Invite to party", "Запросити до групи", "Пригласить в группу")                              \
     PREF_X(InvitesYouToParty, "{} invites you to a party.", "{} запрошує вас до групи.", "{} приглашает вас в группу.") \
     PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \

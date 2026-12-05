@@ -18,7 +18,7 @@ message PPlayer {
   // the player the message is sent to.
   bool disconnected = 5;
   uint32 reconnect_left_sec = 6; // present only while disconnected
-  bool bot = 7; // a computer-controlled seat in an unranked practice game
+  bool bot = 7; // a computer-controlled seat in a party or an unranked practice game
 }
 
 // What the client of a player is: the browser (the WebAssembly build) or the desktop app
@@ -266,8 +266,7 @@ message ReadyCheck {
   ReadyCheckState state = 2;
 }
 
-// What the players of a table are: a party of friends (a solo player is a party of one), or solo players who look
-// for a match
+// A party (possibly with bots), a match of solo players, or a practice game with bots.
 enum PartyKind {
   PARTY = 0;
   MATCH = 1;
@@ -292,13 +291,14 @@ message Friend {
   string player_id = 1;
   string player_name = 2;
   FriendStatus status = 3;
-  // How many players the party of the friend has, the friend included: more than one when they aren't solo. Zero
-  // when the friend is offline or looks for a match.
+  // How many seats the friend's party occupies, including the friend and any bots. Zero when offline or looking
+  // for a match.
   int32 party_size = 4;
   // Shared by friends at the same party; zero when offline or looking for a match.
   uint64 party_id = 5;
   int32 avatar_version = 6; // as in PPlayer
   int64 last_seen_ago_seconds = 7; // only when offline and the server knows when the last session ended
+  uint32 party_bot_count = 8; // bots included in party_size
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
@@ -445,8 +445,13 @@ message FindMatch {
   bool retry = 2;
 }
 
-// A solo player asks for an unranked table with two bots.
+// Legacy request: a solo player asks to start practice with two bots.
 message StartPractice {
+  string player_id = 1;
+}
+
+// Add one bot to the player's party. A full party starts with the usual ready check.
+message AddBot {
   string player_id = 1;
 }
 

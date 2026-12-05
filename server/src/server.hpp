@@ -408,6 +408,8 @@ struct Table : std::enable_shared_from_this<Table> {
     // A match whose game has started: it takes nobody anymore and starts no other game, and once the game is over
     // its players are told to leave it, each one to be solo again (`sendLeaveMatch`)
     bool isMatchPlayed{};
+    bool isAddingBot{}; // a seat reservation is on its way back from the lobby directory
+    bool legacyPractice{}; // the older StartPractice request returns the client to a solo seat
     std::int32_t practiceGameId{}; // negative, never persisted; distinct within a table
     unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
     std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests
