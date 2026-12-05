@@ -753,15 +753,22 @@ auto drawRankAndSuitText(
 [[nodiscard]] auto contrast(const float a, const float b) -> float
 { return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); }
 
-[[nodiscard]] auto readableTextToward(const Color preferred, const Color fallback, const float background) -> Color
+[[nodiscard]] auto readableTextToward(
+    const Color preferred, const Color fallback, const float background, const float minContrast = 4.5f) -> Color
 {
-    static constexpr auto minContrast = 4.5f; // what WCAG asks of text
     static constexpr auto steps = 10;
     for (auto step = 0; step < steps; ++step) {
         const auto color = ColorLerp(preferred, fallback, static_cast<float>(step) / static_cast<float>(steps));
         if (contrast(luminance(color), background) >= minContrast) { return color; }
     }
     return fallback;
+}
+
+[[nodiscard]] auto contrastingInk(const Color preferred, const Color fill, const float minContrast = 4.5f) -> r::Color
+{
+    const auto background = luminance(fill);
+    const auto fallback = contrast(1.f, background) > contrast(0.f, background) ? WHITE : BLACK;
+    return readableTextToward(preferred, fallback, background, minContrast);
 }
 
 // Text that is meant to be dim but read (the agreements, notes, hints, friends who are away): blend the disabled
@@ -776,9 +783,7 @@ auto drawRankAndSuitText(
 // fill, otherwise move it toward whichever of black or white has more contrast. Hints use solid, muted ink.
 [[nodiscard]] auto fieldTextColor(const Color preferred, const Color under) -> Color
 {
-    const auto background = luminance(under);
-    const auto fallback = contrast(1.f, background) > contrast(0.f, background) ? WHITE : BLACK;
-    auto ink = readableTextToward(preferred, fallback, background);
+    auto ink = contrastingInk(preferred, under);
     ink.a = 255;
     return ink;
 }
@@ -6835,7 +6840,7 @@ inline constexpr auto schemeAccents = std::array{
     SchemeAccents{"dracula", {80, 250, 123, 255}, {255, 184, 108, 255}, {255, 85, 85, 255}},
     SchemeAccents{"amber", {143, 209, 106, 255}, {255, 215, 94, 255}, {255, 95, 86, 255}},
     // a light background: darker colors
-    SchemeAccents{"bluish", {30, 125, 58, 255}, {168, 100, 0, 255}, {198, 40, 40, 255}},
+    SchemeAccents{"bluish", {25, 110, 52, 255}, {168, 100, 0, 255}, {198, 40, 40, 255}},
     SchemeAccents{"cyber", {62, 224, 143, 255}, {255, 188, 81, 255}, {255, 90, 90, 255}},
     SchemeAccents{"dark", {111, 220, 122, 255}, {245, 192, 69, 255}, {255, 97, 97, 255}},
     SchemeAccents{"genesis", {124, 207, 122, 255}, {232, 180, 80, 255}, {236, 98, 98, 255}},
@@ -7051,7 +7056,8 @@ auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
     const auto titleW = std::min(static_cast<float>(GetTextWidth(title.c_str())) + 2.f, box.width - titleInset * 2.f);
     const auto titleBox = r::Rectangle{box.x + titleInset, box.y - titleH * 0.5f, titleW, titleH};
     r::Rectangle{titleBox.x - 4.f, titleBox.y, titleBox.width + 8.f, titleBox.height}.Draw(background);
-    GuiDrawText(title.c_str(), titleBox, TEXT_ALIGN_LEFT, color);
+    const auto ink = disabled ? color : contrastingInk(color, background);
+    GuiDrawText(title.c_str(), titleBox, TEXT_ALIGN_LEFT, ink);
 }
 
 auto drawScrollRail(const r::Rectangle& track, const r::Rectangle& thumb, const GuiState state) -> void
@@ -7230,9 +7236,11 @@ auto drawWelcomeScreen() -> float
     const auto y = VirtualH / 54.f;
     const auto titlePos = r::Vector2{x, y};
     const auto proPos = r::Vector2{x + titleSize.x + proGap, y + titleFontSize * 0.14f};
-    static constexpr auto textColor = Color{248, 248, 248, 255};
-    static constexpr auto shadowTint = Color{189, 147, 249, 255};
-    static constexpr auto proColor = Color{255, 184, 108, 255};
+    // The light scheme needs dark lettering, not the white wordmark on a pale blue fill.
+    const auto isLight = ctx().settingsMenu.loadedColorScheme == "bluish";
+    const auto textColor = isLight ? getGuiColor(LABEL, TEXT_COLOR_NORMAL) : r::Color{248, 248, 248, 255};
+    const auto shadowTint = isLight ? getGuiColor(BORDER_COLOR_NORMAL) : r::Color{189, 147, 249, 255};
+    const auto proColor = isLight ? yellowColor() : r::Color{255, 184, 108, 255};
     static constexpr auto underlineThickness = 4.5f;
     static constexpr auto underlineOffsetY = 5.0f;
     static constexpr auto underlineAngle = 2.83f * std::numbers::pi_v<float> / 180.f;
@@ -7242,12 +7250,6 @@ auto drawWelcomeScreen() -> float
     const auto underlineEndX = proPos.x + proSize.x + underlineExtraWidth;
     const auto underlineRise = (underlineEndX - underlineStartX) * std::tan(underlineAngle);
 
-    // Give the wordmark a backing of the theme's blue on the light theme.
-    if (ctx().settingsMenu.loadedColorScheme == "bluish") {
-        static constexpr auto pad = 16.0f;
-        smooth::fillRoundedRectangle(
-            {x - pad, y, totalWidth + 2.f * pad, titleSize.y}, 0.24f, getGuiColor(BASE_COLOR_NORMAL));
-    }
     ctx().fontL.DrawText(title, titlePos + 4.0f, titleFontSize, FontSpacing, Fade(shadowTint, 0.45f));
     ctx().fontL.DrawText(title, titlePos, titleFontSize, FontSpacing, textColor);
     ctx().fontM.DrawText(proText, proPos + 3.0f, proFontSize, FontSpacing, Fade(proColor, 0.4f));
@@ -9670,17 +9672,6 @@ auto drawProfileWindow() -> void
     }
 }
 
-// The property of a label whose color the name of the player whose turn it is takes, in the scheme
-[[nodiscard]] auto turnNameColorProperty() -> int
-{
-    const auto& scheme = ctx().settingsMenu.loadedColorScheme;
-    if (scheme == "dracula") { return TEXT_COLOR_FOCUSED; }
-    if (scheme == "jungle") { return TEXT_COLOR_PRESSED; }
-    if (scheme == "lavanda") { return BASE_COLOR_FOCUSED; }
-    if (scheme == "bluish") { return TEXT_COLOR_PRESSED; }
-    return BASE_COLOR_PRESSED;
-}
-
 // Who has lost on time or left the game, to everyone at the table: what it costs them in a match (nothing in a party),
 // and that the game ends with the deals played so far. OK under it; Enter and Escape close it too.
 auto drawGameOverWindow() -> void
@@ -9889,14 +9880,18 @@ inline constexpr auto LeagueBadgeMargin = 1; // transparent pixels around the pi
     return LeagueIcon;
 }
 
-// The color of a league, the same in every scheme but the champion's, which is the yellow of the scheme
+// The champion uses the yellow of the scheme. The other metals need darker ink on Bluish.
 [[nodiscard]] auto leagueColor(const League league) -> r::Color
 {
     // by the value of the league, from BRONZE to DIAMOND
     static constexpr auto colors = std::array<::Color, 5>{
         {{205, 127, 50, 255}, {165, 175, 190, 255}, {240, 190, 20, 255}, {38, 190, 180, 255}, {110, 160, 255, 255}}};
+    static constexpr auto darkColors = std::array<::Color, 5>{
+        {{143, 73, 33, 255}, {87, 105, 127, 255}, {126, 99, 0, 255}, {0, 111, 105, 255}, {43, 90, 163, 255}}};
     if (league >= LEAGUE_BRONZE and league <= LEAGUE_DIAMOND) {
-        return colors[static_cast<std::size_t>(league - LEAGUE_BRONZE)];
+        const auto i = static_cast<std::size_t>(league - LEAGUE_BRONZE);
+        const auto isLight = ctx().settingsMenu.loadedColorScheme == "bluish";
+        return isLight ? darkColors[i] : colors[i];
     }
     return yellowColor();
 }
@@ -10200,13 +10195,13 @@ auto drawConnectedPlayers() -> void
     static const auto fontAvatarSize = ctx().fontSizeL() * 1.2f;
     const auto [rectColorDefault, textColorDefault] = std::invoke([&] -> std::pair<r::Color, r::Color> {
         const auto& scheme = ctx().settingsMenu.loadedColorScheme;
-        if (scheme == "genesis") { return {getGuiColor(BORDER_COLOR_DISABLED), getGuiColor(TEXT_COLOR_FOCUSED)}; }
+        if (scheme == "genesis") { return {getGuiColor(BORDER_COLOR_DISABLED), getGuiColor(TEXT_COLOR_NORMAL)}; }
         if (scheme == "amber") { return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(TEXT_COLOR_PRESSED)}; }
         if (scheme == "dark") { return {getGuiColor(BASE_COLOR_FOCUSED), getGuiColor(BASE_COLOR_NORMAL)}; }
         if (scheme == "cyber") { return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(BASE_COLOR_DISABLED)}; }
         if (scheme == "jungle") { return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(BASE_COLOR_NORMAL)}; }
         if (scheme == "lavanda") { return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(BASE_COLOR_NORMAL)}; }
-        if (scheme == "bluish") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(BORDER_COLOR_NORMAL)}; }
+        if (scheme == "bluish") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(TEXT_COLOR_NORMAL)}; }
         return {getGuiColor(TEXT_COLOR_NORMAL), getGuiColor(BASE_COLOR_NORMAL)};
     });
     static constexpr auto avatars = std::array{PREF_MOUSE_FACE, PREF_MONKEY_FACE, PREF_COW_FACE, PREF_CAT_FACE};
@@ -10264,7 +10259,7 @@ auto drawConnectedPlayers() -> void
         const auto& [player, avatar] = playerAndAvatar;
         const auto& [id, name] = player;
         const auto& seat = ctx().player(id);
-        const auto [rectColor, textColor] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
+        const auto [rectColor, preferredInk] = std::invoke([&]() -> std::pair<r::Color, r::Color> {
             const auto& scheme = ctx().settingsMenu.loadedColorScheme;
             const auto state = seat.readyCheckState;
             if (state == ReadyCheckState::ACCEPTED) {
@@ -10274,8 +10269,7 @@ auto drawConnectedPlayers() -> void
                 if (scheme == "dark") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(TEXT_COLOR_FOCUSED)}; }
                 if (scheme == "cyber") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(BASE_COLOR_DISABLED)}; }
                 if (scheme == "jungle") { return {getGuiColor(TEXT_COLOR_FOCUSED), getGuiColor(BASE_COLOR_NORMAL)}; }
-                if (scheme == "lavanda") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(BASE_COLOR_NORMAL)}; }
-                if (scheme == "bluish") { return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(TEXT_COLOR_PRESSED)}; }
+                if (scheme == "bluish") { return {greenColor(), r::Color::White()}; }
                 return {getGuiColor(BASE_COLOR_PRESSED), getGuiColor(TEXT_COLOR_PRESSED)};
             }
             if (state == ReadyCheckState::DECLINED) {
@@ -10286,6 +10280,7 @@ auto drawConnectedPlayers() -> void
             }
             return {rectColorDefault, textColorDefault};
         });
+        const auto textColor = contrastingInk(preferredInk, rectColor);
         const auto& [badge, nameSize, nameWithBadgeW] = names[static_cast<std::size_t>(i)];
         const auto lineW = areStarsBeside ? nameWithBadgeW : nameSize.x;
         const auto namePos = r::Vector2{x + (tileW - lineW) / 2.0f, y + maxSide - pad - nameSize.y};
@@ -11742,12 +11737,11 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     return getGuiColor(property);
 }
 
-// The end of the turn is near
-// Dark text on a light fill, white on a dark one
+// The tiny digits in a colored clock pill need the stronger of light and dark ink.
 [[nodiscard]] auto textColorOn(const r::Color fill) -> r::Color
 {
-    const auto luminance = (0.299f * fill.r + 0.587f * fill.g + 0.114f * fill.b) / 255.f;
-    return luminance > 0.55f ? r::Color{24, 24, 24} : r::Color::White();
+    const auto background = luminance(fill);
+    return contrast(1.f, background) > contrast(0.f, background) ? r::Color::White() : r::Color::Black();
 }
 
 // The seconds as the clocks show them, m:ss, rounded up: 0:00 only once the time is over
@@ -11887,34 +11881,28 @@ auto drawTimeBadge(const Player& player, const r::Vector2 center, const float ra
     const auto neutralText = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
     const auto bonusFill = look.isBonus ? look.color : neutralFill;
     smooth::fillRoundedRectangle(box, 1.f, bonusFill);
-    const auto held = [&](const r::Color color) { return look.isHeld ? r::Color{Fade(color, 0.7f)} : color; };
     const auto bonusTextColor = std::invoke([&] -> r::Color {
-        if (look.isBonus) { return textColorOn(look.color); }
-        if (hasNoBonus) { return redColor(); }
-        return Fade(neutralText, look.isActing ? 0.9f : 0.7f);
+        if (look.isBonus) { return textColorOn(ColorAlphaBlend(getGuiColor(BACKGROUND_COLOR), bonusFill, WHITE)); }
+        if (hasNoBonus) { return contrastingInk(redColor(), bonusFill); }
+        const auto dimmed = ColorAlphaBlend(bonusFill, Fade(neutralText, look.isActing ? 0.9f : 0.7f), WHITE);
+        return readableTextToward(dimmed, neutralText, luminance(bonusFill));
     });
-    const auto iconColor = look.isBonus or hasNoBonus ? bonusTextColor : r::Color{Fade(neutralText, 0.55f)};
     const auto midY = box.y + height * 0.5f;
     if (showsTurn) {
-        // the turn: a capsule of its own at the left, in the color of the ring
+        // The ring pulses as time runs out; the pill stays steady so its digits keep the same contrast.
         const auto turnBox = r::Rectangle{box.x, box.y, turnW, height};
-        const auto pulse = look.pulse * 0.25f;
-        smooth::fillRoundedRectangle(turnBox, 1.f, ColorBrightness(look.color, pulse));
+        smooth::fillRoundedRectangle(turnBox, 1.f, look.color);
         font.DrawText(
             turnText,
             {turnBox.x + padX, midY - turnTextSize.y * 0.5f},
             size,
             FontSpacing,
-            held(textColorOn(look.color)));
+            textColorOn(ColorAlphaBlend(bonusFill, look.color, WHITE)));
     }
     const auto bonusX = box.x + turnW + padX;
-    icons.DrawText(icon, {bonusX, midY - iconExtent.y * 0.5f}, iconSize, 0.f, held(iconColor));
+    icons.DrawText(icon, {bonusX, midY - iconExtent.y * 0.5f}, iconSize, 0.f, bonusTextColor);
     font.DrawText(
-        bonusText,
-        {bonusX + iconExtent.x + iconGap, midY - bonusTextSize.y * 0.5f},
-        size,
-        FontSpacing,
-        held(bonusTextColor));
+        bonusText, {bonusX + iconExtent.x + iconGap, midY - bonusTextSize.y * 0.5f}, size, FontSpacing, bonusTextColor);
     // what the parts are, not the times they show
     if (sceneOwnsMouse()) {
         const auto mouse = r::Mouse::GetPosition();
@@ -12232,7 +12220,6 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto drawPlayerName(const r::Vector2& pos, const Player& player, const Shift shift) -> PlayerNameLayout
 {
-    const auto turnColor = turnNameColorProperty();
     const auto trick = animatedTrickCounter(player);
     const auto textSize = measureGuiText(player.name);
     // The name of an opponent is centered over their cards, at the edge of the screen. A long one is moved toward the
@@ -12243,10 +12230,10 @@ struct PlayerNameLayout {
         if (player.id == getOpponentIds().first) { return r::Vector2{std::max(pos.x, BorderMargin + halfW), pos.y}; }
         return r::Vector2{std::min(pos.x, VirtualW - BorderMargin - halfW), pos.y};
     });
-    // in the color of the turn as long as the ring of the turn is on (drawPlayerCircle)
+    // The turn keeps its green name; only the ring and badge change as the time runs down.
     const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed and not ctx().isGameOver;
-    auto anchor = withGuiStyle(
-        LABEL, TEXT_COLOR_NORMAL, turnColor, isTurn, [&] { return drawGameText(namePos, player.name, shift).second; });
+    const auto drawName = [&] { return drawGameText(namePos, player.name, shift).second; };
+    auto anchor = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(greenColor()), drawName) : drawName();
     // over the own name, or over the middle of the cards of the opponent, even when their name is moved to stay on the
     // screen
     const auto trickAnchor = hasShift(shift, Shift::Horizont) ? anchor : r::Vector2{pos.x, anchor.y};
@@ -12985,10 +12972,8 @@ auto drawBiddingMenu() -> void
                 return r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
             });
             const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-            drawRoundedButtonSurface(
-                cell,
-                getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state)),
-                getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state)));
+            const auto fill = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
+            drawRoundedButtonSurface(cell, fill, getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state)));
             const auto showPassRound = bid == PREF_PASS
                 and ctx().bidding.passRound > 0
                 and rng::all_of(players() | rv::transform(&Player::bid), [](const std::string_view playerBid) {
@@ -13002,7 +12987,9 @@ auto drawBiddingMenu() -> void
             const auto textX = cell.x + (cell.width - textSize.x) * 0.5f;
             const auto textY = cell.y + (cell.height - textSize.y) * 0.5f;
             if (isRedSuit(text)) {
-                const auto suitColor = state == STATE_DISABLED ? redColor().Alpha(0.4f) : redColor();
+                const auto suitColor = state == STATE_DISABLED
+                    ? contrastingInk(ColorAlphaBlend(fill, Fade(redColor(), 0.4f), WHITE), fill, 2.5f)
+                    : contrastingInk(redColor(), fill, 3.f);
                 drawRankAndSuitText(text, ctx().fontM, ctx().fontSizeM(), {textX, textY}, textColor, suitColor);
             } else {
                 ctx().fontM.DrawText(text, {textX, textY}, ctx().fontSizeM(), FontSpacing, textColor);
@@ -16226,6 +16213,8 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         const auto left = windowBox.x + pad;
         const auto right = windowBox.x + windowBox.width - pad;
         const auto textColor = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+        const auto background = getGuiColor(BACKGROUND_COLOR);
+        const auto captionColor = mutedTextColor(LABEL, background);
         // a caption over a group of rows
         const auto drawCaption = [&](const std::string& caption, const float y) {
             ctx().fontS.DrawText(
@@ -16233,23 +16222,24 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 {left, y + (captionH - measureGuiText(caption).y) * 0.5f},
                 ctx().fontSizeS(),
                 FontSpacing,
-                Fade(textColor, 0.6f));
+                captionColor);
         };
         // the rows end at `rowRight`: the view of the scroll panel is narrower than the window by its scroll bar
         const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
-            if (row.isOwn) {
-                DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, Fade(textColor, 0.1f));
-            }
+            const auto highlight = Fade(textColor, 0.1f);
+            if (row.isOwn) { DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, highlight); }
+            const auto fill = row.isOwn ? r::Color{ColorAlphaBlend(background, highlight, WHITE)} : background;
             const auto centerY = y + rowH * 0.5f;
             // the place in the color of the league it would get if the season ended now (the badge after the name is
             // of the finished seasons)
             // a bar at the left edge of the row and the place, in the color of that league
             const auto barX = left;
             if (row.live != LEAGUE_NONE) {
-                smooth::fillRoundedRectangle({barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, leagueColor(row.live));
+                const auto barColor = contrastingInk(leagueColor(row.live), fill, 3.f);
+                smooth::fillRoundedRectangle({barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, barColor);
             }
             const auto placeSize = measureGuiText(row.place);
-            const auto placeColor = row.live != LEAGUE_NONE ? leagueColor(row.live) : textColor;
+            const auto placeColor = row.live != LEAGUE_NONE ? contrastingInk(leagueColor(row.live), fill) : textColor;
             const auto placeX = left + barRoom;
             ctx().fontS.DrawText(
                 row.place, {placeX, centerY - placeSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, placeColor);
@@ -16267,7 +16257,9 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 }
             }
             const auto mmrSize = measureGuiText(row.mmr);
-            const auto mmrColor = row.mmrValue > 0 ? greenColor() : (row.mmrValue < 0 ? redColor() : textColor);
+            const auto mmrColor = row.mmrValue > 0 ? contrastingInk(greenColor(), fill)
+                : row.mmrValue < 0                 ? contrastingInk(redColor(), fill)
+                                                   : textColor;
             ctx().fontS.DrawText(
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
@@ -16316,7 +16308,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 {left, y + (rowH - measureGuiText(footer).y) * 0.5f},
                 ctx().fontSizeS(),
                 FontSpacing,
-                own == LEAGUE_NONE ? textColor : leagueColor(own));
+                own == LEAGUE_NONE ? textColor : contrastingInk(leagueColor(own), background));
             y += rowH;
         }
         // the player and the others at the table
