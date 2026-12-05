@@ -1772,19 +1772,7 @@ struct PartyInvitation {
     PlayerName fromName;
     PartyInviteKind kind{};
     std::uint64_t joinRequestId{};
-};
-
-// The invitations to the parties of the friends, the oldest is shown
-struct PartyInvitePopUp {
-    std::deque<PartyInvitation> invitations;
-    bool dismissedBeforeRedraw{};
-    bool dismissedDuringPress{}; // the release must not answer the next item shown in the same window
-
-    auto dismissIf(const auto& shouldDismiss) -> void
-    {
-        if (not invitations.empty() and shouldDismiss(invitations.front())) { dismissedBeforeRedraw = true; }
-        std::erase_if(invitations, shouldDismiss);
-    }
+    std::uint64_t itemId{};
 };
 
 // A localized message with a slot for a player name, rather than a name to find in the finished text
@@ -1800,6 +1788,7 @@ struct PartyNotice {
     PartyNoticeText text;
     double visibleUntil{};
     GameText title = GameText::PARTY;
+    std::uint64_t itemId{};
 
     [[nodiscard]] auto hasText() const -> bool
     {
@@ -1809,6 +1798,21 @@ struct PartyNotice {
 
     auto clear() -> void
     { *this = {}; }
+};
+
+// One window for the oldest invitation or a notice. Only the PARTY messages share the movable lobby position.
+struct PartyPopUp {
+    std::deque<PartyInvitation> invitations;
+    PartyNotice notice;
+    std::uint64_t latestItem{};
+    std::uint64_t drawnItem{}; // which item was on screen when the next press or release came
+    bool replacedDuringPress{};
+
+    static constexpr auto windowBoxW = roundedWindowUi::MessageBoxW;
+    bool isPlaced{};
+    bool moving{};
+    r::Vector2 grabOffset{};
+    r::Vector2 windowBoxPos{};
 };
 
 struct StartGameButton {
@@ -2333,8 +2337,7 @@ struct Context {
     std::vector<PlayerId> departedPlayers;
     FriendsPanel friendsPanel;
     FindFriendsWindow findFriendsWindow;
-    PartyInvitePopUp partyInvitePopUp;
-    PartyNotice partyNotice;
+    PartyPopUp partyPopUp;
     float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
     float titleBottom{}; // where the title of the game (PREFERANS) ends, in the lobby
     float lobbyButtonsTop{}; // where the buttons under the players of the lobby start (FIND MATCH, PLAY), 0 before
@@ -2515,7 +2518,7 @@ auto raiseWindow(const WindowId id) -> void
     const auto& windows = ctx().windows;
     return not windows.isDragging
         and windows.hovered == id
-        and (id != WindowId::PartyPopUp or not ctx().partyInvitePopUp.dismissedDuringPress)
+        and (id != WindowId::PartyPopUp or not ctx().partyPopUp.replacedDuringPress)
         and (not windows.isLeftGestureActive or windows.leftPressOwner == id);
 }
 
@@ -4835,8 +4838,7 @@ auto finishLogin(auto& response) -> void
     updateScoreboardTable();
     ctx().friendsPanel.clear();
     ctx().findFriendsWindow.hide();
-    ctx().partyInvitePopUp = {};
-    ctx().partyNotice.clear();
+    ctx().partyPopUp = {};
     repeatPingPong();
     ctx().isLoggedIn = true;
     // who the friends are, also for a player who comes back to a game: the players at the table who aren't friends
@@ -5423,7 +5425,12 @@ auto showPartyNotice(PartyNoticeText text, const GameText title = GameText::PART
         const auto& named = std::get<PlayerNoticeText>(text);
         PREF_D("{}", fmt::format(fmt::runtime(ctx().localizeText(named.format)), named.name));
     }
-    ctx().partyNotice = {.text = std::move(text), .visibleUntil = ctx().window.GetTime() + ShownFor, .title = title};
+    auto& popUp = ctx().partyPopUp;
+    popUp.notice
+        = {.text = std::move(text),
+           .visibleUntil = ctx().window.GetTime() + ShownFor,
+           .title = title,
+           .itemId = ++popUp.latestItem};
 }
 
 auto showFriendsNotice(PartyNoticeText text) -> void
@@ -5548,7 +5555,7 @@ auto handleFriends(const Message& msg) -> void
             or f->status == FriendStatus::OFFLINE
             or (f->status == FriendStatus::DISCONNECTED and entry.second.kind == PartyInviteKind::JOIN_REQUEST);
     });
-    ctx().partyInvitePopUp.dismissIf([&](const PartyInvitation& item) {
+    std::erase_if(ctx().partyPopUp.invitations, [&](const PartyInvitation& item) {
         if (item.kind != PartyInviteKind::JOIN_REQUEST) { return false; }
         const auto before = rng::find(oldFriends, item.fromId, &FriendEntry::id);
         const auto after = rng::find(panel.friends, item.fromId, &FriendEntry::id);
@@ -5655,7 +5662,7 @@ auto handlePartyInvite(const Message& msg) -> void
 {
     const auto invite = makeMethod<PartyInvite>(msg);
     if (not invite) { return; }
-    auto& popUp = ctx().partyInvitePopUp;
+    auto& popUp = ctx().partyPopUp;
     const auto fromId = PlayerId{invite->from_player_id()};
     const auto kind = invite->kind();
     const auto joinRequestId = invite->join_request_id();
@@ -5676,17 +5683,15 @@ auto handlePartyInvite(const Message& msg) -> void
         .fromId = fromId,
         .fromName = PlayerName{invite->from_player_name()},
         .kind = kind,
-        .joinRequestId = joinRequestId};
+        .joinRequestId = joinRequestId,
+        .itemId = ++popUp.latestItem};
     auto& invitations = popUp.invitations;
     if (const auto it = rng::find_if(
             invitations,
             [&](const PartyInvitation& pending) { return pending.fromId == fromId and pending.kind == kind; });
         it != std::end(invitations)) {
-        // The server keeps only the latest request from a friend. Don't let a press on the old one answer the new one.
-        if (kind == PartyInviteKind::JOIN_REQUEST and it->joinRequestId != joinRequestId) {
-            if (it == std::begin(invitations)) { popUp.dismissedBeforeRedraw = true; }
-            *it = std::move(item);
-        }
+        // The server keeps only the latest request from a friend.
+        if (kind == PartyInviteKind::JOIN_REQUEST and it->joinRequestId != joinRequestId) { *it = std::move(item); }
         return;
     }
     invitations.push_back(std::move(item));
@@ -5698,7 +5703,7 @@ auto handleCancelPartyInvite(const Message& msg) -> void
     if (not cancel or cancel->to_player_id() != ctx().myPlayerId) { return; }
     const auto kind = cancel->kind();
     if (kind != PartyInviteKind::INVITE and kind != PartyInviteKind::JOIN_REQUEST) { return; }
-    ctx().partyInvitePopUp.dismissIf([&](const PartyInvitation& item) {
+    std::erase_if(ctx().partyPopUp.invitations, [&](const PartyInvitation& item) {
         return item.fromId == cancel->from_player_id()
             and item.kind == kind
             and (kind != PartyInviteKind::JOIN_REQUEST or item.joinRequestId == cancel->join_request_id());
@@ -6748,8 +6753,9 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     std::erase_if(ctx().friendsPanel.invited, [](const auto& entry) {
         return entry.second.kind == PartyInviteKind::JOIN_REQUEST;
     });
-    ctx().partyInvitePopUp.dismissIf(
-        [](const PartyInvitation& item) { return item.kind == PartyInviteKind::JOIN_REQUEST; });
+    std::erase_if(ctx().partyPopUp.invitations, [](const PartyInvitation& item) {
+        return item.kind == PartyInviteKind::JOIN_REQUEST;
+    });
     auto& pause = ctx().gamePause;
     pause.needsSnapshot = pause.hasState;
     pause.suppressActionRelease = true;
@@ -11441,17 +11447,38 @@ auto drawFindFriendsWindow() -> void
     std::erase_if(window.requestMotion, [](const auto& entry) { return not entry.second.isDrawn; });
 }
 
-// The refusal of ABANDON GAME is the only notice told at the table; the others wait for the lobby
-[[nodiscard]] auto isLeaveRefusal() -> bool
-{ return ctx().partyNotice.title == GameText::AbandonGameTitle; }
+// Invitations wait for the lobby and take precedence over notices.
+[[nodiscard]] auto isPartyInvitationShown() -> bool
+{ return ctx().isLoggedIn and not ctx().isGameStarted and not ctx().partyPopUp.invitations.empty(); }
 
-// at the table there is no place between the title and the players: where its decisions are
-[[nodiscard]] auto partyPopUpRect() -> r::Rectangle
-{ return ctx().isGameStarted ? tableMessageBoxRect() : lobbyPopUpRect(); }
-
-auto drawPartyPopUp(const auto& message, const std::string& buttons, const GameText titleText = GameText::PARTY) -> int
+// The refusal of ABANDON GAME is the only notice told at the table; the others wait for the lobby.
+[[nodiscard]] auto isPartyNoticeShown() -> bool
 {
-    const auto rect = partyPopUpRect();
+    const auto& notice = ctx().partyPopUp.notice;
+    return ctx().isLoggedIn
+        and notice.hasText()
+        and ctx().window.GetTime() < notice.visibleUntil
+        and (notice.title == GameText::AbandonGameTitle) == ctx().isGameStarted
+        and not isPartyInvitationShown();
+}
+
+[[nodiscard]] auto partyPopUpItem() -> std::uint64_t
+{
+    const auto& popUp = ctx().partyPopUp;
+    if (isPartyInvitationShown()) { return popUp.invitations.front().itemId; }
+    return isPartyNoticeShown() ? popUp.notice.itemId : 0;
+}
+
+auto drawPartyPopUpMessage(const auto& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
+    -> int
+{
+    auto rect = ctx().isGameStarted ? tableMessageBoxRect() : lobbyPopUpRect();
+    if (titleText == GameText::PARTY) {
+        auto& popUp = ctx().partyPopUp;
+        if (not std::exchange(popUp.isPlaced, true)) { popUp.windowBoxPos = r::Vector2{rect.x, rect.y}; }
+        rect.x = popUp.windowBoxPos.x;
+        rect.y = popUp.windowBoxPos.y;
+    }
     const auto icon = titleText == GameText::AbandonGameTitle ? AbandonGameIcon : HandshakeIcon;
     return withGuiFont(ctx().fontS, [&] {
         if constexpr (std::same_as<decltype(message), const PlayerNoticeText&>) {
@@ -11469,21 +11496,19 @@ auto drawPartyPopUp(const auto& message, const std::string& buttons, const GameT
 // A friend invites the player to their party: the player accepts or declines
 auto drawPartyInvitePopUp() -> void
 {
-    auto& invitations = ctx().partyInvitePopUp.invitations;
-    if (not ctx().isLoggedIn) {
-        invitations.clear();
-        return;
-    }
-    // not during a game: the server doesn't pass invitations on then, and the ones that came before wait
-    if (std::empty(invitations) or ctx().isGameStarted) { return; }
-    const auto& [fromId, fromName, kind, joinRequestId] = invitations.front();
+    auto& popUp = ctx().partyPopUp;
+    auto& invitations = popUp.invitations;
+    const auto& [fromId, fromName, kind, joinRequestId, itemId] = invitations.front();
     const auto isJoinRequest = kind == PartyInviteKind::JOIN_REQUEST;
     const auto message
         = PlayerNoticeText{isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty, fromName};
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::ACCEPT), ctx().localizeText(GameText::DECLINE));
-    const auto clicked = drawPartyPopUp(message, buttons);
-    if (clicked == PREF_NO_CLICK) { return; }
+    const auto clicked = drawPartyPopUpMessage(message, buttons);
+    if (clicked == PREF_NO_CLICK) {
+        popUp.drawnItem = itemId;
+        return;
+    }
     // the first button accepts; the second one and the cross of the window decline
     const auto isAccepted = clicked == PREF_OK_CLICK;
     if (isJoinRequest and isAccepted) {
@@ -11496,26 +11521,34 @@ auto drawPartyInvitePopUp() -> void
     invitations.pop_front();
 }
 
-auto drawPartyNotice() -> void
+auto drawPartyPopUp() -> void
 {
-    auto& notice = ctx().partyNotice;
-    if (not notice.hasText()) { return; }
-    if (not ctx().isLoggedIn or ctx().window.GetTime() >= notice.visibleUntil) {
+    auto& popUp = ctx().partyPopUp;
+    popUp.drawnItem = 0;
+    auto& notice = popUp.notice;
+    if (not ctx().isLoggedIn) {
+        popUp.invitations.clear();
         notice.clear();
         return;
     }
-    // the refusal goes with its game; the other notices wait for the lobby
-    if (isLeaveRefusal() != ctx().isGameStarted) {
-        if (isLeaveRefusal()) { notice.clear(); }
+    if (notice.hasText()
+        and (ctx().window.GetTime() >= notice.visibleUntil or (notice.title == GameText::AbandonGameTitle and not ctx().isGameStarted))) {
+        notice.clear();
+    }
+    // Draw only one item: a release on the last invitation must not also click the notice behind it.
+    if (isPartyInvitationShown()) {
+        drawPartyInvitePopUp();
         return;
     }
-    // an invitation is answered first
-    if (not std::empty(ctx().partyInvitePopUp.invitations) and not ctx().isGameStarted) { return; }
+    if (not isPartyNoticeShown()) { return; }
     const auto buttons = ctx().localizeText(GameText::Ok);
     const auto clicked
-        = std::visit([&](const auto& text) { return drawPartyPopUp(text, buttons, notice.title); }, notice.text);
-    if (clicked == PREF_NO_CLICK) { return; }
-    notice.clear();
+        = std::visit([&](const auto& text) { return drawPartyPopUpMessage(text, buttons, notice.title); }, notice.text);
+    if (clicked == PREF_NO_CLICK) {
+        popUp.drawnItem = notice.itemId;
+    } else {
+        notice.clear();
+    }
 }
 
 [[nodiscard]] auto isCardPlayable(const std::list<const Card*>& hand, const CardNameView clickedCardName) -> bool
@@ -17265,17 +17298,14 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          },
      .takesKeys = true}, // Enter is OK
     {.id = WindowId::PartyPopUp,
-     .isOpen =
-         [] {
-             if (not ctx().isLoggedIn) { return false; }
-             if (ctx().isGameStarted) { return isLeaveRefusal(); }
-             return not std::empty(ctx().partyInvitePopUp.invitations) or ctx().partyNotice.hasText();
-         },
-     .draw =
-         [](float) {
-             drawPartyInvitePopUp();
-             drawPartyNotice(); // when there is no invitation
-         }},
+     .isOpen = [] { return partyPopUpItem() != 0; },
+     .draw = [](float) { drawPartyPopUp(); },
+     .drag = []() -> std::optional<WindowDrag> {
+         if (isPartyInvitationShown() or (isPartyNoticeShown() and ctx().partyPopUp.notice.title == GameText::PARTY)) {
+             return windowDrag(ctx().partyPopUp);
+         }
+         return std::nullopt;
+     }},
     {.id = WindowId::Announcement,
      .isOpen = [] { return ctx().announcementWindow.isShownNow(ctx().isLoggedIn); },
      .draw = [](float) { drawAnnouncementWindow(); },
@@ -17360,10 +17390,10 @@ auto beginWindowFrame() -> void
         }
     }
     const auto mouse = r::Mouse::GetPosition();
-    auto& partyPopUp = ctx().partyInvitePopUp;
-    const auto wasDismissed = std::exchange(partyPopUp.dismissedBeforeRedraw, false);
-    // The old invitation can still be on screen when the network withdrawal and the next press arrive together.
-    const auto pointsAtDismissed = wasDismissed and windowUnderMouse(mouse) == WindowId::PartyPopUp;
+    auto& partyPopUp = ctx().partyPopUp;
+    const auto wasReplaced = partyPopUp.drawnItem != 0 and partyPopUp.drawnItem != partyPopUpItem();
+    // The old item can still be on screen when it changes or expires and the next press arrives together.
+    const auto pointsAtReplaced = wasReplaced and windowUnderMouse(mouse) == WindowId::PartyPopUp;
     updateOpenWindows();
 
     stack.isMouseActive = isMouseUsed();
@@ -17372,7 +17402,7 @@ auto beginWindowFrame() -> void
     const auto isReleased = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     stack.isLeftGestureActive = isPressed or r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) or isReleased;
     if (isPressed or not stack.isLeftGestureActive) {
-        partyPopUp.dismissedDuringPress = false;
+        partyPopUp.replacedDuringPress = false;
         ctx().friendsPanel.invitePress.reset();
         ctx().friendsPanel.removePress.reset();
         ctx().friendsPanel.requestPress.reset();
@@ -17381,11 +17411,14 @@ auto beginWindowFrame() -> void
     if (isPressed) {
         ctx().gamePause.suppressActionRelease = gameActionBlocked();
         ctx().gamePause.pressedId.reset();
-        stack.leftPressOwner = pointsAtDismissed ? std::optional{WindowId::PartyPopUp} : stack.hovered;
-        if (stack.leftPressOwner) { raiseWindow(*stack.leftPressOwner); }
+        stack.leftPressOwner = pointsAtReplaced ? std::optional{WindowId::PartyPopUp} : stack.hovered;
+        if (stack.leftPressOwner and not pointsAtReplaced) { raiseWindow(*stack.leftPressOwner); }
     }
-    if (wasDismissed and stack.isLeftGestureActive and stack.leftPressOwner == WindowId::PartyPopUp) {
-        partyPopUp.dismissedDuringPress = true;
+    if (wasReplaced) {
+        partyPopUp.moving = false;
+        if (stack.isLeftGestureActive and stack.leftPressOwner == WindowId::PartyPopUp) {
+            partyPopUp.replacedDuringPress = true;
+        }
     }
     // a window that is closed is not moved anymore
     auto wasDragging = false;
@@ -17395,7 +17428,7 @@ auto beginWindowFrame() -> void
             wasDragging = wasDragging or *drag->moving;
         }
     }
-    if (isPressed and stack.hovered and not wasDragging) {
+    if (isPressed and stack.hovered and not wasDragging and not partyPopUp.replacedDuringPress) {
         if (const auto& window = windowEntry(*stack.hovered); window.drag) {
             if (const auto drag = window.drag(); drag and mouse.CheckCollision(titleBarRect(*drag))) {
                 *drag->moving = true;
