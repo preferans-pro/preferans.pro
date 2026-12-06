@@ -116,7 +116,22 @@ namespace open_whist {
 // Call only for a voluntary choice by the whister; `partnerWhist` is the other defender's actual public choice.
 // The declarer picked up a shown talon when nonzero, otherwise the talon stays hidden. Six paired deals and a
 // one-standard-error advantage are required; insufficient evidence conservatively chooses closed.
-[[nodiscard]] inline auto chooseOpenWhist(
+struct OpenWhistForecast {
+    int samples{};
+    int openOk{};
+    int closedOk{};
+    double sum{};
+    double squares{};
+    [[nodiscard]] auto chooseOpen() const -> bool
+    {
+        if (samples < 6) { return false; }
+        const auto mean = sum / samples;
+        const auto variance = std::max(0.0, (squares - sum * sum / samples) / (samples - 1));
+        return mean > std::sqrt(variance / samples);
+    }
+};
+
+[[nodiscard]] inline auto forecastOpenWhist(
     const Cards hand,
     const int seat,
     const int declarer,
@@ -125,7 +140,7 @@ namespace open_whist {
     const Cards talon,
     const Whist partnerWhist,
     const Budget& budget,
-    const std::uint64_t seed) -> bool
+    const std::uint64_t seed) -> OpenWhistForecast
 {
     if (seat < 0
         or seat >= Seats
@@ -142,7 +157,7 @@ namespace open_whist {
         or contract.trump < NoSuit
         or contract.trump > 3
         or partnerWhist != Whist::Pass) {
-        return false;
+        return {};
     }
     auto k = Knowledge{};
     k.known[static_cast<std::size_t>(seat)] = hand;
@@ -157,12 +172,11 @@ namespace open_whist {
     auto whist = std::array<Whist, Seats>{};
     whist[static_cast<std::size_t>(seat)] = Whist::Whist;
     whist[static_cast<std::size_t>(Seats - seat - declarer)] = partnerWhist;
-    auto n = 0;
-    auto sum = 0.0;
-    auto squares = 0.0;
+    auto result = OpenWhistForecast{};
     // Bound even a test's unlimited deadline. Check the actual deadline regardless of Budget::minSamples.
     const auto limit = std::min(budget.maxSamples, 64);
-    while (n < limit and std::chrono::steady_clock::now() < budget.deadline) {
+    while (result.samples < limit and std::chrono::steady_clock::now() < budget.deadline) {
+        if (budget.serial and budget.serial->load(std::memory_order_relaxed) != budget.expected) { break; }
         auto layout = sample(k, rng);
         if (not layout) { break; }
         if (talon != 0) {
@@ -177,16 +191,28 @@ namespace open_whist {
             = open_whist::rollout(*layout, declarer, forehand, contract.trump, true, talon != 0, budget.deadline);
         if (not closed or not open) { break; }
         const auto me = static_cast<std::size_t>(seat);
-        const auto delta = values(contractOutcome(contract, declarer, whist, *open))[me]
-            - values(contractOutcome(contract, declarer, whist, *closed))[me];
-        sum += delta;
-        squares += delta * delta;
-        ++n;
+        const auto openOut = contractOutcome(contract, declarer, whist, *open);
+        const auto closedOut = contractOutcome(contract, declarer, whist, *closed);
+        if (openOut.dump[me] == 0.0) { ++result.openOk; }
+        if (closedOut.dump[me] == 0.0) { ++result.closedOk; }
+        const auto delta = values(openOut)[me] - values(closedOut)[me];
+        result.sum += delta;
+        result.squares += delta * delta;
+        ++result.samples;
     }
-    if (n < 6) { return false; }
-    const auto mean = sum / n;
-    const auto variance = std::max(0.0, (squares - sum * sum / n) / (n - 1));
-    return mean > std::sqrt(variance / n);
+    return result;
 }
+
+[[nodiscard]] inline auto chooseOpenWhist(
+    const Cards hand,
+    const int seat,
+    const int declarer,
+    const int forehand,
+    const Contract contract,
+    const Cards talon,
+    const Whist partnerWhist,
+    const Budget& budget,
+    const std::uint64_t seed) -> bool
+{ return forecastOpenWhist(hand, seat, declarer, forehand, contract, talon, partnerWhist, budget, seed).chooseOpen(); }
 
 } // namespace pref::bot

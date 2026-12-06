@@ -3,6 +3,7 @@
 
 // The practice bots: the rules they play by, the exact play of a known deal, what a seat may know, and their decisions.
 
+#include "bot_odds.hpp"
 #include "bot_offer.hpp"
 #include "bot_turn.hpp"
 #include "common/common.hpp"
@@ -554,6 +555,14 @@ TEST_CASE("certified misère keeps its guarantee through bidding, talon and play
     auto secondHandBids = biddingTurn(noSafeLead);
     secondHandBids.forehand = 1;
     CHECK(as<Bidding>(decision(secondHandBids)).bid() == PREF_MISER);
+    // the odds shown to a player discard as the bot does, so a certain misère is made in every deal
+    auto oddsTurn = biddingTurn(hand);
+    oddsTurn.samples = 12;
+    const auto odds = evaluateDecisionOdds(oddsTurn);
+    const auto miserOdds
+        = std::ranges::find_if(odds.options(), [](const auto& option) { return option.key() == PREF_MISER; });
+    REQUIRE(miserOdds != odds.options().end());
+    CHECK(miserOdds->percent() == 100);
 
     auto state = DealState{};
     state.ids = {"a", "b", "c"};
@@ -827,6 +836,14 @@ TEST_CASE("bot defence scores half-whist and trust", "[bot]")
     const auto override = WhistForecast{{{.declarerTricks = 5, .mine = 0, .partner = 4}}};
     CHECK(halfWhistValue(override, six, 1, 0) == defenceValue(override, six, 1, 0, Whist::Pass, Whist::Whist));
     CHECK(halfWhistValue(override, six, 1, 0) != defenceValue(override, six, 1, 0, Whist::HalfWhist, Whist::Pass));
+    // The odds of a half-whist score each sample by it: an override makes the player a passer, not a whister
+    CHECK(halfWhistSampleValue(made.samples.front(), six, 1, 0) == half);
+    CHECK(
+        halfWhistSampleValue(override.samples.front(), six, 1, 0)
+        == defenceValue(override, six, 1, 0, Whist::Pass, Whist::Whist));
+    CHECK(
+        halfWhistSampleValue(override.samples.front(), six, 1, 0)
+        != defenceValue(override, six, 1, 0, Whist::Whist, Whist::Pass));
     // A half-whist is paid by the declarer, not by the passing defender.
     CHECK(
         defenceValue(made, six, 1, 0, Whist::Pass, Whist::HalfWhist)
@@ -1312,6 +1329,519 @@ TEST_CASE("a bot decides within its time", "[bot]")
     bidding.serial = &serial;
     bidding.expected = 1;
     CHECK(timed(bidding) < 0.2);
+}
+
+TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play without peeking", "[bot][odds]")
+{
+    const auto findOption = [](const DecisionOdds& odds, const std::string_view key) -> const DecisionOddsOption* {
+        for (const auto& opt : odds.options()) {
+            if (opt.key() == key) { return &opt; }
+        }
+        return nullptr;
+    };
+    const auto checkReasons = [](const DecisionOdds& odds) {
+        for (const auto& option : odds.options()) {
+            CHECK((option.reason() != ODDS_REASON_NONE) == option.best());
+            CHECK(option.has_reason() == option.best());
+        }
+    };
+
+    SECTION("opposing Nine WT finalization uses only the bidder's hand")
+    {
+        const auto hand = cards(
+            {"ace_of_hearts",
+             "king_of_hearts",
+             "queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts",
+             "9_of_hearts",
+             "ace_of_spades",
+             "ace_of_diamonds",
+             "8_of_diamonds",
+             "7_of_diamonds"});
+        auto knowledge = Knowledge{};
+        knowledge.known[0] = hand;
+        knowledge.sizes = {10, 10, 10};
+        knowledge.restSize = 2;
+        knowledge.unknown = ~hand;
+        auto rng = std::mt19937_64{42};
+        const auto first = dealAny(knowledge, rng);
+        const auto second = dealAny(knowledge, rng);
+        REQUIRE(first);
+        REQUIRE(second);
+        REQUIRE((*first)[1] != (*second)[1]);
+        const auto a = bot::detail::opponentNineWtContract((*first)[0]);
+        const auto b = bot::detail::opponentNineWtContract((*second)[0]);
+        CHECK(a == b);
+        CHECK(a.level == 9);
+        CHECK(a.trump == suitIndex(PREF_HEARTS));
+    }
+
+    SECTION("the last trick goes to its actual defender")
+    {
+        auto turn = Turn{};
+        turn.stage = GameStage::PLAYING;
+        turn.ids = {"declarer", "partner", "human"};
+        turn.seat = turn.toMove = 2;
+        turn.samples = 1;
+        const auto ace = cards({"ace_of_hearts"});
+        const auto seven = cards({"7_of_hearts"});
+        const auto eight = cards({"8_of_hearts"});
+        turn.legal = ace;
+        turn.play.seat = 2;
+        turn.play.stakes.contract = {.level = 6, .trump = suitIndex(PREF_SPADES)};
+        turn.play.stakes.declarer = 0;
+        turn.play.stakes.whist = {Whist::Pass, Whist::Whist, Whist::Whist};
+        turn.play.taken = {7, 1, 1};
+        turn.play.knowledge.known[2] = ace;
+        turn.play.knowledge.sizes = {0, 0, 1};
+        turn.play.position.seat = 2;
+        turn.play.position.trickNo = 9;
+        turn.play.position.lead = suitIndex(PREF_HEARTS);
+        turn.play.position.best = lowest(eight);
+        turn.play.position.winner = 0;
+        turn.play.position.played = 2;
+        turn.play.position.trick = seven | eight;
+        const auto odds = evaluateDecisionOdds(turn);
+        REQUIRE(odds.options_size() == 1);
+        CHECK(odds.options(0).percent() == 100);
+        CHECK(odds.options(0).reason() == ODDS_REASON_ONLY_CHOICE);
+    }
+
+    SECTION("bidding odds give 100% for a sure 6H, intermediate for uncertain 7H, and 0% for impossible miser")
+    {
+        const auto hand = cards(
+            {"ace_of_hearts",
+             "king_of_hearts",
+             "queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts",
+             "9_of_hearts",
+             "7_of_spades",
+             "8_of_spades",
+             "7_of_clubs",
+             "7_of_diamonds"});
+        auto turn = biddingTurn(hand);
+        turn.samples = 0;
+        const auto emptyBid = evaluateDecisionOdds(turn);
+        CHECK(emptyBid.stage() == GameStage::BIDDING);
+        CHECK(emptyBid.options_size() == 0);
+        turn.stage = GameStage::WITHOUT_TALON;
+        turn.bids[static_cast<std::size_t>(turn.seat)] = PREF_MISER_WT;
+        CHECK(evaluateDecisionOdds(turn).options_size() == 0);
+        turn.stage = GameStage::BIDDING;
+        turn.bids[static_cast<std::size_t>(turn.seat)] = "";
+        turn.samples = 16;
+        const auto odds = evaluateDecisionOdds(turn);
+        REQUIRE(odds.stage() == GameStage::BIDDING);
+        REQUIRE(odds.measure() == ODDS_BID_AND_ALL_PASS);
+        CHECK(findOption(odds, PREF_NINE_WT) != nullptr);
+        const auto* sixS = findOption(odds, PREF_SIX PREF_SPADE);
+        const auto* sixH = findOption(odds, PREF_SIX PREF_HEART);
+        const auto* eightH = findOption(odds, PREF_EIGHT PREF_HEART);
+        const auto* miser = findOption(odds, PREF_MISER);
+        REQUIRE(sixS != nullptr);
+        REQUIRE(sixH != nullptr);
+        REQUIRE(eightH != nullptr);
+        REQUIRE(miser != nullptr);
+        CHECK(sixH->percent() == 100);
+        CHECK(eightH->percent() > 0);
+        CHECK(eightH->percent() < 100);
+        CHECK(miser->percent() == 0);
+        CHECK(sixS->best());
+        CHECK_FALSE(sixH->best());
+        CHECK(sixS->reason() == ODDS_REASON_LOWEST_BID);
+        checkReasons(odds);
+        CHECK(std::ranges::any_of(odds.options(), &DecisionOddsOption::best));
+
+        turn.stage = GameStage::WITHOUT_TALON;
+        turn.bids[static_cast<std::size_t>(turn.seat)] = PREF_NINE_WT;
+        turn.samples = 1;
+        const auto finalOdds = evaluateDecisionOdds(turn);
+        checkReasons(finalOdds);
+        for (const auto& option : finalOdds.options()) {
+            if (option.best()) { CHECK(option.reason() == ODDS_REASON_EXPECTED_SCORE); }
+        }
+        for (const auto bid : BidOrder) {
+            CHECK((findOption(finalOdds, bid) != nullptr) == bidding::mayName(bid, PREF_NINE_WT, true));
+        }
+        CHECK(findOption(finalOdds, PREF_NINE PREF_SPADE) != nullptr);
+        CHECK(findOption(finalOdds, PREF_TEN) != nullptr);
+        CHECK(findOption(finalOdds, PREF_NINE_WT) == nullptr);
+
+        turn.bids[static_cast<std::size_t>(turn.seat)] = PREF_MISER_WT;
+        const auto forcedMiser = evaluateDecisionOdds(turn);
+        REQUIRE(forcedMiser.options_size() == 1);
+        CHECK(forcedMiser.options(0).best());
+        CHECK(forcedMiser.options(0).reason() == ODDS_REASON_ONLY_CHOICE);
+
+        turn.stage = GameStage::BIDDING;
+        turn.bids = {"", PREF_NINE_WT, ""};
+        const auto defendNineWt = evaluateDecisionOdds(turn);
+        CHECK(findOption(defendNineWt, PREF_PASS) != nullptr);
+        checkReasons(defendNineWt);
+        if (findOption(defendNineWt, PREF_PASS)->best()) {
+            CHECK(findOption(defendNineWt, PREF_PASS)->reason() == ODDS_REASON_AUCTION_PASS);
+        }
+        turn.bids = {"", PREF_MISER_WT, ""};
+        const auto defendMiserWt = evaluateDecisionOdds(turn);
+        CHECK(findOption(defendMiserWt, PREF_PASS) != nullptr);
+    }
+
+    SECTION("bidding odds prefer miser over miser without talon while miser is legal")
+    {
+        const auto hand = cards(
+            {"7_of_spades",
+             "8_of_spades",
+             "9_of_spades",
+             "7_of_clubs",
+             "8_of_clubs",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "9_of_diamonds",
+             "7_of_hearts",
+             "8_of_hearts"});
+        auto turn = biddingTurn(hand);
+        turn.samples = 16;
+        const auto odds = evaluateDecisionOdds(turn);
+        const auto* miser = findOption(odds, PREF_MISER);
+        const auto* miserWt = findOption(odds, PREF_MISER_WT);
+        REQUIRE(miser != nullptr);
+        REQUIRE(miserWt != nullptr);
+        CHECK(miser->percent() >= miserWt->percent());
+        CHECK(miser->best());
+        CHECK_FALSE(miserWt->best());
+
+        turn.bids = {"", PREF_NINE PREF_SPADE, ""};
+        const auto afterNine = evaluateDecisionOdds(turn);
+        CHECK(findOption(afterNine, PREF_MISER) == nullptr);
+        const auto* miserWtOnly = findOption(afterNine, PREF_MISER_WT);
+        REQUIRE(miserWtOnly != nullptr);
+        CHECK(miserWtOnly->best());
+    }
+
+    SECTION("miser discard candidates always shed the highest card in each discarded suit")
+    {
+        const auto hand = cards(
+            {"8_of_spades",
+             "9_of_spades",
+             "10_of_spades",
+             "king_of_spades",
+             "ace_of_spades",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "10_of_diamonds",
+             "queen_of_diamonds",
+             "7_of_clubs",
+             "8_of_clubs",
+             "10_of_clubs"});
+        const auto checkHighestInSuit = [&](const Cards discard) {
+            const auto kept = hand & ~discard;
+            for (auto m = discard; m != 0; m &= m - 1) {
+                const auto c = lowest(m);
+                const auto higherKept = kept & suitCards(suitOf(c)) & ~(bit(c) - 1U);
+                CHECK(higherKept == 0);
+            }
+        };
+        const auto cands = discardCandidates(hand, NoSuit, true, 10);
+        REQUIRE_FALSE(cands.empty());
+        for (const auto discard : cands) { checkHighestInSuit(discard); }
+
+        for (int seed = 1; seed <= 6; ++seed) {
+            auto state = DealState{};
+            state.stage = GameStage::TALON_PICKING;
+            state.ids = {"p0", "p1", "p2"};
+            state.toMove = 0;
+            state.controller = 0;
+            state.forehand = seed % 3;
+            state.bids = {PREF_MISER, PREF_PASS, PREF_PASS};
+            state.isTalonShown = true;
+            state.hands[0] = hand;
+            auto turn = makeTurn(state, static_cast<std::uint64_t>(seed));
+            turn.samples = 6;
+            const auto odds = evaluateDecisionOdds(turn);
+            REQUIRE(odds.recommended_discard_size() == 2);
+            const auto* contract = findOption(odds, odds.recommended_discard_contract());
+            REQUIRE(contract != nullptr);
+            CHECK(contract->best());
+            checkHighestInSuit(toCards(odds.recommended_discard()));
+        }
+    }
+
+    SECTION("talon picking odds support pre-discard and fixed-discard evaluation")
+    {
+        auto state = DealState{};
+        state.stage = GameStage::TALON_PICKING;
+        state.ids = {"p0", "p1", "p2"};
+        state.toMove = 0;
+        state.controller = 0;
+        state.forehand = 0;
+        state.bids = {PREF_SIX PREF_HEART, PREF_PASS, PREF_PASS};
+        state.isTalonShown = true;
+        state.talon = cards({"7_of_clubs", "8_of_clubs"});
+        state.hands[0] = cards(
+            {"ace_of_hearts",
+             "king_of_hearts",
+             "queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts",
+             "9_of_hearts",
+             "8_of_hearts",
+             "7_of_hearts",
+             "ace_of_spades",
+             "ace_of_diamonds",
+             "7_of_clubs",
+             "8_of_clubs"});
+        state.hands[1] = cards(
+            {"8_of_diamonds",
+             "7_of_diamonds",
+             "king_of_spades",
+             "queen_of_spades",
+             "jack_of_spades",
+             "10_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "queen_of_clubs",
+             "king_of_diamonds"});
+        state.hands[2] = ~state.hands[0] & ~state.hands[1];
+
+        auto turn = makeTurn(state, 17);
+        turn.samples = 12;
+        const auto preOdds = evaluateDecisionOdds(turn);
+        checkReasons(preOdds);
+        for (const auto& option : preOdds.options()) {
+            if (option.best()) {
+                CHECK(
+                    option.reason()
+                    == (option.key() == PREF_PASS ? ODDS_REASON_DOWN_THREE : ODDS_REASON_DISCARD_SCORE));
+            }
+        }
+        REQUIRE(preOdds.stage() == GameStage::TALON_PICKING);
+        REQUIRE(preOdds.measure() == ODDS_MAKE_CONTRACT);
+        CHECK(preOdds.recommended_discard_size() == 2);
+        const auto* discardContract = findOption(preOdds, preOdds.recommended_discard_contract());
+        REQUIRE(discardContract != nullptr);
+        CHECK(discardContract->best());
+        const auto pairedOdds = evaluateDecisionOdds(turn, toCards(preOdds.recommended_discard()));
+        const auto* pairedContract = findOption(pairedOdds, preOdds.recommended_discard_contract());
+        REQUIRE(pairedContract != nullptr);
+        CHECK(pairedContract->percent() == discardContract->percent());
+        const auto* sixH = findOption(preOdds, PREF_SIX PREF_HEART);
+        REQUIRE(sixH != nullptr);
+        CHECK(sixH->percent() == 100);
+
+        const auto fixed = cards({"7_of_clubs", "8_of_clubs"});
+        turn.samples = 0;
+        const auto emptyPre = evaluateDecisionOdds(turn);
+        const auto emptyPost = evaluateDecisionOdds(turn, fixed);
+        CHECK(emptyPre.stage() == GameStage::TALON_PICKING);
+        CHECK(emptyPre.player_id() == "p0");
+        CHECK(emptyPre.options_size() == 0);
+        CHECK(emptyPre.recommended_discard_size() == 0);
+        CHECK(emptyPre.recommended_discard_contract().empty());
+        CHECK(emptyPost.options_size() == 0);
+        CHECK(emptyPost.discard_cards_size() == 2);
+        turn.samples = 12;
+        const auto postOdds = evaluateDecisionOdds(turn, fixed);
+        CHECK(postOdds.recommended_discard_contract().empty());
+        for (const auto& option : postOdds.options()) {
+            if (option.best()) { CHECK(option.reason() == ODDS_REASON_EXPECTED_SCORE); }
+        }
+        REQUIRE(postOdds.discard_cards_size() == 2);
+        const auto* postSixH = findOption(postOdds, PREF_SIX PREF_HEART);
+        REQUIRE(postSixH != nullptr);
+        CHECK(postSixH->percent() == 100);
+        const auto* postTenH = findOption(postOdds, PREF_TEN PREF_HEART);
+        REQUIRE(postTenH != nullptr);
+        CHECK(postTenH->percent() == 100);
+        const auto costly = cards({"ace_of_hearts", "king_of_hearts"});
+        const auto costlyOdds = evaluateDecisionOdds(turn, costly);
+        REQUIRE(costlyOdds.discard_cards_size() == 2);
+        CHECK(toCards(costlyOdds.discard_cards()) == costly);
+        const auto* costlyTenH = findOption(costlyOdds, PREF_TEN PREF_HEART);
+        REQUIRE(costlyTenH != nullptr);
+        CHECK(costlyTenH->percent() == 0);
+
+        // Hidden-card invariance: swap opponent hands and verify identical odds
+        std::swap(state.hands[1], state.hands[2]);
+        auto swappedTurn = makeTurn(state, 17);
+        swappedTurn.samples = 12;
+        const auto swappedOdds = evaluateDecisionOdds(swappedTurn, fixed);
+        REQUIRE(swappedOdds.options_size() == postOdds.options_size());
+        for (int i = 0; i < postOdds.options_size(); ++i) {
+            CHECK(swappedOdds.options(i).key() == postOdds.options(i).key());
+            CHECK(swappedOdds.options(i).percent() == postOdds.options(i).percent());
+            CHECK(swappedOdds.options(i).best() == postOdds.options(i).best());
+        }
+    }
+
+    SECTION("down three is recommended when ten no trumps cannot be made")
+    {
+        auto state = DealState{};
+        state.stage = GameStage::TALON_PICKING;
+        state.ids = {"p0", "p1", "p2"};
+        state.toMove = 0;
+        state.controller = 0;
+        state.forehand = 0;
+        state.bids = {PREF_TEN, PREF_PASS, PREF_PASS};
+        state.isTalonShown = true;
+        state.hands[0] = cards(
+            {"7_of_spades",
+             "8_of_spades",
+             "9_of_spades",
+             "7_of_clubs",
+             "8_of_clubs",
+             "9_of_clubs",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "9_of_diamonds",
+             "7_of_hearts",
+             "8_of_hearts",
+             "9_of_hearts"});
+        auto turn = makeTurn(state, 17);
+        turn.samples = 2;
+        const auto odds = evaluateDecisionOdds(turn);
+        checkReasons(odds);
+        const auto* pass = findOption(odds, PREF_PASS);
+        REQUIRE(pass != nullptr);
+        CHECK(pass->best());
+        CHECK(pass->reason() == ODDS_REASON_DOWN_THREE);
+        CHECK(odds.recommended_discard_size() == 0);
+        CHECK(odds.recommended_discard_contract().empty());
+    }
+
+    SECTION("whisting, how-to-play, and card play odds never peek at hidden hands")
+    {
+        auto state = playingState();
+        state.toMove = 1;
+        state.controller = 1;
+        auto playTurn1 = makeTurn(state, 23);
+        playTurn1.samples = 0;
+        const auto emptyPlay = evaluateDecisionOdds(playTurn1);
+        CHECK(emptyPlay.player_id() == "b");
+        CHECK(emptyPlay.options_size() == 0);
+        playTurn1.samples = 10;
+        const auto playOdds1 = evaluateDecisionOdds(playTurn1);
+        checkReasons(playOdds1);
+        REQUIRE(playOdds1.stage() == GameStage::PLAYING);
+        REQUIRE(playOdds1.options_size() > 0);
+        CHECK(playOdds1.player_id() == "b");
+
+        // Swap hidden hands (p0 and p2) and closed talon: p1's odds must be bit-for-bit identical
+        std::swap(state.hands[0], state.hands[2]);
+        auto playTurn2 = makeTurn(state, 23);
+        playTurn2.samples = 10;
+        const auto playOdds2 = evaluateDecisionOdds(playTurn2);
+        REQUIRE(playOdds2.options_size() == playOdds1.options_size());
+        for (int i = 0; i < playOdds1.options_size(); ++i) {
+            CHECK(playOdds2.options(i).key() == playOdds1.options(i).key());
+            CHECK(playOdds2.options(i).percent() == playOdds1.options(i).percent());
+            CHECK(playOdds2.options(i).best() == playOdds1.options(i).best());
+        }
+
+        // Open whist: controller (p1) plays passive partner's (p2) hand; player_id must match toMove (p2)
+        state.howToPlay = {"", PREF_OPENLY, ""};
+        state.whisting = {"", PREF_WHIST, PREF_PASS};
+        state.toMove = 2;
+        state.controller = 1;
+        auto openTurn = makeTurn(state, 29);
+        openTurn.samples = 6;
+        const auto openOdds = evaluateDecisionOdds(openTurn);
+        CHECK(openOdds.player_id() == "c");
+        CHECK(openOdds.measure() == ODDS_MEET_WHIST_OBLIGATION);
+        CHECK(openOdds.options_size() == count(openTurn.legal));
+    }
+
+    SECTION("whisting and how-to-play options cover half-whist, catch/trust, and open/closed")
+    {
+        auto state = DealState{};
+        state.stage = GameStage::WHISTING;
+        state.ids = {"p0", "p1", "p2"};
+        state.forehand = 0;
+        state.toMove = 2;
+        state.controller = 2;
+        state.bids = {PREF_SIX PREF_SPADE, PREF_PASS, ""};
+        state.whisting = {"", PREF_PASS, ""};
+        state.canHalfWhist = true;
+        state.isTalonShown = true;
+        state.talon = cards({"7_of_clubs", "8_of_clubs"});
+        state.hands[2] = cards(
+            {"ace_of_hearts",
+             "king_of_hearts",
+             "7_of_hearts",
+             "8_of_hearts",
+             "9_of_hearts",
+             "ace_of_diamonds",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "9_of_diamonds",
+             "10_of_diamonds"});
+        state.hands[0] = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "jack_of_spades",
+             "10_of_spades",
+             "9_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "queen_of_clubs",
+             "jack_of_clubs"});
+        state.hands[1] = ~state.hands[0] & ~state.hands[2] & ~state.talon;
+
+        auto halfTurn = makeTurn(state, 31);
+        halfTurn.samples = 12;
+        const auto halfOdds = evaluateDecisionOdds(halfTurn);
+        checkReasons(halfOdds);
+        for (const auto& option : halfOdds.options()) {
+            if (option.best()) { CHECK(option.reason() == ODDS_REASON_EXPECTED_SCORE); }
+        }
+        CHECK(halfOdds.measure() == ODDS_WHIST_AND_HALF_WHIST);
+        CHECK(findOption(halfOdds, PREF_WHIST) != nullptr);
+        CHECK(findOption(halfOdds, PREF_HALF_WHIST) != nullptr);
+
+        state.stage = GameStage::HOW_TO_PLAY;
+        state.toMove = 1;
+        state.controller = 1;
+        state.whisting = {"", PREF_WHIST, PREF_PASS};
+        auto htpTurn = makeTurn(state, 37);
+        htpTurn.samples = 8;
+        const auto htpOdds = evaluateDecisionOdds(htpTurn);
+        checkReasons(htpOdds);
+        CHECK(htpOdds.measure() == ODDS_MEET_WHIST_OBLIGATION);
+        CHECK(findOption(htpOdds, PREF_OPENLY) != nullptr);
+        CHECK(findOption(htpOdds, "Closed") != nullptr);
+        const auto forecast = forecastOpenWhist(
+            htpTurn.hand,
+            htpTurn.seat,
+            htpTurn.declarer,
+            htpTurn.forehand,
+            htpTurn.contract,
+            htpTurn.talon,
+            Whist::Pass,
+            bot::detail::makeBudget(htpTurn, std::chrono::milliseconds{500}),
+            htpTurn.seed);
+        REQUIRE(forecast.samples == 8);
+        CHECK(findOption(htpOdds, PREF_OPENLY)->best() == forecast.chooseOpen());
+        CHECK(
+            (forecast.chooseOpen() ? findOption(htpOdds, PREF_OPENLY) : findOption(htpOdds, "Closed"))->reason()
+            == (forecast.chooseOpen() ? ODDS_REASON_OPEN_ADVANTAGE : ODDS_REASON_CLOSED_DEFAULT));
+        CHECK(
+            findOption(htpOdds, PREF_OPENLY)->percent()
+            == bot::detail::roundPercent(forecast.openOk, forecast.samples));
+        CHECK(
+            findOption(htpOdds, "Closed")->percent() == bot::detail::roundPercent(forecast.closedOk, forecast.samples));
+
+        htpTurn.samples = 0;
+        CHECK(evaluateDecisionOdds(htpTurn).options_size() == 0);
+        halfTurn.samples = 0;
+        CHECK(evaluateDecisionOdds(halfTurn).options_size() == 0);
+        auto cancelled = std::atomic<std::uint64_t>{1};
+        htpTurn.samples = 8;
+        htpTurn.serial = &cancelled;
+        htpTurn.expected = 0;
+        CHECK(evaluateDecisionOdds(htpTurn).options_size() == 0);
+    }
 }
 
 } // namespace pref

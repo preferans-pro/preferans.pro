@@ -266,6 +266,7 @@ message ReadyCheck {
   ReadyCheckState state = 2;
   uint64 round_id = 3;
   repeated string roster_player_id = 4;
+  bool disable_decision_odds = 5;
 }
 
 // A party (possibly with bots), a match of solo players, or a practice game with bots.
@@ -281,6 +282,7 @@ message PartyState {
   repeated PPlayer players = 1;
   PartyKind kind = 2;
   string error = 3;
+  bool decision_odds_enabled = 4;
 }
 
 enum FriendStatus {
@@ -560,6 +562,7 @@ message GameState {
   repeated CardsLeft cards_left = 3;
   bool declarer_offers_blocked = 4;
   bool defender_offers_blocked = 5;
+  bool decision_odds_enabled = 6;
 }
 
 // A player asks to pause the running game or to resume it. The player is the one of the connection (the table session),
@@ -872,6 +875,62 @@ message LadderVisibility {
   bool hidden = 1;
 }
 
+enum OddsMeasure {
+  ODDS_MEASURE_NONE = 0;
+  ODDS_MAKE_CONTRACT = 1;
+  ODDS_BID_AND_ALL_PASS = 2;
+  ODDS_BID_AND_DEFEND = 3;
+  ODDS_WHIST_AND_PASS = 4;
+  ODDS_WHIST_AND_HALF_WHIST = 5;
+  ODDS_CATCH_AND_TRUST = 6;
+  ODDS_CHECK_AND_TRUST = 7;
+  ODDS_MEET_WHIST_OBLIGATION = 8;
+  ODDS_SET_DECLARER = 9;
+  ODDS_TAKE_ZERO_TRICKS = 10;
+  ODDS_NON_NEGATIVE_ALL_PASS = 11;
+}
+
+enum OddsRecommendationReason {
+  ODDS_REASON_NONE = 0;
+  ODDS_REASON_EXPECTED_SCORE = 1;
+  ODDS_REASON_LOWEST_BID = 2;
+  ODDS_REASON_AUCTION_PASS = 3;
+  ODDS_REASON_OPEN_ADVANTAGE = 4;
+  ODDS_REASON_CLOSED_DEFAULT = 5;
+  ODDS_REASON_DOWN_THREE = 6;
+  ODDS_REASON_ONLY_CHOICE = 7;
+  ODDS_REASON_DISCARD_SCORE = 8;
+}
+
+message DecisionOddsOption {
+  // Action identifier: a bid, whist/playing choice, or card name, according to stage.
+  string key = 1;
+  // Estimated frequency of the event described by measure, not the expected score.
+  int32 percent = 2;
+  // Recommended by the engine's score/decision policy; not necessarily the highest percent.
+  bool best = 3;
+  // Present only on recommended options.
+  OddsRecommendationReason reason = 4;
+}
+
+message DecisionOdds {
+  // The acting player (the player whose card is played during open whist).
+  string player_id = 1;
+  GameStage stage = 2;
+  OddsMeasure measure = 3;
+  // Empty when no supported evaluation or no sample is available.
+  repeated DecisionOddsOption options = 4;
+  // The selected discard, if supplied, even when no samples are available.
+  repeated string discard_cards = 5;
+  // Suggested discard for a pre-discard evaluation, when supported by samples.
+  repeated string recommended_discard = 6;
+  // Contract paired with the suggested discard; empty without a suggested discard.
+  string recommended_discard_contract = 7;
+}
+
+message RequestDecisionOdds {
+  repeated string discard_cards = 1;
+}
 
 message Message {
   string method = 1;

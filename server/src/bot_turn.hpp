@@ -520,8 +520,9 @@ struct Turn {
             return makeMessage(msg);
         }
         if (ownBid == PREF_MISER and count(turn.hand) == 12) {
-            // All 66 pairs, in the usual misère discard heuristic's order. Treat the discarded cards as
-            // potential opponents' cards too, so the opening play can verify the same certificate.
+            // Every pair a misère may discard (`discardCandidates`), in the usual misère discard heuristic's order.
+            // Treat the discarded cards as potential opponents' cards too, so the opening play can verify the same
+            // certificate.
             for (const auto discard : discardCandidates(turn.hand, NoSuit, true, 66)) {
                 if (not isCertainMiser(turn.hand & ~discard, turn.seat == turn.forehand)) { continue; }
                 for (const auto& card : toNames(discard)) { msg.add_cards(card); }

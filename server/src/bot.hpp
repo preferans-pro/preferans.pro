@@ -314,7 +314,8 @@ struct Play {
 
 // The two cards a declarer would discard from the twelve for a contract in `trump` (none: no trump, or a misère): the
 // cheapest of the short side suits, never a trump while there is something else. A heuristic: the bots search the
-// best few of these.
+// best few of these. A misère discards only the highest cards of their suits (both highest of one suit, or the highest
+// of two): any other pair leaves a higher card in the hand, which keeps no misère certain that this one doesn't.
 [[nodiscard]] inline auto discardCandidates(
     const Cards twelve, const int trump, const bool miser, const std::size_t many) -> std::vector<Cards>
 {
@@ -338,6 +339,15 @@ struct Play {
         for (auto b = a & (a - 1); b != 0; b &= b - 1) {
             const auto x = lowest(a);
             const auto y = lowest(b);
+            if (miser) {
+                const auto sx = twelve & suitCards(suitOf(x));
+                const auto sy = twelve & suitCards(suitOf(y));
+                if (suitOf(x) == suitOf(y)) {
+                    if (highest(sx) != y or highest(sx & ~bit(y)) != x) { continue; }
+                } else if (highest(sx) != x or highest(sy) != y) {
+                    continue;
+                }
+            }
             // a void made by the discard is worth something too
             const auto suitLeft
                 = [&](const int card) { return count(twelve & suitCards(suitOf(card)) & ~bit(x) & ~bit(y)); };
@@ -606,6 +616,34 @@ struct WhistForecast {
     return forecast;
 }
 
+// Settlement of one forecast deal, shared by the recommendation and its displayed metrics.
+[[nodiscard]] inline auto defenceSampleOutcome(
+    const DefenceSample& sample,
+    const Contract contract,
+    const int seat,
+    const int declarer,
+    const Whist mine,
+    const std::optional<Whist> partnerWhist)
+{
+    const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
+    const auto me = static_cast<std::size_t>(seat);
+    const auto d = static_cast<std::size_t>(declarer);
+    auto whist = std::array<Whist, Seats>{};
+    whist[me] = mine;
+    whist[partner] = partnerWhist.value_or(wouldWhist(sample.partner, contract.level) ? Whist::Whist : Whist::Pass);
+    auto tricks = std::array<int, Seats>{};
+    if (mine != Whist::Whist and whist[partner] != Whist::Whist) {
+        tricks[d] = contract.level == Miser ? 0 : contract.level;
+    } else {
+        tricks[d] = sample.declarerTricks;
+        const auto defence = Tricks - sample.declarerTricks;
+        const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
+        tricks[me] = static_cast<int>(std::lround(defence * share));
+        tricks[partner] = defence - tricks[me];
+    }
+    return contractOutcome(contract, declarer, whist, tricks);
+}
+
 // What whisting (or passing) is worth to the whister `seat`; the partner whists or passes as `partnerWhist`, or, when
 // they haven't decided yet, as their cards in each deal suggest. The whisters' tricks are shared by their strengths.
 [[nodiscard]] inline auto defenceValue(
@@ -617,57 +655,44 @@ struct WhistForecast {
     const std::optional<Whist> partnerWhist) -> double
 {
     if (std::empty(forecast.samples)) { return 0.0; }
-    const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
     const auto me = static_cast<std::size_t>(seat);
-    const auto d = static_cast<std::size_t>(declarer);
     auto sum = 0.0;
     for (const auto& sample : forecast.samples) {
-        auto whist = std::array<Whist, Seats>{};
-        whist[me] = mine;
-        whist[partner] = partnerWhist.value_or(wouldWhist(sample.partner, contract.level) ? Whist::Whist : Whist::Pass);
-        auto tricks = std::array<int, Seats>{};
-        if (mine != Whist::Whist and whist[partner] != Whist::Whist) {
-            // Nobody whists: the contract is made without play, including a half-whist.
-            tricks[d] = contract.level;
-            if (contract.level == Miser) { tricks[d] = 0; }
-        } else {
-            tricks[d] = sample.declarerTricks;
-            const auto defence = Tricks - sample.declarerTricks;
-            const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
-            tricks[me] = static_cast<int>(std::lround(defence * share));
-            tricks[partner] = defence - tricks[me];
-        }
-        sum += values(contractOutcome(contract, declarer, whist, tricks))[me];
+        sum += values(defenceSampleOutcome(sample, contract, seat, declarer, mine, partnerWhist))[me];
     }
     return sum / static_cast<double>(std::size(forecast.samples));
 }
 
 // A half-whist asks the first defender again. They can override it with a whist, turning the half-whister into a
 // passer. Estimate that response from each sampled partner hand, never from the actual hidden hand.
+[[nodiscard]] inline auto halfWhistSampleValue(
+    const DefenceSample& sample, const Contract contract, const int seat, const int declarer) -> double
+{
+    const auto me = static_cast<std::size_t>(seat);
+    const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
+    const auto d = static_cast<std::size_t>(declarer);
+    auto whist = std::array<Whist, Seats>{};
+    auto tricks = std::array<int, Seats>{};
+    if (wouldWhist(sample.partner, contract.level)) {
+        whist[partner] = Whist::Whist;
+        tricks[d] = sample.declarerTricks;
+        const auto defence = Tricks - sample.declarerTricks;
+        const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
+        tricks[me] = static_cast<int>(std::lround(defence * share));
+        tricks[partner] = defence - tricks[me];
+    } else {
+        whist[me] = Whist::HalfWhist;
+        tricks[d] = contract.level;
+    }
+    return values(contractOutcome(contract, declarer, whist, tricks))[me];
+}
+
 [[nodiscard]] inline auto halfWhistValue(
     const WhistForecast& forecast, const Contract contract, const int seat, const int declarer) -> double
 {
     if (forecast.samples.empty()) { return 0.0; }
-    const auto me = static_cast<std::size_t>(seat);
-    const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
-    const auto d = static_cast<std::size_t>(declarer);
     auto sum = 0.0;
-    for (const auto& sample : forecast.samples) {
-        auto whist = std::array<Whist, Seats>{};
-        auto tricks = std::array<int, Seats>{};
-        if (wouldWhist(sample.partner, contract.level)) {
-            whist[partner] = Whist::Whist;
-            tricks[d] = sample.declarerTricks;
-            const auto defence = Tricks - sample.declarerTricks;
-            const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
-            tricks[me] = static_cast<int>(std::lround(defence * share));
-            tricks[partner] = defence - tricks[me];
-        } else {
-            whist[me] = Whist::HalfWhist;
-            tricks[d] = contract.level;
-        }
-        sum += values(contractOutcome(contract, declarer, whist, tricks))[me];
-    }
+    for (const auto& sample : forecast.samples) { sum += halfWhistSampleValue(sample, contract, seat, declarer); }
     return sum / static_cast<double>(forecast.samples.size());
 }
 

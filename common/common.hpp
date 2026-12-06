@@ -561,6 +561,8 @@ PREF_DEFINE_METHOD_NAME(PartyInviteReply)
 PREF_DEFINE_METHOD_NAME(PartyState)
 PREF_DEFINE_METHOD_NAME(Announcement)
 PREF_DEFINE_METHOD_NAME(SessionEnded)
+PREF_DEFINE_METHOD_NAME(DecisionOdds)
+PREF_DEFINE_METHOD_NAME(RequestDecisionOdds)
 
 template<typename Method>
 [[nodiscard]] auto makeMessage(const Method& method) -> Message
