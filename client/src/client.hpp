@@ -410,7 +410,6 @@ enum class GameLang : std::size_t {
         "Завершити тренування й повернутися до лобі?", "Завершить тренировку и вернуться в лобби?")                     \
     PREF_X(BotBadge, "Bot", "Бот", "Бот")                                                                              \
     PREF_X(FRIENDS, "FRIENDS", "ДРУЗІ", "ДРУЗЬЯ")                                                                      \
-    PREF_X(ADDFRIEND, "ADD FRIEND", "ДОДАТИ ДРУГА", "ДОБАВИТЬ ДРУГА")                                                  \
     PREF_X(AddBot, "ADD BOT", "ДОДАТИ БОТА", "ДОБАВИТЬ БОТА")                                                           \
     PREF_X(AddBotFailed, "Could not add a bot.", "Не вдалося додати бота.", "Не удалось добавить бота.")               \
     PREF_X(FindFriendsTitle, "FIND FRIENDS", "ПОШУК ДРУЗІВ", "ПОИСК ДРУЗЕЙ")                                           \

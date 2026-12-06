@@ -1720,7 +1720,7 @@ struct FoundUserEntry {
     AvatarVersion avatarVersion{};
 };
 
-// The window where the player looks for other users, by ID, to ask them to be friends (ADD FRIEND in
+// The window where the player looks for other users, by ID, to ask them to be friends (FIND FRIENDS in
 // the friends panel). The query is sent 300 ms after the last key, or at once with Enter; only the results of the
 // latest one are shown, with what each user is to the player (see `relationTo`).
 struct FindFriendsWindow {
@@ -11565,7 +11565,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto top = bounds.y + pad;
         const auto addButton
             = r::Rectangle{bounds.x + pad, bounds.y + panelH - pad - addButtonH, panelW - pad * 2.f, addButtonH};
-        if (drawRoundedButton(addButton, ctx().localizeText(GameText::ADDFRIEND).c_str())) {
+        if (drawRoundedButton(addButton, ctx().localizeText(GameText::FindFriendsTitle).c_str())) {
             ctx().findFriendsWindow.show();
         }
         const auto botButton
