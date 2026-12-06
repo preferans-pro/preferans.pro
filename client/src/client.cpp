@@ -15593,18 +15593,14 @@ auto drawStatButton() -> void
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
             EM_ASM(
                 {
-                    const selectedUserId = encodeURIComponent(UTF8ToString($0));
-                    const shouldSelectLatestGame = Boolean($1);
-                    const url = "https://"
-                        + UTF8ToString($2)
-                        + "/prefbuff/?selectedUserId="
-                        + selectedUserId
-                        + (shouldSelectLatestGame ? "&selectLatestGame=1" : "");
-                    window.open(url, "_blank");
+                    const url = new URL(UTF8ToString($2) || "http://" + window.location.hostname + ":8081/");
+                    url.searchParams.set("selectedUserId", UTF8ToString($0));
+                    if ($1) { url.searchParams.set("selectLatestGame", "1"); }
+                    window.open(url.href, "_blank", "noopener");
                 },
                 ctx().myPlayerId.c_str(),
                 ctx().isGameStarted and not isPractice() ? 1 : 0,
-                PREF_HOST);
+                PREFBUFF_URL);
 #pragma GCC diagnostic pop
         },
         false,
@@ -16254,7 +16250,7 @@ auto drawLadderButton() -> void
 {
     const auto sheet = scoreSheetRect();
     const auto left = sheet.x + sheet.width + layout::Gap;
-    const auto button = toolbarButtonRect(ctx().hasSubscription ? 3 : LadderMenu::ToolbarIndex, false, true);
+    const auto button = toolbarButtonRect(3, false, true);
     return {left, button.y, button.x - ToolbarButtonGap - left, button.height};
 }
 
@@ -19574,7 +19570,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
                 drawVoiceButton();
                 drawVoiceVolumeButton();
             }
-            if (ctx().hasSubscription) { drawStatButton(); } // Prefbuff is for the players with a subscription
+            drawStatButton();
             drawLadderButton();
             drawClocks();
         }

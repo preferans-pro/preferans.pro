@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from urllib.parse import unquote, urlparse
 
 
 ANALYSIS_CACHE: dict[str, str] = {}
+MAX_ANALYSIS_BODY = 1024 * 1024
+ANALYSIS_BODY_TIMEOUT = 10
 ANALYSIS_MODEL = os.environ.get("PREFBUFF_ANALYSIS_MODEL", "claude-sonnet-4-6")
 ANALYSIS_SYSTEM_PROMPT = (
     "You are an experienced Preferans analyst (Russian variant, with three or four players). "
@@ -156,10 +159,18 @@ class Database(prefdata.DataView):
             "AND player_id IN (SELECT player_id FROM users)",
             (player_id, token_hash),
         ).fetchone()
-        return player_id if is_known else None
+        if not is_known:
+            return None
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+            banned, until = self.db.execute(
+                "SELECT banned, banned_until FROM users WHERE player_id = ?", (player_id,)
+            ).fetchone()
+            if banned and (until == 0 or until > prefdata.data_now()):
+                return None
+        return player_id
 
     def has_subscription(self, player_id: str) -> bool:
-        """Whether the user has a subscription, which Prefbuff is for; nobody has one in a database of version 1."""
+        """Whether the user has a subscription, which AI analysis is for; nobody has one in a database of version 1."""
         if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
             return False
         row = self.db.execute("SELECT subscription FROM users WHERE player_id = ?", (player_id,)).fetchone()
@@ -322,9 +333,9 @@ def make_handler(store: DataStore):
         def log_message(self, *_: Any) -> None:
             return
 
-        def _authorize(self, database: Database | None) -> frozenset[str] | None:
-            """Returns the player IDs visible to the viewer, or sends 401 (not logged in) or 403 with
-            `subscription_required` (no subscription, which Prefbuff is for) and returns None."""
+        def _authorize(self, database: Database | None) -> tuple[str, frozenset[str], bool] | None:
+            """Returns `(viewer_id, visible_player_ids, has_subscription)`, or sends 401 (not logged in) and returns
+            None."""
             cookies = self.headers.get("Cookie", "")
             viewer_id = (
                 database.authenticate(_cookie(cookies, PLAYER_ID_COOKIE), _cookie(cookies, AUTH_TOKEN_COOKIE))
@@ -334,16 +345,15 @@ def make_handler(store: DataStore):
             if viewer_id is None or database is None:
                 _json_response(self, {"error": "Log in to Preferans to view stats"}, status=401)
                 return None
-            if not database.has_subscription(viewer_id):
-                _json_response(
-                    self, {"error": "Stats need a subscription", "subscription_required": True}, status=403
-                )
-                return None
-            return database.visible_player_ids(viewer_id)
+            return viewer_id, database.visible_player_ids(viewer_id), database.has_subscription(viewer_id)
 
         def _get_api(self, database: Database | None, path: str, query: str) -> None:
-            visible = self._authorize(database)
-            if visible is None or database is None:
+            auth = self._authorize(database)
+            if auth is None or database is None:
+                return
+            viewer_id, visible, has_subscription = auth
+            if path == "/api/me":
+                _json_response(self, {"player_id": viewer_id, "subscription": has_subscription})
                 return
             seasons = database.seasons()
 
@@ -491,21 +501,59 @@ def make_handler(store: DataStore):
             if not path.endswith("/api/analysis"):
                 _text_response(self, "Not found", status=404)
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length > 0 else b""
             try:
-                payload = json.loads(raw.decode("utf-8") or "{}")
-            except ValueError:
-                _json_response(self, {"error": "Invalid JSON"}, status=400)
+                length_header = self.headers.get("Content-Length", "")
+                if not length_header.isascii() or not length_header.isdecimal():
+                    raise ValueError
+                length = int(length_header)
+                if length > MAX_ANALYSIS_BODY:
+                    self.close_connection = True
+                    _json_response(self, {"error": "Request too large"}, status=413)
+                    return
+                deadline = time.monotonic() + ANALYSIS_BODY_TIMEOUT
+                chunks = []
+                remaining = length
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(remaining, 65536))
+                    if not chunk:
+                        raise ValueError
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw = b"".join(chunks)
+            except (TimeoutError, ValueError, OSError):
+                self.close_connection = True
+                _json_response(self, {"error": "Invalid or incomplete request body"}, status=400)
                 return
-            stats = payload.get("stats")
-            if not isinstance(stats, dict):
-                _json_response(self, {"error": "Missing stats object"}, status=400)
-                return
+            finally:
+                self.connection.settimeout(None)
             database = store.open()
             try:
-                visible = self._authorize(database)
-                if visible is None or database is None:
+                auth = self._authorize(database)
+                if auth is None or database is None:
+                    return
+                _viewer_id, visible, has_subscription = auth
+                if not has_subscription:
+                    _json_response(
+                        self,
+                        {"error": "AI analysis needs a subscription", "subscription_required": True},
+                        status=403,
+                    )
+                    return
+                try:
+                    payload = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    _json_response(self, {"error": "Invalid JSON"}, status=400)
+                    return
+                if not isinstance(payload, dict):
+                    _json_response(self, {"error": "Invalid JSON"}, status=400)
+                    return
+                stats = payload.get("stats")
+                if not isinstance(stats, dict):
+                    _json_response(self, {"error": "Missing stats object"}, status=400)
                     return
                 player_id = payload.get("player_id")
                 if not isinstance(player_id, str) or player_id not in visible:

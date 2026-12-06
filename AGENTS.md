@@ -364,12 +364,13 @@ A frame (`updateDrawFrame`, 30 a second: `FramesPerSecond`) draws everything aga
 - `prefdata.py`: shared by the web tools: the protos (`load_protos`), the database opened read-only
   (`open_database`, `DATABASE_VERSIONS`), the season rules mirrored from `game_data.hpp`, and `DataView` (one read
   transaction per request).
-- `prefbuff/server.py <db> [--host] [--port]`: the stats of the viewer and their friends, for viewers with a
-  subscription (without one, every `/api/` request except `health` and `version` gets 403 with
-  `subscription_required`). It keeps no data between requests except what the finished seasons give, so restart it
-  after changing those with pref-cli. Its page requests an AI analysis of the player it shows by itself
-  (`POST api/analysis`), which sends the player's stats to the Anthropic API with `ANTHROPIC_API_KEY` (the model is
-  `PREFBUFF_ANALYSIS_MODEL`); without the key the request fails and the page shows no analysis.
+- `prefbuff/server.py <db> [--host] [--port]`: signed-in viewers see their own and their friends' statistics.
+  Prefbuff keeps no data between requests except what the finished seasons give, so restart it after changing those
+  with pref-cli. Only subscribers can request AI analysis (`POST api/analysis`); the page requests it automatically
+  for them. Analysis sends the player's stats to the Anthropic API with `ANTHROPIC_API_KEY` (the model is
+  `PREFBUFF_ANALYSIS_MODEL`); without the key the request fails and the page shows no analysis. The client's Statistics
+  button defaults to HTTPS `/prefbuff/` for a `wss` build and to port 8081 on the page's host for a `ws` build.
+  Set `-DCMAKE_PREFBUFF_URL` when configuring a different Prefbuff address.
 - `prefadmin/server.py <db> --game-server 127.0.0.1:<admin-port>` (port 9091 by default; `-h` lists the options):
   the admin tool. It reads the database (version 6 at least) and changes anything only through the admin API; without
   the game server it shows the history and answers everything else with 503. An administrator logs in with their game

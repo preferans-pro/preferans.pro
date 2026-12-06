@@ -922,7 +922,7 @@
       comparisonError: "",
       comparisonCacheKey: "",
       signedOut: false,
-      subscriptionRequired: false,
+      hasSubscription: false,
       playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
@@ -1394,9 +1394,9 @@
         .replaceAll("♦", `<span class="suit-red">♦</span>`);
     }
 
-    // Not logged in to the game (401), or logged in without a subscription, which the stats are for (403).
+    // Not logged in to the game (401).
     function isUnauthorized(err) {
-      return err?.status === 401 || Boolean(err?.subscriptionRequired);
+      return err?.status === 401;
     }
 
     async function api(path) {
@@ -1404,8 +1404,6 @@
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}: ${path}`);
         err.status = res.status;
-        const body = await res.json().catch(() => null);
-        err.subscriptionRequired = Boolean(body?.subscription_required);
         throw err;
       }
       const body = await res.json();
@@ -1413,9 +1411,9 @@
       return body;
     }
 
-    function showSignedOut(err) {
+    function showSignedOut() {
       state.signedOut = true;
-      state.subscriptionRequired = Boolean(err?.subscriptionRequired);
+      state.hasSubscription = false;
       state.users = [];
       state.games = [];
       state.gameDetails = null;
@@ -1832,7 +1830,7 @@
     }
 
     function handStatsKey() {
-      return `${seasonKey()}:${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}`;
+      return `${seasonKey()}:${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}:${state.hasSubscription}`;
     }
 
     async function loadHandStatsIfNeeded() {
@@ -1858,28 +1856,30 @@
         if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
         const valid = allGameDetails.filter(Boolean);
         state.handStats = computeHandStatsForPlayer(state.selectedUserId, valid);
-        const allPlayerIds = new Set();
-        for (const g of valid) {
-          for (const d of (g?.deals || [])) {
-            for (const pid of Object.keys(d?.hands || {})) allPlayerIds.add(pid);
-          }
-        }
-        const visibleIds = new Set(state.users.map(u => u.player_id));
-        const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId && visibleIds.has(pid));
-        const opponentGamesLists = await Promise.all(
-          opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtRequestStart}`, 15000))
-        );
-        if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
         state.opponentHandStats = {};
-        opponentIds.forEach((pid, i) => {
-          const opponentUser = state.users.find(u => u.player_id === pid);
-          const opponentGames = Array.isArray(opponentGamesLists[i]) ? opponentGamesLists[i] : [];
-          state.opponentHandStats[pid] = {
-            player_name: opponentUser?.player_name || pid,
-            stats: computeHandStatsForPlayer(pid, valid),
-            gameTotals: buildTotals(opponentGames),
-          };
-        });
+        if (state.hasSubscription) {
+          const allPlayerIds = new Set();
+          for (const g of valid) {
+            for (const d of (g?.deals || [])) {
+              for (const pid of Object.keys(d?.hands || {})) allPlayerIds.add(pid);
+            }
+          }
+          const visibleIds = new Set(state.users.map(u => u.player_id));
+          const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId && visibleIds.has(pid));
+          const opponentGamesLists = await Promise.all(
+            opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtRequestStart}`, 15000))
+          );
+          if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
+          opponentIds.forEach((pid, i) => {
+            const opponentUser = state.users.find(u => u.player_id === pid);
+            const opponentGames = Array.isArray(opponentGamesLists[i]) ? opponentGamesLists[i] : [];
+            state.opponentHandStats[pid] = {
+              player_name: opponentUser?.player_name || pid,
+              stats: computeHandStatsForPlayer(pid, valid),
+              gameTotals: buildTotals(opponentGames),
+            };
+          });
+        }
         state.handMatches = {
           hands: collectMatchesForPlayer(state.selectedUserId, valid, () => true),
           akq: collectAkqMatchesForPlayer(state.selectedUserId, valid),
@@ -1930,7 +1930,8 @@
 
     async function generatePlayerAnalysis() {
       const userId = state.selectedUserId;
-      if (!userId || !state.handStats) return;
+      if (!state.hasSubscription || !userId || !state.handStats || state.handStatsLoading ||
+          state.handStatsCacheKey !== handStatsKey()) return;
       const user = state.users.find(u => u.player_id === userId);
       const season = seasonKey();
       const analysisKey = analysisKeyFor(userId);
@@ -1993,6 +1994,10 @@
           }),
         });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 403 && data?.subscription_required) {
+          state.hasSubscription = false;
+          return;
+        }
         if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
         state.analysisByUser[analysisKey] = String(data?.text || "").trim();
       } catch (err) {
@@ -3021,9 +3026,7 @@
       const prevGamesScrollTop = content.querySelector(".games-table-wrap")?.scrollTop ?? 0;
       const prevFilteredScrollTop = content.querySelector(".filtered-table-wrap")?.scrollTop ?? 0;
       if (state.signedOut) {
-        content.innerHTML = state.subscriptionRequired
-          ? `<div class="empty">The stats are for the players with a subscription.</div>`
-          : `<div class="empty">Log in to the game to view stats.</div>`;
+        content.innerHTML = `<div class="empty">Log in to the game to view stats.</div>`;
         return;
       }
       if (state.comparisonMode) {
@@ -3058,17 +3061,21 @@
       }
 
       const analysisInline = (state.handStats && state.handStats.handsCount > 0) ? (() => {
-        const analysisKey = analysisKeyFor(state.selectedUserId);
-        const analysisText = state.analysisByUser[analysisKey];
-        const isLoading = state.analysisLoadingFor === analysisKey;
-        const hasError = state.analysisErrorFor === analysisKey;
-        if (!analysisText && !isLoading && !hasError) {
-          queueMicrotask(() => { generatePlayerAnalysis().catch(() => {}); });
-        }
-        if (hasError) return "";
         const collapsed = state.analysisCollapsed;
-        const aiBadge = `<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;margin-right:4px;" title="Generated by a large language model from this player's statistics.">AI</span>`;
-        const inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">Generating player analysis with AI...</span>` : ""));
+        let inner = "";
+        if (!state.hasSubscription) {
+          inner = `<span class="muted">AI analysis requires a subscription.</span>`;
+        } else {
+          const analysisKey = analysisKeyFor(state.selectedUserId);
+          const analysisText = state.analysisByUser[analysisKey];
+          const isLoading = state.analysisLoadingFor === analysisKey;
+          const hasError = state.analysisErrorFor === analysisKey;
+          if (!analysisText && !isLoading && !hasError) {
+            queueMicrotask(() => { generatePlayerAnalysis().catch(() => {}); });
+          }
+          if (hasError) return "";
+          inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">Generating player analysis with AI...</span>` : ""));
+        }
         return `<div class="player-analysis-inline" style="line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? "Show" : "Hide"} analysis" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">AI</span></button>${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}</div>`;
       })() : "";
       const gamesTable = `
@@ -3523,6 +3530,11 @@
       renderMain();
     }
 
+    async function loadViewer() {
+      const me = await api("api/me");
+      state.hasSubscription = Boolean(me?.subscription);
+    }
+
     async function loadSeasons() {
       const seasons = await api("api/seasons");
       state.seasons = Array.isArray(seasons) ? seasons : [];
@@ -3550,11 +3562,12 @@
         }
         if (currentVersion !== null) lastDataVersion = currentVersion;
         try {
+          await loadViewer();
           await loadSeasons();
           await loadUsers();
         } catch (err) {
           if (!isUnauthorized(err)) throw err;
-          showSignedOut(err);
+          showSignedOut();
           return;
         }
         state.signedOut = false;
@@ -3724,6 +3737,7 @@
         }
         loadViewState();
         const urlSelection = applySelectedUserIdFromUrl();
+        await loadViewer();
         await loadSeasons();
         await loadUsers();
         if (state.selectedUserId && state.users.some(u => u.player_id === state.selectedUserId)) {
@@ -3755,7 +3769,7 @@
         startAutoRefresh();
       } catch (err) {
         if (isUnauthorized(err)) {
-          showSignedOut(err);
+          showSignedOut();
           startAutoRefresh();
           return;
         }

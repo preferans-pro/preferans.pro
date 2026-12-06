@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 27 of 6 December 2026
+> Version 28 of 7 December 2026
 
 Welcome to Preferans! Please read these terms to the end before creating an account. They apply to everyone who plays here. Press ACCEPT if you agree; DECLINE stops sign-up without creating an account.
 
@@ -49,6 +49,7 @@ Players see your name, rating and league in the lobby, and your avatar there and
 Your profile shows your ID to share with friends. Anyone knowing it can find your name and avatar and send a friend request, which you may accept or decline; nobody can search by name. Friends see your name, avatar, online status and whether you are in a party with players or bots; when you are offline, they see how long ago you were last online, if known.
 A friend sees who sent your party invitation or request to join theirs. You can withdraw it before acceptance. If disconnected, your friends and table see this while your seat is held. During a matchmaking ready check, a disconnected player's seat is released immediately; this exception does not apply to friends’ parties.
 An avatar upload sends only a 128×128-pixel square copy of the picture's centre, without other file data such as photo location or time.
+Signed-in players can view their own and their friends’ statistics and recorded games. A recorded game includes the other participants and its deal history, including hands, bids, cards played and scores. This means your play in a recorded game can also be seen by friends of another participant.
 Your browser keeps your player ID, login token and settings in local storage and cookies to keep you logged in. Leaving a game does not log you out; logging out removes the token.
 We use your data to run the game and do not sell it. Outside a game, you can delete your account at any time using your password and DELETE ACCOUNT in SETTINGS → PROFILE. Your account, avatar, login tokens, friends, requests, results, sessions and account history are permanently removed. Games with others remain in their history without your account. Administrators' decisions (such as suspensions) are retained to prevent bypassing a suspension with a new account.
 

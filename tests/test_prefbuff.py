@@ -4,15 +4,18 @@
 """Prefbuff, the viewer of the stats: who may see what, read of a database the way the server writes it."""
 
 import hashlib
+import datetime as dt
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -34,7 +37,7 @@ def add_token(db, player_id, token):
 
 
 @pytest.fixture
-def prefbuff(project_dir, cli_path, tmp_path):
+def prefbuff(project_dir, cli_path, tmp_path, request):
     db = tmp_path / 'game.db'
     alice, bob, carol = make_users(cli_path, db, ['Alice', 'Bob', 'Carol'])
     subprocess.run([str(cli_path), str(db), 'add', '--friend', alice, bob], check=True, capture_output=True)
@@ -56,6 +59,7 @@ def prefbuff(project_dir, cli_path, tmp_path):
         conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
     port = free_port()
     env = {key: value for key, value in os.environ.items() if key != 'ANTHROPIC_API_KEY'}
+    env['TZ'] = getattr(request, 'param', 'UTC')
     proc = subprocess.Popen(
         [sys.executable, str(Path(project_dir) / 'tools' / 'prefbuff' / 'server.py'), str(db),
          '--host', '127.0.0.1', '--port', str(port)],
@@ -66,19 +70,26 @@ def prefbuff(project_dir, cli_path, tmp_path):
         proc.kill()
         raise
 
-    def get(path, as_player=None):
-        request = urllib.request.Request(f'http://127.0.0.1:{port}/{path}')
+    def request(path, as_player=None, data=None):
+        headers = {}
+        body_bytes = None
+        if data is not None:
+            body_bytes = json.dumps(data).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/{path}', data=body_bytes, headers=headers)
         if as_player:
-            request.add_header('Cookie', f'preferans_player_id={as_player}; preferans_auth_token={tokens[as_player]}')
+            req.add_header('Cookie', f'preferans_player_id={as_player}; preferans_auth_token={tokens[as_player]}')
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(req, timeout=10) as response:
                 body = response.read()
                 return response.status, body
         except urllib.error.HTTPError as error:
             return error.code, error.read()
 
-    get.ids = (alice, bob, carol)
-    yield get
+    request.ids = (alice, bob, carol)
+    request.db = db
+    request.tz = env['TZ']
+    yield request
     proc.terminate()
     proc.wait(timeout=5)
 
@@ -100,9 +111,32 @@ def test_who_may_see_what(prefbuff):
     assert json.loads(prefbuff('api/version')[1])['version'] > 0
     status, body = prefbuff('')
     assert status == 200 and b'PREFBUFF' in body
+    assert b'AI analysis requires a subscription.' in body
+    assert b'The stats are for the players with a subscription.' not in body
+    assert prefbuff('api/me')[0] == 401
     assert prefbuff('api/users')[0] == 401
+
+    status, body = prefbuff('api/me', as_player=bob)
+    assert status == 200 and json.loads(body) == {'player_id': bob, 'subscription': False}
+    status, body = prefbuff('api/me', as_player=alice)
+    assert status == 200 and json.loads(body) == {'player_id': alice, 'subscription': True}
+
     status, body = prefbuff('api/users', as_player=bob)
-    assert status == 403 and json.loads(body)['subscription_required']
+    assert status == 200
+    assert [user['player_name'] for user in json.loads(body)] == ['Alice', 'Bob']
+    assert json.loads(prefbuff('api/seasons', as_player=bob)[1])[0]['current']
+    assert prefbuff(f'api/users/{alice}/games', as_player=bob)[0] == 200
+    assert prefbuff(f'api/users/{carol}/games', as_player=bob)[0] == 403
+    assert prefbuff('api/games/1', as_player=bob)[0] == 200
+
+    assert prefbuff('api/analysis', data={'player_id': bob, 'stats': {}})[0] == 401
+    status, body = prefbuff('api/analysis', as_player=bob, data={'player_id': bob, 'stats': {}})
+    assert status == 403 and json.loads(body)['subscription_required'] is True
+    assert prefbuff('api/analysis', as_player=alice, data={'player_id': alice})[0] == 400
+    status, body = prefbuff('api/analysis', as_player=alice, data={'player_id': carol, 'stats': {}})
+    assert status == 403 and not json.loads(body).get('subscription_required')
+    status, body = prefbuff('api/analysis', as_player=alice, data={'player_id': alice, 'stats': {}})
+    assert status == 500 and 'ANTHROPIC_API_KEY' in json.loads(body)['error']
 
     status, body = prefbuff('api/users', as_player=alice)
     assert status == 200
@@ -120,6 +154,57 @@ def test_who_may_see_what(prefbuff):
     game = json.loads(prefbuff('api/games/1', as_player=alice)[1])
     assert game['deals'][0]['contract'] == '6S'
     assert game['player_names'][alice] == 'Alice'
+
+
+def test_suspension_and_subscription_changes(prefbuff):
+    alice, bob, _ = prefbuff.ids
+    analysis = {'player_id': alice, 'stats': {}}
+
+    def update(sql, values):
+        with sqlite3.connect(prefbuff.db) as conn:
+            conn.execute(sql, values)
+
+    # Populate the finished-season cache before changing authorization.
+    assert prefbuff('api/users', as_player=alice)[0] == 200
+    now = int(time.time()) + int(dt.datetime.now(ZoneInfo(prefbuff.tz)).utcoffset().total_seconds())
+    for until in (0, now + 3600):
+        update('UPDATE users SET banned = 1, banned_until = ? WHERE player_id = ?', (until, alice))
+        for path in ('api/me', 'api/users', 'api/seasons', f'api/users/{alice}/games', 'api/games/1'):
+            assert prefbuff(path, as_player=alice)[0] == 401
+        assert prefbuff('api/analysis', as_player=alice, data=analysis)[0] == 401
+        assert prefbuff('api/users', as_player=bob)[0] == 200
+
+    update('UPDATE users SET banned_until = ? WHERE player_id = ?', (now - 60, alice))
+    assert prefbuff('api/me', as_player=alice)[0] == 200
+    assert prefbuff('api/analysis', as_player=alice, data=analysis)[0] == 500
+    assert prefbuff('api/analysis', as_player=alice, data={'padding': 'x' * (1024 * 1024)})[0] == 413
+    update('UPDATE users SET subscription = 0 WHERE player_id = ?', (alice,))
+    assert prefbuff('api/users', as_player=alice)[0] == 200
+    status, body = prefbuff('api/analysis', as_player=alice, data=analysis)
+    assert status == 403 and json.loads(body)['subscription_required']
+    update('UPDATE users SET subscription = 1 WHERE player_id = ?', (alice,))
+    assert prefbuff('api/analysis', as_player=alice, data=analysis)[0] == 500
+
+    # Before version 6 the server treats everyone as not banned.
+    update('UPDATE users SET banned_until = 0 WHERE player_id = ?', (alice,))
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('PRAGMA user_version = 5')
+    assert prefbuff('api/me', as_player=alice)[0] == 200
+
+
+@pytest.mark.parametrize('prefbuff', ['Etc/GMT-8', 'Etc/GMT+8'], indirect=True)
+def test_temporary_suspension_uses_data_clock(prefbuff):
+    alice, _, _ = prefbuff.ids
+    # Measure the wall clock in the server's explicit zone independently of its helper.
+    wall = dt.datetime.now(ZoneInfo(prefbuff.tz)).replace(tzinfo=dt.UTC)
+    now = int(wall.timestamp())
+    for delta, expected in ((600, 401), (-600, 200)):
+        with sqlite3.connect(prefbuff.db) as conn:
+            conn.execute('UPDATE users SET banned = 1, banned_until = ? WHERE player_id = ?',
+                         (now + delta, alice))
+        assert prefbuff('api/me', as_player=alice)[0] == expected
+        status, _ = prefbuff('api/analysis', as_player=alice, data={'player_id': alice, 'stats': {}})
+        assert status == (401 if expected == 401 else 500)
 
 
 def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_path):

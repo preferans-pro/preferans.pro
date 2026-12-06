@@ -62,13 +62,6 @@ ACTIONS = (
 )  # fmt: skip
 
 
-def data_now() -> int:
-    """Now on the clock of the data: the local wall-clock seconds, counted as if they were UTC (see common/time.hpp),
-    as the server stamps everything."""
-    now = time.time()
-    return int(now + time.localtime(now).tm_gmtoff)
-
-
 def to_json(message: Any) -> dict[str, Any]:
     """A protobuf message as JSON: every field, set or not, enums by their names, 64-bit numbers as numbers."""
     result: dict[str, Any] = {}
@@ -838,7 +831,7 @@ def make_handler(config: Config):
             if session is None:
                 self._error(401, "log in")
                 return None
-            now = data_now()
+            now = prefdata.data_now()
             is_valid = (
                 view is not None
                 and view.is_admin(session.player_id, now)
@@ -971,7 +964,7 @@ def make_handler(config: Config):
                     view.close()
 
         def _get_api(self, view: AdminDatabase | None, session: Session, path: str, query: dict[str, list[str]]) -> None:
-            now = data_now()
+            now = prefdata.data_now()
             if path == "me":
                 self._json({"player_id": session.player_id, "player_name": session.player_name,
                             "online": config.game.url is not None})  # fmt: skip
@@ -1112,7 +1105,7 @@ def make_handler(config: Config):
             # a ban lasts hours from now on the clock of the data, which the browser doesn't know: 0 is for good
             if action == "ban" and "hours" in params:
                 hours = float(params.pop("hours") or 0)
-                params["until"] = 0 if hours <= 0 else data_now() + int(hours * 3600)
+                params["until"] = 0 if hours <= 0 else prefdata.data_now() + int(hours * 3600)
             try:
                 _fill(message, params)
             except (ValueError, TypeError) as error:

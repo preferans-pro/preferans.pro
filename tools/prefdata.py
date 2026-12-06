@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -26,6 +27,12 @@ from urllib.parse import parse_qs, unquote
 ROOT = Path(__file__).resolve().parents[1]
 
 _PROTOS_LOCK = threading.Lock()
+
+
+def data_now() -> int:
+    """Local wall-clock seconds counted as UTC, as in common/time.hpp."""
+    now = time.time()
+    return int(now + time.localtime(now).tm_gmtoff)
 
 
 def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
