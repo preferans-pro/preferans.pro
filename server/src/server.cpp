@@ -2365,6 +2365,13 @@ auto resetPassGameIfNeeded(Table& table) -> void
 [[nodiscard]] auto isActiveDefender(const Player& player) -> bool
 { return player.bid == PREF_PASS and player.whistingChoice == PREF_WHIST; }
 
+[[nodiscard]] auto isOpenContractPlay(Table& table) -> bool
+{
+    if (table.stage != GameStage::PLAYING or table.passGame.now) { return false; }
+    return isMiserOrTenGame(getDeclarer(table))
+        or rng::any_of(players(table), equalTo(PREF_OPENLY), &Player::howToPlayChoice);
+}
+
 auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     const auto makeOffer = makeActiveTableMethod<MakeOffer>(table, msg);
@@ -2382,6 +2389,7 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         "{}, {}, offer: {}, tricks: {}", PREF_V(table.id), PREF_V(playerId), Offer_Name(offerRequest), requestedTricks);
     auto& player = table.player(playerId);
     const auto isPassGame = table.passGame.now;
+    if (not isPassGame and not isOpenContractPlay(table)) { co_return; }
     auto* declarer = isPassGame ? nullptr : &getDeclarer(table);
     const auto isMiser = declarer != nullptr and declarer->bid.contains(PREF_MIS);
     const auto isDeclarerOffer = declarer != nullptr and declarer->id == player.id;
@@ -2586,11 +2594,7 @@ auto handlePlayCard(Table& table, const Message& msg) -> task<>
 }
 
 [[nodiscard]] auto practicePlayIsOpen(Table& table) -> bool
-{
-    if (table.stage != GameStage::PLAYING or table.passGame.now or table.isDeclarerFirstMiserTurn) { return false; }
-    return isMiserOrTenGame(getDeclarer(table))
-        or rng::any_of(players(table), equalTo(PREF_OPENLY), &Player::howToPlayChoice);
-}
+{ return not table.isDeclarerFirstMiserTurn and isOpenContractPlay(table); }
 
 [[nodiscard]] auto practiceOfferOpponent(const Player& requester, const Player& other) -> bool
 { return requester.bid == PREF_PASS ? other.bid != PREF_PASS : isActiveDefender(other); }

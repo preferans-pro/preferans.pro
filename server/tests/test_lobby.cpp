@@ -10423,4 +10423,97 @@ TEST_CASE("four-player gameplay: sitting on the talon")
     }
 }
 
+TEST_CASE("closed play rejects offers", "[lobby]")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    test.join(anna, boris);
+    test.join(anna, clara);
+    const auto table = test.tableOf("anna");
+    test.readyCheck({&anna, &boris, &clara});
+
+    auto byId = [&](const PlayerId& id) -> Client& {
+        for (auto* c : {&anna, &boris, &clara}) {
+            if (c->id == id) { return *c; }
+        }
+        FAIL("unknown player id " << id);
+        return anna;
+    };
+
+    const auto& order = table->tableOrder;
+    REQUIRE(order.size() == 3);
+    const auto fh = table->forehandId;
+    const auto fhIdx = static_cast<std::size_t>(rng::find(order, fh) - order.begin());
+    const auto p1 = order[(fhIdx + 1) % 3];
+    const auto p2 = order[(fhIdx + 2) % 3];
+
+    test.send(byId(fh), makeBidding(fh, "7♠"));
+    test.send(byId(p1), makeBidding(p1, PREF_PASS));
+    test.send(byId(p2), makeBidding(p2, PREF_PASS));
+    auto it = table->player(fh).hand.begin();
+    const auto c0 = *it++;
+    const auto c1 = *it++;
+    auto discard = makeFrom<DiscardTalon>(fh);
+    discard.add_cards(c0);
+    discard.add_cards(c1);
+    discard.set_bid("7♠");
+    test.send(byId(fh), discard);
+
+    SECTION("single whister choosing closed")
+    {
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_PASS);
+        test.send(byId(p2), w2);
+        auto htp = makeFrom<HowToPlay>(p1);
+        htp.set_choice("Closed");
+        test.send(byId(p1), htp);
+    }
+
+    SECTION("two whisters on a non-ten contract")
+    {
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_WHIST);
+        test.send(byId(p2), w2);
+    }
+
+    REQUIRE(table->stage == GameStage::PLAYING);
+
+    const auto fhOffers = received<MakeOffer>(byId(fh)).size();
+    const auto p1Offers = received<MakeOffer>(byId(p1)).size();
+    const auto p2Offers = received<MakeOffer>(byId(p2)).size();
+    const auto p1Cards = received<DealCards>(byId(p1)).size();
+    const auto p2Cards = received<DealCards>(byId(p2)).size();
+
+    auto declarerOffer = makeFrom<MakeOffer>(fh);
+    declarerOffer.set_offer(Offer::OFFER_REQUESTED);
+    declarerOffer.set_tricks(7);
+    test.send(byId(fh), declarerOffer);
+    CHECK(table->player(fh).offer == Offer::NO_OFFER);
+    CHECK(received<MakeOffer>(byId(fh)).size() == fhOffers);
+    CHECK(received<MakeOffer>(byId(p1)).size() == p1Offers);
+    CHECK(received<MakeOffer>(byId(p2)).size() == p2Offers);
+    CHECK(received<DealCards>(byId(p1)).size() == p1Cards);
+    CHECK(received<DealCards>(byId(p2)).size() == p2Cards);
+
+    auto whisterOffer = makeFrom<MakeOffer>(p1);
+    whisterOffer.set_offer(Offer::OFFER_REQUESTED);
+    whisterOffer.set_tricks(6);
+    test.send(byId(p1), whisterOffer);
+    CHECK(table->player(p1).offer == Offer::NO_OFFER);
+    CHECK(received<MakeOffer>(byId(fh)).size() == fhOffers);
+    CHECK(received<MakeOffer>(byId(p1)).size() == p1Offers);
+    CHECK(received<MakeOffer>(byId(p2)).size() == p2Offers);
+}
+
 } // namespace pref
