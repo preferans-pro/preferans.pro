@@ -474,6 +474,52 @@ enum class GameLang : std::size_t {
     PREF_X(PartyJoinRequestPending, "Join request pending\nClick to cancel request", \
           "Запит на вступ очікує відповіді\nНатисніть, щоб скасувати запит", \
           "Запрос на вступление ожидает ответа\nНажмите, чтобы отменить запрос") \
+    PREF_X(OddsMakeContract, "Odds: chance to make contract", "Шанси: виконати контракт", "Шансы: выполнить контракт") \
+    PREF_X(OddsBidAndAllPass, "Bids: make contract; Pass: non-negative all-pass", \
+           "Заявки: виконати контракт; Пас: не в мінус на розпасах", \
+           "Заявки: выполнить контракт; Пас: не в минус на распасах") \
+    PREF_X(OddsBidAndDefend, "Bids: make contract; Pass: non-negative defence", \
+           "Заявки: виконати контракт; Пас: не в мінус у захисті", \
+           "Заявки: выполнить контракт; Пас: не в минус в защите") \
+    PREF_X(OddsWhistAndPass, "Whist: meet obligation; Pass: beat or tie whist", \
+           "Віст: виконати норму; Пас: не гірше за віст", \
+           "Вист: выполнить норму; Пас: не хуже виста") \
+    PREF_X(OddsWhistAndHalfWhist, "Whist: meet obligation; Half-whist: beat or tie whist", \
+           "Віст: виконати норму; Піввіст: не гірше за віст", \
+           "Вист: выполнить норму; Полвиста: не хуже виста") \
+    PREF_X(OddsCatchAndTrust, "Catch: set declarer; Trust: declarer makes", \
+           "Ловлю: посадити; Довіряю: розігрувач виграє", \
+           "Ловлю: посадить; Доверяю: разыгрывающий выиграет") \
+    PREF_X(OddsCheckAndTrust, "Check: set declarer; Trust: declarer makes", \
+           "Перевіряю: посадити; Довіряю: розігрувач виграє", \
+           "Проверяю: посадить; Доверяю: разыгрывающий выиграет") \
+    PREF_X(OddsMeetWhistObligation, "Odds: meet whist obligation", \
+           "Шанси: виконати норму вісту", \
+           "Шансы: выполнить норму виста") \
+    PREF_X(OddsSetDeclarer, "Odds: set declarer", "Шанси: посадити розігрувача", "Шансы: посадить разыгрывающего") \
+    PREF_X(OddsTakeZeroTricks, "Odds: take 0 tricks", "Шанси: взяти 0 взяток", "Шансы: взять 0 взяток") \
+    PREF_X(OddsNonNegativeAllPass, "Odds: non-negative all-pass", \
+           "Шанси: не в мінус на розпасах", \
+           "Шансы: не в минус на распасах") \
+    PREF_X(OddsRecommendedDiscard, "Recommended discard", "Рекомендований знос", "Рекомендуемый снос") \
+    PREF_X(OddsDownThreeBest, "Recommended: down three", "Рекомендовано: без трьох", "Рекомендовано: без трёх") \
+    PREF_X(OddsReasonExpectedScore, "Best estimated score", "Найкращий очікуваний рахунок", "Лучший ожидаемый счёт") \
+    PREF_X(OddsReasonLowestBid, "No need to jump to a higher bid", \
+           "Не потрібно перестрибувати на вищу заявку", "Нет смысла сразу повышать заявку") \
+    PREF_X(OddsReasonAuctionPass, "Bidding higher isn’t worth it", \
+           "Підвищувати заявку не варто", "Повышать заявку не стоит") \
+    PREF_X(OddsReasonOpenAdvantage, "Clear scoring edge for open play", \
+           "Відкрита гра помітно вигідніша", "Открытая игра явно выгоднее") \
+    PREF_X(OddsReasonClosedDefault, "No clear edge for open play", \
+           "Відкрита гра не має явної переваги", "У открытой игры нет явного преимущества") \
+    PREF_X(OddsReasonDownThree, "Known loss looks no worse than playing", \
+           "Відомий програш не гірший за гру", "Известный проигрыш не хуже игры") \
+    PREF_X(OddsReasonOnlyChoice, "Only legal choice", "Єдиний дозволений вибір", "Единственный допустимый выбор") \
+    PREF_X(OddsReasonDiscardScore, "Best-scoring discard and contract", \
+           "Найвигідніший знос і контракт", "Самый выгодный снос и контракт") \
+    PREF_X(OddsCalculating, "Calculating odds", "Розрахунок шансів", "Расчёт шансов")                                \
+    PREF_X(OddsUnavailable, "Odds unavailable", "Не вдалося оцінити шанси", "Не удалось оценить шансы")             \
+    PREF_X(ShowDecisionOdds, "Show hints & odds", "Показувати підказки та шанси", "Показывать подсказки и шансы")   \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PauseGame, "Pause game", "Пауза", "Пауза")                                                                  \
     PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \

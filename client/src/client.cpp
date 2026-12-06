@@ -86,6 +86,7 @@ constexpr auto AuthTokenStorageKey = "auth_token";
 constexpr auto MicMutedStorageKey = "mic_muted";
 constexpr auto VoiceMutedStorageKey = "voice_muted";
 constexpr auto VoiceChatStorageKey = "voice_chat";
+constexpr auto PracticeDecisionOddsStorageKey = "practice_decision_odds";
 
 [[maybe_unused]] [[nodiscard]] auto operator+(const r::Vector2& lhs, const float rhs) -> r::Vector2
 { return Vector2AddValue(lhs, rhs); }
@@ -2267,6 +2268,36 @@ struct TooltipTiming {
     double hiddenAt = -1.0; // when a shown tooltip went away, for the next one to show at once
 };
 
+struct DecisionOddsOptionState {
+    std::string key;
+    int percent{};
+    bool best{};
+    OddsRecommendationReason reason = ODDS_REASON_NONE;
+};
+
+struct DecisionOddsState {
+    PlayerId playerId;
+    GameStage stage = GameStage::UNKNOWN;
+    OddsMeasure measure = ODDS_MEASURE_NONE;
+    std::vector<DecisionOddsOptionState> options;
+    std::vector<CardNameView> discardCards;
+    std::vector<CardNameView> recommendedDiscard;
+    std::string recommendedDiscardContract;
+    bool unavailable{};
+
+    auto clear() -> void
+    {
+        playerId.clear();
+        stage = GameStage::UNKNOWN;
+        measure = ODDS_MEASURE_NONE;
+        options.clear();
+        discardCards.clear();
+        recommendedDiscard.clear();
+        recommendedDiscardContract.clear();
+        unavailable = false;
+    }
+};
+
 struct Context {
     r::Font fontS;
     r::Font fontM;
@@ -2348,6 +2379,9 @@ struct Context {
     BiddingMenu bidding;
     WhistingMenu whisting;
     HowToPlayMenu howToPlay;
+    DecisionOddsState decisionOdds;
+    bool practiceDecisionOdds = false;
+    bool isDecisionOddsEnabled{};
     GameStage stage = GameStage::UNKNOWN;
     std::vector<CardNameView> discardedTalon;
     std::string leadSuit;
@@ -2450,6 +2484,7 @@ struct Context {
         bidding.clear();
         whisting.clear();
         howToPlay.clear();
+        decisionOdds.clear();
         stage = GameStage::UNKNOWN;
         discardedTalon.clear();
         leadSuit.clear();
@@ -2692,6 +2727,9 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
         return not player.isBot and player.id != ctx().myPlayerId;
     });
 }
+
+[[nodiscard]] auto isDecisionOddsActive() -> bool
+{ return ctx().hasSubscription and isPractice() and not hasOtherHuman() and ctx().isDecisionOddsEnabled; }
 
 [[nodiscard]] auto voiceAvailable() -> bool
 { return ctx().hasSubscription and not isPractice() and ctx().settingsMenu.voiceChat; }
@@ -4508,6 +4546,13 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
         for (const auto& id : ctx().players | rv::keys) {
             if (ctx().isLivePlayer(id)) { result.add_roster_player_id(id); }
         }
+        if (ctx().hasSubscription
+            and ctx().partyKind == PartyKind::PARTY
+            and not hasOtherHuman()
+            and ctx().hasBots()
+            and not ctx().practiceDecisionOdds) {
+            result.set_disable_decision_odds(true);
+        }
     }
     return result;
 }
@@ -4940,6 +4985,89 @@ auto sendLeaveParty() -> void
     }
 }
 
+auto clearDecisionOdds() -> void
+{ ctx().decisionOdds.clear(); }
+
+[[nodiscard]] auto isChoosingContractAfterDiscard() -> bool
+{ return ctx().stage == GameStage::TALON_PICKING and ctx().bidding.isVisible and ctx().discardedTalon.size() == 2U; }
+
+[[nodiscard]] auto decisionOddsMatchDiscard(const auto& discardCards) -> bool
+{
+    if (not isChoosingContractAfterDiscard()) { return std::empty(discardCards); }
+    return std::size(discardCards) == 2
+        and rng::all_of(ctx().discardedTalon, [&](const auto card) { return rng::contains(discardCards, card); });
+}
+
+[[nodiscard]] auto activeDecisionOdds() -> const DecisionOddsState*
+{
+    if (not isDecisionOddsActive()) { return nullptr; }
+    const auto& odds = ctx().decisionOdds;
+    if (odds.stage == GameStage::UNKNOWN or odds.stage != ctx().stage or odds.playerId != ctx().turnPlayerId) {
+        return nullptr;
+    }
+    if (odds.stage == GameStage::TALON_PICKING and not decisionOddsMatchDiscard(odds.discardCards)) { return nullptr; }
+    return &odds;
+}
+
+[[nodiscard]] auto findDecisionOddsOption(const DecisionOddsState& odds, const std::string_view key)
+    -> const DecisionOddsOptionState*
+{
+    const auto it = rng::find(odds.options, key, &DecisionOddsOptionState::key);
+    return it == odds.options.end() ? nullptr : &*it;
+}
+
+[[nodiscard]] auto oddsMeasureText(const OddsMeasure measure) -> GameText
+{
+    switch (measure) {
+    case ODDS_MAKE_CONTRACT: return GameText::OddsMakeContract;
+    case ODDS_BID_AND_ALL_PASS: return GameText::OddsBidAndAllPass;
+    case ODDS_BID_AND_DEFEND: return GameText::OddsBidAndDefend;
+    case ODDS_WHIST_AND_PASS: return GameText::OddsWhistAndPass;
+    case ODDS_WHIST_AND_HALF_WHIST: return GameText::OddsWhistAndHalfWhist;
+    case ODDS_CATCH_AND_TRUST: return GameText::OddsCatchAndTrust;
+    case ODDS_CHECK_AND_TRUST: return GameText::OddsCheckAndTrust;
+    case ODDS_MEET_WHIST_OBLIGATION: return GameText::OddsMeetWhistObligation;
+    case ODDS_SET_DECLARER: return GameText::OddsSetDeclarer;
+    case ODDS_TAKE_ZERO_TRICKS: return GameText::OddsTakeZeroTricks;
+    case ODDS_NON_NEGATIVE_ALL_PASS: return GameText::OddsNonNegativeAllPass;
+    case ODDS_MEASURE_NONE:
+    case OddsMeasure_INT_MIN_SENTINEL_DO_NOT_USE_:
+    case OddsMeasure_INT_MAX_SENTINEL_DO_NOT_USE_: return GameText::None;
+    }
+    return GameText::None;
+}
+
+[[nodiscard]] auto oddsReasonText(const OddsRecommendationReason reason) -> GameText
+{
+    switch (reason) {
+    case ODDS_REASON_EXPECTED_SCORE: return GameText::OddsReasonExpectedScore;
+    case ODDS_REASON_LOWEST_BID: return GameText::OddsReasonLowestBid;
+    case ODDS_REASON_AUCTION_PASS: return GameText::OddsReasonAuctionPass;
+    case ODDS_REASON_OPEN_ADVANTAGE: return GameText::OddsReasonOpenAdvantage;
+    case ODDS_REASON_CLOSED_DEFAULT: return GameText::OddsReasonClosedDefault;
+    case ODDS_REASON_DOWN_THREE: return GameText::OddsReasonDownThree;
+    case ODDS_REASON_ONLY_CHOICE: return GameText::OddsReasonOnlyChoice;
+    case ODDS_REASON_DISCARD_SCORE: return GameText::OddsReasonDiscardScore;
+    case ODDS_REASON_NONE:
+    case OddsRecommendationReason_INT_MIN_SENTINEL_DO_NOT_USE_:
+    case OddsRecommendationReason_INT_MAX_SENTINEL_DO_NOT_USE_: return GameText::None;
+    }
+    return GameText::None;
+}
+
+auto sendRequestDecisionOdds() -> void
+{
+    if (not isDecisionOddsActive()
+        or not isMyTurn()
+        or not isChoosingContractAfterDiscard()
+        or ctx().gamePause.id != 0) {
+        return;
+    }
+    auto request = RequestDecisionOdds{};
+    for (const auto card : ctx().discardedTalon) { request.add_discard_cards(std::string{card}); }
+    if (not sendMessage(ctx().ws, makeMessage(request))) { ctx().decisionOdds.unavailable = true; }
+}
+
 auto sendBidding(const std::string& bid) -> bool
 { return sendMessage(ctx().ws, makeMessage(makeBidding(ctx().myPlayerId, bid))); }
 
@@ -5095,6 +5223,7 @@ auto setParty(const auto& response) -> void
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
     ctx().partyKind = response.kind();
+    ctx().isDecisionOddsEnabled = false;
     ctx().readyCheckPopUp.isVisible = false;
     // Parties, including ones with bots, ask from the lobby. The server asks the players of a match itself.
     ctx().startGameButton.isVisible = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY;
@@ -6168,6 +6297,8 @@ auto handlePartyState(const Message& msg) -> void
     }
     const auto previousHighWater = ctx().readyCheckHighWater;
     setParty(*state);
+    ctx().isDecisionOddsEnabled = state->decision_odds_enabled();
+    if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (addedBot) { ctx().readyCheckHighWater = previousHighWater; }
     if (isPractice()) {
         ctx().partyPopUp = {};
@@ -6341,6 +6472,7 @@ auto handlePlayerTurn(const Message& msg) -> void
     using enum GameStage;
     auto playerTurn = makeMethod<PlayerTurn>(msg);
     if (not playerTurn) { return; }
+    clearDecisionOdds();
     ctx().gameInput.cardPress.reset();
     ctx().turnActionSeen = false;
     ctx().turnPlayerId = playerTurn->player_id();
@@ -6411,6 +6543,7 @@ auto handlePlayerTurn(const Message& msg) -> void
         setLastTrickOrTalon(std::move(nextLastTrickOrTalon));
         // TODO: Sorting should be skipped if no cards were added above
         if (isMyTurn) { ctx().myPlayer().sortCards(); }
+        sendRequestDecisionOdds();
         return;
     }
     if (not isPractice()) {
@@ -6685,6 +6818,7 @@ auto handleGamePauseState(const Message& msg) -> void
     const auto state = makeMethod<GamePauseState>(msg);
     if (not state) { return; }
     auto& pause = ctx().gamePause;
+    const auto isResuming = pause.id != 0 and state->pause_id() == 0;
     if (pause.id != state->pause_id() or pause.needsSnapshot) {
         pause.suppressActionRelease = true;
         pause.pressedId.reset();
@@ -6719,6 +6853,10 @@ auto handleGamePauseState(const Message& msg) -> void
     if (const auto it = ctx().gameInput.undo.find(method); it != ctx().gameInput.undo.end()) {
         it->second();
         ctx().gameInput.undo.erase(it);
+    }
+    if (isResuming and isDecisionOddsActive() and not activeDecisionOdds()) {
+        clearDecisionOdds();
+        sendRequestDecisionOdds();
     }
 }
 
@@ -6801,6 +6939,8 @@ auto handleGameState(const Message& msg) -> void
     ctx().practiceReplay.awaitingSnapshot = false;
     ctx().declarerOffersBlocked = gameState->declarer_offers_blocked();
     ctx().defenderOffersBlocked = gameState->defender_offers_blocked();
+    ctx().isDecisionOddsEnabled = gameState->decision_odds_enabled();
+    if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (areMyOffersBlocked()) { ctx().offerButton.clear(); }
     ctx().lastTrickOrTalonTransition.reset();
     ctx().pendingLastTrickOrTalon.clear();
@@ -6965,6 +7105,7 @@ auto handleDealFinished(const Message& msg) -> void
     }
     ctx().isDealFinished = true;
     ctx().gameInput = {};
+    clearDecisionOdds();
     if (isPractice()) {
         clearOffers();
         ctx().offerStatusMessage.clear();
@@ -7267,6 +7408,7 @@ auto updateWindowSize() -> void
     PREF_X(ChangePasswordResponse) \
     PREF_X(DealCards) \
     PREF_X(DealFinished) \
+    PREF_X(DecisionOdds) \
     PREF_X(DeleteAccountResponse) \
     PREF_X(FindMatch) \
     PREF_X(Forehand) \
@@ -7311,6 +7453,40 @@ auto updateWindowSize() -> void
     PREF_X(Whisting)
 // clang-format on
 
+auto handleDecisionOdds(const Message& msg) -> void
+{
+    const auto proto = makeMethod<DecisionOdds>(msg);
+    if (not proto) { return; }
+    if (not isDecisionOddsActive()) { return; }
+    if (proto->stage() == GameStage::UNKNOWN
+        or proto->stage() != ctx().stage
+        or proto->player_id() != ctx().turnPlayerId) {
+        return;
+    }
+    if (proto->stage() == GameStage::TALON_PICKING and not decisionOddsMatchDiscard(proto->discard_cards())) { return; }
+    // An empty result ends this wait but doesn't erase odds already received for this decision.
+    if (proto->options_size() == 0 and proto->recommended_discard_size() == 0) {
+        if (not activeDecisionOdds()) { ctx().decisionOdds.unavailable = true; }
+        return;
+    }
+    auto& odds = ctx().decisionOdds;
+    odds.clear();
+    odds.playerId = proto->player_id();
+    odds.stage = proto->stage();
+    odds.measure = proto->measure();
+    odds.options.reserve(static_cast<std::size_t>(proto->options_size()));
+    for (const auto& opt : proto->options()) {
+        odds.options.push_back(
+            DecisionOddsOptionState{
+                .key = std::string{opt.key()}, .percent = opt.percent(), .best = opt.best(), .reason = opt.reason()});
+    }
+    for (const auto& cardName : proto->discard_cards()) { odds.discardCards.push_back(getCard(cardName).name); }
+    for (const auto& cardName : proto->recommended_discard()) {
+        odds.recommendedDiscard.push_back(getCard(cardName).name);
+    }
+    odds.recommendedDiscardContract = proto->recommended_discard_contract();
+}
+
 auto dispatchMessage(const Message& msg) -> void
 {
     const auto& method = msg.method();
@@ -7325,10 +7501,11 @@ auto dispatchMessage(const Message& msg) -> void
 // the next one starts. In particular a new trick can't write to cardsOnTable until the old one is collected.
 [[nodiscard]] auto isPracticeReplayMessage(const std::string_view method) -> bool
 {
-    static constexpr auto methods = std::array<std::string_view, 15>{
+    static constexpr auto methods = std::array<std::string_view, 16>{
         "Bidding",
         "DealCards",
         "DealFinished",
+        "DecisionOdds",
         "Forehand",
         "GameState",
         "HowToPlay",
@@ -7786,6 +7963,7 @@ auto surface(
 auto surface(const r::Rectangle& box, float radius, Color fill, Color border = BLANK, float borderWidth = 1.5f) -> void;
 [[nodiscard]] auto drawSwitch(WindowId id, const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true)
     -> bool;
+[[nodiscard]] auto drawSceneSwitch(const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true) -> bool;
 
 auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
 {
@@ -10629,6 +10807,8 @@ auto drawTalonDiscardPopUp() -> void
             --ctx().bidding.rank;
         }
         ctx().bidding.isVisible = true;
+        clearDecisionOdds();
+        sendRequestDecisionOdds();
     } else {
         if (not popUp.isDownThreeTricks) { ctx().discardedTalon.clear(); }
     }
@@ -11201,8 +11381,17 @@ auto drawConnectedPlayers() -> void
     const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
     ctx().lobbyButtonsTop = buttonY;
 
-    const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), buttonY, buttonW, buttonH};
-    const auto leaveButton = r::Rectangle{mainButton.x, buttonY + buttonH + layout::Gap, buttonW, layout::ControlH};
+    const auto showOddsSwitch = ctx().hasSubscription
+        and not isMatch
+        and canStart
+        and ctx().partyKind == PartyKind::PARTY
+        and ctx().startGameButton.isVisible
+        and not isReadyCheckSucceeded()
+        and not hasOtherHuman()
+        and hasBots;
+    const auto playY = showOddsSwitch ? buttonY + layout::ControlH + layout::Gap : buttonY;
+    const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), playY, buttonW, buttonH};
+    const auto leaveButton = r::Rectangle{mainButton.x, playY + buttonH + layout::Gap, buttonW, layout::ControlH};
     if (isPractice()) { return; } // the ready check is over, and the first deal is about to be shown
     if (not canStart) {
         // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
@@ -11225,6 +11414,18 @@ auto drawConnectedPlayers() -> void
             }
         }
         return;
+    }
+    if (showOddsSwitch) {
+        const auto oddsRow = r::Rectangle{mainButton.x, buttonY, buttonW, layout::ControlH};
+        const auto palette = roundedWindowUi::currentPalette();
+        roundedWindowUi::surface(oddsRow, 15.f, palette.background, palette.line);
+        if (roundedWindowUi::drawSceneSwitch(oddsRow, GameText::ShowDecisionOdds, ctx().practiceDecisionOdds)) {
+            if (ctx().practiceDecisionOdds) {
+                saveToLocalStorage(PracticeDecisionOddsStorageKey, "true");
+            } else {
+                removeFromLocalStorage(PracticeDecisionOddsStorageKey);
+            }
+        }
     }
     // Everyone is ready: the game is about to start, nobody leaves it anymore
     if (not isMatch
@@ -12553,6 +12754,96 @@ auto drawHandTurnAura(const r::Rectangle& cardsRect) -> void
     drawBracket({right, bottom}, -1.f, -1.f);
 }
 
+auto drawOddsPill(
+    const std::string& text,
+    r::Vector2 center,
+    float fontSize,
+    bool best,
+    float padY = 5.f,
+    float maxWidth = std::numeric_limits<float>::infinity()) -> void;
+auto drawOddsCaption(GameText textId, r::Vector2 center, float fontSize = 0.f, float padY = 5.f) -> void;
+auto drawDecisionOddsStatus(r::Vector2 center, float fontSize, float padY = 5.f) -> void;
+[[nodiscard]] auto oddsAboveCardsPos() -> r::Vector2;
+auto drawTalonOddsSummary(const DecisionOddsState& odds) -> void;
+auto drawDecisionOddsStatusAboveCards() -> void;
+
+struct OddsReasons {
+    std::map<GameText, std::string> groups;
+
+    auto add(const DecisionOddsOptionState& option, const std::string_view label) -> void
+    {
+        if (not option.best) { return; }
+        const auto reason = oddsReasonText(option.reason);
+        auto& labels = groups[reason];
+        // Keep track of unexplained highlights so a known reason isn't presented as applying to them too.
+        if (reason == GameText::None) { return; }
+        if (not labels.empty()) { labels += ", "; }
+        labels += label;
+    }
+};
+
+auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 center) -> void;
+
+[[nodiscard]] auto oddsCardLabel(const CardNameView name) -> std::string
+{
+    const auto rank = cardRank(name);
+    const auto suit = cardSuit(name);
+    const auto rankLabel = rank == PREF_JACK ? "J"
+        : rank == PREF_QUEEN                 ? "Q"
+        : rank == PREF_KING                  ? "K"
+        : rank == PREF_ACE                   ? "A"
+                                             : std::string_view{rank};
+    const auto suitLabel = suit == PREF_SPADES ? SpadeSign
+        : suit == PREF_CLUBS                   ? ClubSign
+        : suit == PREF_DIAMONDS                ? DiamondSign
+                                               : HeartSign;
+    return fmt::format("{}{}", rankLabel, suitLabel);
+}
+
+[[nodiscard]] auto canShowPlayDecisionOdds(const Player& player) -> bool
+{
+    return ctx().stage == GameStage::PLAYING
+        and player.id == ctx().turnPlayerId
+        and ((isMyTurn() and not isSomeonePlayingOnMyBehalf()) or isMyTurnOnBehalfOfSomeone())
+        and not player.hand.empty()
+        and not ctx().bidding.isVisible
+        and not ctx().cardsOnTable.contains(player.id)
+        and not ctx().gameInput.cardPlay
+        and not ctx().isGameFreezed
+        and not ctx().isGameOver
+        and not gameActionBlocked()
+        and not isInitialDealAnimating()
+        and not isOfferPending();
+}
+
+[[nodiscard]] auto isTalonChoiceReady() -> bool
+{
+    return ctx().stage == GameStage::TALON_PICKING
+        and isMyTurn()
+        and not ctx().turnActionSeen
+        and not ctx().bidding.isVisible
+        and not ctx().isGameFreezed
+        and not ctx().isGameOver
+        and not gameActionBlocked()
+        and not isInitialDealAnimating()
+        and ctx().pendingTalonReveal.empty()
+        and not isTalonTransferAnimating();
+}
+
+[[nodiscard]] auto canShowTalonDiscardOdds() -> bool
+{ return isTalonChoiceReady() and not ctx().talonDiscardPopUp.isVisible; }
+
+[[nodiscard]] auto isDownThreeOffered() -> bool
+{ return ctx().stage == GameStage::TALON_PICKING and isMyTurn() and not isDealer(ctx().myPlayerId) and not isMiser(); }
+
+[[nodiscard]] auto canChooseDownThree() -> bool
+{
+    return isDownThreeOffered()
+        and isTalonChoiceReady()
+        and not gameActionReleaseBlocked()
+        and ctx().discardedTalon.size() < 2U;
+}
+
 auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const float cardGap) -> void
 {
     using enum Shift;
@@ -12591,6 +12882,9 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
         });
         return it == rng::end(reversed) ? -1 : *it;
     });
+    const auto* odds = ((isMyHand and canShowTalonDiscardOdds()) or canShowPlayDecisionOdds(player))
+        ? activeDecisionOdds()
+        : nullptr;
     for (auto&& [i, card] : player.hand | rv::enumerate) {
         const auto isCardPlayable = pref::isCardPlayable(player.hand, card->name);
         const auto isTalonPicking = ctx().stage == GameStage::TALON_PICKING;
@@ -12621,6 +12915,46 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
             : shouldTintForPlayability                   ? isCardPlayable
                                                          : true;
         drawCardShineEffect(*card, isHovered, cardPosition, tintForCard(useWhiteTint));
+    }
+    if (odds) {
+        auto reasons = OddsReasons{};
+        for (auto&& [i, card] : player.hand | rv::enumerate) {
+            const auto cardPosition = ctx().cardPositions[card->name];
+            const auto exposedW = (static_cast<std::size_t>(i) + 1U == std::size(player.hand))
+                ? CardWidth
+                : std::min(CardWidth, cardGap);
+            if (ctx().stage == GameStage::TALON_PICKING and rng::contains(odds->recommendedDiscard, card->name)) {
+                drawOddsPill(
+                    CheckMark,
+                    {cardPosition.x + exposedW * 0.5f, cardPosition.y - 20.f},
+                    ctx().fontSizeS() * 0.85f,
+                    true);
+            }
+            if (ctx().stage == GameStage::PLAYING and pref::isCardPlayable(player.hand, card->name)) {
+                if (const auto* opt = findDecisionOddsOption(*odds, card->name)) {
+                    if (opt->best) { reasons.add(*opt, oddsCardLabel(card->name)); }
+                    const auto pillFont = ctx().fontSizeS() * 0.82f;
+                    const auto label = fmt::format("{}%", opt->percent);
+                    if (horizontal) {
+                        drawOddsPill(
+                            label,
+                            {cardPosition.x + exposedW * 0.5f, cardPosition.y - 20.f},
+                            pillFont,
+                            opt->best,
+                            5.f,
+                            exposedW - 6.f);
+                    } else {
+                        const auto pillX
+                            = hasShift(shift, Positive) ? cardPosition.x + CardWidth + 40.f : cardPosition.x - 40.f;
+                        drawOddsPill(label, {pillX, cardPosition.y + 24.f}, pillFont, opt->best);
+                    }
+                }
+            }
+        }
+        // The same central row anchors the explanation when the playable hand is at the side.
+        if (ctx().stage == GameStage::PLAYING) {
+            drawOddsSummary(oddsMeasureText(odds->measure), reasons, oddsAboveCardsPos());
+        }
     }
 }
 
@@ -13972,6 +14306,8 @@ auto drawMyHand() -> void
     const auto cardFirstLeftCenterPos = r::Vector2{cardFirstLeftTopPos.x, cardCenterY};
     const auto cardLastRightCenterPos = r::Vector2{cardFirstLeftTopPos.x + totalWidth, cardCenterY};
     static constexpr auto gap = CardHeight / 27.f;
+    const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
+    const auto turnBottom = isOwn ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
     if (isOwn) {
         if (!ctx().initialDealAnimations.contains(player.id)) {
             if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
@@ -13993,11 +14329,24 @@ auto drawMyHand() -> void
     if (offerStatus.text != GameText::None and ctx().window.GetTime() >= offerStatus.visibleUntil) {
         offerStatus.clear();
     }
-    const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
     const auto showOfferStatus
         = offerStatus.text != GameText::None and (not hasOffer or offerStatus.text == GameText::OfferAccepted);
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
-    const auto turnBottom = isOwn ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
+    if (isOwn and isDecisionOddsActive()) {
+        const auto turnPlayer = ctx().players.find(ctx().turnPlayerId);
+        if (canShowTalonDiscardOdds()) {
+            if (const auto* odds = activeDecisionOdds()) {
+                drawTalonOddsSummary(*odds);
+            } else {
+                drawDecisionOddsStatusAboveCards();
+            }
+        } else if (
+            turnPlayer != ctx().players.end()
+            and canShowPlayDecisionOdds(turnPlayer->second)
+            and not activeDecisionOdds()) {
+            drawDecisionOddsStatusAboveCards();
+        }
+    }
     drawSeatDecision(cardLastRightCenterPos, player, Positive | Horizont);
     auto phraseTipY = playerName.pictureTopY - gap;
     // From the dealer's seat, the bottom hand belongs to another player. Keep their status above the circle's
@@ -14221,6 +14570,185 @@ auto sendBid(const std::string& bid, const bool finalBid, const std::size_t rank
     ctx().bidding.isVisible = false;
 }
 
+auto drawOddsPill(
+    const std::string& text,
+    const r::Vector2 center,
+    float fontSize,
+    const bool best,
+    const float padY,
+    const float maxWidth) -> void
+{
+    auto spacing = FontSpacing;
+    auto size = ctx().fontS.MeasureText(text, fontSize, spacing);
+    const auto maxTextWidth = maxWidth - 8.f; // keep at least a little room on either side
+    if (size.x > maxTextWidth) {
+        const auto scale = maxTextWidth / size.x;
+        fontSize *= scale;
+        spacing *= scale;
+        size = ctx().fontS.MeasureText(text, fontSize, spacing);
+    }
+    const auto padX = std::clamp((maxWidth - size.x) * 0.5f, 0.f, 12.f);
+    const auto w = size.x + padX * 2.f;
+    const auto h = size.y + padY * 2.f;
+    const auto rect = r::Rectangle{center.x - w * 0.5f, center.y - h * 0.5f, w, h};
+    const auto baseFill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto fill = best ? r::Color{ColorAlphaBlend(baseFill, Fade(greenColor(), 0.24f), WHITE)} : baseFill;
+    const auto border = best ? greenColor() : getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
+    smooth::fillRoundedRectangle(rect, 0.45f, fill);
+    smooth::strokeRoundedRectangle(rect, 0.45f, 2.f, border);
+    const auto ink = best ? contrastingInk(greenColor(), fill, 3.5f) : textColorOn(fill);
+    ctx().fontS.DrawText(text, {rect.x + padX, rect.y + padY}, fontSize, spacing, ink);
+}
+
+[[nodiscard]] auto oddsAboveCardsPos() -> r::Vector2
+{ return {VirtualW * 0.5f, VirtualH - CardHeight - MyCardBorderMarginY - CardHeight / 10.f - 58.f}; }
+
+struct OddsCaptionItem {
+    std::string text;
+    bool best{};
+};
+
+auto drawOddsCaptionRows(const std::vector<OddsCaptionItem>& items, const r::Vector2 center) -> void
+{
+    if (items.empty()) { return; }
+    // Keep explanations at the usual caption size. Long ties flow upwards, away from the controls and card badges.
+    static constexpr auto MaxRowWidth = VirtualW * 0.70f;
+    static constexpr auto Gap = 10.f;
+    static constexpr auto PadY = 5.f;
+    const auto fontSize = ctx().fontSizeS() * 0.88f;
+    const auto widths
+        = items
+        | rv::transform([&](const OddsCaptionItem& item) {
+              return std::min(MaxRowWidth, ctx().fontS.MeasureText(item.text, fontSize, FontSpacing).x + 24.f);
+          })
+        | rng::to_vector;
+    auto y = center.y;
+    for (auto end = items.size(); end > 0U;) {
+        auto begin = end - 1U;
+        auto rowWidth = widths[begin];
+        while (begin > 0U and rowWidth + Gap + widths[begin - 1U] <= MaxRowWidth) { rowWidth += Gap + widths[--begin]; }
+        auto x = center.x - rowWidth * 0.5f;
+        for (auto i = begin; i < end; ++i) {
+            const auto w = widths[i];
+            drawOddsPill(items[i].text, {x + w * 0.5f, y}, fontSize, items[i].best, PadY, w);
+            x += w + Gap;
+        }
+        y -= fontSize + PadY * 2.f + Gap;
+        end = begin;
+    }
+}
+
+auto drawOddsSummary(const GameText caption, const OddsReasons& reasons, const r::Vector2 center) -> void
+{
+    auto items = std::vector<OddsCaptionItem>{};
+    if (caption != GameText::None) { items.push_back({ctx().localizeText(caption)}); }
+    for (const auto& [reason, labels] : reasons.groups) {
+        if (reason == GameText::None) { continue; }
+        const auto why = ctx().localizeText(reason);
+        auto text = reasons.groups.size() == 1U ? why : fmt::format("{}: {}", labels, why);
+        items.push_back({std::move(text), true});
+    }
+    drawOddsCaptionRows(items, center);
+}
+
+auto drawTalonOddsSummary(const DecisionOddsState& odds) -> void
+{
+    const auto withReason = [](std::string caption, const DecisionOddsOptionState& option) {
+        const auto reason = oddsReasonText(option.reason);
+        if (reason != GameText::None) { caption += fmt::format(" — {}", ctx().localizeText(reason)); }
+        return caption;
+    };
+    auto items = std::vector<OddsCaptionItem>{};
+    if (not odds.recommendedDiscard.empty()) {
+        const auto isContract = [](const DecisionOddsOptionState& option) {
+            return option.best and option.key != PREF_PASS and rng::contains(BidsRank, std::string_view{option.key});
+        };
+        const auto* option = findDecisionOddsOption(odds, odds.recommendedDiscardContract);
+        if (not option or not isContract(*option)) {
+            // An older server may not name which contract goes with the pair.
+            const auto it = rng::find_if(odds.options, isContract);
+            option = it == odds.options.end() ? nullptr : &*it;
+        }
+        if (option) {
+            auto caption = fmt::format(
+                "{}: {} {}%",
+                ctx().localizeText(GameText::OddsRecommendedDiscard),
+                ctx().localizeBid(option->key),
+                option->percent);
+            items.push_back({withReason(std::move(caption), *option)});
+        }
+    }
+    if (canChooseDownThree()) {
+        if (const auto* option = findDecisionOddsOption(odds, PREF_PASS); option and option->best) {
+            items.push_back({withReason(ctx().localizeText(GameText::OddsDownThreeBest), *option), true});
+        }
+    }
+    drawOddsCaptionRows(items, oddsAboveCardsPos());
+}
+
+auto drawOddsCalculatingPill(const r::Vector2 center, const float fontSize, const float padY) -> void
+{
+    const auto text = ctx().localizeText(GameText::OddsCalculating);
+    const auto size = ctx().fontS.MeasureText(text, fontSize, FontSpacing);
+    static constexpr auto padX = 12.f;
+    const auto dotGap = fontSize * 0.45f;
+    const auto dotRadius = std::max(2.f, fontSize * 0.14f);
+    const auto dotsWidth = dotGap * 2.f + dotRadius * 2.f + 10.f;
+    const auto w = size.x + dotsWidth + padX * 2.f;
+    const auto h = size.y + padY * 2.f;
+    const auto rect = r::Rectangle{center.x - w * 0.5f, center.y - h * 0.5f, w, h};
+    const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
+    smooth::fillRoundedRectangle(rect, 0.45f, fill);
+    const auto now = ctx().window.GetTime();
+    static constexpr auto borderThick = 2.f;
+    const auto half = borderThick * 0.5f;
+    const auto radius = smooth::cornerRadius(rect, 0.45f);
+    const auto borderRect
+        = r::Rectangle{rect.x - half, rect.y - half, rect.width + borderThick, rect.height + borderThick};
+    drawBorderTrail(smooth::roundedRectanglePoints(borderRect, radius + half), borderThick, border, now);
+    const auto ink = textColorOn(fill);
+    ctx().fontS.DrawText(text, {rect.x + padX, rect.y + padY}, fontSize, FontSpacing, ink);
+    const auto dotsStartX = rect.x + padX + size.x + 10.f + dotRadius;
+    const auto dotY = rect.y + rect.height * 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        const auto phase = std::sin(static_cast<float>(now) * 5.f - static_cast<float>(i) * 1.1f);
+        const auto alpha = 0.25f + 0.75f * (0.5f + 0.5f * phase);
+        smooth::fillCircle({dotsStartX + static_cast<float>(i) * dotGap, dotY}, dotRadius, Fade(ink, alpha));
+    }
+}
+
+auto drawDecisionOddsStatus(const r::Vector2 center, const float fontSize, const float padY) -> void
+{
+    if (not isDecisionOddsActive()
+        or ctx().stage == GameStage::UNKNOWN
+        or ctx().turnActionSeen
+        or ctx().isGameFreezed
+        or ctx().isGameOver
+        or gameActionBlocked()
+        or isOfferPending()
+        or isInitialDealAnimating()
+        or not(isMyTurn() or isMyTurnOnBehalfOfSomeone())) {
+        return;
+    }
+    // The server may queue evaluations, so elapsed time alone doesn't mean the odds failed.
+    if (ctx().decisionOdds.unavailable) {
+        drawOddsCaption(GameText::OddsUnavailable, center, fontSize, padY);
+    } else {
+        drawOddsCalculatingPill(center, fontSize, padY);
+    }
+}
+
+auto drawDecisionOddsStatusAboveCards() -> void
+{ drawDecisionOddsStatus(oddsAboveCardsPos(), ctx().fontSizeS() * 0.88f); }
+
+auto drawOddsCaption(const GameText textId, const r::Vector2 center, const float fontSize, const float padY) -> void
+{
+    if (textId == GameText::None) { return; }
+    const auto size = fontSize > 0.f ? fontSize : ctx().fontSizeS() * 0.88f;
+    drawOddsPill(ctx().localizeText(textId), center, size, false, padY);
+}
+
 auto drawBiddingMenu() -> void
 {
     if (not ctx().bidding.isVisible or isInitialDealAnimating()) { return; }
@@ -14236,14 +14764,17 @@ auto drawBiddingMenu() -> void
         sendBid(bid, finalBid, bidRank(bid));
         return;
     }
+    const auto* odds = actionsDisabled ? nullptr : activeDecisionOdds();
+    const auto oddsMode = isDecisionOddsActive();
+    const auto bidFontSize = oddsMode ? ctx().fontSizeM() * 0.82f : ctx().fontSizeM();
+    auto reasons = OddsReasons{};
     for (int r = 0; r < BidRows; ++r) {
         for (int c = 0; c < BidCols; ++c) {
             const auto& bid = BidTable[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
             if (std::empty(bid)) { continue; }
             const auto rank = bidRank(bid);
-            auto state = actionsDisabled or isBidDisabled(bid, ctx().myPlayer().bid, rank, ctx().bidding.rank, finalBid)
-                ? GuiState{STATE_DISABLED}
-                : GuiState{STATE_NORMAL};
+            const auto bidDisabled = isBidDisabled(bid, ctx().myPlayer().bid, rank, ctx().bidding.rank, finalBid);
+            auto state = actionsDisabled or bidDisabled ? GuiState{STATE_DISABLED} : GuiState{STATE_NORMAL};
             const auto pos = r::Vector2{
                 BidOriginX + static_cast<float>(c) * (BidCellW + BidGap), //
                 BidOriginY + static_cast<float>(r) * (BidCellH + BidGap)};
@@ -14255,9 +14786,15 @@ auto drawBiddingMenu() -> void
                 state = r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
                 return r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
             });
+            const auto* opt = (odds and state != STATE_DISABLED) ? findDecisionOddsOption(*odds, bid) : nullptr;
             const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
-            const auto fill = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
-            drawRoundedButtonSurface(cell, fill, getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state)));
+            const auto baseFill = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
+            const auto fill = (opt and opt->best)
+                ? r::Color{ColorAlphaBlend(baseFill, Fade(greenColor(), 0.16f), WHITE)}
+                : baseFill;
+            const auto border
+                = (opt and opt->best) ? greenColor() : getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
+            drawRoundedButtonSurface(cell, fill, border);
             const auto showPassRound = bid == PREF_PASS
                 and ctx().bidding.passRound > 0
                 and rng::all_of(players() | rv::transform(&Player::bid), [](const std::string_view playerBid) {
@@ -14267,16 +14804,31 @@ auto drawBiddingMenu() -> void
             if (showPassRound) {
                 text += prettifyNumber(ctx().bidding.passRound + (ctx().bidding.passRound < 3 ? 1 : 0));
             }
-            auto textSize = ctx().fontM.MeasureText(text, ctx().fontSizeM(), FontSpacing);
+            const auto reserveOddsRow = oddsMode and not bidDisabled;
+            auto textSize = ctx().fontM.MeasureText(text, bidFontSize, FontSpacing);
             const auto textX = cell.x + (cell.width - textSize.x) * 0.5f;
-            const auto textY = cell.y + (cell.height - textSize.y) * 0.5f;
+            const auto textY = (opt or reserveOddsRow) ? cell.y + 8.f : cell.y + (cell.height - textSize.y) * 0.5f;
             if (isRedSuit(text)) {
                 const auto suitColor = state == STATE_DISABLED
                     ? contrastingInk(ColorAlphaBlend(fill, Fade(redColor(), 0.4f), WHITE), fill, 2.5f)
                     : contrastingInk(redColor(), fill, 3.f);
-                drawRankAndSuitText(text, ctx().fontM, ctx().fontSizeM(), {textX, textY}, textColor, suitColor);
+                drawRankAndSuitText(text, ctx().fontM, bidFontSize, {textX, textY}, textColor, suitColor);
             } else {
-                ctx().fontM.DrawText(text, {textX, textY}, ctx().fontSizeM(), FontSpacing, textColor);
+                ctx().fontM.DrawText(text, {textX, textY}, bidFontSize, FontSpacing, textColor);
+            }
+            if (opt) {
+                reasons.add(*opt, text);
+                const auto pctText = fmt::format("{}%", opt->percent);
+                const auto pctFont = ctx().fontSizeS() * 0.85f;
+                const auto pctSize = ctx().fontS.MeasureText(pctText, pctFont, FontSpacing);
+                const auto pctColor
+                    = opt->best ? contrastingInk(greenColor(), fill, 3.5f) : mutedTextColor(BUTTON, fill);
+                ctx().fontS.DrawText(
+                    pctText,
+                    {cell.x + (cell.width - pctSize.x) * 0.5f, cell.y + cell.height - pctSize.y - 6.f},
+                    pctFont,
+                    FontSpacing,
+                    pctColor);
             }
             if (clicked and (state != STATE_DISABLED)) {
                 sendBid(std::string{bid}, finalBid, rank);
@@ -14284,13 +14836,18 @@ auto drawBiddingMenu() -> void
             }
         }
     }
+    if (odds) {
+        drawOddsSummary(oddsMeasureText(odds->measure), reasons, {VirtualW * 0.5f, BidOriginY - 30.f});
+    } else if (not actionsDisabled) {
+        drawDecisionOddsStatus({VirtualW * 0.5f, BidOriginY - 30.f}, ctx().fontSizeS() * 0.88f);
+    }
 }
 
 // A decision of the table (whisting, how to play): a part of the scene, under the windows, which take the mouse over
 // them
 auto drawMenu(
     const auto& allButtons,
-    const bool isVisible,
+    const bool& isVisible,
     std::invocable<GameText> auto&& click,
     std::invocable<GameText> auto&& filterButton) -> void
 {
@@ -14310,6 +14867,14 @@ auto drawMenu(
     const auto menuW = static_cast<float>(buttonsCount) * cellW + static_cast<float>(buttonsCount - 1) * gap;
     const auto originX = (VirtualW - menuW) * 0.5f;
     const auto originY = (VirtualH - cellH) * 0.5f;
+    const auto* odds = actionsDisabled ? nullptr : activeDecisionOdds();
+    const auto menuKey = [](const GameText buttonName) -> std::string_view {
+        const auto en = localizeText(buttonName, GameLang::English);
+        if (en == PREF_TRUST) { return PREF_PASS; }
+        if (en == PREF_CATCH or en == PREF_CHECK) { return PREF_WHIST; }
+        return en;
+    };
+    auto reasons = OddsReasons{};
     for (auto&& [i, buttonName] : buttons | rv::enumerate) {
         auto state = actionsDisabled ? STATE_DISABLED : STATE_NORMAL;
         const auto pos = r::Vector2{originX + static_cast<float>(i) * (cellW + gap), originY};
@@ -14319,8 +14884,12 @@ auto drawMenu(
             state = r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
             return r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
         });
-        const auto borderColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
-        const auto bgColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
+        const auto* opt = odds ? findDecisionOddsOption(*odds, menuKey(buttonName)) : nullptr;
+        const auto borderColor
+            = (opt and opt->best) ? greenColor() : getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
+        const auto baseBg = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
+        const auto bgColor
+            = (opt and opt->best) ? r::Color{ColorAlphaBlend(baseBg, Fade(greenColor(), 0.16f), WHITE)} : baseBg;
         const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
         drawRoundedButtonSurface(rect, bgColor, borderColor);
         const auto text = upperText(ctx().localizeText(buttonName));
@@ -14328,7 +14897,21 @@ auto drawMenu(
         const auto textX = rect.x + (rect.width - textSize.x) * 0.5f;
         const auto textY = rect.y + (rect.height - textSize.y) * 0.5f;
         ctx().fontM.DrawText(text, {textX, textY}, ctx().fontSizeM(), FontSpacing, textColor);
+        if (opt) {
+            if (opt->best) { reasons.add(*opt, ctx().localizeText(buttonName)); }
+            drawOddsPill(
+                fmt::format("{}%", opt->percent),
+                {rect.x + rect.width * 0.5f, rect.y + rect.height + 24.f},
+                ctx().fontSizeS() * 0.9f,
+                opt->best);
+        }
         if (clicked) { click(buttonName); }
+    }
+    if (not isVisible) { return; }
+    if (odds) {
+        drawOddsSummary(oddsMeasureText(odds->measure), reasons, {VirtualW * 0.5f, originY - 30.f});
+    } else if (not actionsDisabled) {
+        drawDecisionOddsStatus({VirtualW * 0.5f, originY - 30.f}, ctx().fontSizeS() * 0.88f);
     }
 }
 
@@ -15538,24 +16121,30 @@ auto drawPhrasesButton() -> void
 auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
 {
     const auto index = offerToolbarIndex();
-    if (not isDealer(ctx().myPlayerId) and ctx().stage == GameStage::TALON_PICKING and isMyTurn() and not isMiser()) {
-        withGuiState(
-            STATE_DISABLED,
-            gameActionReleaseBlocked()
-                or std::size(ctx().discardedTalon) == 2U
-                or not std::empty(ctx().pendingTalonReveal)
-                or isTalonTransferAnimating(),
-            [&] {
-                withGuiState(
-                    STATE_PRESSED,
-                    ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks,
+    if (isDownThreeOffered()) {
+        const auto isDisabled = not canChooseDownThree();
+        const auto& popUp = ctx().talonDiscardPopUp;
+        static constexpr auto IsBottom = true;
+        static constexpr auto IsRight = true;
+        withGuiState(STATE_DISABLED, isDisabled, [&] {
+            withGuiState(STATE_PRESSED, not isDisabled and popUp.isVisible and popUp.isDownThreeTricks, [&] {
+                drawToolbarButton(
+                    index,
+                    HandshakeIcon,
+                    GameText::DownThree,
                     [&] {
-                        drawToolbarButton(index, HandshakeIcon, GameText::DownThree, [&] {
-                            ctx().talonDiscardPopUp.isVisible = true;
-                            ctx().talonDiscardPopUp.isDownThreeTricks = true;
-                        });
-                    });
+                        ctx().talonDiscardPopUp.isVisible = true;
+                        ctx().talonDiscardPopUp.isDownThreeTricks = true;
+                    },
+                    IsBottom,
+                    IsRight);
             });
+        });
+        if (const auto* odds = isDisabled or popUp.isVisible ? nullptr : activeDecisionOdds()) {
+            if (const auto* opt = findDecisionOddsOption(*odds, PREF_PASS); opt and opt->best) {
+                smooth::strokeRoundedRectangle(toolbarButtonRect(index, IsBottom, IsRight), 0.28f, 3.f, greenColor());
+            }
+        }
         return;
     }
     auto& button = ctx().offerButton;
@@ -16012,12 +16601,9 @@ auto label(
     return r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED;
 }
 
-// A switch of `isOn` in the window `id`, the label at the left of the row; with `isEnabled` false it is shown disabled
-// and can't be switched. Returns whether it was switched.
-[[nodiscard]] auto drawSwitch(
-    const WindowId id, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
+[[nodiscard]] auto drawSwitchBody(
+    const bool isHovered, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
 {
-    const auto isHovered = isEnabled and hovered(id, row);
     const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     if (clicked) { isOn = not isOn; }
     constexpr auto w = 52.f;
@@ -16032,6 +16618,24 @@ auto label(
         ctx().localizeText(text),
         controlPaint(LABEL, isEnabled ? pointerState(isHovered) : STATE_DISABLED).text);
     return clicked;
+}
+
+// A switch of `isOn` in the window `id`, the label at the left of the row; with `isEnabled` false it is shown disabled
+// and can't be switched. Returns whether it was switched.
+[[nodiscard]] auto drawSwitch(
+    const WindowId id, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
+{ return drawSwitchBody(isEnabled and hovered(id, row), row, text, isOn, isEnabled); }
+
+[[nodiscard]] auto drawSceneSwitch(const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled)
+    -> bool
+{
+    const auto isHovered = isEnabled
+        and sceneOwnsMouse()
+        and not GuiIsLocked()
+        and not guiControlExclusiveMode
+        and GuiGetState() != STATE_DISABLED
+        and r::Mouse::GetPosition().CheckCollision(row);
+    return drawSwitchBody(isHovered, {row.x + 12.f, row.y, row.width - 24.f, row.height}, text, isOn, isEnabled);
 }
 
 [[nodiscard]] auto closeRect(const r::Vector2& pos, const float width) -> r::Rectangle
@@ -19845,6 +20449,7 @@ int main(const int argc, const char* const argv[])
     pref::loadFromLocalStoragePlayerName();
     ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) != "false";
     ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) != "false";
+    ctx.practiceDecisionOdds = pref::loadFromLocalStorage(pref::PracticeDecisionOddsStorageKey) == "true";
     ctx.settingsMenu.showPingAndFps = not std::empty(pref::loadFromLocalStorage("show_ping_and_fps"));
     ctx.settingsMenu.showTimeOfDay = std::empty(pref::loadFromLocalStorage("show_time_of_day"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
