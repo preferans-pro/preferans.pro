@@ -870,6 +870,7 @@ auto clearGameState(Table& table) -> void
 {
     ++table.botTurnSerial;
     table.clear();
+    table.passGame.resetRound();
     table.stage = GameStage::UNKNOWN;
     table.betweenDeals = false;
     table.whoseTurnPlayerId.clear();

@@ -2853,6 +2853,39 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         REQUIRE(table->kind == PartyKind::PRACTICE);
     }
 
+    SECTION("abandoning mixed practice clears the game state")
+    {
+        test.join(anna, boris);
+        addBot();
+        test.readyCheck({&anna, &boris});
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        const auto prepare = [&]() -> task<> {
+            table->passGame.update();
+            table->scoreSheet[anna.id].dump = {7};
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, prepare()));
+        test.leaveParty(boris);
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->kind == PartyKind::PARTY);
+        CHECK(table->passGame.round == 0);
+        CHECK_FALSE(table->passGame.now);
+        CHECK(table->scoreSheet.empty());
+        CHECK(table->lastDealScoreSheet.empty());
+        CHECK(table->lastDealMmr.empty());
+        addBot();
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        CHECK(table->passGame.round == 0);
+        for (const auto& score : table->scoreSheet | rv::values) {
+            CHECK(score.dump.empty());
+            CHECK(score.pool.empty());
+            CHECK(score.whists.empty());
+        }
+    }
+
     SECTION("a finished mixed practice returns to the same party")
     {
         test.join(anna, boris);
