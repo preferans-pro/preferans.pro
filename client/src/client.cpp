@@ -2326,6 +2326,8 @@ struct Context {
     double pendingTalonRevealStartedAt = 0.0;
     PlayerId forehandId;
     PlayerId turnPlayerId;
+    bool turnActionSeen{};
+    bool isRestoringDeal{};
     BiddingMenu bidding;
     WhistingMenu whisting;
     HowToPlayMenu howToPlay;
@@ -2423,6 +2425,8 @@ struct Context {
         pendingTalonRevealStartedAt = 0.0;
         forehandId.clear();
         turnPlayerId.clear();
+        turnActionSeen = false;
+        isRestoringDeal = false;
         bidding.clear();
         whisting.clear();
         howToPlay.clear();
@@ -6193,6 +6197,7 @@ auto handleDealCards(const Message& msg) -> void
         if (playerId == ctx().myPlayerId) {
             if (ctx().isGameStarted) { playSound(ctx().sound.dealCards); }
             ctx().clear();
+            ctx().isRestoringDeal = dealCards->reconnect_snapshot();
         }
         return ctx().player(playerId);
     });
@@ -6260,6 +6265,7 @@ auto handlePlayerTurn(const Message& msg) -> void
     using enum GameStage;
     auto playerTurn = makeMethod<PlayerTurn>(msg);
     if (not playerTurn) { return; }
+    ctx().turnActionSeen = false;
     ctx().turnPlayerId = playerTurn->player_id();
     const auto oldStage = ctx().stage;
     ctx().stage = playerTurn->stage();
@@ -6367,6 +6373,9 @@ auto handlePlayerTurn(const Message& msg) -> void
     }
 }
 
+[[nodiscard]] auto isLiveTurnAction(const PlayerId& playerId) -> bool
+{ return isPlayerTurn(playerId) and not ctx().isRestoringDeal and not ctx().turnActionSeen; }
+
 auto handleBidding(const Message& msg) -> void
 {
     auto bidding = makeMethod<Bidding>(msg);
@@ -6382,6 +6391,11 @@ auto handleBidding(const Message& msg) -> void
     }
     if (bid != PREF_PASS and (newRank > curRank or curRank == AllRanks)) { curRank = newRank; }
     PREF_DD(playerId, bid, curRank, newRank);
+    using enum GameStage;
+    if ((ctx().stage == BIDDING or ctx().stage == TALON_PICKING or ctx().stage == WITHOUT_TALON)
+        and isLiveTurnAction(playerId)) {
+        ctx().turnActionSeen = true;
+    }
     ctx().player(playerId).bid = std::move(bid);
 }
 
@@ -6392,6 +6406,10 @@ auto handleWhisting(const Message& msg) -> void
     const auto playerId = std::string{whisting->player_id()};
     auto choice = std::string{whisting->choice()};
     PREF_DD(playerId, choice);
+    // An empty choice or a server adjustment of the other defender isn't their decision.
+    if (not choice.empty() and ctx().stage == GameStage::WHISTING and isLiveTurnAction(playerId)) {
+        ctx().turnActionSeen = true;
+    }
     ctx().player(playerId).whistingChoice = std::move(choice);
 }
 
@@ -6412,6 +6430,7 @@ auto handleHowToPlay(const Message& msg) -> void
     if (not howToPlay) { return; }
     const auto playerId = std::string{howToPlay->player_id()};
     const auto choice = howToPlay->choice();
+    if (ctx().stage == GameStage::HOW_TO_PLAY and isLiveTurnAction(playerId)) { ctx().turnActionSeen = true; }
     ctx().player(playerId).howToPlayChoice = choice;
     PREF_DD(playerId, choice);
 }
@@ -6647,6 +6666,7 @@ auto handleGameState(const Message& msg) -> void
 {
     auto gameState = makeMethod<GameState>(msg);
     if (not gameState) { return; }
+    ctx().isRestoringDeal = false;
     ctx().practiceReplay.awaitingSnapshot = false;
     ctx().lastTrickOrTalonTransition.reset();
     ctx().pendingLastTrickOrTalon.clear();
@@ -11118,17 +11138,18 @@ struct FriendsRow {
     return rows;
 }
 
-// Walk the rounded outline by distance, not angle, so the highlight doesn't speed up on the straight edges.
-auto drawPartyInviteTrail(
-    const r::Rectangle& bounds, const float radius, const float width, const Color color, const double now) -> void
+// Walk a closed outline by distance, not angle, so the highlight moves at constant speed with a fading tail.
+auto drawBorderTrail(const std::span<const Vector2> path, const float width, const Color color, const double now)
+    -> void
 {
-    const auto path = smooth::roundedRectanglePoints(bounds - width, radius - width * 0.5f);
+    if (path.size() < 3 or width <= 0.f or color.a == 0) { return; }
     auto distance = std::vector<float>{0.f};
     distance.reserve(path.size() + 1);
     for (auto i = 0uz; i < path.size(); ++i) {
         distance.push_back(distance.back() + Vector2Distance(path[i], path[(i + 1) % path.size()]));
     }
-    constexpr auto lapTime = 1.55; // seconds clockwise around the button
+    if (distance.back() <= 0.f) { return; }
+    constexpr auto lapTime = 1.55; // seconds clockwise around the outline
     constexpr auto headFade = 0.08f; // short fade from the head into the tail
     constexpr auto minOpacity = 0.20f; // the dimmest part is still visible
     const auto head = static_cast<float>(std::fmod(now, lapTime) / lapTime);
@@ -11136,10 +11157,11 @@ auto drawPartyInviteTrail(
         const auto offset = (phase - std::floor(phase)) * distance.back();
         const auto next = std::upper_bound(distance.begin(), distance.end(), offset);
         const auto i = std::min(static_cast<std::size_t>(next - distance.begin() - 1), path.size() - 1);
-        const auto t = (offset - distance[i]) / (distance[i + 1] - distance[i]);
+        const auto span = distance[i + 1] - distance[i];
+        const auto t = span > 0.f ? (offset - distance[i]) / span : 0.f;
         return Vector2Lerp(path[i], path[(i + 1) % path.size()], t);
     };
-    // Sample the color ramp along the loop, retaining the original corner vertices.
+    // Sample the color ramp along the loop, retaining the original vertices.
     constexpr auto samples = 48;
     auto phases = std::vector<float>{0.f, headFade};
     phases.reserve(samples + path.size() + 2);
@@ -11167,6 +11189,10 @@ auto drawPartyInviteTrail(
     }
     smooth::strokeClosed(points, width, colors);
 }
+
+auto drawPartyInviteTrail(
+    const r::Rectangle& bounds, const float radius, const float width, const Color color, const double now) -> void
+{ drawBorderTrail(smooth::roundedRectanglePoints(bounds - width, radius - width * 0.5f), width, color, now); }
 
 struct FriendActionLook {
     Color accent;
@@ -12997,6 +13023,34 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
     }
 }
 
+[[nodiscard]] auto isBotThinking(const Player& bot) -> bool
+{
+    if (not bot.isBot
+        or not isPractice()
+        or not ctx().isLivePlayer(bot.id)
+        or ctx().stage == GameStage::UNKNOWN
+        or ctx().turnActionSeen
+        or ctx().isRestoringDeal
+        or ctx().isGameFreezed
+        or ctx().isGameOver
+        or gameActionBlocked()
+        or isOfferPending()) {
+        return false;
+    }
+    if (ctx().stage != GameStage::PLAYING) { return isPlayerTurn(bot.id); }
+    // In open play it is the player controlling the hand who decides.
+    return isPlayerTurnOnBehalfOfSomeone(bot.id) or (isPlayerTurn(bot.id) and not isSomeonePlayingOnBehalfOf(bot.id));
+}
+
+auto drawBotThinkingRing(const r::Vector2 center, const float radius) -> void
+{
+    const auto outer = playerRingOuterRadius(radius);
+    const auto thick = radius * PlayerRingThickness;
+    const auto middle = outer - thick * 0.5f;
+    drawBorderTrail(
+        smooth::circlePoints(center, middle), thick, getGuiColor(BORDER_COLOR_FOCUSED), ctx().window.GetTime());
+}
+
 // On the player's circle, a green ring while it is their turn and the mark of the forehand when they are the
 // forehand. Above the picture, the time of the player or the mark of the pause. Returns the room taken by those marks.
 auto drawPlayerCircle(
@@ -13020,7 +13074,9 @@ auto drawPlayerCircle(
         }
         return std::nullopt;
     });
-    if (clock and clock->isActing) {
+    if (isBotThinking(player)) {
+        drawBotThinkingRing(center, radius);
+    } else if (clock and clock->isActing) {
         drawClockRing(*clock, center, radius, tint);
     } else if (color) {
         // over the edge, as the ring of the answer to the ready check
