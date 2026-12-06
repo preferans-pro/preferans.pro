@@ -171,11 +171,11 @@ inline auto sendAuthResponse(
 
 // To a player who has come from another table
 inline auto sendPartyStateToOne(const Table& table, const ChannelPtr& ch) -> task<>
-{ co_await sendToOne(ch, makePartyState(table.id, table.kind, playersIdents(table))); }
+{ co_await sendToOne(ch, makePartyState(table.id, table.kind, playersIdents(table), table.isDecisionOddsActive())); }
 
 // The table has become something else
 inline auto sendPartyState(const Table& table) -> task<>
-{ return sendToAll(table, makePartyState(table.id, table.kind, playersIdents(table))); }
+{ return sendToAll(table, makePartyState(table.id, table.kind, playersIdents(table), table.isDecisionOddsActive())); }
 
 // A seat is free in another match: the players who wait in this one are told to look again
 inline auto sendFindMatchRetry(const Table& table) -> task<>
@@ -470,7 +470,8 @@ inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> vo
         playersTakenTricks,
         cardsLeft,
         table.declarerOffersBlocked,
-        table.defenderOffersBlocked);
+        table.defenderOffersBlocked,
+        table.isDecisionOddsActive());
 }
 
 inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>

@@ -31,6 +31,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace pref {
@@ -422,6 +423,44 @@ struct Table : std::enable_shared_from_this<Table> {
     bool isMatchPlayed{};
     bool isAddingBot{}; // a seat reservation is on its way back from the lobby directory
     bool legacyPractice{}; // the older StartPractice request returns the client to a solo seat
+    bool decisionOddsEnabled = true;
+    // The odds of the human's decision are worked out one evaluation at a time (`scheduleHumanOdds`): what is asked
+    // while one runs waits as the latest wish, replacing an older one, so a player can't fill the bot workers
+    bool isOddsRunning{};
+    std::optional<std::uint32_t> pendingOddsDiscard; // the discard (`bot::Cards`, 0 for none) of the waiting one
+    std::uint32_t oddsDiscard{}; // the discard asked for last, at the turn of `oddsDiscardSerial`
+    std::uint64_t oddsDiscardSerial{};
+    std::uint64_t oddsJobs{}; // how many evaluations were started: for the tests
+    enum class OddsTestResult { Normal, Throw, Empty };
+    OddsTestResult oddsTestResult = OddsTestResult::Normal; // for tests
+    // The evaluations of one turn, whatever asks for them (the player's discards, a reconnection), start at least this
+    // far apart, and after a pause three times as long as the one before took on its worker: repeating a turn keeps at
+    // most a quarter of a bot worker busy. The next turn starts its own at once (`holdHumanOdds`), as the bots think on
+    // each of theirs: what the turns cost follows the moves of the game. A new game (which needs no move) waits.
+    std::chrono::milliseconds oddsSpacing{};
+    // The evaluations of all the tables running at once (`Server::oddsRunning`), and how many may: the bots keep the
+    // rest of their workers whatever the players do
+    std::atomic<int>* oddsRunning{};
+    std::atomic<int>* oddsRunningPeak{};
+    int maxOddsRunning = 1;
+    std::string oddsTurn; // the turn of the latest evaluation (`oddsTurnOf`)
+    std::chrono::steady_clock::time_point oddsStartedAt; // and when it started
+    std::chrono::steady_clock::time_point oddsNotBefore; // when the next evaluation of that turn may start
+    std::int32_t oddsGameId{}; // the game of the latest evaluation: a new one waits as the same turn would
+    std::optional<SteadyTimer> oddsTimer;
+
+    [[nodiscard]] auto isDecisionOddsActive() const -> bool
+    {
+        return decisionOddsEnabled
+            and kind == PartyKind::PRACTICE
+            and gameId < 0
+            and tableOrder.size() == NumberOfPlayers
+            and players.size() == NumberOfPlayers
+            and std::ranges::count_if(players | std::views::values, &Player::isBot) == 2
+            and std::ranges::any_of(
+                   players | std::views::values,
+                   [](const Player& player) { return not player.isBot and player.subscription; });
+    }
     std::int32_t practiceGameId{}; // negative, never persisted; distinct within a table
     unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
     std::optional<SteadyTimer> practiceOfferBootstrapTimer; // wakes an offer resolver after the last snapshot
@@ -504,6 +543,12 @@ struct Server {
     // How many deals the practice bots think through for a decision; none: as many as their time allows. The tests set
     // it, to be quick and repeatable.
     std::optional<int> botSamples;
+    // How often a player's practice table starts the odds of a discard they asked for (`Table::oddsSpacing`)
+    std::chrono::milliseconds oddsSpacing = 2s;
+    // The odds of the players' decisions run on half the bot workers at most (`botWorkers` in server.cpp)
+    int maxOddsRunning = static_cast<int>(std::max(2U, std::thread::hardware_concurrency() / 2) / 2);
+    std::atomic<int> oddsRunning{};
+    std::atomic<int> oddsRunningPeak{}; // the most that ran at once: for the tests
     SharedState shared;
     // Reconnect waits belong to the server after their connections end.
     ex::async_scope reconnects;

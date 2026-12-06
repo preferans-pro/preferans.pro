@@ -2175,6 +2175,7 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     test.server.dealPause = 10ms;
     addUser(shared.store.data, "anna");
     addUser(shared.store.data, "boris");
+    subscribe(shared.store.data, {"anna"});
     auto& anna = test.auth("anna");
     const auto table = test.tableOf("anna");
     const auto settle = [&] { test.run(test.server.deals.on_empty()); };
@@ -2198,6 +2199,7 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE_FALSE(shared.lobbies->findOpenMatch());
     REQUIRE(received<ReadyCheck>(anna).empty());
     REQUIRE(received<TurnClock>(anna).empty());
+    REQUIRE_FALSE(received<DecisionOdds>(anna).empty());
 
     auto pause = GamePauseRequest{};
     pause.set_pause(true);
@@ -3861,7 +3863,441 @@ auto practiceMove(TestServer& test, Client& client, const Table& table) -> void
         table.botOfferedAt};
 }
 
+// The player of a practice game with two bots takes the talon: ten without trumps outbids the bots, in this deal or
+// in one of the next
+auto takeTalonInPractice(TestServer& test, Client& client, const Table& table) -> void
+{
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    const auto isTalonOfPlayer
+        = [&] { return table.stage == GameStage::TALON_PICKING and table.whoseTurnId() == client.id; };
+    for (auto round = 0; round < 200; ++round) {
+        settle();
+        REQUIRE(table.stage != GameStage::UNKNOWN);
+        if (isTalonOfPlayer()) { break; }
+        if (table.stage == GameStage::BIDDING and not table.practiceOffer) {
+            test.send(client, makeBidding(client.id, PREF_TEN));
+            settle();
+            if (table.stage == GameStage::BIDDING and table.whoseTurnId() == client.id) {
+                test.send(client, makeBidding(client.id, PREF_PASS));
+            }
+            continue;
+        }
+        practiceMove(test, client, table);
+    }
+    settle();
+    REQUIRE(isTalonOfPlayer());
+}
+
+// Odds of the discard: the cards of a request in any order, or none
+[[nodiscard]] auto discardOf(const DecisionOdds& odds) -> std::vector<CardName>
+{
+    auto result = std::vector<CardName>(odds.discard_cards().begin(), odds.discard_cards().end());
+    rng::sort(result);
+    return result;
+}
+
+[[nodiscard]] auto requestDecisionOdds(const std::vector<CardName>& cards) -> RequestDecisionOdds
+{
+    auto result = RequestDecisionOdds{};
+    for (const auto& card : cards) { result.add_discard_cards(card); }
+    return result;
+}
+
 } // namespace
+
+TEST_CASE("decision odds are sent only in two-bot games", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    subscribe(data, {"anna"});
+    befriend(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    // 1-bot practice (2 humans + 1 bot): no DecisionOdds
+    test.send(anna, makePartyInvite(anna.id, boris.id));
+    test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+    test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+    settle();
+    const auto table1 = test.tableOf("anna");
+    REQUIRE(table1->phase() == TablePhase::Game);
+    CHECK(received<DecisionOdds>(anna).empty());
+    CHECK(received<DecisionOdds>(boris).empty());
+
+    // 2-bot practice (1 human + 2 bots): DecisionOdds sent and RequestDecisionOdds works in TALON_PICKING
+    test.send(anna, makeFrom<LeaveParty>(anna.id));
+    settle();
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    const auto table2 = test.tableOf("anna");
+    REQUIRE(table2->phase() == TablePhase::Game);
+    REQUIRE_FALSE(received<DecisionOdds>(anna).empty());
+    CHECK(received<DecisionOdds>(anna).back().stage() == GameStage::BIDDING);
+
+    takeTalonInPractice(test, anna, *table2);
+    const auto hand = std::vector<CardName>(table2->player(anna.id).hand.begin(), table2->player(anna.id).hand.end());
+    REQUIRE(std::size(hand) == 12U);
+    test.send(anna, requestDecisionOdds({hand[0], hand[1]}));
+    settle();
+    const auto allOdds = received<DecisionOdds>(anna);
+    REQUIRE_FALSE(allOdds.empty());
+    CHECK(allOdds.back().stage() == GameStage::TALON_PICKING);
+    auto expected = std::vector<CardName>{hand[0], hand[1]};
+    rng::sort(expected);
+    CHECK(discardOf(allOdds.back()) == expected);
+    const auto& options = allOdds.back().options();
+    REQUIRE(std::ranges::any_of(options, &DecisionOddsOption::best));
+    for (const auto& option : options) {
+        CHECK(option.has_reason() == option.best());
+        CHECK(option.reason() == (option.best() ? ODDS_REASON_EXPECTED_SCORE : ODDS_REASON_NONE));
+    }
+}
+
+TEST_CASE("decision odds require a subscription on login", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    const auto table = test.tableOf("anna");
+    REQUIRE(table->phase() == TablePhase::Game);
+    CHECK_FALSE(table->isDecisionOddsActive());
+    REQUIRE_FALSE(received<PartyState>(anna).empty());
+    CHECK_FALSE(received<PartyState>(anna).back().decision_odds_enabled());
+    takeTalonInPractice(test, anna, *table);
+    const auto hand = std::vector<CardName>(table->player(anna.id).hand.begin(), table->player(anna.id).hand.end());
+    REQUIRE(hand.size() == 12U);
+    test.send(anna, requestDecisionOdds({}));
+    test.send(anna, requestDecisionOdds({hand[0], hand[1]}));
+    settle();
+    CHECK(table->oddsJobs == 0);
+    CHECK(received<DecisionOdds>(anna).empty());
+
+    test.run(test.server.shared.setUserFlag(anna.id, UserFlag::FLAG_SUBSCRIPTION, true, anna.id));
+    CHECK_FALSE(table->isDecisionOddsActive()); // changes take effect on the next login
+    auto& subscribed = test.auth("anna");
+    settle();
+    CHECK(table->player(anna.id).subscription);
+    CHECK(table->isDecisionOddsActive());
+    REQUIRE_FALSE(received<GameState>(subscribed).empty());
+    CHECK(received<GameState>(subscribed).back().decision_odds_enabled());
+    REQUIRE_FALSE(received<DecisionOdds>(subscribed).empty());
+
+    test.run(test.server.shared.setUserFlag(anna.id, UserFlag::FLAG_SUBSCRIPTION, false, anna.id));
+    auto& unsubscribed = test.auth("anna");
+    settle();
+    CHECK_FALSE(table->player(anna.id).subscription);
+    CHECK_FALSE(table->isDecisionOddsActive());
+    REQUIRE_FALSE(received<GameState>(unsubscribed).empty());
+    CHECK_FALSE(received<GameState>(unsubscribed).back().decision_odds_enabled());
+    const auto jobs = table->oddsJobs;
+    test.send(unsubscribed, requestDecisionOdds({}));
+    test.send(unsubscribed, requestDecisionOdds({hand[0], hand[1]}));
+    settle();
+    CHECK(table->oddsJobs == jobs);
+    CHECK(received<DecisionOdds>(unsubscribed).empty());
+}
+
+TEST_CASE("unavailable decision odds finish the accepted request", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    const auto table = test.tableOf("anna");
+    takeTalonInPractice(test, anna, *table);
+    const auto hand = std::vector<CardName>(table->player(anna.id).hand.begin(), table->player(anna.id).hand.end());
+    REQUIRE(hand.size() == 12U);
+
+    for (const auto& [result, index] :
+         {std::pair{Table::OddsTestResult::Throw, 1uz}, std::pair{Table::OddsTestResult::Empty, 2uz}}) {
+        table->oddsTestResult = result;
+        const auto cards = std::vector<CardName>{hand[0], hand[index]};
+        auto expected = cards;
+        rng::sort(expected);
+        const auto before = received<DecisionOdds>(anna).size();
+        test.send(anna, requestDecisionOdds(cards));
+        settle();
+        const auto sent = received<DecisionOdds>(anna);
+        REQUIRE(sent.size() == before + 1);
+        CHECK(sent.back().player_id() == anna.id);
+        CHECK(sent.back().stage() == GameStage::TALON_PICKING);
+        CHECK(sent.back().options_size() == 0);
+        CHECK(sent.back().recommended_discard_size() == 0);
+        CHECK(discardOf(sent.back()) == expected);
+        CHECK_FALSE(table->isOddsRunning);
+        CHECK(test.server.oddsRunning == 0);
+        const auto jobs = table->oddsJobs;
+        test.send(anna, requestDecisionOdds(cards));
+        settle();
+        CHECK(table->oddsJobs == jobs);
+        CHECK(received<DecisionOdds>(anna).size() == sent.size());
+    }
+}
+
+TEST_CASE("decision odds of a discard are worked out one at a time", "[practice][odds]")
+{
+    using namespace std::chrono;
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    test.server.oddsSpacing = 500ms;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    const auto table = test.tableOf("anna");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->isDecisionOddsActive());
+    takeTalonInPractice(test, anna, *table);
+
+    const auto hand = std::vector<CardName>(table->player(anna.id).hand.begin(), table->player(anna.id).hand.end());
+    REQUIRE(std::size(hand) == 12U);
+    const auto sorted = [](std::vector<CardName> cards) {
+        rng::sort(cards);
+        return cards;
+    };
+    const auto discardOdds = [&] {
+        auto result = std::vector<DecisionOdds>{};
+        for (auto& odds : received<DecisionOdds>(anna)) {
+            if (odds.stage() == GameStage::TALON_PICKING and odds.discard_cards_size() != 0) {
+                result.push_back(std::move(odds));
+            }
+        }
+        return result;
+    };
+
+    // The largest request that can be right fits the limit of the server
+    CHECK(requestDecisionOdds({"queen_of_diamonds", "queen_of_spades"}).ByteSizeLong() <= 64U);
+
+    // Changes of the selection in a row: the first starts, the latest waits for it and for the spacing, and the ones
+    // in between are never worked out. The odds of the turn itself, worked out as it began, are spaced apart too.
+    std::this_thread::sleep_until(table->oddsNotBefore);
+    auto jobs = table->oddsJobs;
+    const auto start = steady_clock::now();
+    test.run(
+        test.dispatch(anna, requestDecisionOdds({hand[0], hand[1]})),
+        test.dispatch(anna, requestDecisionOdds({hand[0], hand[2]})),
+        test.dispatch(anna, requestDecisionOdds({hand[1], hand[2]})),
+        test.dispatch(anna, requestDecisionOdds({hand[2], hand[3]})));
+    settle();
+    CHECK(steady_clock::now() - start >= test.server.oddsSpacing);
+    CHECK(table->oddsNotBefore >= table->oddsStartedAt + test.server.oddsSpacing);
+    CHECK(table->oddsJobs == jobs + 2);
+    CHECK_FALSE(table->isOddsRunning);
+    auto sent = discardOdds();
+    REQUIRE_FALSE(sent.empty());
+    CHECK(std::size(sent) <= 2U); // the first, if it was done before the next request came
+    CHECK(discardOf(sent.back()) == sorted({hand[2], hand[3]}));
+    REQUIRE(table->stage == GameStage::TALON_PICKING);
+
+    // The same selection again, and requests that aren't right, start nothing
+    auto notInHand = CardName{};
+    for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS, PREF_SPADES}) {
+        for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+            if (auto card = fmt::format("{}_of_{}", rank, suit); not rng::contains(hand, card)) { notInHand = card; }
+        }
+    }
+    jobs = table->oddsJobs;
+    const auto sentBefore = std::size(sent);
+    test.send(anna, requestDecisionOdds({hand[2], hand[3]}));
+    test.send(anna, requestDecisionOdds({hand[3], hand[2]}));
+    test.send(anna, requestDecisionOdds({hand[0], hand[1], hand[2]}));
+    test.send(anna, requestDecisionOdds({hand[0]}));
+    test.send(anna, requestDecisionOdds({hand[0], hand[0]}));
+    test.send(anna, requestDecisionOdds({hand[0], notInHand}));
+    test.send(anna, requestDecisionOdds({hand[0], "joker"}));
+    auto oversized = std::vector<CardName>{};
+    for (auto i = 0; i < 1000; ++i) { oversized.push_back(hand[static_cast<std::size_t>(i % 2)]); }
+    test.send(anna, requestDecisionOdds(oversized));
+    settle();
+    CHECK(table->oddsJobs == jobs);
+    CHECK(std::size(discardOdds()) == sentBefore);
+
+    // Another selection is worked out, the spacing being over
+    std::this_thread::sleep_until(table->oddsNotBefore);
+    test.send(anna, requestDecisionOdds({hand[4], hand[5]}));
+    settle();
+    CHECK(table->oddsJobs == jobs + 1);
+    sent = discardOdds();
+    REQUIRE(std::size(sent) == sentBefore + 1);
+    CHECK(discardOf(sent.back()) == sorted({hand[4], hand[5]}));
+
+    // Reconnections in a row work the same turn out again, each no sooner than the spacing after the one before:
+    // one longer than a reconnection takes here
+    table->oddsSpacing = 2500ms;
+    jobs = table->oddsJobs;
+    auto* last = &test.auth("anna");
+    settle();
+    REQUIRE(table->oddsJobs == jobs + 1);
+    const auto firstStart = table->oddsStartedAt;
+    last = &test.auth("anna");
+    settle();
+    CHECK(table->oddsJobs == jobs + 2);
+    CHECK(table->oddsStartedAt - firstStart >= table->oddsSpacing);
+    CHECK_FALSE(table->isOddsRunning);
+    const auto afterReconnect = received<DecisionOdds>(*last);
+    REQUIRE_FALSE(afterReconnect.empty());
+    CHECK(afterReconnect.back().stage() == GameStage::TALON_PICKING);
+}
+
+TEST_CASE("decision odds of new practice games are spaced apart", "[practice][odds]")
+{
+    using namespace std::chrono;
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    test.server.oddsSpacing = 300ms;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    const auto table = test.tableOf("anna");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->oddsJobs == 1U); // the player acts in every deal, the first one included
+
+    // Leaving and starting again makes new turns without a move: each game's odds wait as the same turn's would
+    for (auto i = 0; i < 3; ++i) {
+        const auto notBefore = table->oddsNotBefore;
+        const auto jobs = table->oddsJobs;
+        test.send(anna, makeFrom<LeaveParty>(anna.id));
+        test.send(anna, makeFrom<StartPractice>(anna.id));
+        settle();
+        REQUIRE(test.tableOf("anna") == table);
+        REQUIRE(table->oddsJobs == jobs + 1);
+        CHECK(table->oddsStartedAt >= notBefore);
+        CHECK_FALSE(table->isOddsRunning);
+    }
+}
+
+TEST_CASE("decision odds of all the tables take a share of the bot workers", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    test.server.maxOddsRunning = 1;
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    subscribe(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    test.run(
+        test.dispatch(anna, makeFrom<StartPractice>(anna.id)),
+        test.dispatch(boris, makeFrom<StartPractice>(boris.id)),
+        test.dispatch(clara, makeFrom<StartPractice>(clara.id)));
+    for (auto* client : {&anna, &boris, &clara}) { takeTalonInPractice(test, *client, *test.tableOf(client->name)); }
+    CHECK(test.server.oddsRunningPeak == 1);
+    CHECK(test.server.oddsRunning == 0);
+    for (const auto* client : {&anna, &boris, &clara}) {
+        INFO(client->name);
+        CHECK_FALSE(received<DecisionOdds>(*client).empty());
+        CHECK_FALSE(test.tableOf(client->name)->isOddsRunning);
+    }
+}
+
+TEST_CASE("decision odds can be disabled for a two-bot practice game", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    auto rc = makeReadyCheck(anna.id, ReadyCheckState::REQUESTED);
+    rc.set_disable_decision_odds(true);
+    test.send(anna, rc);
+    settle();
+
+    const auto table = test.tableOf("anna");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->phase() == TablePhase::Game);
+    CHECK_FALSE(table->isDecisionOddsActive());
+    const auto partyStates = received<PartyState>(anna);
+    REQUIRE_FALSE(partyStates.empty());
+    CHECK(partyStates.back().kind() == PartyKind::PRACTICE);
+    CHECK_FALSE(partyStates.back().decision_odds_enabled());
+    CHECK(received<DecisionOdds>(anna).empty());
+
+    takeTalonInPractice(test, anna, *table);
+    const auto jobs = table->oddsJobs;
+    const auto& hand = table->player(anna.id).hand;
+    test.send(anna, requestDecisionOdds({*hand.begin(), *std::next(hand.begin())}));
+    settle();
+    CHECK(received<DecisionOdds>(anna).empty());
+    CHECK(table->oddsJobs == jobs);
+
+    // Leave to a fresh party and start again with odds enabled (default)
+    test.send(anna, makeFrom<LeaveParty>(anna.id));
+    settle();
+    const auto table2 = test.tableOf("anna");
+    REQUIRE(table2 != nullptr);
+    REQUIRE(table2->kind == PartyKind::PARTY);
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+    settle();
+
+    REQUIRE(table2->phase() == TablePhase::Game);
+    CHECK(table2->isDecisionOddsActive());
+    const auto enabledPartyStates = received<PartyState>(anna);
+    REQUIRE_FALSE(enabledPartyStates.empty());
+    CHECK(enabledPartyStates.back().kind() == PartyKind::PRACTICE);
+    CHECK(enabledPartyStates.back().decision_odds_enabled());
+    REQUIRE_FALSE(received<DecisionOdds>(anna).empty());
+}
+
+TEST_CASE("a practice reconnect restores the decision odds setting before odds", "[practice][odds]")
+{
+    for (const auto enabled : {false, true}) {
+        auto test = TestServer{};
+        test.server.botSamples = 8;
+        addUser(test.server.shared.store.data, "anna");
+        subscribe(test.server.shared.store.data, {"anna"});
+        auto& anna = test.auth("anna");
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        auto ready = makeReadyCheck(anna.id, ReadyCheckState::REQUESTED);
+        ready.set_disable_decision_odds(not enabled);
+        test.send(anna, ready);
+        test.run(test.server.deals.on_empty());
+
+        auto& again = test.auth("anna");
+        test.run(test.server.deals.on_empty());
+        const auto states = received<GameState>(again);
+        REQUIRE_FALSE(states.empty());
+        CHECK(states.back().decision_odds_enabled() == enabled);
+        const auto findMethod = [&](const std::string_view name) {
+            return std::ranges::find_if(again.inbox, [&](const Message& msg) { return msg.method() == name; });
+        };
+        const auto state = findMethod(methodName<GameState>());
+        const auto turn = findMethod(methodName<PlayerTurn>());
+        REQUIRE(state != again.inbox.end());
+        REQUIRE(turn != again.inbox.end());
+        CHECK(turn < state);
+        const auto odds = findMethod(methodName<DecisionOdds>());
+        if (enabled) {
+            REQUIRE(odds != again.inbox.end());
+            CHECK(state < odds);
+        } else {
+            CHECK(odds == again.inbox.end());
+        }
+    }
+}
 
 TEST_CASE("bots join a forming party", "[practice][bot-party]")
 {
@@ -4239,6 +4675,28 @@ TEST_CASE("practice goes on whatever the player does while a bot decides", "[pra
     REQUIRE(reconnects > 0);
     REQUIRE(restarts > 0);
     REQUIRE(test.server.shared.store.currentSeasonGames(idOf("anna")).games().empty());
+}
+
+TEST_CASE("a deferred close keeps its original channel", "[practice]")
+{
+    auto test = TestServer{};
+    const auto original = std::make_shared<Channel>(test.server.ex, 1);
+    const auto replacement = std::make_shared<Channel>(test.server.ex, 1);
+    auto channel = original;
+    auto close = sendClose(channel, OutOfSyncReason);
+    channel = replacement;
+    test.run(std::move(close));
+
+    auto payload = std::string{};
+    const auto receive = [&](const sys::error_code& error, std::string value) {
+        CHECK_FALSE(error);
+        payload = std::move(value);
+    };
+    REQUIRE(original->try_receive(receive));
+    const auto expected = std::string{"\0", 1}.append(OutOfSyncReason);
+    CHECK(payload == expected);
+    CHECK_FALSE(replacement->try_receive(receive));
+    CHECK_FALSE(original->try_receive(receive));
 }
 
 TEST_CASE("a practice player who misses a message comes back for the whole state", "[practice]")

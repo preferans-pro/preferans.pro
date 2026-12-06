@@ -227,12 +227,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 // The table the player is at from now on, or what their table has become
-[[nodiscard]] inline auto makePartyState(const TableId tableId, const PartyKind kind, const PlayersIdentsView players)
+[[nodiscard]] inline auto makePartyState(
+    const TableId tableId, const PartyKind kind, const PlayersIdentsView players, const bool decisionOddsEnabled)
     -> std::string
 {
     PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
     auto result = PartyState{};
     result.set_kind(kind);
+    result.set_decision_odds_enabled(decisionOddsEnabled);
     for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
@@ -520,12 +522,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const std::span<const std::pair<PlayerId, int>> playersTakenTricks,
     const std::span<const std::pair<PlayerId, int>> playersCardsLeft,
     const bool declarerOffersBlocked,
-    const bool defenderOffersBlocked) -> std::string
+    const bool defenderOffersBlocked,
+    const bool decisionOddsEnabled) -> std::string
 {
     PREF_DD(tableId, lastTrick, playersTakenTricks, playersCardsLeft);
     auto result = GameState{};
     result.set_declarer_offers_blocked(declarerOffersBlocked);
     result.set_defender_offers_blocked(defenderOffersBlocked);
+    result.set_decision_odds_enabled(decisionOddsEnabled);
     for (const auto& card : lastTrick) { result.add_last_trick(card); }
     for (const auto& [playerId, tricksTaken] : playersTakenTricks) {
         auto* tricks = result.add_taken_tricks();

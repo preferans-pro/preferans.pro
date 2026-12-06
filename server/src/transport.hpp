@@ -268,7 +268,7 @@ inline constexpr auto SessionEndedReason = std::string_view{"Session ended"};
 inline constexpr auto OutOfSyncReason = std::string_view{"Out of sync"};
 
 // Tells the connection to close its stream, with the reason
-inline auto sendClose(const ChannelPtr& ch, const std::string_view reason) -> task<>
+inline auto sendClose(const ChannelPtr ch, const std::string_view reason) -> task<>
 { co_await sendToOne(ch, std::string{"\0", 1}.append(reason)); }
 
 // As `sendToOne` and `sendClose`, without waiting: nothing when the channel is full, as the one of a player whose

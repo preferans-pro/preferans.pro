@@ -4,6 +4,7 @@
 #include "server.hpp"
 
 #include "auth.hpp"
+#include "bot_odds.hpp"
 #include "bot_offer.hpp"
 #include "bot_turn.hpp"
 #include "common/common.hpp"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <iterator>
@@ -32,6 +34,7 @@
 #include <optional>
 #include <random>
 #include <ranges>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -363,6 +366,7 @@ auto prepareNewSession(
         PREF_M(session.playerId));
     auto& player = table.player(playerId);
     player.sessionId = sessionId;
+    player.subscription = session.subscription;
     session.id = player.sessionId;
     session.playerId = playerId;
     session.playerName = player.name; // keep the first connected player's name
@@ -872,6 +876,7 @@ auto clearGameState(Table& table) -> void
     table.clear();
     table.passGame.resetRound();
     table.stage = GameStage::UNKNOWN;
+    table.decisionOddsEnabled = true;
     table.betweenDeals = false;
     table.whoseTurnPlayerId.clear();
     table.forehandId = {};
@@ -903,7 +908,7 @@ auto returnBotParty(Table& table) -> task<>
     co_await table.shared.endBotParty(table.id);
     if (table.isClosed or table.stage != GameStage::UNKNOWN) { co_return; }
     setKind(table, PartyKind::PARTY);
-    const auto payload = makePartyState(table.id, table.kind, playersIdents(table));
+    const auto payload = makePartyState(table.id, table.kind, playersIdents(table), table.isDecisionOddsActive());
     for (const auto& player : players(table)) { sendToPracticePlayer(table, player, payload); }
 }
 
@@ -1981,6 +1986,7 @@ auto handleReadyCheck(Table& table, const PlayerSession& session, const Message&
     }
     auto bots = std::vector<PlayerId>{};
     if (state == ReadyCheckState::REQUESTED) {
+        table.decisionOddsEnabled = not readyCheck->disable_decision_odds();
         if (fourHumans) {
             // IDs must not collide when a player changes tables with an old answer still in flight.
             static auto nextRoundId = std::atomic<std::uint64_t>{};
@@ -2947,6 +2953,224 @@ auto runBotTurn(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn t
     }
 }
 
+[[nodiscard]] auto isTwoBotPractice(const Table& table) -> bool
+{ return table.isDecisionOddsActive(); }
+
+auto scheduleHumanOdds(Table& table, bot::Cards fixedDiscard = 0, bool bumpSerial = false) -> bool;
+
+// The evaluation of the table is over: the one that waits starts, on the state of the table as it is now
+auto finishHumanOdds(Table& table) noexcept -> void
+{
+    table.isOddsRunning = false;
+    if (const auto pending = std::exchange(table.pendingOddsDiscard, std::nullopt)) {
+        try {
+            scheduleHumanOdds(table, *pending, false);
+        } catch (const std::exception& e) {
+            PREF_W("{}, error: the odds that waited are not started, {}", PREF_V(table.id), PREF_V(e.what()));
+        }
+    }
+}
+
+// What makes a turn another one: the deal, the stage, who acts, and what was done so far
+[[nodiscard]] auto oddsTurnOf(const Table& table) -> std::string
+{
+    auto result = fmt::format(
+        "{}/{}/{}/{}", table.dealId, static_cast<int>(table.stage), table.whoseTurnId(), std::size(table.trick));
+    for (const auto& player : players(table)) {
+        result += fmt::format("/{}:{}:{}:{}", player.id, player.bid, player.whistingChoice, std::size(player.hand));
+    }
+    return result;
+}
+
+// An evaluation of the turn asked for too soon after the one before waits for `Table::oddsSpacing` to be over, holding
+// the table's place, or for the next turn, which wakes it (`scheduleHumanOdds`)
+auto holdHumanOdds(const TablePtr tablePtr, const std::chrono::steady_clock::time_point until) -> task<>
+{
+    auto& table = *tablePtr;
+    auto _ = ex::scope_guard{[&] noexcept { finishHumanOdds(table); }};
+    if (oddsTurnOf(table) != table.oddsTurn or std::chrono::steady_clock::now() >= until) { co_return; }
+    if (not table.oddsTimer) { table.oddsTimer.emplace(table.ex); }
+    table.oddsTimer->expires_at(until);
+    const auto [error] = co_await table.oddsTimer->async_wait();
+    if (error and error != net::error::operation_aborted) {
+        PREF_W("{}, error: decision odds timer failed, {}", PREF_V(table.id), PREF_V(error.message()));
+        table.pendingOddsDiscard.reset(); // do not retry a broken timer indefinitely
+    }
+}
+
+// How long an evaluation waits for a place among the bot workers before it tries again
+constexpr auto OddsRetryDelay = 100ms;
+
+auto spawnHumanOdds(Table& table, task<> work) -> void
+{
+    table.isOddsRunning = true;
+    try {
+        table.dealScope->spawn(stdx::starts_on(table.sch, std::move(work)) | stdx::upon_error(Detached("humanOdds")));
+    } catch (...) {
+        table.isOddsRunning = false;
+        throw;
+    }
+}
+
+auto runHumanOdds(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn turn, const bot::Cards fixedDiscard)
+    -> task<>
+{
+    auto& table = *tablePtr;
+    // However this ends, the evaluation that waits starts after it
+    auto _ = ex::scope_guard{[&] noexcept { finishHumanOdds(table); }};
+    // the place among the bot workers is taken while the evaluation runs on one, no longer
+    const auto freePlace = [&] {
+        if (table.oddsRunning != nullptr) { --*table.oddsRunning; }
+    };
+    const auto stage = turn.stage;
+    const auto playerId = turn.ids[static_cast<std::size_t>(turn.toMove)];
+    const auto controllerId = turn.ids[static_cast<std::size_t>(turn.seat)];
+    const auto dealId = table.dealId;
+    const auto gameId = table.gameId;
+    using Evaluation = std::tuple<DecisionOdds, std::chrono::steady_clock::duration, std::exception_ptr>;
+    auto evaluated = Evaluation{};
+    try {
+        const auto testResult = table.oddsTestResult;
+        evaluated = co_await runOn(botWorkers().get_executor(), table.ex, [turn, fixedDiscard, testResult] {
+            const auto start = std::chrono::steady_clock::now();
+            auto result = DecisionOdds{};
+            auto error = std::exception_ptr{};
+            try {
+                if (testResult == Table::OddsTestResult::Throw) { throw std::runtime_error{"injected odds failure"}; }
+                if (testResult != Table::OddsTestResult::Empty) {
+                    result = bot::evaluateDecisionOdds(turn, fixedDiscard);
+                }
+            } catch (...) {
+                error = std::current_exception();
+            }
+            return Evaluation{std::move(result), std::chrono::steady_clock::now() - start, error};
+        });
+    } catch (...) {
+        freePlace();
+        throw;
+    }
+    freePlace();
+    auto& [odds, busy, error] = evaluated;
+    if (error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& e) {
+            PREF_W(
+                "{}, error: decision odds worker failed, deal: {}, stage: {}, player: {}, {}",
+                PREF_V(table.id),
+                dealId,
+                static_cast<int>(stage),
+                playerId,
+                PREF_V(e.what()));
+        } catch (...) {
+            PREF_W(
+                "{}, error: decision odds worker failed, deal: {}, stage: {}, player: {}, unknown exception",
+                PREF_V(table.id),
+                dealId,
+                static_cast<int>(stage),
+                playerId);
+        }
+    }
+    // the worker is left alone three times as long as it worked: a quarter of it at most
+    table.oddsNotBefore = std::max(table.oddsNotBefore, std::chrono::steady_clock::now() + 3 * busy);
+    const auto isWanted = not table.isClosed
+        and isTwoBotPractice(table)
+        and table.gameId == gameId
+        and not table.isPaused()
+        and table.practiceBootstraps == 0
+        and table.botTurnSerial == serial
+        and table.dealId == dealId
+        and table.stage == stage
+        and table.whoseTurnId() == playerId
+        and table.players.contains(playerId)
+        and table.players.contains(controllerId)
+        and clockPlayerId(table) == controllerId
+        and not table.player(controllerId).isBot;
+    // sent as the table's other messages to its player are: without waiting for a slow connection
+    if (isWanted) {
+        // Empty evaluations are terminal too. Supply the identity even when the evaluator failed before setting it.
+        odds.set_player_id(playerId);
+        odds.set_stage(stage);
+        if (fixedDiscard != 0 and odds.discard_cards_size() == 0) {
+            for (const auto& card : bot::toNames(fixedDiscard)) { odds.add_discard_cards(card); }
+        }
+        sendToPracticePlayer(table, table.player(controllerId), makeMessage(odds).SerializeAsString());
+    }
+    co_return;
+}
+
+// Whether the evaluation is started or waits for the running one
+auto scheduleHumanOdds(Table& table, const bot::Cards fixedDiscard, const bool bumpSerial) -> bool
+{
+    if (bumpSerial) { ++table.botTurnSerial; }
+    table.pendingOddsDiscard.reset();
+    if (not isTwoBotPractice(table)
+        or table.isClosed
+        or table.isPaused()
+        or table.stage == GameStage::UNKNOWN
+        or table.dealScope == nullptr
+        or table.practiceOffer
+        or table.practiceOfferBusy
+        or table.practiceBootstraps != 0
+        or table.isDealDelayed
+        or not table.players.contains(table.whoseTurnId())
+        or table.player(clockPlayerId(table)).isBot) {
+        return false;
+    }
+    // One evaluation at a time: the running one stops early, its serial being old, and this one starts after it
+    const auto oddsTurn = oddsTurnOf(table);
+    if (table.isOddsRunning) {
+        table.pendingOddsDiscard = fixedDiscard;
+        if (oddsTurn != table.oddsTurn and table.oddsTimer) { table.oddsTimer->cancel(); } // a new turn doesn't wait
+        return true;
+    }
+    const auto state = botDealState(table);
+    if (state.toMove < 0 or state.controller < 0) { return false; }
+    const auto now = std::chrono::steady_clock::now();
+    if ((oddsTurn == table.oddsTurn or table.gameId != table.oddsGameId) and now < table.oddsNotBefore) {
+        // held as this turn, which the hold then waits for
+        table.oddsTurn = oddsTurn;
+        table.oddsGameId = table.gameId;
+        table.pendingOddsDiscard = fixedDiscard;
+        spawnHumanOdds(table, holdHumanOdds(table.shared_from_this(), table.oddsNotBefore));
+        return true;
+    }
+    auto turn = bot::makeTurn(state, (static_cast<std::uint64_t>(table.dealId) << 32U) ^ table.botTurnSerial);
+    turn.samples = table.botSamples;
+    turn.serial = &table.botTurnSerial;
+    turn.expected = table.botTurnSerial;
+    if (turn.stage == GameStage::PLAYING and turn.legal == 0) { return false; }
+    // All the tables' evaluations take half the bot workers at most: the others wait a moment and try again
+    if (table.oddsRunning != nullptr) {
+        const auto running = table.oddsRunning->fetch_add(1) + 1;
+        if (running > table.maxOddsRunning) {
+            --*table.oddsRunning;
+            table.oddsTurn = oddsTurn;
+            table.oddsGameId = table.gameId;
+            table.pendingOddsDiscard = fixedDiscard;
+            spawnHumanOdds(table, holdHumanOdds(table.shared_from_this(), now + OddsRetryDelay));
+            return true;
+        }
+        if (table.oddsRunningPeak != nullptr) {
+            for (auto peak = table.oddsRunningPeak->load();
+                 running > peak and not table.oddsRunningPeak->compare_exchange_weak(peak, running);) { }
+        }
+    }
+    table.oddsTurn = oddsTurn;
+    table.oddsStartedAt = now;
+    table.oddsGameId = table.gameId;
+    table.oddsNotBefore = now + table.oddsSpacing;
+    ++table.oddsJobs;
+    try {
+        spawnHumanOdds(
+            table, runHumanOdds(table.shared_from_this(), table.botTurnSerial, std::move(turn), fixedDiscard));
+    } catch (...) {
+        if (table.oddsRunning != nullptr) { --*table.oddsRunning; }
+        throw;
+    }
+    return true;
+}
+
 auto scheduleBotTurn(Table& table) -> void
 {
     ++table.botTurnSerial;
@@ -2961,8 +3185,11 @@ auto scheduleBotTurn(Table& table) -> void
         or table.practiceBootstraps != 0
         or table.tableOrder.size() != NumberOfPlayers
         or table.isDealDelayed
-        or not table.players.contains(table.whoseTurnId())
-        or not table.player(clockPlayerId(table)).isBot) {
+        or not table.players.contains(table.whoseTurnId())) {
+        return;
+    }
+    if (not table.player(clockPlayerId(table)).isBot) {
+        scheduleHumanOdds(table, 0, false);
         return;
     }
     const auto state = botDealState(table);
@@ -3781,6 +4008,53 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
     return false;
 }
 
+auto handleRequestDecisionOdds(Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    // Two card names, "queen_of_diamonds" the longest, with their tags: anything longer isn't read at all
+    constexpr auto MaxRequestSize = 64uz;
+    if (not isTwoBotPractice(table)
+        or table.isPaused()
+        or table.stage != GameStage::TALON_PICKING
+        or clockPlayerId(table) != session.playerId) {
+        // the request may have crossed a change of the table (the discard made, a pause)
+        PREF_D("{}, the odds of a discard aren't asked for now, {}", PREF_V(table.id), PREF_V(session.playerId));
+        co_return;
+    }
+    const auto refuse = [&](const std::string_view why) {
+        PREF_W("{}, error: RequestDecisionOdds {}, {}", PREF_V(table.id), why, PREF_V(session.playerId));
+    };
+    if (std::size(msg.payload()) > MaxRequestSize) {
+        refuse("is too long");
+        co_return;
+    }
+    const auto request = makeMethod<RequestDecisionOdds>(msg);
+    if (not request or request->discard_cards_size() != 2) {
+        refuse("doesn't name two cards");
+        co_return;
+    }
+    auto fixedDiscard = bot::Cards{};
+    for (const auto& cardName : request->discard_cards()) {
+        const auto card = bot::encode(cardName);
+        if (card < 0) {
+            refuse("names no card");
+            co_return;
+        }
+        fixedDiscard |= bot::bit(card);
+    }
+    const auto hand = bot::toCards(table.player(session.playerId).hand);
+    if (bot::count(fixedDiscard) != 2 or (hand & fixedDiscard) != fixedDiscard) {
+        refuse("names cards the player can't discard");
+        co_return;
+    }
+    // The same discard at the same turn is worked out already, or is being so
+    if (fixedDiscard == table.oddsDiscard and table.botTurnSerial == table.oddsDiscardSerial) { co_return; }
+    if (scheduleHumanOdds(table, fixedDiscard, true)) {
+        table.oddsDiscard = fixedDiscard;
+        table.oddsDiscardSerial = table.botTurnSerial;
+    }
+    co_return;
+}
+
 auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, const Message& msg) -> task<bool>
 { // clang-format off
     auto& table = *tablePtr;
@@ -3839,6 +4113,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     if (method == "PlayCard") { co_await handlePlayCard(table, msg); co_return false; }
     if (method == "SpeechBubble") { co_await handleSpeechBubble(table, msg); co_return false; }
     if (method == "AudioSignal") { co_await handleAudioSignal(table, session, msg); co_return false; }
+    if (method == "RequestDecisionOdds") { co_await handleRequestDecisionOdds(table, session, msg); co_return false; }
     PREF_W("{}, error: unknown {}", PREF_V(table.id), PREF_V(method));
     co_return false;
 } // clang-format on
@@ -3847,6 +4122,8 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
 auto stopDealing(const TablePtr table) -> task<>
 {
     table->isClosed = true;
+    ++table->botTurnSerial;
+    if (table->oddsTimer) { table->oddsTimer->cancel(); }
     if (table->rosterTimer) { table->rosterTimer->cancel(); }
     if (table->gameStartTimer) { table->gameStartTimer->cancel(); }
     if (table->dealTimer) { table->dealTimer->cancel(); }
@@ -3859,6 +4136,8 @@ auto stopDealing(const TablePtr table) -> task<>
 auto closeTable(const TablePtr table) -> task<>
 {
     table->isClosed = true;
+    ++table->botTurnSerial;
+    if (table->oddsTimer) { table->oddsTimer->cancel(); }
     if (table->rosterTimer) { table->rosterTimer->cancel(); }
     if (table->gameStartTimer) { table->gameStartTimer->cancel(); }
     if (table->dealTimer) { table->dealTimer->cancel(); }
@@ -4020,6 +4299,10 @@ Server::Server(
         auto table = std::make_shared<Table>(
             tableId, makeStrand(ex), shared, dealPause, reconnectTimeout, pauseRules, &deals, clockRules, &turnClocks);
         table->botSamples = botSamples;
+        table->oddsSpacing = oddsSpacing;
+        table->oddsRunning = &oddsRunning;
+        table->oddsRunningPeak = &oddsRunningPeak;
+        table->maxOddsRunning = maxOddsRunning;
         return table;
     };
 }
