@@ -721,6 +721,277 @@ TEST_CASE("a bot proves a long unbeatable suit without searching every play", "[
     CHECK(forcedRemainingTricks(play) != std::array{8, 0, 0});
 }
 
+TEST_CASE("bot declarer offers require a made contract or a sweep of the remaining tricks", "[bot]")
+{
+    auto play = Play{};
+    play.stakes.declarer = 1;
+    play.stakes.contract.level = 7;
+    play.position.trickNo = 7;
+    play.taken = {1, 5, 1};
+    CHECK(declarerOfferIsAllowed(play, {1, 2, 0})); // exactly seven
+    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1})); // six, with defenders still taking tricks
+
+    play.stakes.contract.level = 9;
+    CHECK(declarerOfferIsAllowed(play, {0, 3, 0})); // eight, but all remaining tricks go to the bot
+    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 2, 0}));
+
+    play.stakes.contract.level = Miser;
+    play.taken = {4, 0, 3};
+    CHECK(declarerOfferIsAllowed(play, {1, 0, 2}));
+    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1}));
+    play.taken = {4, 1, 2};
+    CHECK(declarerOfferIsAllowed(play, {1, 0, 2})); // already caught, but all remaining tricks go to defenders
+    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1}));
+}
+
+TEST_CASE("a bot offers an exact optimal continuation with visible hands", "[bot]")
+{
+    auto play = Play{};
+    play.stakes.contract.level = 7;
+    play.stakes.declarer = 0;
+    play.position.trickNo = 8;
+    play.knowledge.sizes = {2, 2, 2};
+    play.knowledge.known
+        = {cards({"ace_of_spades", "7_of_clubs"}),
+           cards({"king_of_spades", "king_of_clubs"}),
+           cards({"ace_of_clubs", "7_of_hearts"})};
+    CHECK_FALSE(forcedRemainingTricks(play)); // suboptimal defensive plays change the result
+    const auto result = optimalRemainingTricks(play);
+    REQUIRE(result);
+    CHECK((*result)[0] == 1); // independent of the declared seven
+    CHECK((*result)[0] + (*result)[1] + (*result)[2] == 2);
+    play.position.hands = {~Cards{}, ~Cards{}, ~Cards{}}; // hidden server hands are irrelevant
+    CHECK(optimalRemainingTricks(play) == result);
+    CHECK_FALSE(optimalRemainingTricks(play, {}, 0));
+    auto budget = Budget{};
+    budget.deadline = std::chrono::steady_clock::time_point::min();
+    CHECK_FALSE(optimalRemainingTricks(play, budget));
+    play.knowledge.unknown = play.knowledge.known[2];
+    play.knowledge.known[2] = 0;
+    CHECK_FALSE(optimalRemainingTricks(play));
+}
+
+TEST_CASE("a bot solves a partially played trick", "[bot]")
+{
+    auto play = Play{};
+    play.stakes.contract.level = 6;
+    play.stakes.declarer = 0;
+    play.position.trickNo = 9;
+    play.position.seat = 1;
+    play.position.played = 1;
+    play.position.lead = 0;
+    play.position.best = 7;
+    play.position.winner = 0;
+    play.position.trick = bit(7);
+    play.knowledge.sizes = {0, 1, 1};
+    play.knowledge.known = {0, bit(6), bit(5)};
+    CHECK(optimalRemainingTricks(play) == std::array{1, 0, 0});
+    play.stakes.contract.level = Miser;
+    CHECK(optimalRemainingTricks(play) == std::array{1, 0, 0});
+}
+
+TEST_CASE("bot defender offers require meeting the defense goal or sweeping the remainder", "[bot]")
+{
+    auto play = Play{};
+    play.stakes.declarer = 0;
+    play.stakes.contract.level = 7;
+    play.position.trickNo = 7;
+    play.taken = {6, 1, 0};
+    CHECK(defenderOfferIsAllowed(play, {2, 1, 0})); // 1 + 1 == 2, whist obligation met
+
+    play.taken = {7, 0, 0};
+    CHECK(defenderOfferIsAllowed(play, {1, 1, 1})); // 2 tricks meet the whist obligation
+    CHECK_FALSE(defenderOfferIsAllowed(play, {2, 1, 0})); // 1 < 2 and not a sweep
+
+    play.position.trickNo = 8;
+    CHECK(defenderOfferIsAllowed(play, {0, 2, 0})); // clean sweep of all remaining tricks
+
+    play.stakes.contract.level = 10;
+    play.position.trickNo = 7;
+    play.taken = {7, 0, 0};
+    CHECK(defenderOfferIsAllowed(play, {2, 1, 0})); // breaks ten
+    CHECK_FALSE(defenderOfferIsAllowed(play, {3, 0, 0})); // ten is made
+
+    play.stakes.contract.level = Miser;
+    play.taken = {0, 4, 3};
+    CHECK_FALSE(defenderOfferIsAllowed(play, {0, 2, 1})); // clean misère
+    CHECK(defenderOfferIsAllowed(play, {1, 1, 1})); // catches declarer
+    play.taken = {1, 3, 3};
+    CHECK(defenderOfferIsAllowed(play, {0, 2, 1})); // already caught
+}
+
+TEST_CASE("a defending bot proves exact remaining tricks across hidden declarer cards", "[bot]")
+{
+    // Multi-trick non-forced optimal defense with hidden declarer cards.
+    {
+        auto play = Play{};
+        play.stakes.declarer = 0;
+        play.stakes.contract.level = 7;
+        play.stakes.contract.trump = 0;
+        play.seat = 1;
+        play.position.seat = 1;
+        play.position.trickNo = 8;
+        play.position.hands = {~Cards{}, 0, 0}; // hidden server hands are ignored
+        play.knowledge.sizes = {2, 2, 2};
+        play.knowledge.known = {
+            cards({"ace_of_spades"}),
+            cards({"king_of_spades", "7_of_clubs"}),
+            cards({"ace_of_clubs", "8_of_clubs"}),
+        };
+        play.knowledge.unknown = cards({"7_of_diamonds", "8_of_diamonds", "9_of_diamonds"});
+        play.knowledge.restSize = 2;
+        CHECK_FALSE(forcedRemainingTricks(play));
+        const auto result = defenderRemainingTricks(play);
+        REQUIRE(result);
+        CHECK((*result)[0] == 1);
+        CHECK((*result)[0] + (*result)[1] + (*result)[2] == 2);
+
+        // Node limit 0 and expired deadline return nullopt.
+        CHECK_FALSE(defenderRemainingTricks(play, {}, 0));
+        auto budget = Budget{};
+        budget.deadline = std::chrono::steady_clock::time_point::min();
+        CHECK_FALSE(defenderRemainingTricks(play, budget));
+
+        // If worlds disagree on declarer's trick count, no offer is made.
+        play.knowledge.known[0] = 0;
+        play.knowledge.unknown = cards({"ace_of_spades", "7_of_diamonds", "8_of_diamonds"});
+        play.knowledge.restSize = 1;
+        CHECK_FALSE(defenderRemainingTricks(play));
+    }
+
+    // Belief-state trap: both worlds have double-dummy value 2, yet no single lead achieves 2 in both.
+    {
+        auto play = Play{};
+        play.stakes.declarer = 0;
+        play.stakes.contract.level = Miser;
+        play.stakes.contract.trump = NoSuit;
+        play.seat = 1;
+        play.position.seat = 1;
+        play.position.trickNo = 8;
+        play.knowledge.sizes = {2, 2, 2};
+        play.knowledge.known = {
+            cards({"9_of_hearts"}),
+            cards({"8_of_spades", "8_of_clubs"}),
+            cards({"7_of_spades", "7_of_clubs"}),
+        };
+        play.knowledge.unknown = cards({"ace_of_spades", "ace_of_clubs"});
+        play.knowledge.restSize = 1;
+        CHECK_FALSE(defenderRemainingTricks(play));
+
+        // With both aces known to be in declarer's hand (1 world), the defense forces 2 tricks.
+        play.knowledge.known[0] = cards({"ace_of_spades", "ace_of_clubs"});
+        play.knowledge.unknown = 0;
+        play.knowledge.restSize = 0;
+        CHECK(defenderRemainingTricks(play) == std::array{2, 0, 0});
+    }
+
+    // Void-forced single world via excluded[declarer].
+    {
+        auto play = Play{};
+        play.stakes.declarer = 0;
+        play.stakes.contract.level = 7;
+        play.stakes.contract.trump = 0;
+        play.seat = 1;
+        play.position.seat = 1;
+        play.position.trickNo = 9;
+        play.knowledge.sizes = {1, 1, 1};
+        play.knowledge.known = {0, cards({"king_of_spades"}), cards({"7_of_clubs"})};
+        play.knowledge.unknown = cards({"ace_of_spades", "7_of_diamonds", "8_of_diamonds"});
+        play.knowledge.restSize = 2;
+        play.knowledge.excluded[0] = cards({"7_of_diamonds", "8_of_diamonds"});
+        CHECK(defenderRemainingTricks(play) == std::array{1, 0, 0});
+    }
+
+    // Partially played tricks (played == 1 and played == 2).
+    {
+        auto play = Play{};
+        play.stakes.declarer = 0;
+        play.stakes.contract.level = 6;
+        play.stakes.contract.trump = NoSuit;
+        play.seat = 1;
+        play.position.trickNo = 9;
+        play.position.seat = 1;
+        play.position.played = 1;
+        play.position.lead = 0;
+        play.position.best = encode("7_of_spades");
+        play.position.winner = 0;
+        play.position.trick = bit(encode("7_of_spades"));
+        play.knowledge.sizes = {0, 1, 1};
+        play.knowledge.known = {0, cards({"ace_of_spades"}), cards({"8_of_spades"})};
+        CHECK(defenderRemainingTricks(play) == std::array{0, 1, 0});
+
+        play.position.seat = 2;
+        play.position.played = 2;
+        play.position.best = encode("ace_of_spades");
+        play.position.winner = 1;
+        play.position.trick |= bit(encode("ace_of_spades"));
+        play.knowledge.sizes = {0, 0, 1};
+        play.knowledge.known = {0, 0, cards({"8_of_spades"})};
+        CHECK(defenderRemainingTricks(play) == std::array{0, 1, 0});
+    }
+
+    // Full 10-card opening sweep across C(12, 2) = 66 worlds via the sweep fast-path.
+    {
+        auto play = Play{};
+        play.stakes.declarer = 0;
+        play.stakes.contract.level = 6;
+        play.stakes.contract.trump = 0;
+        play.seat = 1;
+        play.position.seat = 1;
+        play.position.trickNo = 0;
+        play.knowledge.sizes = {10, 10, 10};
+        play.knowledge.known[1] = suitCards(0) | cards({"ace_of_clubs", "ace_of_diamonds"});
+        play.knowledge.known[2] = cards(
+            {"7_of_hearts",
+             "8_of_hearts",
+             "9_of_hearts",
+             "10_of_hearts",
+             "jack_of_hearts",
+             "queen_of_hearts",
+             "king_of_hearts",
+             "ace_of_hearts",
+             "7_of_clubs",
+             "8_of_clubs"});
+        play.knowledge.unknown = ~(play.knowledge.known[1] | play.knowledge.known[2]);
+        play.knowledge.restSize = 2;
+        const auto result = defenderRemainingTricks(play);
+        REQUIRE(result);
+        CHECK(*result == std::array{0, 10, 0});
+    }
+}
+
+TEST_CASE("a bot solves full opening hands independent of the contract level", "[bot]")
+{
+    auto rng = std::mt19937_64{20261206};
+    for (auto deal = 0; deal <= 15; ++deal) {
+        auto deck = std::array<int, 32>{};
+        for (auto i = 0; i < 32; ++i) { deck[static_cast<std::size_t>(i)] = i; }
+        std::shuffle(deck.begin(), deck.end(), rng);
+        if (deal != 0 and deal != 15) { continue; }
+        auto play = Play{};
+        play.stakes.contract.level = 7;
+        play.stakes.contract.trump = deal % 5 - 1;
+        play.stakes.declarer = 0;
+        play.knowledge.sizes = {10, 10, 10};
+        for (auto i = 0; i < 30; ++i) {
+            play.knowledge.known[static_cast<std::size_t>(i / 10)] |= bit(deck[static_cast<std::size_t>(i)]);
+        }
+        play.knowledge.unknown = bit(deck[30]) | bit(deck[31]);
+        play.knowledge.restSize = 2;
+        auto strongest = 0;
+        for (auto s = 1; s < Seats; ++s) {
+            if (strength(play.knowledge.known[static_cast<std::size_t>(s)], play.stakes.contract.trump)
+                > strength(play.knowledge.known[static_cast<std::size_t>(strongest)], play.stakes.contract.trump)) {
+                strongest = s;
+            }
+        }
+        std::swap(play.knowledge.known[0], play.knowledge.known[static_cast<std::size_t>(strongest)]);
+        const auto result = optimalRemainingTricks(play);
+        REQUIRE(result);
+        CHECK((*result)[0] == (deal == 0 ? 8 : 6));
+    }
+}
+
 TEST_CASE("a misère declarer pays for every trick, past the quick search's cap", "[bot]")
 {
     // the declarer leads five spades nobody else holds: it takes all five, not just the three the cap counts

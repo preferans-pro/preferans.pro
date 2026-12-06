@@ -13,7 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace pref::bot {
@@ -78,6 +82,108 @@ public:
     [[nodiscard]] auto nodes() const noexcept -> std::uint64_t
     { return m_nodes; }
 
+    template<typename Fn>
+    [[nodiscard]] auto runChecked(const std::uint64_t nodeLimit, const std::function<bool()>& cancelled, Fn&& fn)
+    {
+        using Result = std::invoke_result_t<Fn>;
+        m_nodeLimit = nodeLimit > std::numeric_limits<std::uint64_t>::max() - m_nodes
+            ? std::numeric_limits<std::uint64_t>::max()
+            : m_nodes + nodeLimit;
+        m_cancelled = &cancelled;
+        struct ClearCancellation {
+            const std::function<bool()>*& pointer;
+            ~ClearCancellation()
+            { pointer = nullptr; }
+        };
+        const auto clearCancellation = ClearCancellation{m_cancelled};
+        try {
+            if (nodeLimit == 0 or cancelled()) { throw Interrupted{}; }
+            if constexpr (requires { Result{std::nullopt}; }) {
+                return fn();
+            } else {
+                return std::optional<Result>{fn()};
+            }
+        } catch (const Interrupted&) {
+            if constexpr (requires { Result{std::nullopt}; }) {
+                return Result{std::nullopt};
+            } else {
+                return std::optional<Result>{std::nullopt};
+            }
+        }
+    }
+
+    auto checkCancelled() -> void
+    {
+        if (m_cancelled != nullptr and (m_nodes >= m_nodeLimit or ((m_nodes & 1023U) == 0 and (*m_cancelled)()))) {
+            throw Interrupted{};
+        }
+        ++m_nodes;
+    }
+
+    [[nodiscard]] auto optimalLineUnchecked(SolverPosition position) -> std::array<int, Seats>
+    {
+        if (m_rules.allPass) { throw Interrupted{}; }
+        auto result = std::array<int, Seats>{};
+        auto value = solve(position);
+        while (count(position.hands[static_cast<std::size_t>(position.seat)]) != 0) {
+            checkCancelled();
+            auto list = std::array<int, Tricks>{};
+            const auto n = moves(position, list);
+            auto found = false;
+            for (auto i = 0; i < n; ++i) {
+                auto next = position;
+                const auto gained = play(next, list[static_cast<std::size_t>(i)]);
+                const auto needed = value - gained;
+                const auto maximize = ((m_rules.maximizers >> static_cast<unsigned>(position.seat)) & 1U) != 0;
+                // The current value is already exact. One bound suffices to identify a move that attains it.
+                const auto bound = maximize ? search(next, needed - 1, needed) : search(next, needed, needed + 1);
+                if (maximize ? bound < needed : bound > needed) { continue; }
+                if (next.played == 0) { ++result[static_cast<std::size_t>(next.seat)]; }
+                position = next;
+                value -= gained;
+                found = true;
+                break;
+            }
+            if (not found) { throw Interrupted{}; }
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto valueAtMost(const SolverPosition& position, const int limit) -> bool
+    {
+        const auto left = count(position.hands[static_cast<std::size_t>(position.seat)]);
+        if (limit < 0) { return false; }
+        if (limit >= left) { return true; }
+        return search(position, limit, limit + 1) <= limit;
+    }
+
+    [[nodiscard]] auto valueAtLeast(const SolverPosition& position, const int limit) -> bool
+    {
+        const auto left = count(position.hands[static_cast<std::size_t>(position.seat)]);
+        if (limit <= 0) { return true; }
+        if (limit > left) { return false; }
+        return search(position, limit - 1, limit) >= limit;
+    }
+
+    [[nodiscard]] auto valueEquals(const SolverPosition& position, const int expected) -> bool
+    {
+        const auto left = count(position.hands[static_cast<std::size_t>(position.seat)]);
+        if (expected < 0 or expected > left) { return false; }
+        if (expected > 0 and search(position, expected - 1, expected) < expected) { return false; }
+        if (expected < left and search(position, expected, expected + 1) > expected) { return false; }
+        return true;
+    }
+
+    // An optimal legal line, including the individual winners. Interrupted searches never return a result.
+    // The table may retain completed bounds, but an interrupted node never writes a bound.
+    [[nodiscard]] auto optimalLine(
+        SolverPosition position, const std::uint64_t nodeLimit, const std::function<bool()>& cancelled)
+        -> std::optional<std::array<int, Seats>>
+    {
+        if (m_rules.allPass) { return std::nullopt; }
+        return runChecked(nodeLimit, cancelled, [&] { return optimalLineUnchecked(position); });
+    }
+
     // Plays the card; returns the tricks the target gains with it
     [[nodiscard]] auto play(SolverPosition& p, const int card) const -> int
     {
@@ -108,6 +214,7 @@ public:
     }
 
 private:
+    struct Interrupted { };
     // MTD(f): the exact value by searches with null windows, which cut off far more than a full window
     [[nodiscard]] auto mtd(const SolverPosition& p, const int cap) -> int
     {
@@ -198,6 +305,9 @@ private:
 
     [[nodiscard]] auto search(const SolverPosition& p, int alpha, int beta) -> int
     {
+        if (m_cancelled != nullptr and (m_nodes >= m_nodeLimit or ((m_nodes & 1023U) == 0 and (*m_cancelled)()))) {
+            throw Interrupted{};
+        }
         ++m_nodes;
         const auto left = count(p.hands[static_cast<std::size_t>(p.seat)]);
         if (left == 0) { return 0; }
@@ -263,6 +373,8 @@ private:
     std::vector<Entry> m_table;
     std::uint32_t m_generation{};
     std::uint64_t m_nodes{};
+    std::uint64_t m_nodeLimit{};
+    const std::function<bool()>* m_cancelled{};
 };
 
 } // namespace pref::bot
