@@ -13,7 +13,7 @@ lines), not whole files that were read already.
 
 ## Overview
 
-Preferans is a real-time multiplayer version of Préférence, the Russian/Eastern European card game for 3 players,
+Preferans is a real-time multiplayer version of the Russian/Eastern European card game for 3 players,
 played in the browser and written in C++26.
 - The client is WebAssembly built with Emscripten (raylib, raylib-cpp and raygui, immediate mode, drawn at a virtual
   2560×1440). It runs in the browser only: there is no native build, so don't build, verify or fix one
@@ -47,6 +47,8 @@ played in the browser and written in C++26.
 Run them from the repository root.
 
 Run `node tests/test_voice_engine.js` for the client voice lifecycle checks with simulated WebRTC and media devices.
+Run `node tests/test_game_page.js` for the link and language script of the game's page (`index.html.in`) with fake
+browser objects.
 
 | Task | Command |
 |---|---|
@@ -196,9 +198,10 @@ PREF_BENCH_TABLES=32768 PREF_BENCH_HISTORY_GAMES=100000 ./build-bench-server/bin
 for n in 1 2 4 8; do PREF_BENCH_THREADS=$n ./build-bench-server/bin/test_server "[.benchmark]"; done
 ```
 pytest (`tests/`): `test_server.py` (the real server over its WebSocket), `test_pref_cli.py`, `test_prefbuff.py`,
-`test_prefadmin.py` and `test_web.py` (the pages of `client/web/` and the head of the game's page). They need the
-Debug `server` and `pref-cli`, `protoc`, the protobuf submodule (for `cpp_features.proto`), and the Python packages
-protobuf, pytest, pytest-asyncio, pytest-timeout and websockets. The server tests get a temporary database (3 users,
+`test_prefadmin.py` and `test_web.py` (the pages of `client/web/` and the head of the game's page; it runs
+`node tests/test_game_page.js` too, skipped without `node`). They need the Debug `server` and `pref-cli`, `protoc`, the
+protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest, pytest-asyncio, pytest-timeout
+and websockets. The server tests get a temporary database (3 users,
 all friends) and a free port.
 
 ## pref-cli
@@ -247,7 +250,9 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   `DATABASE_VERSIONS` of `prefdata.py`. Readers accept the older versions as they are and leave upgrades to writers.
 - **Web pages** (`client/web/`): a new page goes into `sitemap.xml` with its hreflang set, and a change of the rules
   of the game goes into all three rules pages (`ru/rules/`, `ua/rules/`, `en/rules/`); `tests/test_web.py` checks
-  them. After a deploy that changes them, `python3 tools/indexnow.py` tells Bing and Yandex (its key is
+  them. A sitemap entry has a `<lastmod>`, changed only when what the page says changes; links to the game are
+  `/#lang=<language>&signup`, never a query (`robots.txt` has a `Clean-param` for the older ones). After a deploy that
+  changes them, `python3 tools/indexnow.py` tells Bing and Yandex (its key is
   `client/web/<key>.txt`).
 - **Cookies**: the client mirrors the login into the cookies `preferans_player_id` and `preferans_auth_token`
   (cookies, unlike the local storage, are shared across ports), which Prefbuff authenticates the viewer by: keep the
@@ -328,7 +333,12 @@ A frame (`updateDrawFrame`, 30 a second: `FramesPerSecond`) draws everything aga
 2560×1440, into a render texture of the size it is shown at in the window (`frameSize`, through a `Camera2D` of
 `ctx().scale`), copied to the window pixel for pixel; the state is `Context` (`ctx()`). The page
 (`client/resources/html/index.html.in`, the shell of Emscripten) holds what search engines read, picks the language
-(`?lang=`, the saved choice, the browser's; Russian for a crawler) and starts the client with `--url` and `--language`.
+(`#lang=` of a link, the saved choice, the browser's) and starts the client with `--url`, `--language`,
+`--color-scheme` and, for a link with `#signup`, `--sign-up`. It is the same for every visitor (no checks of the user
+agent): its title, `lang`, the `<h1>` and the text about the game stay Russian unless the language comes from a link or
+the saved choice; only the logo and the loading texts follow the browser's language, with a `lang` of their own. The
+pages around the game link to it as `/#lang=<language>&signup`, in the fragment, so that search engines see one address
+of the game.
 - Shapes with curves or slants (circles, rings, rounded rectangles, triangles, slanted lines) are drawn with `smooth::`
   (`smooth_shapes.hpp`), not with raylib's `DrawCircle*`, `DrawRing`, `DrawRectangleRounded*`, `DrawTriangle` or
   `DrawLineEx`: the frame has no multisampling, so raylib's edges are jagged. Lines along the axes and plain rectangles

@@ -75,7 +75,9 @@ server {
         return 301 /prefbuff/;
     }
 
+    # The statistics of the players who are signed in: nothing for a search engine, which sees only an empty page
     location /prefbuff/ {
+        add_header X-Robots-Tag "noindex, nofollow" always;
         proxy_pass http://127.0.0.1:8081/;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -164,6 +166,9 @@ server {
     }
 
     error_page 404 /404.html;
+    # The pages are UTF-8: said in the header too, so that no crawler guesses the encoding of the Cyrillic text
+    charset utf-8;
+    charset_types text/plain text/css application/javascript text/javascript application/xml text/xml;
 
     # The game is big (index.wasm, index.data); compressed, it loads faster, which search engines count too
     gzip on;

@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no"/>
-    <title>Преферанс онлайн — играть бесплатно с друзьями | Preferans Pro</title>
-    <meta name="description" content="Играйте в преферанс (сочинку) онлайн бесплатно: втроём, в браузере, без скачивания. С друзьями или с кем угодно, сезоны и лиги, подсчёт пули автоматически."/>
+    <title>Преферанс — играть онлайн бесплатно (сочинка) | Preferans Pro</title>
+    <meta name="description" content="Играйте в преферанс (сочинку) онлайн бесплатно и без скачивания: столы с друзьями на троих и четверых, подбор соперников, боты и рейтинг."/>
     <link rel="canonical" href="https://preferans.pro/"/>
     <link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
     <link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
@@ -15,8 +15,8 @@
     <meta property="og:locale" content="ru_RU"/>
     <meta property="og:locale:alternate" content="uk_UA"/>
     <meta property="og:locale:alternate" content="en_US"/>
-    <meta property="og:title" content="Преферанс онлайн — играть бесплатно с друзьями"/>
-    <meta property="og:description" content="Сочинка на троих в браузере: с друзьями или с кем угодно. Без скачивания."/>
+    <meta property="og:title" content="Преферанс — играть онлайн бесплатно (сочинка)"/>
+    <meta property="og:description" content="Сочинка онлайн с друзьями, подбором или ботами и подробная статистика партий и сдач. Без скачивания."/>
     <meta property="og:url" content="https://preferans.pro/"/>
     <meta property="og:image" content="https://preferans.pro/og.png"/>
     <meta property="og:image:width" content="2400"/>
@@ -32,22 +32,30 @@
       "@graph": [
         {
           "@type": ["VideoGame", "WebApplication"],
+          "@id": "https://preferans.pro/#game",
           "name": "Преферанс Pro",
           "alternateName": ["Preferans Pro", "Преферанс онлайн"],
           "url": "https://preferans.pro/",
           "image": "https://preferans.pro/og.png",
-          "description": "Преферанс (сочинка) онлайн на троих в браузере: с друзьями или с кем угодно, сезоны и лиги, подсчёт пули автоматически.",
+          "description": "Преферанс (сочинка) онлайн на троих: с друзьями, ботами или подбором, сезоны, лиги и подробная статистика партий и сдач.",
+          "featureList": [
+            "Правила сочинки с автоматическим подсчётом пули",
+            "Столы с друзьями на троих и четверых, подбор соперников и тренировка с ботами",
+            "Сезонные рейтинги MMR и лиги",
+            "Статистика партий, история сдач и аналитика контрактов"
+          ],
           "inLanguage": ["ru", "uk", "en"],
           "genre": "Card game",
           "gamePlatform": "Web browser",
           "applicationCategory": "GameApplication",
           "operatingSystem": "Any",
           "playMode": "MultiPlayer",
-          "numberOfPlayers": { "@type": "QuantitativeValue", "value": 3 },
+          "numberOfPlayers": { "@type": "QuantitativeValue", "minValue": 3, "maxValue": 4 },
           "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
         },
         {
           "@type": "WebSite",
+          "@id": "https://preferans.pro/#website",
           "name": "Preferans Pro",
           "alternateName": "Преферанс Pro",
           "url": "https://preferans.pro/",
@@ -250,13 +258,14 @@
         <div class="loading-spinner" aria-hidden="true"></div>
         <div class="loading-below">
           <div class="loading-status" id="loading-status">Загрузка игры...</div>
-          <!-- What the page is, for whoever reads it before the game is there (search engines too); in the language of
-               the player (`loadingTexts`) -->
+          <!-- What the page is, for whoever reads it before the game is there (search engines too): in Russian, or in
+               the language of a link (`#lang=`) or of the player's saved choice (`loadingTexts`) -->
           <div class="loading-about">
-            <h1 id="about-title">Преферанс онлайн</h1>
-            <p id="about-text">Классический преферанс на троих в браузере: сочинка, пуля до 10, вист и полвиста, мизер и
-              распасы. Играйте с друзьями или найдите игру с кем угодно — бесплатно и без скачивания.</p>
-            <p><a id="about-rules" href="/ru/rules/">Правила преферанса</a> ·
+            <h1 id="about-title">Преферанс онлайн бесплатно</h1>
+            <p id="about-text">Классический преферанс на троих онлайн: сочинка, пуля до 10, вист и полвиста, мизер и распасы.
+              Играйте с друзьями, с ботами или найдите соперников подбором — бесплатно и без скачивания.</p>
+            <p><a id="about-overview" href="/ru/" hreflang="ru">Преферанс онлайн — об игре</a> ·
+              <a id="about-rules" href="/ru/rules/">Правила преферанса</a> ·
               <a id="about-other-1" href="/ua/" hreflang="uk">Українською</a> ·
               <a id="about-other-2" href="/en/" hreflang="en">In English</a></p>
           </div>
@@ -281,50 +290,57 @@
     </dialog>
     <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()"></canvas>
     <script type="text/javascript">
-      // The language of the game: the one of a link (`?lang=`, which becomes the player's choice), the one the player
+      // What a link of the pages around the game asks for: `#lang=...&signup`, in the fragment so that search engines
+      // see one address of the game (`?lang=...&signup` of older links still works). Both are taken off the address,
+      // so that a reload doesn't open the sign-up again and the address stays the canonical one.
+      var linkParams = (function () {
+        var hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+        var query = new URLSearchParams(window.location.search);
+        var params = { lang: hash.get("lang") || query.get("lang"), signup: hash.has("signup") || query.has("signup") };
+        if (hash.has("lang") || hash.has("signup") || query.has("lang") || query.has("signup")) {
+          ["lang", "signup"].forEach(function (name) { hash.delete(name); query.delete(name); });
+          var rest = query.toString(), fragment = hash.toString();
+          try {
+            history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : "")
+                                 + (fragment ? "#" + fragment : ""));
+          } catch (e) {
+          }
+        }
+        return params;
+      })();
+
+      // The language of the game: the one of a link (`#lang=`, which becomes the player's choice), the one the player
       // has chosen (saved by the client as `preferans_language`), or the browser's: Ukrainian, Russian, else English.
       var languages = ["english", "ukrainian", "russian"];
 
       function pickLanguage() {
-        // A search engine gets the page as it is written, in Russian, whatever language it says it reads
-        if (/bot|crawl|spider|slurp|yandex|google|bing|baidu|duckduck|facebookexternalhit|telegram|vkshare/i
-            .test(navigator.userAgent)) {
-          return "russian";
-        }
-        var fromLink = new URLSearchParams(window.location.search).get("lang");
+        var fromLink = linkParams.lang;
         if (languages.indexOf(fromLink) >= 0) {
           try { localStorage.setItem("preferans_language", fromLink); } catch (e) {}
-          return fromLink;
+          return { language: fromLink, explicit: true };
         }
         try {
           var saved = localStorage.getItem("preferans_language");
-          if (saved === "alternative") { return "russian"; } // the old name of Russian
-          if (languages.indexOf(saved) >= 0) { return saved; }
+          if (saved === "alternative") { return { language: "russian", explicit: true }; } // the old name of Russian
+          if (languages.indexOf(saved) >= 0) { return { language: saved, explicit: true }; }
         } catch (e) {
         }
         var browser = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ""];
         for (var i = 0; i < browser.length; ++i) {
           var code = String(browser[i]).toLowerCase();
-          if (code.indexOf("uk") === 0) { return "ukrainian"; }
-          if (code.indexOf("ru") === 0) { return "russian"; }
+          if (code.indexOf("uk") === 0) { return { language: "ukrainian", explicit: false }; }
+          if (code.indexOf("ru") === 0) { return { language: "russian", explicit: false }; }
         }
-        return "english";
+        return { language: "english", explicit: false };
       }
 
-      var language = pickLanguage();
-      // A link of the pages around the game (`?signup`) opens the sign-up, unless the player is logged in already (the
-      // client decides). It is taken off the address, so that a reload doesn't open it again.
-      var signUp = (function () {
-        var params = new URLSearchParams(window.location.search);
-        if (!params.has("signup")) { return false; }
-        params.delete("signup");
-        var query = params.toString();
-        try {
-          history.replaceState(null, "", window.location.pathname + (query ? "?" + query : "") + window.location.hash);
-        } catch (e) {
-        }
-        return true;
-      })();
+      var pickedLanguage = pickLanguage();
+      var language = pickedLanguage.language;
+      var explicitLanguage = pickedLanguage.explicit;
+      var defaultPageTitle = document.title;
+      // A link of the pages around the game (`#signup`) opens the sign-up, unless the player is logged in already (the
+      // client decides)
+      var signUp = linkParams.signup;
       var loadingTexts = {
         english: { loading: "Loading game...",
                    logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
@@ -333,13 +349,14 @@
                    cardsFailed: "The cards still can’t be loaded. Check the connection, reload the page or take the "
                      + "other deck: we keep trying.",
                    reload: "Reload", atlasDeck: "Atlas deck", pokerDeck: "Poker deck",
-                   about: "Preferans online",
-                   aboutText: "Classic three-player preferans in the browser: Sochi, a pool of 10, whist and half-whist, "
-                     + "misère and passing rounds. Play with friends or find a match with anyone, free and with nothing "
-                     + "to download.",
+                   about: "Preferans online — free card game",
+                   aboutText: "Classic three-player preferans online: Sochi, a pool of 10, whist and half-whist, misère and "
+                     + "passing rounds. Play with friends, with bots or find opponents by matchmaking, free and with "
+                     + "nothing to download.",
+                   overview: "Preferans online — about the game", overviewUrl: "/en/", overviewLang: "en",
                    rules: "Preferans rules", rulesUrl: "/en/rules/",
                    others: [["/ru/", "ru", "По-русски"], ["/ua/", "uk", "Українською"]],
-                   pageTitle: "Preferans online — play free with friends | Preferans Pro" },
+                   pageTitle: "Preferans — play free online card game | Preferans Pro" },
         ukrainian: { loading: "Завантаження гри...",
                      logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                      failed: "Не вдалося завантажити. Перевірте консоль браузера.",
@@ -348,12 +365,14 @@
                      cardsFailed: "Карти досі не завантажуються. Перевірте з’єднання, перезавантажте сторінку або "
                        + "візьміть іншу колоду: ми пробуємо далі.",
                      reload: "Перезавантажити", atlasDeck: "Атласна колода", pokerDeck: "Покерна колода",
-                     about: "Преферанс онлайн",
-                     aboutText: "Класичний преферанс на трьох у браузері: сочинка, пулька до 10, віст і піввіста, "
-                       + "мізер і розпаси. Грайте з друзями або знайдіть гру з будь-ким — безкоштовно й без завантаження.",
+                     about: "Преферанс онлайн безкоштовно",
+                     aboutText: "Класичний преферанс на трьох онлайн: сочинка, пулька до 10, віст і піввіста, мізер і "
+                       + "розпаси. Грайте з друзями, з ботами або знайдіть суперників підбором — безкоштовно й без "
+                       + "завантаження.",
+                     overview: "Преферанс онлайн — про гру", overviewUrl: "/ua/", overviewLang: "uk",
                      rules: "Правила преферансу", rulesUrl: "/ua/rules/",
                      others: [["/ru/", "ru", "По-русски"], ["/en/", "en", "In English"]],
-                     pageTitle: "Преферанс онлайн — грати безкоштовно з друзями | Preferans Pro" },
+                     pageTitle: "Преферанс — грати онлайн безкоштовно (сочинка) | Preferans Pro" },
         russian: { loading: "Загрузка игры...",
                    logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                    cardsLoading: "Загрузка карт...",
@@ -361,23 +380,36 @@
                    cardsFailed: "Карты всё ещё не загружаются. Проверьте соединение, перезагрузите страницу или "
                      + "возьмите другую колоду: мы пробуем дальше.",
                    reload: "Перезагрузить", atlasDeck: "Атласная колода", pokerDeck: "Покерная колода",
-                   pageTitle: document.title, // the page is in Russian
+                   pageTitle: defaultPageTitle, // the page is in Russian
                    failed: "Не удалось загрузить. Проверьте консоль браузера." },
       }[language];
-      document.documentElement.lang = { english: "en", ukrainian: "uk", russian: "ru" }[language];
+      var languageCode = { english: "en", ukrainian: "uk", russian: "ru" }[language];
+      // The page is in Russian unless the language was chosen (a link, the saved choice); what the loading screen
+      // shows in the browser's language says so itself, which the logo's layout (`:lang`) goes by
+      if (explicitLanguage) {
+        document.documentElement.lang = languageCode;
+      }
 
       function applyLoadingLanguage() {
-        document.title = loadingTexts.pageTitle;
         document.getElementById("card-wait-reload").textContent = loadingTexts.reload;
+        ["loading-logo", "card-wait-logo", "loading-status", "card-wait"].forEach(function (id) {
+          document.getElementById(id).lang = languageCode;
+        });
         ["loading-logo", "card-wait-logo"].forEach(function (id) {
           var logo = document.getElementById(id);
           logo.querySelector(".preferans-logo-title").textContent = loadingTexts.logoTitle;
           logo.setAttribute("aria-label", loadingTexts.logoLabel);
         });
         setLoadingStatus("");
+        if (!explicitLanguage) { return; }
+        document.title = loadingTexts.pageTitle;
         if (loadingTexts.about) { // Russian is what the page has
           document.getElementById("about-title").textContent = loadingTexts.about;
           document.getElementById("about-text").textContent = loadingTexts.aboutText;
+          var overview = document.getElementById("about-overview");
+          overview.textContent = loadingTexts.overview;
+          overview.href = loadingTexts.overviewUrl;
+          overview.hreflang = loadingTexts.overviewLang;
           var rules = document.getElementById("about-rules");
           rules.textContent = loadingTexts.rules;
           rules.href = loadingTexts.rulesUrl;
@@ -401,7 +433,7 @@
       // before the friends and the pictures in it
       window.prefHideLoadingScreen = function () { hideLoadingScreen(); };
       function hideLoadingScreen() {
-        document.title = loadingTexts.pageTitle; // the window of the game has a title of its own
+        document.title = explicitLanguage ? loadingTexts.pageTitle : defaultPageTitle; // the window of the game has a title of its own
         // Hidden, not removed: search engines read the page after its scripts have run, and the h1 and the text about
         // the game are in the loading screen
         document.body.classList.add("game-ready");

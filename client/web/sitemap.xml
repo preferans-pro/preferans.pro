@@ -2,6 +2,7 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://preferans.pro/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/"/>
@@ -9,6 +10,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/ru/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/"/>
@@ -16,6 +18,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/ua/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/"/>
@@ -23,6 +26,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/en/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/"/>
@@ -30,6 +34,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/ru/rules/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/rules/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/rules/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/rules/"/>
@@ -37,6 +42,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/ua/rules/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/rules/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/rules/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/rules/"/>
@@ -44,6 +50,7 @@
   </url>
   <url>
     <loc>https://preferans.pro/en/rules/</loc>
+    <lastmod>2026-12-09</lastmod>
     <xhtml:link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/rules/"/>
     <xhtml:link rel="alternate" hreflang="uk" href="https://preferans.pro/ua/rules/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://preferans.pro/en/rules/"/>

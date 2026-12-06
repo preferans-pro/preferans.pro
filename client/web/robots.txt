@@ -2,7 +2,8 @@ User-agent: *
 Disallow: /prefadmin/
 Disallow: /prefbuff/api/
 
-# Yandex: the language of a link and the tag of where a visitor came from don't change the page
-Clean-param: lang&ref /
+# Yandex: the language of a link, the sign-up it opens and the tag of where a visitor came from don't change the page
+# (the links of the pages are `/#lang=...&signup` now; older ones out there still have them in the query)
+Clean-param: lang&ref&signup /
 
 Sitemap: https://preferans.pro/sitemap.xml

@@ -3,7 +3,12 @@
 
 """The pages around the game (client/web) and the head of the game's page: what search engines read."""
 
+import html
 import json
+import re
+import shutil
+import subprocess
+import urllib.parse
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
@@ -111,6 +116,67 @@ def test_every_page_has_a_title_description_canonical_and_heading(pages):
         assert head.description and 50 <= len(head.description) <= 160, (loc, len(head.description))
         assert head.canonical == loc, loc
         assert head.h1 == 1, loc
+    assert len({head.title.strip() for head, _ in pages.values()}) == len(pages)
+    assert len({head.description for head, _ in pages.values()}) == len(pages)
+
+
+def test_sitemap_entries_have_lastmod(web):
+    tree = ET.parse(web / 'sitemap.xml')
+    for url in tree.getroot().findall('s:url', SITEMAP_NS):
+        loc = url.find('s:loc', SITEMAP_NS).text
+        lastmod = url.find('s:lastmod', SITEMAP_NS)
+        assert lastmod is not None and re.fullmatch(r'\d{4}-\d{2}-\d{2}', lastmod.text or ''), loc
+
+
+def test_game_page_links_localized_pages_without_bot_sniffing(project_dir):
+    html = (Path(project_dir) / 'client' / 'resources' / 'html' / 'index.html.in').read_text(encoding='utf-8')
+    for path in ('/ru/', '/ua/', '/en/', '/ru/rules/'):
+        assert f'href="{path}"' in html
+    assert 'navigator.userAgent' not in html
+
+
+def test_links_to_the_game_keep_one_address(web):
+    # The language and the sign-up go in the fragment: a query would be another address of the game for search engines
+    files = [*web.glob('*.html'), *web.glob('*/index.html'), *web.glob('*/rules/index.html')]
+    assert files
+    for file in files:
+        html = file.read_text(encoding='utf-8')
+        assert not re.search(r'href="/\?', html), file
+    clean = [line for line in (web / 'robots.txt').read_text(encoding='utf-8').splitlines()
+             if line.startswith('Clean-param:')]
+    assert clean and {'lang', 'signup'} <= set(clean[0].split()[1].split('&'))
+
+
+def test_game_page_reads_the_link_and_picks_the_language(project_dir):
+    # Runs the link and language script of the game's page against fake browser objects
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = Path(project_dir) / 'tests' / 'test_game_page.js'
+    result = subprocess.run(['node', str(script)], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_links_to_the_game_carry_the_language_and_the_sign_up_in_the_fragment(project_dir, web):
+    shell = Path(project_dir) / 'client' / 'resources' / 'html' / 'index.html.in'
+    accepted = re.search(r'var languages = \[([^\]]*)\]', shell.read_text(encoding='utf-8'))
+    assert accepted
+    names = set(re.findall(r'"([^"]+)"', accepted.group(1)))
+    expected = {'en': 'english', 'ru': 'russian', 'ua': 'ukrainian'}
+    assert set(expected.values()) <= names
+    game_link = re.compile(r'(?:' + re.escape(SITE) + r')?/(?=[#?])(.*)', re.DOTALL)
+    for file in [web / '404.html', *(web / lang / kind / 'index.html'
+                                      for lang in expected for kind in ('.', 'rules'))]:
+        page = file.relative_to(web).parts[0]
+        links = [match.group(1) for href in re.findall(r'href="([^"]*)"', file.read_text(encoding='utf-8'))
+                 if (match := game_link.fullmatch(html.unescape(href)))]
+        if page != '404.html':
+            assert links, f'{file}: no link to the game'
+        for link in links:
+            assert '?' not in link.removeprefix('#') and not link.startswith('?'), f'{file}: {link}'
+            fragment = urllib.parse.parse_qs(link.removeprefix('#'), keep_blank_values=True)
+            assert 'signup' in fragment or page == '404.html', f'{file}: {link}'
+            if page != '404.html':
+                assert fragment.get('lang') == [expected[page]], f'{file}: {link}'
 
 
 def test_hreflang_goes_both_ways(pages):
@@ -128,6 +194,7 @@ def test_json_ld_parses(pages):
     game, _ = pages[f'{SITE}/']
     assert game.json_ld
     for loc, (head, _) in pages.items():
+        assert head.json_ld, loc
         for block in head.json_ld:
             data = json.loads(block)
             assert data['@context'] == 'https://schema.org', loc
