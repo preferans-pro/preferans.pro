@@ -13400,30 +13400,31 @@ struct PlayerNameLayout {
 [[nodiscard]] auto isOfferPending() -> bool
 { return rng::any_of(players(), equalTo(Offer::OFFER_REQUESTED), &Player::offer); }
 
-[[nodiscard]] auto canMakePracticeOffer() -> bool
+// The rules of a new offer, separately from transient blocks such as a pause, which leave an open editor intact.
+[[nodiscard]] auto offerRuleRestriction() -> GameText
 {
-    if (areMyOffersBlocked()
-        or ctx().stage != GameStage::PLAYING
-        or ctx().isGameFreezed
-        or ctx().isDealFinished
-        or ctx().isRestoringDeal
-        or isOfferPending()) {
-        return false;
-    }
+    if (isDealer(ctx().myPlayerId)) { return GameText::YouAreDealer; }
+    if (areMyOffersBlocked()) { return GameText::ToolbarOfferBlocked; }
+    if (ctx().isDealFinished or ctx().isGameOver) { return GameText::ToolbarOfferDealFinished; }
+    if (ctx().stage != GameStage::PLAYING) { return GameText::ToolbarOfferBeforePlay; }
+    if (isOfferPending()) { return GameText::ToolbarOfferPending; }
+    const auto practice = isPractice();
+    if (ctx().isGameFreezed or ctx().isRestoringDeal) { return GameText::ToolbarOfferWait; }
+
     const auto allPass = isAllPassGame();
-    if (allPass and hasOtherHuman()) { return false; }
-    if (not allPass and not isOpenNonPassGame()) { return false; }
+    if (practice and allPass and hasOtherHuman()) { return GameText::ToolbarOfferSoloPractice; }
+    if (not allPass and not isOpenNonPassGame()) { return GameText::ToolbarOfferClosedPlay; }
     const auto& player = ctx().myPlayer();
     const auto declarer = isDeclarer(player);
     const auto whister = isActiveWhister(player);
-    if (not allPass and not declarer and not whister) { return false; }
-    if (not allPass) {
+    if (not allPass and not declarer and not whister) { return GameText::ToolbarOfferNotPlaying; }
+    if (practice and not allPass) {
         const auto botCanAnswer = rng::any_of(
             players(), [&](const Player& p) { return p.isBot and (declarer ? isActiveWhister(p) : isDeclarer(p)); });
         const auto hasHumanCoDefender = not declarer and rng::any_of(players(), [&](const Player& p) {
             return not p.isBot and p.id != player.id and isActiveWhister(p);
         });
-        if (not botCanAnswer or hasHumanCoDefender) { return false; }
+        if (not botCanAnswer or hasHumanCoDefender) { return GameText::ToolbarOfferPracticeOpponents; }
         // In misère both defending hands may still be closed on the first lead, including after reconnecting.
         if (isMiser() and rng::any_of(players(), [](const Player& p) {
                 return p.id != ctx().myPlayerId
@@ -13431,13 +13432,16 @@ struct PlayerNameLayout {
                     and p.hand.empty()
                     and opponentCardCount(p.id) > 0;
             })) {
-            return false;
+            return GameText::ToolbarOfferClosedPlay;
         }
     }
-    const auto playsOwnHand = isMyTurn() and not isSomeonePlayingOnMyBehalf();
-    if (not playsOwnHand and (allPass or declarer or not isMyTurnOnBehalfOfSomeone())) { return false; }
-    if (ctx().gameInput.defenderOfferedThisTurn) { return false; }
-    return not playsOwnHand or not std::empty(player.hand);
+    const auto playsOwnHand = isMyTurn() and (not practice or not isSomeonePlayingOnMyBehalf());
+    if (not playsOwnHand and (allPass or declarer or not isMyTurnOnBehalfOfSomeone())) {
+        return GameText::ToolbarOfferNotTurn;
+    }
+    if (practice and ctx().gameInput.defenderOfferedThisTurn) { return GameText::ToolbarOfferNextTurn; }
+    if (practice and playsOwnHand and player.hand.empty()) { return GameText::ToolbarOfferWait; }
+    return GameText::None;
 }
 
 [[nodiscard]] auto isOfferUiVisible() -> bool
@@ -15473,55 +15477,54 @@ auto drawPhrasesButton() -> void
 [[nodiscard]] auto offerToolbarIndex() -> int
 { return phrasesAvailable() ? 6 : 5; }
 
-auto drawGoDownButton() -> void
+auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
 {
-    if (isDealer(ctx().myPlayerId) or ctx().stage != GameStage::TALON_PICKING or not isMyTurn() or isMiser()) {
-        return;
-    }
-    withGuiState(
-        STATE_DISABLED,
-        gameActionReleaseBlocked()
-            or std::size(ctx().discardedTalon) == 2U
-            or not std::empty(ctx().pendingTalonReveal)
-            or isTalonTransferAnimating(),
-        [&] {
-            withGuiState(
-                STATE_PRESSED, ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks, [&] {
-                    drawToolbarButton(offerToolbarIndex(), HandshakeIcon, GameText::DownThree, [&] {
-                        ctx().talonDiscardPopUp.isVisible = true;
-                        ctx().talonDiscardPopUp.isDownThreeTricks = true;
+    const auto index = offerToolbarIndex();
+    if (not isDealer(ctx().myPlayerId) and ctx().stage == GameStage::TALON_PICKING and isMyTurn() and not isMiser()) {
+        withGuiState(
+            STATE_DISABLED,
+            gameActionReleaseBlocked()
+                or std::size(ctx().discardedTalon) == 2U
+                or not std::empty(ctx().pendingTalonReveal)
+                or isTalonTransferAnimating(),
+            [&] {
+                withGuiState(
+                    STATE_PRESSED,
+                    ctx().talonDiscardPopUp.isVisible and ctx().talonDiscardPopUp.isDownThreeTricks,
+                    [&] {
+                        drawToolbarButton(index, HandshakeIcon, GameText::DownThree, [&] {
+                            ctx().talonDiscardPopUp.isVisible = true;
+                            ctx().talonDiscardPopUp.isDownThreeTricks = true;
+                        });
                     });
-                });
-        });
-}
-
-auto drawHandshakeOfferButton() -> void
-{
-    if (isDealer(ctx().myPlayerId) or areMyOffersBlocked()) { return; }
-    if (isPractice()) {
-        auto& button = ctx().offerButton;
-        if (not button.isPossible) { return; }
-        const auto blocked = gameActionReleaseBlocked() or ctx().gameInput.cardPlay.has_value();
-        withGuiState(STATE_DISABLED, blocked, [&] {
-            withGuiState(STATE_PRESSED, not blocked and button.isVisible, [&] {
-                drawToolbarButton(offerToolbarIndex(), HandshakeIcon, GameText::ToolbarMakeOffer, [&] {
-                    button.isVisible = not button.isVisible;
-                });
             });
-        });
         return;
     }
-    const auto& player = ctx().myPlayer();
-    if (ctx().stage != GameStage::PLAYING) { return; }
-    if (not isAllPassGame() and not isOpenNonPassGame()) { return; }
-    if ((std::empty(player.bid) or player.bid == PREF_PASS)
-        and not isAllPassGame()
-        and not(isOpenNonPassGame() and player.whistingChoice == PREF_WHIST)) {
-        return;
-    }
-    withGuiState(STATE_DISABLED, not ctx().offerButton.isPossible, [&] {
-        drawMenuButton(ctx().offerButton, offerToolbarIndex(), HandshakeIcon, GameText::ToolbarMakeOffer);
+    auto& button = ctx().offerButton;
+    const auto reason = std::invoke([&] {
+        if (ruleRestriction != GameText::None) { return ruleRestriction; }
+        if (ctx().gamePause.id != 0) { return GameText::GamePaused; }
+        if (not button.isPossible
+            or ctx().offerPopUp.isVisible
+            or gameActionReleaseBlocked()
+            or ctx().gameInput.cardPlay
+            or ctx().cardsOnTable.contains(ctx().turnPlayerId)) {
+            return GameText::ToolbarOfferWait;
+        }
+        return GameText::None;
     });
+    withGuiState(STATE_DISABLED, reason != GameText::None, [&] {
+        withGuiState(STATE_PRESSED, reason == GameText::None and button.isVisible, [&] {
+            drawToolbarButton(
+                index, HandshakeIcon, GameText::ToolbarMakeOffer, [&] { button.isVisible = not button.isVisible; });
+        });
+    });
+    if (reason != GameText::None
+        and sceneOwnsMouse()
+        and r::Mouse::GetPosition().CheckCollision(toolbarButtonRect(index, true, true))) {
+        ctx().tooltip
+            = fmt::format("{}\n{}", ctx().localizeText(GameText::ToolbarMakeOffer), ctx().localizeText(reason));
+    }
 }
 
 // LOG OUT in the lobby, ABANDON GAME during a game, or return to the lobby from the end screen
@@ -19325,9 +19328,10 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawLogoutButton();
         if (isTableShown()) {
             tableDrawn = true;
+            const auto offerRestriction = offerRuleRestriction();
             if (isPractice()) {
                 auto& button = ctx().offerButton;
-                button.isPossible = canMakePracticeOffer();
+                button.isPossible = offerRestriction == GameText::None;
                 if (not button.isPossible) { button.isVisible = false; }
             }
             drawWhistingOrMiserMenu();
@@ -19358,8 +19362,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
                 drawDealerBadge();
             }
             if (phrasesAvailable()) { drawPhrasesButton(); }
-            drawHandshakeOfferButton();
-            drawGoDownButton();
+            drawHandshakeOfferButton(offerRestriction);
             drawGamePause();
             drawTimeNotice();
         } else {

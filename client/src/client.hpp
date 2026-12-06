@@ -590,6 +590,17 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarScoreSheet, "Score sheet", "Пулька", "Пулька") \
     PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази та повідомлення", "Фразы и сообщения") \
     PREF_X(ToolbarMakeOffer, "Make an offer", "Зробити пропозицію", "Сделать предложение") \
+    PREF_X(ToolbarOfferBlocked, "Blocked for this deal", "Заблоковано до кінця роздачі", "Заблокировано до конца сдачи") \
+    PREF_X(ToolbarOfferDealFinished, "Deal over", "Роздачу завершено", "Сдача закончилась") \
+    PREF_X(ToolbarOfferBeforePlay, "Card play hasn't started", "Розіграш ще не почався", "Розыгрыш ещё не начался") \
+    PREF_X(ToolbarOfferPending, "Offer pending", "Очікується відповідь", "Ожидается ответ") \
+    PREF_X(ToolbarOfferSoloPractice, "Solo practice only", "Лише в одиночному тренуванні", "Только в одиночной тренировке") \
+    PREF_X(ToolbarOfferWait, "Wait for play to resume", "Зачекайте на продовження гри", "Дождитесь продолжения игры") \
+    PREF_X(ToolbarOfferClosedPlay, "Open play or passing only", "Лише відкрита гра чи розпаси", "Только открытая игра или распасы") \
+    PREF_X(ToolbarOfferNotPlaying, "Declarer or active whister only", "Лише розігрувач або активний вістуючий", "Только разыгрывающий или активный вистующий") \
+    PREF_X(ToolbarOfferPracticeOpponents, "Offer unavailable with these practice seats", "З таким складом тренувального столу пропозиція недоступна", "При таком составе тренировочного стола предложение недоступно") \
+    PREF_X(ToolbarOfferNextTurn, "Try again on your next turn", "Спробуйте ще раз у свій наступний хід", "Попробуйте снова в свой следующий ход") \
+    PREF_X(ToolbarOfferNotTurn, "Not your turn", "Не ваш хід", "Не ваш ход") \
     PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \
     PREF_X(ToolbarAbandonGame, "Abandon game", "Покинути гру", "Покинуть игру") \
     PREF_X(ToolbarLeavePractice, "Leave practice", "Вийти з тренування", "Выйти из тренировки") \
