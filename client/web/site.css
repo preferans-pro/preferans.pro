@@ -64,6 +64,15 @@ th { background: var(--panel); font-weight: 600; }
 .note { color: var(--muted); font-size: 15px; }
 .screenshot { display: block; width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--line); margin: 8px 0 8px; }
 footer { margin-top: 48px; padding-top: 18px; padding-bottom: 32px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+/* Compact spacing for the landing-page intro and closing section. */
+.landing > h1 { margin: 24px 0 8px; }
+.landing > .lead { margin-bottom: 16px; }
+.landing > .play { margin: 0 0 8px; }
+.landing > .play + .play-note { margin: 0; }
+.landing > .lead + .play + .play-note { margin-bottom: 12px; }
+.landing > .about-title { margin-top: 24px; }
+.landing > .about-title + p { margin: 0 0 16px; }
+.landing + footer { margin-top: 16px; padding-top: 12px; padding-bottom: 20px; }
 @media (max-width: 520px) {
   body { font-size: 16px; }
   h1 { font-size: 28px; }

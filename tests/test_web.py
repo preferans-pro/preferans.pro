@@ -145,3 +145,24 @@ def test_robots_names_the_sitemap_and_hides_the_tools(web):
 def test_the_files_the_pages_link_exist(web):
     for name in ('site.css', 'preferans-logo.css', 'preferans-logo.woff2', 'og.png', 'apple-touch-icon.png', '404.html'):
         assert (web / name).is_file(), name
+
+
+@pytest.mark.parametrize(('lang', 'heading'), [
+    ('en', 'Game statistics and deal history'),
+    ('ua', 'Статистика ігор та історія роздач'),
+    ('ru', 'Статистика игр и история сдач'),
+])
+def test_landing_pages_promote_statistics(web, lang, heading):
+    html = (web / lang / 'index.html').read_text(encoding='utf-8')
+    _, stats = html.split(f'<h2>{heading}</h2>', 1)
+    screenshot = 'prefbuff-screenshot-en.png'
+    assert f'<img class="screenshot" src="/{screenshot}"' in stats.split('<h2>', 1)[0]
+    assert (web / screenshot).is_file()
+
+
+@pytest.mark.parametrize('lang', ['en', 'ru', 'ua'])
+def test_landing_pages_show_localized_screenshot(web, lang):
+    screenshot = f'preferans-screenshot-{lang}.png'
+    html = (web / lang / 'index.html').read_text(encoding='utf-8')
+    assert f'<img class="screenshot" src="/{screenshot}"' in html
+    assert (web / screenshot).is_file()
