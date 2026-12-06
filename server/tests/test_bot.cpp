@@ -508,11 +508,230 @@ TEST_CASE("bots declare without touching the talon", "[bot]")
     turn = biddingTurn(miserHand, {PREF_MISER, PREF_NINE, PREF_PASS});
     turn.samples = 24;
     CHECK(as<Bidding>(decideTurn(turn)).bid() == PREF_MISER_WT);
+    turn.bids[0].clear();
+    CHECK(as<Bidding>(decideTurn(turn)).bid() == PREF_MISER_WT);
     turn.stage = GameStage::WITHOUT_TALON;
     turn.bids[0] = PREF_MISER_WT;
     const auto miser = as<DiscardTalon>(decideTurn(turn));
     CHECK(miser.cards().empty());
     CHECK(miser.bid() == PREF_MISER_WT);
+}
+
+TEST_CASE("certified misère keeps its guarantee through bidding, talon and play", "[bot]")
+{
+    // Not low-rank prefixes: each hand card is paired with a higher outside card in the same suit.
+    const auto hand = bit(0) | bit(2) | bit(4) | bit(8) | bit(10) | bit(12) | bit(16) | bit(18) | bit(24) | bit(25);
+    REQUIRE(guaranteedMiserLead(hand) >= 0);
+    REQUIRE(isCertainMiser(hand, true));
+    CHECK(as<Bidding>(decision(biddingTurn(hand))).bid() == PREF_MISER);
+    CHECK(as<Bidding>(decision(biddingTurn(hand, {"", PREF_NINE, PREF_PASS}))).bid() == PREF_MISER_WT);
+    CHECK_FALSE(as<Bidding>(decision(biddingTurn(hand, {PREF_SIX, PREF_SEVEN, ""}))).bid().starts_with(PREF_MIS));
+    // A certified misère is eligible, not compulsory: it is still weighed against passing. When the others have
+    // passed, an all-pass deal of a late round, where these low cards take nothing, is worth more than the misère.
+    // (The first round's all-pass deal is worth 40 at most, below the misère's 66.7; the third round's pass rests on
+    // the sampled estimate exceeding 66.7, of 120 at most.)
+    auto lastToBid = biddingTurn(hand, {"", PREF_PASS, PREF_PASS});
+    lastToBid.samples = 24;
+    CHECK(as<Bidding>(decideTurn(lastToBid)).bid() == PREF_MISER);
+    lastToBid.passRound = 2;
+    CHECK(as<Bidding>(decideTurn(lastToBid)).bid() == PREF_PASS);
+    const auto unsafe = (hand & ~bit(0)) | bit(7);
+    CHECK(guaranteedMiserLead(unsafe) == -1);
+    CHECK_FALSE(isCertainMiser(unsafe, false));
+    CHECK_FALSE(as<Bidding>(decision(biddingTurn(unsafe))).bid().starts_with(PREF_MIS));
+
+    // The first lead needs a suit of more than two others' cards: the king and the ace of spades may be the talon, and
+    // the clubs and hearts can't lead and still duck. Such a hand is certain only when somebody else leads first.
+    const auto noSafeLead = (suitCards(0) & ~bit(6) & ~bit(7)) | bit(8) | bit(10) | bit(16) | bit(18);
+    CHECK(guaranteedMiserLead(noSafeLead) == -1);
+    CHECK_FALSE(isCertainMiser(noSafeLead, true));
+    CHECK(isCertainMiser(noSafeLead, false));
+    // after the seven of hearts led, the nine of hearts is above the eight, which may be in the talon
+    const auto leadBreaksPairing = bit(16) | bit(18) | suitCards(3);
+    CHECK(guaranteedMiserLead(leadBreaksPairing) == -1);
+    CHECK(isCertainMiser(leadBreaksPairing, false));
+    // when somebody else leads first, it is bid at its exact value; as the forehand, on its estimate
+    auto secondHandBids = biddingTurn(noSafeLead);
+    secondHandBids.forehand = 1;
+    CHECK(as<Bidding>(decision(secondHandBids)).bid() == PREF_MISER);
+
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::TALON_PICKING;
+    state.bids[0] = PREF_MISER;
+    state.talon = bit(1) | bit(31);
+    state.isTalonShown = true;
+    state.hands[0] = hand | state.talon;
+    const auto declaration = as<DiscardTalon>(decideTurn(makeTurn(state, 1)));
+    CHECK(declaration.bid() == PREF_MISER);
+    const auto discarded = toCards(declaration.cards());
+    CHECK(count(discarded) == 2);
+    CHECK((discarded & hand) != 0);
+    CHECK((discarded & bit(1)) == 0); // keep the helpful eight from the talon
+    const auto retained = state.hands[0] & ~discarded;
+    REQUIRE(guaranteedMiserLead(retained) >= 0);
+
+    state.stage = GameStage::PLAYING;
+    state.hands[0] = retained;
+    auto turn = makeTurn(state, 1);
+    const auto lead = encode(as<PlayCard>(decideTurn(turn)).card());
+    CHECK(lead == guaranteedMiserLead(retained));
+    CHECK(count(suitCards(suitOf(lead)) & ~retained) > 2);
+    CHECK(lead < lowest(suitCards(suitOf(lead)) & ~retained));
+
+    // The highest loser retains lower cards for later; when void, shed a suit's highest card.
+    turn.play.position.trickNo = 1;
+    turn.play.position.played = 1;
+    turn.play.position.lead = 0;
+    turn.play.position.best = 3;
+    turn.legal = hand & suitCards(0);
+    CHECK(encode(as<PlayCard>(decideTurn(turn)).card()) == 2);
+    turn.play.position.lead = 0;
+    turn.legal = hand & ~suitCards(0);
+    CHECK(encode(as<PlayCard>(decideTurn(turn)).card()) == highest(turn.legal));
+}
+
+TEST_CASE("a misère that isn't certain is bid on its estimate", "[bot]")
+{
+    // The queen of spades isn't covered (the jack may lead under it), but the misère is made in most deals: worth more
+    // than the six it could bid
+    const auto good = cards(
+        {"7_of_spades",
+         "9_of_spades",
+         "queen_of_spades",
+         "7_of_clubs",
+         "8_of_clubs",
+         "7_of_hearts",
+         "8_of_hearts",
+         "9_of_hearts",
+         "7_of_diamonds",
+         "8_of_diamonds"});
+    REQUIRE_FALSE(isCertainMiser(good, false));
+    const auto estimate
+        = forecastMiser(good, 0, 0, {}, true, {.maxSamples = MiserSamples, .minSamples = MiserSamples}, 11, 0);
+    REQUIRE(estimate);
+    CHECK(*estimate > 0);
+    CHECK(as<Bidding>(decision(biddingTurn(good))).bid() == PREF_MISER);
+    // over a nine, without the talon
+    CHECK(as<Bidding>(decision(biddingTurn(good, {"", PREF_NINE, PREF_PASS}))).bid() == PREF_MISER_WT);
+    // Four aces: two discards don't save it, it's caught in too many deals, and the estimate stops early, as hopeless
+    const auto risky = (good & ~cards({"queen_of_spades", "8_of_clubs", "9_of_hearts", "8_of_diamonds"}))
+        | cards({"ace_of_spades", "ace_of_clubs", "ace_of_hearts", "ace_of_diamonds"});
+    CHECK_FALSE(forecastMiser(risky, 0, 0, {}, true, {.maxSamples = MiserSamples, .minSamples = MiserSamples}, 11, 0));
+    CHECK_FALSE(as<Bidding>(decision(biddingTurn(risky))).bid().starts_with(PREF_MIS));
+}
+
+TEST_CASE("a certified misère takes no trick in whole deals against any defence", "[bot]")
+{
+    // Random certified hands, talons and defenders' hands, with and without the talon, the declarer in every seat and
+    // every seat leading; the defenders play legal cards, mostly the lowest, which tries hardest to give a trick away
+    auto rng = std::mt19937_64{20261206};
+    auto deck = std::array<int, 32>{};
+    std::iota(deck.begin(), deck.end(), 0);
+    const auto cardsOf = [&](const std::size_t from, const std::size_t n) {
+        auto result = Cards{};
+        for (auto i = from; i < from + n; ++i) { result |= bit(deck[i]); }
+        return result;
+    };
+    constexpr auto Deals = 240;
+    for (auto deal = 0; deal < Deals; ++deal) {
+        const auto declarer = deal % Seats;
+        const auto forehand = (deal / Seats) % Seats;
+        do {
+            std::ranges::shuffle(deck, rng);
+        } while (not isCertainMiser(cardsOf(0, 10), declarer == forehand));
+        const auto withTalon = deal % 2 == 0;
+        auto state = DealState{};
+        state.ids = {"a", "b", "c"};
+        state.forehand = forehand;
+        state.bids = {PREF_PASS, PREF_PASS, PREF_PASS};
+        state.bids[static_cast<std::size_t>(declarer)] = withTalon ? PREF_MISER : PREF_MISER_WT;
+        state.whisting = {PREF_WHIST, PREF_WHIST, PREF_WHIST};
+        state.whisting[static_cast<std::size_t>(declarer)].clear();
+        state.howToPlay = {"", "", ""};
+        state.talon = cardsOf(10, 2);
+        state.hands[static_cast<std::size_t>(declarer)] = cardsOf(0, 10);
+        state.hands[static_cast<std::size_t>((declarer + 1) % Seats)] = cardsOf(12, 10);
+        state.hands[static_cast<std::size_t>((declarer + 2) % Seats)] = cardsOf(22, 10);
+        state.toMove = state.controller = declarer;
+        INFO("deal " << deal << ", declarer " << declarer << ", forehand " << forehand << ", talon " << withTalon);
+        if (withTalon) {
+            // the declarer takes the talon and discards what it chooses
+            auto& hand = state.hands[static_cast<std::size_t>(declarer)];
+            hand |= state.talon;
+            state.isTalonShown = true;
+            state.stage = GameStage::TALON_PICKING;
+            const auto declaration = as<DiscardTalon>(decideTurn(makeTurn(state, 1)));
+            REQUIRE(declaration.bid() == PREF_MISER);
+            const auto discard = toCards(declaration.cards());
+            REQUIRE(count(discard) == 2);
+            REQUIRE((discard & hand) == discard);
+            hand &= ~discard;
+            state.discarded = discard;
+        }
+        state.stage = GameStage::PLAYING;
+        state.isDeclarerFirstMiserTurn = declarer == forehand;
+        auto leader = forehand;
+        for (auto trick = 0; trick < bot::Tricks; ++trick) {
+            auto lead = NoSuit;
+            auto best = -1;
+            auto winner = -1;
+            for (auto i = 0; i < Seats; ++i) {
+                const auto seat = (leader + i) % Seats;
+                auto& hand = state.hands[static_cast<std::size_t>(seat)];
+                const auto allowed = legal(hand, lead, NoSuit);
+                auto card = -1;
+                if (seat == declarer) {
+                    state.toMove = state.controller = seat;
+                    auto turn = makeTurn(state, static_cast<std::uint64_t>(deal));
+                    // no samples: a fallback to the search plays its first candidate, which a certificate that
+                    // didn't hold would show as a trick taken
+                    turn.samples = 0;
+                    card = encode(as<PlayCard>(decideTurn(turn)).card());
+                    REQUIRE(card >= 0);
+                    REQUIRE((allowed & bit(card)) != 0);
+                    state.isDeclarerFirstMiserTurn = false;
+                } else if (rng() % 4 != 0) {
+                    card = lowest(allowed);
+                } else {
+                    auto pick = static_cast<int>(rng() % static_cast<std::uint64_t>(count(allowed)));
+                    auto rest = allowed;
+                    for (; pick > 0; --pick) { rest &= rest - 1; }
+                    card = lowest(rest);
+                }
+                if (lead == NoSuit) { lead = suitOf(card); }
+                if (best < 0 or beats(card, best, lead, NoSuit)) {
+                    best = card;
+                    winner = seat;
+                }
+                hand &= ~bit(card);
+                state.trick.push_back({.seat = seat, .card = card});
+            }
+            INFO("trick " << trick);
+            REQUIRE(winner != declarer);
+            ++state.tricksTaken[static_cast<std::size_t>(winner)];
+            state.history.push_back(std::exchange(state.trick, {}));
+            leader = winner;
+        }
+    }
+}
+
+TEST_CASE("a misère without the certificate searches its cards", "[bot]")
+{
+    // The declarer has the ace of spades and the seven of hearts, and none of the clubs led: shedding the highest card
+    // of the highest suit (the certificate's discard) would keep the ace, which takes the king of spades led next
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::PLAYING;
+    state.bids = {PREF_PASS, PREF_PASS, PREF_MISER};
+    state.whisting = {PREF_WHIST, PREF_WHIST, ""};
+    state.howToPlay = {"", "", ""};
+    state.hands = {cards({"king_of_spades"}), cards({"9_of_hearts"}), cards({"ace_of_spades", "7_of_hearts"})};
+    state.trick = {{0, encode("queen_of_clubs")}, {1, encode("10_of_clubs")}};
+    state.toMove = state.controller = 2;
+    const auto turn = makeTurn(state, 3);
+    REQUIRE_FALSE(canAlwaysDuck(turn.hand, ~(turn.hand | turn.play.gone)));
+    CHECK(as<PlayCard>(decision(turn)).card() == "ace_of_spades");
 }
 
 TEST_CASE("a bot that declares keeps its trumps and aces and names what it makes", "[bot]")
@@ -1070,6 +1289,20 @@ TEST_CASE("a bot decides within its time", "[bot]")
     auto bidding = biddingTurn(hand);
     bidding.samples.reset();
     CHECK(timed(bidding) < 2.0);
+    // a misère worth estimating has a second more
+    auto miser = biddingTurn(cards(
+        {"7_of_spades",
+         "9_of_spades",
+         "queen_of_spades",
+         "7_of_clubs",
+         "8_of_clubs",
+         "7_of_hearts",
+         "8_of_hearts",
+         "9_of_hearts",
+         "7_of_diamonds",
+         "8_of_diamonds"}));
+    miser.samples.reset();
+    CHECK(timed(miser) < 3.0);
     auto state = playingState();
     state.toMove = state.controller = 1;
     auto play = makeTurn(state, 1);

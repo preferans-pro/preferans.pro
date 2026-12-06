@@ -29,6 +29,129 @@ inline constexpr auto& BidOrder = bidding::Order;
 [[nodiscard]] inline auto bidRank(const std::string_view bid) -> int
 { return bidding::rank(bid); }
 
+// A misère certain to take no trick, whatever the unseen cards and the defence (the talon and the declarer's discard
+// count as cards the opponents may hold). In every suit, each card held, from the lowest, is below the card of the
+// same place among the opponents' cards of that suit, from their lowest: on any lead the declarer has a card below
+// the one that wins the trick. Following with the highest such card keeps this pairing, since the card it was paired
+// with is at most the winner, which leaves play with the trick; so does discarding, when void, the highest card of a
+// suit. A declarer who never wins a trick never leads, except the first trick as the forehand (`guaranteedMiserLead`).
+
+// Whether the cards `held` of one suit pair below the opponents' cards `outside` of that suit
+[[nodiscard]] inline auto pairsBelow(Cards held, Cards outside) -> bool
+{
+    while (held != 0 and outside != 0) {
+        if (lowest(held) >= lowest(outside)) { return false; }
+        held &= held - 1;
+        outside &= outside - 1;
+    }
+    return true;
+}
+
+// Whether `hand` can always play below the winner of a trick, `outside` being the cards the opponents may still hold
+[[nodiscard]] inline auto canAlwaysDuck(const Cards hand, const Cards outside) -> bool
+{
+    for (auto suit = 0; suit < 4; ++suit) {
+        if (not pairsBelow(hand & suitCards(suit), outside & suitCards(suit))) { return false; }
+    }
+    return true;
+}
+
+// The first lead of a misère of these ten cards that takes no trick, or -1 when there is none (or the hand can't
+// always duck). The lead is below every opponents' card of its suit, and the suit has more than two of them, so that
+// somebody follows higher even when the talon (or the discard) holds two of them; the cards left in the suit still
+// pair below the opponents' without counting the followers' cards gone. Of several such cards, the last one found
+// (the highest suit's highest).
+[[nodiscard]] inline auto guaranteedMiserLead(const Cards hand) -> int
+{
+    if (count(hand) != Tricks or not canAlwaysDuck(hand, ~hand)) { return -1; }
+    auto lead = -1;
+    for (auto suit = 0; suit < 4; ++suit) {
+        const auto held = hand & suitCards(suit);
+        const auto outside = suitCards(suit) & ~hand;
+        if (count(outside) <= 2) { continue; }
+        for (auto candidates = held; candidates != 0; candidates &= candidates - 1) {
+            const auto card = lowest(candidates);
+            if (card < lowest(outside) and pairsBelow(held & ~bit(card), outside)) { lead = card; }
+        }
+    }
+    return lead;
+}
+
+// Whether a misère of these ten cards is certain to take no trick: one that doesn't lead the first trick needs only to
+// always duck, the forehand needs a safe first lead too
+[[nodiscard]] inline auto isCertainMiser(const Cards hand, const bool leadsFirst) -> bool
+{ return count(hand) == Tricks and canAlwaysDuck(hand, ~hand) and (not leadsFirst or guaranteedMiserLead(hand) >= 0); }
+
+// The deals a misère that isn't certain is estimated on (`forecastMiser`): far more than the other bids get, since a
+// misère caught in few deals is lost in a few of them (measured in the arena: 64 deals bid about as many misères as a
+// quick estimate and are caught less often, never for more than two tricks)
+inline constexpr auto MiserSamples = 64;
+
+// What a misère of these ten cards is worth, on average over deals of the unseen cards: with the talon, the declarer
+// discards as it would (a certain hand when there is one, otherwise the usual discard of a misère), then the deal is
+// played out exactly. Nothing when it can't reach `threshold` even if every deal left were made (it stops at once,
+// which decides as the full count would), or when fewer than four deals were dealt in the time.
+[[nodiscard]] inline auto forecastMiser(
+    const Cards hand,
+    const int seat,
+    const int forehand,
+    const std::vector<Claim>& claims,
+    const bool withTalon,
+    const Budget& budget,
+    const std::uint64_t seed,
+    const double threshold) -> std::optional<double>
+{
+    auto knowledge = Knowledge{};
+    knowledge.claims = claims;
+    knowledge.known[static_cast<std::size_t>(seat)] = hand;
+    knowledge.sizes = {10, 10, 10};
+    knowledge.restSize = 2;
+    knowledge.unknown = ~hand;
+    auto rng = std::mt19937_64{seed ^ 0x6d69736572ULL};
+    auto& solver = thisThreadSolver();
+    const auto me = 1U << static_cast<unsigned>(seat);
+    const auto misere = Contract{.level = Miser, .trump = NoSuit};
+    const auto made
+        = values(contractOutcome(misere, seat, {}, std::array<int, Seats>{}))[static_cast<std::size_t>(seat)];
+    // the most the average can still be, with `value` for the deal at hand and every deal after it made
+    auto sum = 0.0;
+    auto samples = 0;
+    const auto hopeless = [&](const double value) {
+        return (sum + value + made * (budget.maxSamples - samples - 1)) / budget.maxSamples < threshold;
+    };
+    while (not budget.isOver(samples)) {
+        const auto layout = sample(knowledge, rng);
+        if (not layout) { break; }
+        auto mine = hand;
+        if (withTalon) {
+            const auto twelve = hand | (*layout)[Rest];
+            auto discard = discardCandidates(twelve, NoSuit, true, 1).front();
+            for (const auto d : discardCandidates(twelve, NoSuit, true, 66)) {
+                if (isCertainMiser(twelve & ~d, seat == forehand)) {
+                    discard = d;
+                    break;
+                }
+            }
+            mine = twelve & ~discard;
+        }
+        auto position = SolverPosition{};
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = (*layout)[s]; }
+        position.hands[static_cast<std::size_t>(seat)] = mine;
+        position.seat = forehand;
+        solver.reset({.trump = NoSuit, .target = me, .maximizers = 7U & ~me});
+        // the quick search first: a deal caught for the cap at least is worth that at most
+        const auto capped = solver.solve(position, MiserCap);
+        if (capped >= MiserCap and hopeless(declaringValue(misere, seat, *layout, MiserCap))) { return std::nullopt; }
+        const auto tricks = capped < MiserCap ? capped : solver.solve(position);
+        const auto value = declaringValue(misere, seat, *layout, tricks);
+        if (hopeless(value)) { return std::nullopt; }
+        sum += value;
+        ++samples;
+    }
+    if (samples < 4) { return std::nullopt; }
+    return sum / samples;
+}
+
 // A contract the bots name: no "without talon" ones
 [[nodiscard]] inline auto isPlainContract(const std::string_view bid) -> bool
 { return not bid.contains(PREF_WT) and not bid.starts_with(PREF_MIS); }
@@ -297,7 +420,7 @@ struct Turn {
             return highest < bidRank(bid) and bidding::mayName(bid, ownBid, false);
         };
         const auto miserAllowed = canBid(PREF_MISER);
-        // Keep the option to take the talon while the ordinary contract can still stay in the auction.
+        // Keep the option to take the talon while the ordinary misère can still be named.
         const auto miserWtAllowed = not miserAllowed and canBid(PREF_MISER_WT);
         const auto nineWtAllowed = highest >= bidRank(PREF_NINE) and canBid(PREF_NINE_WT);
         auto choice = std::string{PREF_PASS};
@@ -313,12 +436,11 @@ struct Turn {
             }
             const auto round = std::min(3, turn.passRound + 1);
             auto talonBudget = budget;
-            const auto wantWithout = miserWtAllowed or nineWtAllowed;
-            if (wantWithout and not turn.samples and (next >= 0 or miserAllowed)) {
+            if (nineWtAllowed and not turn.samples and next >= 0) {
                 // Reserve the final third of the shared auction budget for the without-talon forecasts.
                 talonBudget.deadline -= std::chrono::milliseconds{333};
             }
-            const auto forecast = next >= 0 or miserAllowed
+            const auto forecast = next >= 0
                 ? forecastBidding(turn.hand, turn.seat, turn.forehand, round, claims, talonBudget, turn.seed)
                 : Forecast{};
             // Passing leads to an all-pass deal when the others pass too: for sure when they have, about half the time
@@ -335,32 +457,43 @@ struct Turn {
                     choice = BidOrder[static_cast<std::size_t>(next)];
                 }
             }
-            if (const auto miserValue = forecast.value({.level = Miser, .trump = NoSuit});
-                miserAllowed and miserValue > passValue and miserValue >= best) {
-                best = miserValue;
-                choice = PREF_MISER;
-            }
-            if (wantWithout) {
+            auto without = WithoutTalonForecast{};
+            if (nineWtAllowed) {
                 auto withoutBudget = budget;
                 if (not turn.samples) { withoutBudget.minSamples = 1; }
-                const auto without = forecastWithoutTalon(
-                    turn.hand,
-                    turn.seat,
-                    turn.forehand,
-                    claims,
-                    withoutBudget,
-                    turn.seed,
-                    miserWtAllowed,
-                    nineWtAllowed);
-                // Require a clear gain before giving up the talon; the forecasts are both estimates.
-                const auto withoutMargin = tuning.withoutMargin;
-                if (without.samples >= 4
-                    and without.miserValue > best + withoutMargin
-                    and without.miserValue >= without.nineValue) {
-                    choice = PREF_MISER_WT;
-                } else if (without.samples >= 4 and without.nineValue > best + withoutMargin) {
-                    choice = PREF_NINE_WT;
+                without = forecastWithoutTalon(turn.hand, turn.seat, turn.forehand, claims, withoutBudget, turn.seed);
+            }
+            // Require a clear gain before giving up the talon; the forecasts are both estimates.
+            const auto withoutMargin = tuning.withoutMargin;
+            if (miserAllowed or miserWtAllowed) {
+                // The misère: a certain one is worth its exact value; any other is estimated on deals of its own, as
+                // many as `MiserSamples` (in a game, within a second more than the other bids have)
+                auto value = std::optional<double>{};
+                if (isCertainMiser(turn.hand, turn.seat == turn.forehand)) {
+                    value = values(contractOutcome(
+                        {.level = Miser, .trump = NoSuit}, turn.seat, {}, std::array<int, Seats>{}))[mySeat];
+                } else {
+                    auto miserBudget = budget;
+                    miserBudget.maxSamples = MiserSamples;
+                    if (turn.samples) {
+                        miserBudget.minSamples = MiserSamples;
+                    } else {
+                        miserBudget.minSamples = 8;
+                        miserBudget.deadline += std::chrono::seconds{1};
+                    }
+                    const auto threshold = miserAllowed ? best : std::max(best + withoutMargin, without.nineValue);
+                    value = forecastMiser(
+                        turn.hand, turn.seat, turn.forehand, claims, miserAllowed, miserBudget, turn.seed, threshold);
                 }
+                if (value and miserAllowed and *value > passValue and *value >= best) {
+                    best = *value;
+                    choice = PREF_MISER;
+                } else if (value and miserWtAllowed and *value > best + withoutMargin and *value >= without.nineValue) {
+                    choice = PREF_MISER_WT;
+                }
+            }
+            if (choice != PREF_MISER_WT and without.samples >= 4 and without.nineValue > best + withoutMargin) {
+                choice = PREF_NINE_WT;
             }
         }
         auto msg = Bidding{};
@@ -377,8 +510,7 @@ struct Turn {
             if (ownBid == PREF_MISER_WT) {
                 msg.set_bid(ownBid);
             } else {
-                const auto forecast
-                    = forecastWithoutTalon(turn.hand, turn.seat, turn.forehand, {}, budget, turn.seed, false, true);
+                const auto forecast = forecastWithoutTalon(turn.hand, turn.seat, turn.forehand, {}, budget, turn.seed);
                 const auto contract = forecast.nineContract;
                 const auto bid = std::ranges::find_if(BidOrder, [&](std::string_view name) {
                     return bidding::mayName(name, PREF_NINE_WT, true) and parseContract(name) == contract;
@@ -386,6 +518,16 @@ struct Turn {
                 msg.set_bid(bid == BidOrder.end() ? PREF_NINE PREF_SPADE : *bid);
             }
             return makeMessage(msg);
+        }
+        if (ownBid == PREF_MISER and count(turn.hand) == 12) {
+            // All 66 pairs, in the usual misère discard heuristic's order. Treat the discarded cards as
+            // potential opponents' cards too, so the opening play can verify the same certificate.
+            for (const auto discard : discardCandidates(turn.hand, NoSuit, true, 66)) {
+                if (not isCertainMiser(turn.hand & ~discard, turn.seat == turn.forehand)) { continue; }
+                for (const auto& card : toNames(discard)) { msg.add_cards(card); }
+                msg.set_bid(PREF_MISER);
+                return makeMessage(msg);
+            }
         }
         auto allowed = std::vector<Contract>{};
         if (ownBid.starts_with(PREF_MIS)) {
@@ -482,7 +624,27 @@ struct Turn {
 
     auto msg = PlayCard{};
     msg.set_player_id(turn.ids[static_cast<std::size_t>(turn.toMove)]);
-    msg.set_card(decode(chooseCard(turn.play, turn.legal, budget, turn.seed)));
+    auto card = -1;
+    const auto& position = turn.play.position;
+    // A certain misère plays by its certificate, while the hand still has it (the opponents may hold any card not yet
+    // played, the trick's included); any other misère searches as other contracts do
+    if (turn.contract.level == Miser
+        and turn.seat == turn.declarer
+        and turn.toMove == turn.declarer
+        and canAlwaysDuck(turn.hand, ~(turn.hand | turn.play.gone))) {
+        if (position.trickNo == 0 and position.played == 0) {
+            card = guaranteedMiserLead(turn.hand);
+        } else if (position.played > 0) {
+            const auto follow = turn.legal & suitCards(position.lead);
+            if (follow == 0) {
+                card = highest(turn.legal);
+            } else if (position.best >= 0) {
+                const auto below = follow & (bit(position.best) - 1);
+                if (below != 0) { card = highest(below); }
+            }
+        }
+    }
+    msg.set_card(decode(card >= 0 ? card : chooseCard(turn.play, turn.legal, budget, turn.seed)));
     return makeMessage(msg);
 }
 

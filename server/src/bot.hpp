@@ -391,18 +391,17 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
     return values(contractOutcome(contract, seat, whist, taken))[d];
 }
 
-// What the contracts are worth to a bidder, and an all-pass deal, from its ten cards, with the talon and the other
-// hands sampled and each deal played out exactly: the average values over the deals
+// What the plain contracts are worth to a bidder, and an all-pass deal, from its ten cards, with the talon and the
+// other hands sampled and each deal played out exactly: the average values over the deals
 struct Forecast {
     std::array<std::array<double, 5>, 5> contracts{}; // [level - 6][the index of the trump in `Trumps`]
-    double miser{};
     double allPass{};
     int samples{};
 
     [[nodiscard]] auto value(const Contract c) const -> double
     {
-        if (samples == 0) { return -std::numeric_limits<double>::infinity(); }
-        if (c.level == Miser) { return miser / samples; }
+        // a misère is estimated on deals of its own (`forecastMiser`)
+        if (samples == 0 or c.level < 6) { return -std::numeric_limits<double>::infinity(); }
         const auto t = static_cast<std::size_t>(std::ranges::find(Trumps, c.trump) - Trumps.begin());
         return contracts[static_cast<std::size_t>(c.level - 6)][t] / samples;
     }
@@ -444,14 +443,6 @@ struct Forecast {
                 forecast.contracts[static_cast<std::size_t>(level - 6)][i]
                     += declaringValue({.level = level, .trump = Trumps[i]}, seat, *layout, tricks);
             }
-        }
-        {
-            const auto discard = discardCandidates(twelve, NoSuit, true, 1).front();
-            auto position = start;
-            position.hands[static_cast<std::size_t>(seat)] = twelve & ~discard;
-            solver.reset({.trump = NoSuit, .target = me, .maximizers = 7U & ~me});
-            forecast.miser
-                += declaringValue({.level = Miser, .trump = NoSuit}, seat, *layout, miserTricks(solver, position));
         }
         {
             // the talon cards lead the first two tricks, in a random order
