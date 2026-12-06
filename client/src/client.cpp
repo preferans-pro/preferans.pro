@@ -6720,7 +6720,7 @@ auto handleTrickFinished(const Message& msg) -> void
     });
 }
 
-// Leave the end screen from the toolbar, or when its timer expires (games without bots and abandoned bot games).
+// Leave the end screen from the toolbar, or when its timer expires.
 auto returnToLobby() -> void
 {
     if (isPractice()) {
@@ -6858,9 +6858,6 @@ auto handleDealFinished(const Message& msg) -> void
     } else if (isDealer(ctx().myPlayerId)) {
         ctx().pendingDealerScoreSheet = true;
     }
-    // A practice game played to the end keeps its results until the player closes them; one ended by a player
-    // leaving returns to the lobby after the same timeout as a game without bots.
-    if (isPractice() and not isEndedEarly and ctx().areAllPlayersJoined()) { return; }
     if (ctx().isGameOver) {
         if (ctx().areAllPlayersJoined()) {
             // A player who has already left the end screen (or logged out) isn't touched by the old timer.
