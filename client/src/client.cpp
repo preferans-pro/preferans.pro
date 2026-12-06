@@ -630,6 +630,15 @@ struct LastTrickOrTalonTransition {
     double durationMs{};
 };
 
+struct SeatDecision {
+    enum class Kind { Bid, Whist };
+    static constexpr auto duration = 0.9;
+    Kind kind;
+    std::string choice;
+    double startedAt;
+    std::uint64_t id;
+};
+
 struct Player {
     Player() = default;
     Player(PlayerId i, PlayerName n)
@@ -650,6 +659,7 @@ struct Player {
         whistingChoice.clear();
         howToPlayChoice.clear();
         bid.clear();
+        seatDecisions.clear();
         tricksTakenAnimation.reset();
         tricksTaken = 0;
         playsOnBehalfOf.clear();
@@ -663,6 +673,7 @@ struct Player {
     std::string bid;
     std::string whistingChoice;
     std::string howToPlayChoice;
+    std::deque<SeatDecision> seatDecisions;
     PlayerId playsOnBehalfOf;
     std::optional<TricksTakenAnimation> tricksTakenAnimation;
     int tricksTaken{};
@@ -2000,6 +2011,7 @@ struct GameInput {
     // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
     std::map<std::string_view, std::function<void()>, std::less<>> undo;
     std::uint64_t offerRevision{};
+    std::uint64_t nextSeatDecisionId{};
 };
 
 struct PracticeReplay {
@@ -6373,6 +6385,24 @@ auto handlePlayerTurn(const Message& msg) -> void
     }
 }
 
+auto showSeatDecision(Player& player, const SeatDecision::Kind kind, const std::string& choice) -> std::uint64_t
+{
+    ctx().turnActionSeen = true;
+    const auto now = ctx().window.GetTime();
+    auto& decisions = player.seatDecisions;
+    // A fast run of bot turns can deliver several choices in one frame. Don't overwrite earlier decisions.
+    const auto startedAt = decisions.empty() ? now : std::max(now, decisions.back().startedAt + SeatDecision::duration);
+    const auto id = ++ctx().gameInput.nextSeatDecisionId;
+    decisions.push_back({kind, choice, startedAt, id});
+    return id;
+}
+
+auto undoSeatDecision(Player& player, const std::uint64_t id) -> void
+{
+    std::erase_if(player.seatDecisions, [id](const SeatDecision& decision) { return decision.id == id; });
+    ctx().turnActionSeen = false;
+}
+
 [[nodiscard]] auto isLiveTurnAction(const PlayerId& playerId) -> bool
 { return isPlayerTurn(playerId) and not ctx().isRestoringDeal and not ctx().turnActionSeen; }
 
@@ -6391,12 +6421,13 @@ auto handleBidding(const Message& msg) -> void
     }
     if (bid != PREF_PASS and (newRank > curRank or curRank == AllRanks)) { curRank = newRank; }
     PREF_DD(playerId, bid, curRank, newRank);
+    auto& player = ctx().player(playerId);
     using enum GameStage;
     if ((ctx().stage == BIDDING or ctx().stage == TALON_PICKING or ctx().stage == WITHOUT_TALON)
         and isLiveTurnAction(playerId)) {
-        ctx().turnActionSeen = true;
+        showSeatDecision(player, SeatDecision::Kind::Bid, bid);
     }
-    ctx().player(playerId).bid = std::move(bid);
+    player.bid = std::move(bid);
 }
 
 auto handleWhisting(const Message& msg) -> void
@@ -6406,11 +6437,12 @@ auto handleWhisting(const Message& msg) -> void
     const auto playerId = std::string{whisting->player_id()};
     auto choice = std::string{whisting->choice()};
     PREF_DD(playerId, choice);
+    auto& player = ctx().player(playerId);
     // An empty choice or a server adjustment of the other defender isn't their decision.
     if (not choice.empty() and ctx().stage == GameStage::WHISTING and isLiveTurnAction(playerId)) {
-        ctx().turnActionSeen = true;
+        showSeatDecision(player, SeatDecision::Kind::Whist, choice);
     }
-    ctx().player(playerId).whistingChoice = std::move(choice);
+    player.whistingChoice = std::move(choice);
 }
 
 auto handleOpenWhistPlay(const Message& msg) -> void
@@ -12500,17 +12532,19 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
     drawCards(pos, player, shift, cardGap);
 }
 
+[[nodiscard]] auto gameTextAnchor(const r::Vector2 pos, const r::Vector2 size, const Shift shift) -> r::Vector2
+{
+    using enum Shift;
+    const auto sign = hasShift(shift, Negative) ? -1.f : 1.f;
+    return hasShift(shift, Horizont) ? r::Vector2{pos.x + sign * (size.x + size.y) * 0.5f, pos.y}
+                                     : r::Vector2{pos.x, pos.y + sign * size.y};
+}
+
 [[nodiscard]] auto drawGameText(const r::Vector2& pos, const std::string_view gameText, const Shift shift)
     -> std::pair<bool, r::Vector2>
 {
-    using enum Shift;
     const auto text = std::string{gameText};
-    const auto textSize = measureGuiText(text);
-    const auto sign = hasShift(shift, Negative) ? -1.f : 1.f;
-    const auto shiftX = sign * (textSize.x * 0.5f + textSize.y * 0.5f);
-    const auto shiftY = sign * textSize.y;
-    const auto anchor = hasShift(shift, Horizont) ? r::Vector2{pos.x + shiftX, pos.y} //
-                                                  : r::Vector2{pos.x, pos.y + shiftY};
+    const auto anchor = gameTextAnchor(pos, measureGuiText(text), shift);
     if (std::empty(gameText)) { return {false, anchor}; }
     drawGuiLabelCentered(text, anchor);
     return {true, anchor};
@@ -13529,20 +13563,16 @@ auto drawOfferButton() -> void
     return textY;
 }
 
-[[nodiscard]] auto drawWhist(const r::Vector2& pos, const Player& player, const Shift shift) -> bool
+[[nodiscard]] auto whistText(const std::string_view choice) -> std::string
 {
-    const auto choice = std::invoke([&]() -> std::string {
-        if (isMiser()) {
-            if (player.whistingChoice == PREF_PASS) { return PREF_TRUST; }
-            if (player.whistingChoice == PREF_WHIST) { return PREF_CATCH; };
+    if (choice.empty()) { return {}; }
+    if (isMiser() or isTenGame()) {
+        if (choice == PREF_PASS) { return ctx().localizeText(whistingChoiceToGameText(PREF_TRUST)); }
+        if (choice == PREF_WHIST) {
+            return ctx().localizeText(whistingChoiceToGameText(isMiser() ? PREF_CATCH : PREF_CHECK));
         }
-        if (isTenGame()) {
-            if (player.whistingChoice == PREF_PASS) { return PREF_TRUST; }
-            if (player.whistingChoice == PREF_WHIST) { return PREF_CHECK; };
-        }
-        return player.whistingChoice;
-    });
-    return drawGameText(pos, ctx().localizeText(whistingChoiceToGameText(choice)), shift).first;
+    }
+    return ctx().localizeText(whistingChoiceToGameText(choice));
 }
 
 [[nodiscard]] auto cardCount(const std::list<const Card*>& hand, const DrawPosition drawPosition) -> int
@@ -13562,32 +13592,87 @@ auto drawOfferButton() -> void
 [[nodiscard]] auto shouldHideBid(const Player& player) -> bool
 { return player.bid == PREF_PASS and ctx().stage != GameStage::BIDDING and ctx().bidding.rank != AllRanks; }
 
-auto drawBid(const r::Vector2& pos, const Player& player, const Shift shift) -> bool
+[[nodiscard]] auto activeSeatDecision(Player& player) -> const SeatDecision*
 {
-    if (shouldHideBid(player)) { return false; }
-    return withGuiFont(ctx().fontL, [&] {
-        return withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeM()), [&] {
-            using enum Shift;
-            const auto bidText = std::string{ctx().localizeBid(player.bid)};
-            if (not isRedSuit(bidText)) { return drawGameText(pos, bidText, shift).first; }
+    const auto now = ctx().window.GetTime();
+    auto& decisions = player.seatDecisions;
+    while (not decisions.empty() and now >= decisions.front().startedAt + SeatDecision::duration) {
+        decisions.pop_front();
+    }
+    return not decisions.empty() and now >= decisions.front().startedAt ? &decisions.front() : nullptr;
+}
 
-            const auto textSize = measureGuiText(bidText);
-            const auto sign = hasShift(shift, Negative) ? -1.f : 1.f;
-            const auto shiftX = sign * (textSize.x * 0.5f + textSize.y * 0.5f);
-            const auto shiftY = sign * textSize.y;
-            const auto anchor
-                = hasShift(shift, Horizont) ? r::Vector2{pos.x + shiftX, pos.y} : r::Vector2{pos.x, pos.y + shiftY};
-            if (std::empty(bidText)) { return false; }
-            drawRankAndSuitText(
-                bidText,
-                ctx().fontL,
-                ctx().fontSizeM(),
-                {anchor.x - textSize.x * 0.5f, anchor.y - textSize.y * 0.5f},
-                getGuiColor(TEXT_COLOR_NORMAL),
-                redColor());
-            return true;
+[[nodiscard]] auto seatDecisionEmphasis(const SeatDecision* const decision) -> float
+{
+    if (not decision) { return 0.f; }
+    const auto now = ctx().window.GetTime();
+    const auto t
+        = static_cast<float>(std::clamp((decision->startedAt + SeatDecision::duration - now) / 0.45, 0.0, 1.0));
+    return t * t * (3.f - 2.f * t);
+}
+
+struct DecisionHighlight {
+    r::Color textColor;
+    r::Color redSuitColor;
+};
+
+[[nodiscard]] auto drawDecisionHighlight(const r::Rectangle& textBounds, const float emphasis) -> DecisionHighlight
+{
+    const auto normalText = getGuiColor(TEXT_COLOR_NORMAL);
+    const auto normalRed = redColor();
+    if (emphasis <= 0.f) { return {normalText, normalRed}; }
+    const auto fill = bonusColor();
+    const auto pillInk = textColorOn(fill);
+    const auto pillRed = contrastingInk(normalRed, fill, 3.f);
+    const auto padX = textBounds.height * 0.35f;
+    const auto padY = textBounds.height * 0.18f;
+    const auto box = r::Rectangle{
+        textBounds.x - padX, textBounds.y - padY, textBounds.width + padX * 2.f, textBounds.height + padY * 2.f};
+    const auto roundness = std::min(1.f, textBounds.height * 0.75f / box.height);
+    smooth::fillRoundedRectangle(
+        {box.x + 3.f, box.y + 6.f, box.width, box.height}, roundness, Fade(r::Color::Black(), 0.25f * emphasis));
+    smooth::fillRoundedRectangle(box, roundness, Fade(fill, emphasis));
+    return {ColorLerp(normalText, pillInk, emphasis), ColorLerp(normalRed, pillRed, emphasis)};
+}
+
+auto drawSeatDecisionText(const r::Vector2 pos, const std::string& text, const Shift shift, const float emphasis = 0.f)
+    -> void
+{
+    if (text.empty()) { return; }
+    const auto size = measureGuiText(text);
+    const auto anchor = gameTextAnchor(pos, size, shift);
+    const auto textBounds = r::Rectangle{anchor.x - size.x * 0.5f, anchor.y - size.y * 0.5f, size.x, size.y};
+    const auto highlight = drawDecisionHighlight(textBounds, emphasis);
+    if (isRedSuit(text)) {
+        drawRankAndSuitText(
+            text, ctx().fontL, ctx().fontSizeM(), anchor - size * 0.5f, highlight.textColor, highlight.redSuitColor);
+    } else {
+        withGuiStyle(
+            LABEL, TEXT_COLOR_NORMAL, ColorToInt(highlight.textColor), [&] { drawGuiLabelCentered(text, anchor); });
+    }
+}
+
+auto drawSeatDecision(const r::Vector2 pos, Player& player, const Shift shift) -> void
+{
+    const auto* decision = activeSeatDecision(player);
+    const auto emphasis = seatDecisionEmphasis(decision);
+    if (not decision or decision->kind == SeatDecision::Kind::Whist) {
+        const auto text = whistText(decision ? decision->choice : player.whistingChoice);
+        if (not text.empty()) {
+            drawSeatDecisionText(pos, text, shift, emphasis);
+            return;
+        }
+    }
+    const auto isBidDecision = decision and decision->kind == SeatDecision::Kind::Bid;
+    if (isBidDecision or not shouldHideBid(player)) {
+        const auto& choice = isBidDecision ? decision->choice : player.bid;
+        withGuiFont(ctx().fontL, [&] {
+            withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(ctx().fontSizeM()), [&] {
+                drawSeatDecisionText(
+                    pos, std::string{ctx().localizeBid(choice)}, shift, isBidDecision ? emphasis : 0.f);
+            });
         });
-    });
+    }
 }
 
 // The lines of the files of a set of phrases, by language: line N is the same phrase in each.
@@ -13703,8 +13788,7 @@ auto drawMyHand() -> void
     if (isOwn) {
         std::ignore = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId, hasOffer or offerStatus.isVisible);
     }
-    drawWhist(cardLastRightCenterPos, player, Positive | Horizont) //
-        or drawBid(cardLastRightCenterPos, player, Positive | Horizont);
+    drawSeatDecision(cardLastRightCenterPos, player, Positive | Horizont);
     auto phraseTipY = playerName.pictureTopY - gap;
     // From the dealer's seat, the bottom hand belongs to another player. Keep their status above the circle's
     // other marks, between the last trick and the hand, and leave the room above it to their phrases and messages.
@@ -13777,8 +13861,7 @@ auto drawOpponentHand(const DrawPosition drawPosition) -> void
     const auto cardLastCenterBottomPos = r::Vector2{cardCenterX, cardFirstLeftTopPos.y + totalHeight};
     drawCards(cardFirstLeftTopPos, player, (isRightSeat ? Negative : Positive) | Vertical, cardCount, cardGapY);
     const auto playerName = drawPlayerName(cardFirstCenterTopPos, player, Negative | Vertical);
-    drawWhist(cardLastCenterBottomPos, player, Positive | Vertical) //
-        or drawBid(cardLastCenterBottomPos, player, Positive | Vertical);
+    drawSeatDecision(cardLastCenterBottomPos, player, Positive | Vertical);
     const auto phraseGap = ctx().fontSizeM() * 0.25f;
     const auto phraseX = playerName.pictureInnerEdgeX + (isRightSeat ? -phraseGap : phraseGap);
     drawSpeechBubble(
@@ -13904,20 +13987,23 @@ auto drawRankAndSuitText(
 auto sendBid(const std::string& bid, const bool finalBid, const std::size_t rank) -> void
 {
     if (not(finalBid ? sendDiscardTalon(bid) : sendBidding(bid))) { return; }
+    auto& player = ctx().myPlayer();
+    const auto decisionId = showSeatDecision(player, SeatDecision::Kind::Bid, bid);
     ctx().gameInput.undo.insert_or_assign(
-        finalBid ? "DiscardTalon" : "Bidding", [before = ctx().bidding, ownBid = ctx().myPlayer().bid] {
+        finalBid ? "DiscardTalon" : "Bidding", [before = ctx().bidding, ownBid = player.bid, decisionId] {
             auto& menu = ctx().bidding;
             menu.isVisible = before.isVisible;
             menu.bid = before.bid;
             menu.playerId = before.playerId;
             menu.rank = before.rank;
             ctx().myPlayer().bid = ownBid;
+            undoSeatDecision(ctx().myPlayer(), decisionId);
         });
     if (bid != PREF_PASS or ctx().bidding.rank == AllRanks) {
         ctx().bidding.bid = bid;
         ctx().bidding.playerId = ctx().myPlayerId;
     }
-    ctx().myPlayer().bid = bid;
+    player.bid = bid;
     if (bid != PREF_PASS) { ctx().bidding.rank = rank; }
     ctx().bidding.isVisible = false;
 }
@@ -14122,15 +14208,18 @@ auto drawWhistingOrMiserMenu() -> void
             return std::string{choice};
         });
         if (not sendWhisting(serverChoice)) { return; }
+        auto& player = ctx().myPlayer();
+        const auto decisionId = showSeatDecision(player, SeatDecision::Kind::Whist, serverChoice);
         ctx().gameInput.undo.insert_or_assign(
-            "Whisting", [before = ctx().whisting, ownChoice = ctx().myPlayer().whistingChoice] {
+            "Whisting", [before = ctx().whisting, ownChoice = player.whistingChoice, decisionId] {
                 ctx().whisting.isVisible = before.isVisible;
                 ctx().whisting.choice = before.choice;
                 ctx().myPlayer().whistingChoice = ownChoice;
+                undoSeatDecision(ctx().myPlayer(), decisionId);
             });
         ctx().whisting.isVisible = false;
         ctx().whisting.choice = serverChoice;
-        ctx().myPlayer().whistingChoice = serverChoice;
+        player.whistingChoice = serverChoice;
     };
     if (isMiser()) {
         drawMenu(MiserButtons, ctx().whisting.isVisible, click, checkHalfWhist);
@@ -14157,17 +14246,29 @@ auto drawWhistingOrMiserMenu() -> void
     const auto bidText = isPassGame and ctx().bidding.passRound != 0
         ? ctx().localizeText(GameText::Passing) + prettifyNumber(ctx().bidding.passRound)
         : std::string{ctx().localizeBid(bid)};
-    const auto drawBidHeaderWithPlayerName = [&](const std::string& prefix) {
+    const auto headerEmphasis = std::invoke([&] {
+        if (std::empty(bidText) or std::empty(ctx().bidding.playerId)) { return 0.f; }
+        const auto* decision = activeSeatDecision(ctx().player(ctx().bidding.playerId));
+        return decision and decision->kind == SeatDecision::Kind::Bid ? seatDecisionEmphasis(decision) : 0.f;
+    });
+    const auto drawBidHeader = [&](const std::string& prefix) {
+        if (std::empty(bidText) and std::empty(prefix)) { return; }
         const auto prefixSize = font.MeasureText(prefix, playerNameOrGameOverFontSize, FontSpacing);
         const auto bidSize = font.MeasureText(bidText, fontSize, FontSpacing);
-        const auto startX = pos.x - (prefixSize.x + bidSize.x) * 0.5f;
+        const auto totalW = prefixSize.x + bidSize.x;
+        const auto startX = pos.x - totalW * 0.5f;
         const auto prefixPos = r::Vector2{startX, pos.y - prefixSize.y * 0.5f};
         const auto bidPos = r::Vector2{startX + prefixSize.x, pos.y - bidSize.y * 0.5f};
-        font.DrawText(prefix, prefixPos, playerNameOrGameOverFontSize, FontSpacing, getGuiColor(TEXT_COLOR_NORMAL));
+        const auto top = std::min(prefixPos.y, bidPos.y);
+        const auto bottom = std::max(prefixPos.y + prefixSize.y, bidPos.y + bidSize.y);
+        const auto highlight = drawDecisionHighlight({startX, top, totalW, bottom - top}, headerEmphasis);
+        if (not std::empty(prefix)) {
+            font.DrawText(prefix, prefixPos, playerNameOrGameOverFontSize, FontSpacing, highlight.textColor);
+        }
         if (isRedSuit(bidText)) {
-            drawRankAndSuitText(bidText, font, fontSize, bidPos, getGuiColor(TEXT_COLOR_NORMAL), redColor());
+            drawRankAndSuitText(bidText, font, fontSize, bidPos, highlight.textColor, highlight.redSuitColor);
         } else {
-            font.DrawText(bidText, bidPos, fontSize, FontSpacing, getGuiColor(TEXT_COLOR_NORMAL));
+            font.DrawText(bidText, bidPos, fontSize, FontSpacing, highlight.textColor);
         }
     };
     if (ctx().miserCardsPanel.isVisible) { return; }
@@ -14179,13 +14280,9 @@ auto drawWhistingOrMiserMenu() -> void
             });
         });
     } else if (not std::empty(playerName) and not isPassGame) {
-        drawBidHeaderWithPlayerName(fmt::format("{} ", playerName));
-    } else if (isRedSuit(bidText)) {
-        drawBidHeaderWithPlayerName({});
+        drawBidHeader(fmt::format("{} ", playerName));
     } else {
-        withGuiFont(font, [&] {
-            withGuiStyle(DEFAULT, TEXT_SIZE, static_cast<int>(fontSize), [&] { drawGuiLabelCentered(bidText, pos); });
-        });
+        drawBidHeader({});
     }
 }
 
