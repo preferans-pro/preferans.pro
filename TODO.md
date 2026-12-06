@@ -1,13 +1,5 @@
 # TODO
 
-## Play cards on mouse release
-
-**What:** When the player presses the mouse button on a card, wait until they release it to play. Play the card
-under the pointer at release, even if it is a different card from the one they pressed. If the pointer is not over
-any card at release, cancel without playing a card.
-
-**Where:** `client/src/client.cpp`.
-
 ## Try statically linked binaries
 
 **What:** Try to build the server and pref-cli as fully static binaries, with no runtime dependencies (no shared

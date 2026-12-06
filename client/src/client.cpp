@@ -2006,6 +2006,7 @@ struct GameInput {
         CardNameView card;
     };
     std::optional<CardPlay> cardPlay;
+    std::optional<PlayerId> cardPress; // armed for this hand, not for the card originally pressed
     std::optional<std::vector<CardNameView>> downThree;
     bool offerInFlight{}; // a practice request or answer waits for the server's echo or refusal
     // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
@@ -2069,6 +2070,7 @@ struct WindowStack {
     std::optional<WindowId> hovered; // the topmost open window under the mouse
     std::optional<WindowId> leftPressOwner; // empty when the press started on the scene
     bool isLeftGestureActive{}; // includes the release frame
+    bool isCardGesture{}; // its release must not activate another scene control
     std::optional<WindowId> keyboard; // the topmost open window that takes the keys (typing, Enter)
     bool isDragging{}; // a window is moved by its title bar: nothing gets the mouse
     bool isMouseActive{}; // a button or the wheel of the mouse is used in this frame
@@ -2602,7 +2604,7 @@ auto raiseWindow(const WindowId id) -> void
 { return mouseTargets(id); }
 
 [[nodiscard]] auto sceneOwnsMouse() -> bool
-{ return mouseTargets(std::nullopt); }
+{ return mouseTargets(std::nullopt) and not(ctx().windows.isCardGesture and IsMouseButtonReleased(MOUSE_LEFT_BUTTON)); }
 
 [[nodiscard]] auto gameActionBlocked() -> bool
 {
@@ -6277,6 +6279,7 @@ auto handlePlayerTurn(const Message& msg) -> void
     using enum GameStage;
     auto playerTurn = makeMethod<PlayerTurn>(msg);
     if (not playerTurn) { return; }
+    ctx().gameInput.cardPress.reset();
     ctx().turnActionSeen = false;
     ctx().turnPlayerId = playerTurn->player_id();
     const auto oldStage = ctx().stage;
@@ -14351,7 +14354,7 @@ auto handleTalonCardClick(std::list<const Card*>& hand) -> void
     }
 }
 
-auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Card&> auto act) -> void
+[[nodiscard]] auto cardUnderPointer(const std::list<const Card*>& hand) -> const Card*
 {
     const auto mousePos = r::Mouse::GetPosition();
     const auto hit = [&](const Card* c) {
@@ -14360,15 +14363,8 @@ auto handleCardClick(const std::list<const Card*>& hand, std::invocable<const Ca
             and r::Rectangle{pos->second, c->faceTexture().GetSize()}.CheckCollision(mousePos);
     };
     const auto reversed = hand | rv::reverse;
-    if (const auto rit = rng::find_if(reversed, hit); rit != rng::cend(reversed)) {
-        const auto& card = **rit;
-        const auto& cardName = card.name;
-        if (not isCardPlayable(hand, cardName)) {
-            PREF_D("Can't play {}", PREF_V(cardName));
-            return;
-        }
-        act(card);
-    }
+    const auto it = rng::find_if(reversed, hit);
+    return it == rng::cend(reversed) ? nullptr : *it;
 }
 
 // The code point of a UTF-8 character
@@ -18631,24 +18627,47 @@ auto drawVersion() -> void
     versionText.Draw({VirtualW - BorderMargin - size.x, VirtualH - size.y - paddingY});
 }
 
-auto handleMousePress() -> void
+auto handleCardPointer() -> void
 {
-    if (not isTableShown() or not cardPackReady(isAtlasDeck())) { return; }
-    if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) or ctx().isGameFreezed or gameActionBlocked()) { return; }
-    if (not sceneOwnsMouse()) { return; } // a window under the mouse has it
-    if (ctx().stage == GameStage::PLAYING) {
-        if (isOfferPending() or ctx().gameInput.cardPlay) { return; }
-        if ((not isMyTurn() or isSomeonePlayingOnMyBehalf()) and not isMyTurnOnBehalfOfSomeone()) { return; }
-        const auto& playerId
-            = std::invoke([&] { return isMyTurn() ? ctx().myPlayerId : ctx().myPlayer().playsOnBehalfOf; });
-        if (ctx().cardsOnTable.contains(playerId)) { return; }
-        // The echo, not the click, removes the card and starts its motion. A pause may win the race.
-        handleCardClick(ctx().player(playerId).hand, [&](const Card& card) { sendPlayCard(playerId, card.name); });
+    auto& press = ctx().gameInput.cardPress;
+    const auto pressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
+    const auto released = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    if (pressed or not ctx().windows.isLeftGestureActive) { press.reset(); }
+    if (not isTableShown() or not cardPackReady(isAtlasDeck()) or ctx().isGameFreezed or gameActionReleaseBlocked()) {
+        press.reset();
         return;
-    } else {
-        if (not isMyTurn()) { return; }
     }
-    if (ctx().stage != GameStage::TALON_PICKING) { return; }
+    if (ctx().stage == GameStage::PLAYING) {
+        const auto& playerId = ctx().turnPlayerId;
+        const auto canPlay = (isMyTurn() and not isSomeonePlayingOnMyBehalf()) or isMyTurnOnBehalfOfSomeone();
+        if (not canPlay
+            or isOfferPending()
+            or ctx().gameInput.cardPlay
+            or isInitialDealAnimating()
+            or ctx().cardsOnTable.contains(playerId)) {
+            press.reset();
+            return;
+        }
+        const auto& hand = ctx().player(playerId).hand;
+        if (pressed and sceneOwnsMouse() and cardUnderPointer(hand)) {
+            press = playerId;
+            ctx().windows.isCardGesture = true;
+        }
+        // A drag can end on another card of the same hand; this gesture never clicks a non-card control.
+        if (released and std::exchange(press, std::nullopt) == playerId and mouseTargets(std::nullopt)) {
+            if (const auto* card = cardUnderPointer(hand)) {
+                if (isCardPlayable(hand, card->name)) {
+                    // The echo, not the click, removes the card and starts its motion. A pause may win the race.
+                    sendPlayCard(playerId, card->name);
+                } else {
+                    PREF_D("Can't play {}", PREF_V(card->name));
+                }
+            }
+        }
+        return;
+    }
+    press.reset();
+    if (not pressed or not isMyTurn() or ctx().stage != GameStage::TALON_PICKING) { return; }
     if (not std::empty(ctx().pendingTalonReveal) or isTalonTransferAnimating()) { return; }
     handleTalonCardClick(ctx().myPlayer().hand);
 }
@@ -18986,6 +19005,7 @@ auto beginWindowFrame() -> void
     const auto isReleased = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     stack.isLeftGestureActive = isPressed or r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) or isReleased;
     if (isPressed or not stack.isLeftGestureActive) {
+        stack.isCardGesture = false;
         partyPopUp.replacedDuringPress = false;
         ctx().friendsPanel.invitePress.reset();
         ctx().friendsPanel.removePress.reset();
@@ -19139,7 +19159,9 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().friendsPanel.pointsAtFriendAction = false;
     if (not waitingForCards) {
         beginWindowFrame();
-        handleMousePress();
+        handleCardPointer();
+    } else {
+        ctx().gameInput.cardPress.reset();
     }
 
     ctx().target.BeginMode();
