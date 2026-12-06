@@ -2351,6 +2351,7 @@ struct Context {
     PassGameTalon passGameTalon;
     CardNameView visiblePassGameTalonCard{};
     double visiblePassGameTalonStartedAt = 0.0;
+    bool visiblePassGameTalonLanded = false;
     GameLang lang{};
     SettingsMenu settingsMenu;
     VirtualKeyboard virtualKeyboard;
@@ -2450,6 +2451,7 @@ struct Context {
         passGameTalon.clear();
         visiblePassGameTalonCard = {};
         visiblePassGameTalonStartedAt = 0.0;
+        visiblePassGameTalonLanded = false;
         scoreSheet.isVisible = false;
         // keep `ladderMenu.isVisible` visible
         miserCardsPanel.clear();
@@ -3427,33 +3429,30 @@ auto drawRevealingHand(
     }
 }
 
-auto syncPassGameTalonAnimation() -> void
+[[nodiscard]] auto isPassGameTalonAnimating() -> bool
 {
-    if (not ctx().passGameTalon.exists()) {
-        ctx().visiblePassGameTalonCard = {};
-        ctx().visiblePassGameTalonStartedAt = 0.0;
-        return;
-    }
-    const auto currentCard = ctx().passGameTalon.get().name;
-    if (ctx().visiblePassGameTalonCard == currentCard) { return; }
-    ctx().visiblePassGameTalonCard = currentCard;
-    ctx().visiblePassGameTalonStartedAt = ctx().window.GetTime();
+    return ctx().passGameTalon.exists()
+        and (ctx().visiblePassGameTalonCard != ctx().passGameTalon.get().name or not ctx().visiblePassGameTalonLanded);
 }
 
 auto drawPassGameTalon() -> void
 {
     if (not ctx().passGameTalon.exists()) { return; }
-    syncPassGameTalonAnimation();
+    const auto& card = ctx().passGameTalon.get();
+    const auto now = ctx().window.GetTime();
+    if (ctx().visiblePassGameTalonCard != card.name) {
+        ctx().visiblePassGameTalonCard = card.name;
+        ctx().visiblePassGameTalonStartedAt = now;
+    }
     const auto topSlot = playSlots().top;
     const auto from = r::Vector2{topSlot.x, -CardHeight * 1.3f};
     const auto appearDuration = cardMotionDurationMs(from, topSlot) / 1000.0;
-    const auto progress = std::clamp(
-        static_cast<float>((ctx().window.GetTime() - ctx().visiblePassGameTalonStartedAt) / appearDuration),
-        0.0f,
-        1.0f);
+    const auto progress
+        = std::clamp(static_cast<float>((now - ctx().visiblePassGameTalonStartedAt) / appearDuration), 0.0f, 1.0f);
     const auto easedProgress = easeOutCubic(progress);
     const auto pos = Vector2Lerp(from, topSlot, easedProgress);
-    drawFace(ctx().passGameTalon.get().faceTexture(), pos);
+    drawFace(card.faceTexture(), pos);
+    ctx().visiblePassGameTalonLanded = progress >= 1.0f;
 }
 
 [[nodiscard]] auto pendingTalonRevealPositions() -> std::vector<r::Vector2>
@@ -7266,6 +7265,7 @@ auto updatePracticeReplay() -> void
         return (not ctx().isGameStarted and not ctx().myPlayer().hand.empty()) // before the first deal animation
             or ctx().isGameFreezed
             or isInitialDealAnimating()
+            or isPassGameTalonAnimating() // even before the first frame of a newly revealed card
             or not std::empty(ctx().movingCards)
             or not std::empty(ctx().pendingTalonReveal)
             or isTalonTransferAnimating()
