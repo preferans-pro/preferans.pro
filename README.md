@@ -7,7 +7,28 @@
 Web Multiplayer Card Game in C++
 --------------------------------
 
+**[Play Preferans online](https://preferans.pro/en/)** ·
+**[Играть в преферанс онлайн](https://preferans.pro/ru/)** ·
+**[Грати в преферанс онлайн](https://preferans.pro/ua/)**
+
 </div>
+
+### Play
+
+[Preferans Pro](https://preferans.pro/) is the classic Preferans card game (Sochi rules, a pool of 10), free to
+play online with nothing to download. Play with friends at tables of three or four, find opponents by matchmaking or
+practice with bots, climb the seasonal leagues and look through the statistics of your games and deals. The game is in
+English, Ukrainian and Russian.
+
+| | English | Українська | Русский |
+|---|---|---|---|
+| About the game | [Preferans online](https://preferans.pro/en/) | [Преферанс онлайн](https://preferans.pro/ua/) | [Преферанс онлайн](https://preferans.pro/ru/) |
+| Rules | [Preferans rules](https://preferans.pro/en/rules/) | [Правила преферансу](https://preferans.pro/ua/rules/) | [Правила преферанса](https://preferans.pro/ru/rules/) |
+
+**Преферанс онлайн бесплатно**: классическая сочинка до 10 на троих или четверых с друзьями, подбор соперников, боты,
+сезонные лиги и подробная статистика партий и сдач. Без скачивания и установки.
+
+### About the code
 
 The server is implemented using `Boost.Beast` (for `WebSocket`) and
 `Boost.Asio` for networking, using `stdexec` for structured concurrency. The
