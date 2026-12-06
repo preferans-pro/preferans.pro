@@ -13512,11 +13512,18 @@ auto drawOfferButton() -> void
     }
 }
 
-// Centered on the screen, as the cards in the middle of the table, wherever the own hand begins (myHandLayout)
-[[nodiscard]] auto drawYourTurn(
-    const r::Vector2& pos, const float gap, const PlayerId& playerId, const bool showOfferStatus) -> float
+// Centered on the screen, as the cards in the middle of the table, wherever the own hand begins (myHandLayout).
+[[nodiscard]] auto drawYourTurn(const float handTop, const float gap, const PlayerId& playerId, const bool hasOffer)
+    -> std::optional<float>
 {
+    if (isOfferPending() or isOfferUiVisible() or isInitialDealAnimating()) { return std::nullopt; }
     const auto isPlayerTurnOnBehalfOfSomeone = pref::isPlayerTurnOnBehalfOfSomeone(playerId);
+    if (ctx().isGameFreezed
+        or gameActionBlocked()
+        or ((not isPlayerTurn(playerId) or isSomeonePlayingOnBehalfOf(playerId))
+            and not isPlayerTurnOnBehalfOfSomeone)) {
+        return std::nullopt;
+    }
     const auto text = std::invoke([&] {
         if (isPlayerTurnOnBehalfOfSomeone) {
             const auto& playerName = ctx().player(ctx().player(playerId).playsOnBehalfOf).name;
@@ -13526,44 +13533,34 @@ auto drawOfferButton() -> void
     });
     const auto textSize = measureGuiText(text);
     const auto textX = (VirtualW - textSize.x) * 0.5f;
-    const auto textY = (pos.y + BidOriginY + BidMenuH - textSize.y) * 0.5f;
-    if (isOfferPending() or isOfferUiVisible() or isInitialDealAnimating()) { return textY; };
-    if (ctx().isGameFreezed
-        or gameActionBlocked()
-        or ((not isPlayerTurn(playerId) or isSomeonePlayingOnBehalfOf(playerId))
-            and not isPlayerTurnOnBehalfOfSomeone)) {
-        return textY;
-    }
+    const auto textY = (handTop + BidOriginY + BidMenuH - textSize.y) * 0.5f;
     static constexpr auto shift = 110.f;
     auto rect = r::Rectangle{textX + gap * 0.5f, textY - gap * 0.5f - shift, textSize.x + gap, textSize.y + gap};
     if (ctx().stage == GameStage::PLAYING) {
         if (isPlayerTurnOnBehalfOfSomeone) {
             // The own card can already be in the bottom slot. Reserve that space even before it arrives.
-            if (showOfferStatus) { return textY; } // the offer caption uses the same row
+            if (hasOffer) { return std::nullopt; } // keep the active offer caption in its usual row
             rect.y = std::max(rect.y, playSlots().bottom.y + CardHeight + CardHeight / 10.f);
         } else if (ctx().cardsOnTable.contains(playerId)) {
-            return textY; // the played card has arrived, but the next turn has not
+            return std::nullopt; // the played card has arrived, but the next turn has not
         }
     }
+    const auto arrowStyle = ctx().settingsMenu.loadedColorScheme == "dracula" ? BASE_COLOR_NORMAL : TEXT_COLOR_NORMAL;
     if (isPlayerTurnOnBehalfOfSomeone) {
         static const auto arrowSize = ctx().fontSizeXL();
         const auto isLeft = getOpponentIds().first == ctx().player(playerId).playsOnBehalfOf;
         const auto arrowY = rect.y + rect.height - arrowSize;
         const auto arrow = isLeft ? r::Vector2{rect.x - arrowSize, arrowY} //
                                   : r::Vector2{rect.x + rect.width, arrowY};
-        const auto arrowStyle
-            = ctx().settingsMenu.loadedColorScheme == "dracula" ? BASE_COLOR_NORMAL : TEXT_COLOR_NORMAL;
         ctx().fontAwesomeXL.DrawText(
             isLeft ? LeftArrowIcon : RightArrowIcon, arrow, arrowSize, getGuiColor(arrowStyle));
     } else if (ctx().stage == GameStage::PLAYING) {
         static const auto arrowSize = ctx().fontSizeXL();
         const auto arrow = r::Vector2{rect.x + rect.width, rect.y};
-        const auto arrowStyle
-            = ctx().settingsMenu.loadedColorScheme == "dracula" ? BASE_COLOR_NORMAL : TEXT_COLOR_NORMAL;
         ctx().fontAwesomeXL.DrawText(DownArrowIcon, arrow, arrowSize * .9f, getGuiColor(arrowStyle));
     }
     GuiLabel(rect, text.c_str());
-    return textY;
+    return rect.y + rect.height;
 }
 
 [[nodiscard]] auto whistText(const std::string_view choice) -> std::string
@@ -13787,10 +13784,9 @@ auto drawMyHand() -> void
     auto& offerStatus = ctx().offerStatusMessage;
     if (offerStatus.isVisible and ctx().window.GetTime() >= offerStatus.visibleUntil) { offerStatus.clear(); }
     const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
+    const auto showOfferDeclined = not hasOffer and offerStatus.isVisible;
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
-    if (isOwn) {
-        std::ignore = drawYourTurn(cardFirstLeftTopPos, gap, ctx().myPlayerId, hasOffer or offerStatus.isVisible);
-    }
+    const auto turnBottom = isOwn ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
     drawSeatDecision(cardLastRightCenterPos, player, Positive | Horizont);
     auto phraseTipY = playerName.pictureTopY - gap;
     // From the dealer's seat, the bottom hand belongs to another player. Keep their status above the circle's
@@ -13813,27 +13809,32 @@ auto drawMyHand() -> void
         seats.bottom,
         BubbleTail::Down,
         cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
-    // centered between the own card in the middle of the table and the answers to the offer (drawOfferButton), so it
-    // keeps the same distance from both, whether either is there or not
-    const auto drawOfferText = [&](const PlayerNameView name, const std::string& text) {
-        const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
-        const auto size = getGuiTextSize();
+    if (hasOffer or showOfferDeclined) {
         const auto& font = ctx().fontM;
-        const auto lineH = font.MeasureText("Ag", size, FontSpacing).y;
+        const auto offerTextSize = getGuiTextSize();
         const auto box = r::Rectangle{BorderMargin, 0.f, VirtualW - 2.f * BorderMargin, 0.f};
-        const auto lines
-            = wrapColoredText(font, size, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
-        const auto linesH = lineH * static_cast<float>(lines.size());
+        const auto wrap = [&](const PlayerNameView name, const std::string& text) {
+            const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+            return wrapColoredText(
+                font, offerTextSize, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
+        };
+        const auto offerLines = [&] {
+            if (hasOffer) {
+                const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
+                return wrap(
+                    requester.name,
+                    isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
+            }
+            return wrap(offerStatus.name, ctx().localizeText(GameText::OfferDeclined));
+        }();
+        const auto lineH = font.MeasureText("Ag", offerTextSize, FontSpacing).y;
+        const auto linesH = lineH * static_cast<float>(offerLines.size());
+        // Keep offer captions centered between the own card on the table and the answers (drawOfferButton).
+        // When "Offer declined" shares the center with "Your turn", place it below "Your turn".
         const auto cardBottom = playSlots().bottom.y + CardHeight;
-        drawCenteredLines(font, size, lines, box, (cardBottom + OfferAnswersY - linesH) * 0.5f, lineH);
-    };
-    if (hasOffer) {
-        const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
-        drawOfferText(
-            requester.name,
-            isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
-    } else if (offerStatus.isVisible) {
-        drawOfferText(offerStatus.name, ctx().localizeText(GameText::OfferDeclined));
+        const auto usualTop = (cardBottom + OfferAnswersY - linesH) * 0.5f;
+        const auto top = showOfferDeclined and turnBottom ? std::max(usualTop, *turnBottom + gap) : usualTop;
+        drawCenteredLines(font, offerTextSize, offerLines, box, top, lineH);
     }
     // drawDebugHorzLine(cardCenterY, "cardCenterY");
     // drawDebugDot(cardFirstLeftCenterPos, "cardFirstLeftCenterPos");
