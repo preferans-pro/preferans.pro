@@ -5284,18 +5284,10 @@ auto handleDeleteAccountResponse(const Message& msg) -> void
     ctx().loginError = GameText::AccountNotDeleted;
 }
 
-// A picture as the server gives it, a PNG of AvatarSize pixels, made round, with the edge smooth (as the badges of the
-// stars are), and with mipmaps: it is drawn much smaller than it is. Nothing when it isn't a PNG.
-[[nodiscard]] auto makeAvatarTexture(const std::string_view png) -> std::optional<r::Texture>
+// Make the picture round, with a smooth edge and mipmaps: it is usually drawn smaller than it is.
+[[nodiscard]] auto makeAvatarTexture(::Image& image) -> std::optional<r::Texture>
 {
-    if (std::empty(png)) { return std::nullopt; }
-    auto image = LoadImageFromMemory(
-        ".png", reinterpret_cast<const unsigned char*>(std::data(png)), static_cast<int>(std::size(png)));
-    if (image.data == nullptr or image.width <= 0 or image.height <= 0) {
-        UnloadImage(image);
-        return std::nullopt;
-    }
-    auto _ = gsl::finally([&] { UnloadImage(image); });
+    if (image.data == nullptr or image.width <= 0 or image.height <= 0) { return std::nullopt; }
     ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
     const auto pixels = std::span{
         static_cast<unsigned char*>(image.data), static_cast<std::size_t>(image.width * image.height) * 4uz};
@@ -5316,6 +5308,16 @@ auto handleDeleteAccountResponse(const Message& msg) -> void
     return texture;
 }
 
+// Player pictures arrive from the server as PNGs.
+[[nodiscard]] auto makeAvatarTexture(const std::string_view png) -> std::optional<r::Texture>
+{
+    if (std::empty(png)) { return std::nullopt; }
+    auto image = LoadImageFromMemory(
+        ".png", reinterpret_cast<const unsigned char*>(std::data(png)), static_cast<int>(std::size(png)));
+    auto _ = gsl::finally([&] { UnloadImage(image); });
+    return makeAvatarTexture(image);
+}
+
 // The picture of the player of this version, when the client has it. One it doesn't have is asked for (with the next
 // `requestAvatars`); meanwhile the one it had is drawn, if any. None for version 0: the player has no picture.
 [[nodiscard]] auto avatarOf(const PlayerId& playerId, const AvatarVersion version) -> const r::Texture*
@@ -5327,6 +5329,39 @@ auto handleDeleteAccountResponse(const Message& msg) -> void
     }
     if (it == std::end(ctx().avatars) or not it->second.texture) { return nullptr; }
     return &*it->second.texture;
+}
+
+[[nodiscard]] auto loadBotAvatar(const std::string& path) -> std::optional<r::Texture>
+{
+    auto image = LoadImage(path.c_str());
+    auto _ = gsl::finally([&] { UnloadImage(image); });
+    const auto side = std::min(image.width, image.height);
+    if (image.data == nullptr or side <= 0) {
+        PREF_W("Could not load bot avatar: {}", path);
+        return std::nullopt;
+    }
+    ImageCrop(
+        &image,
+        {static_cast<float>((image.width - side) / 2),
+         static_cast<float>((image.height - side) / 2),
+         static_cast<float>(side),
+         static_cast<float>(side)});
+    ImageResize(&image, AvatarSize, AvatarSize);
+    return makeAvatarTexture(image);
+}
+
+[[nodiscard]] auto playerAvatarOf(const Player& player) -> const r::Texture*
+{
+    if (not player.isBot) { return avatarOf(player.id, player.avatarVersion); }
+    if (player.id == "bot-1") { // Dealina
+        static const auto picture = loadBotAvatar("resources/avatars/Girl_with_a_Pearl_Earring.jpg");
+        return picture ? &*picture : nullptr;
+    }
+    if (player.id == "bot-2") { // Vistera
+        static const auto picture = loadBotAvatar("resources/avatars/Great_Wave_off_Kanagawa2.jpg");
+        return picture ? &*picture : nullptr;
+    }
+    return nullptr;
 }
 
 // A picture of a player, round, in the rectangle (a square)
@@ -11100,12 +11135,12 @@ auto drawConnectedPlayers() -> void
         const auto avatarSide = std::max(0.f, namePos.y - pad * 0.5f - avatarTop);
         const auto center = r::Vector2{x + tileW * 0.5f, avatarTop + avatarSide * 0.5f};
         const auto radius = avatarSide * 0.5f;
-        const auto* picture = avatarOf(seat.id, seat.avatarVersion);
-        if (seat.isBot) {
-            drawBotAvatar(center, radius);
-        } else if (picture) {
+        const auto* picture = playerAvatarOf(seat);
+        if (picture) {
             // on the background itself: a circle under it would show through its smooth edge as a rim
             drawAvatar(*picture, {center.x - radius, center.y - radius, avatarSide, avatarSide});
+        } else if (seat.isBot) {
+            drawBotAvatar(center, radius);
         } else {
             smooth::fillCircle(center, radius, rectColor);
             const auto initial = std::string{
@@ -13129,10 +13164,10 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
     // Match the faded pictures in the friends list without losing the turn ring.
     const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
-    if (player.isBot) {
-        drawBotAvatar(center, radius);
-    } else if (const auto* picture = avatarOf(player.id, player.avatarVersion)) {
+    if (const auto* picture = playerAvatarOf(player)) {
         drawAvatar(*picture, dest, tint(WHITE));
+    } else if (player.isBot) {
+        drawBotAvatar(center, radius);
     } else {
         smooth::fillCircle(center, radius, tint(getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
         smooth::ring(center, radius - 1.f, radius, tint(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL)));

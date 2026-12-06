@@ -201,6 +201,7 @@ The main source code of this project is licensed under AGPL-3.0-only.
 Bundled assets keep their original licenses and are **not** covered by AGPL.
 
 - **Cards**: atlas  - [CC0](client/resources/cards/atlas/LICENSE), poker - [Public Domain](client/resources/cards/poker/LICENSE), simple - [CC0](client/resources/cards/simple/LICENSE)
+- **Avatars**: [Public Domain](client/resources/avatars/LICENCE)
 - **Fonts**: [DejaVu / Font Awesome Free (OFL)](client/resources/fonts/LICENSE)
 - **Shell**: [MIT](client/resources/html/LICENSE)
 - **Styles**: [zlib / AGPL-3.0-only](client/resources/styles/LICENSE)
