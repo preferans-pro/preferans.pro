@@ -453,7 +453,7 @@ inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
+[[nodiscard]] inline auto makeGameState(const Table& table) -> std::string
 {
     const auto playersTakenTricks = players(table)
         | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
@@ -464,8 +464,17 @@ inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
                                return std::pair{player.id, static_cast<int>(std::ssize(player.hand))};
                            })
         | rng::to_vector;
-    co_await sendToOne(ch, makeGameState(table.id, table.lastTrick, playersTakenTricks, cardsLeft));
+    return makeGameState(
+        table.id,
+        table.lastTrick,
+        playersTakenTricks,
+        cardsLeft,
+        table.declarerOffersBlocked,
+        table.defenderOffersBlocked);
 }
+
+inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
+{ co_await sendToOne(ch, makeGameState(table)); }
 
 inline auto sendPlayedCards(const Table& table, const ChannelPtr& ch) -> task<>
 {

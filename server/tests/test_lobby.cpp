@@ -2528,13 +2528,73 @@ TEST_CASE("practice last-trick contract offers", "[practice]")
     CHECK(rng::any_of(reconnectCards, [&](const DealCards& cards) {
         return cards.player_id() == bots[0] and cards.cards_size() == 1 and cards.cards(0) == "ace_of_spades";
     }));
-    auto decline = makeFrom<MakeOffer>(reconnected.id);
-    decline.set_offer(Offer::OFFER_DECLINED);
-    test.send(reconnected, decline);
-    test.run(test.server.deals.on_empty());
-    REQUIRE_FALSE(table->practiceOffer);
-    CHECK(received<MakeOffer>(reconnected).back().offer() == Offer::OFFER_DECLINED);
-    CHECK_FALSE(received<PlayCard>(reconnected).empty());
+    SECTION("regular decline plays a card")
+    {
+        auto decline = makeFrom<MakeOffer>(reconnected.id);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        test.send(reconnected, decline);
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(table->practiceOffer);
+        CHECK_FALSE(table->defenderOffersBlocked);
+        CHECK(received<MakeOffer>(reconnected).back().offer() == Offer::OFFER_DECLINED);
+        CHECK_FALSE(received<PlayCard>(reconnected).empty());
+    }
+
+    SECTION("declaring human can decline defender offers for the deal")
+    {
+        auto invalidAccept = makeFrom<MakeOffer>(reconnected.id);
+        invalidAccept.set_offer(Offer::OFFER_ACCEPTED);
+        invalidAccept.set_decline_for_deal(true);
+        test.send(reconnected, invalidAccept);
+        REQUIRE(table->practiceOffer);
+        CHECK_FALSE(table->defenderOffersBlocked);
+
+        const auto currentDeal = table->dealId;
+        auto decline = makeFrom<MakeOffer>(reconnected.id);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        decline.set_decline_for_deal(true);
+        test.send(reconnected, decline);
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(table->practiceOffer);
+        REQUIRE(table->defenderOffersBlocked);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        CHECK(received<MakeOffer>(reconnected).back().offer() == Offer::OFFER_DECLINED);
+        CHECK(received<MakeOffer>(reconnected).back().decline_for_deal());
+
+        auto& reconnectedAgain = test.auth("anna");
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(received<GameState>(reconnectedAgain).empty());
+        CHECK(received<GameState>(reconnectedAgain).back().defender_offers_blocked());
+        CHECK_FALSE(received<GameState>(reconnectedAgain).back().declarer_offers_blocked());
+
+        // Even without the per-deal botOfferedAt guard, defenderOffersBlocked keeps the defending bot from offering.
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            co_await prepare(bots[0]);
+            table->botOfferedAt.reset();
+            table->defenderOffersBlocked = true;
+        }()));
+        auto repause = GamePauseRequest{};
+        repause.set_pause(true);
+        test.send(reconnectedAgain, repause);
+        repause.set_pause(false);
+        repause.set_pause_id(table->pause.id);
+        const auto offersBeforeResume = received<MakeOffer>(reconnectedAgain).size();
+        const auto playsBeforeResume = received<PlayCard>(reconnectedAgain).size();
+        test.send(reconnectedAgain, repause);
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<MakeOffer>(reconnectedAgain).size() == offersBeforeResume);
+        CHECK(received<PlayCard>(reconnectedAgain).size() > playsBeforeResume);
+
+        for (auto step = 0; step < 3 and table->dealId == currentDeal; ++step) {
+            if (table->stage == GameStage::PLAYING and table->whoseTurnId() == anna.id) {
+                test.send(reconnectedAgain, makePlayCard(anna.id, *table->player(anna.id).hand.begin()));
+                test.run(test.server.deals.on_empty());
+            }
+        }
+        REQUIRE(table->dealId == currentDeal + 1);
+        CHECK_FALSE(table->defenderOffersBlocked);
+    }
 }
 
 TEST_CASE("practice bot declarer offers a proved two-trick split", "[practice]")
@@ -2566,7 +2626,7 @@ TEST_CASE("practice bot declarer offers a proved two-trick split", "[practice]")
         table->talon.discardedCards = {"7_of_diamonds", "8_of_diamonds"};
         table->isDeclarerFirstMiserTurn = false;
         table->practiceOffer.reset();
-        table->botOfferedThisDeal = false;
+        table->botOfferedAt.reset();
         table->practiceRevealedPlayer.clear();
 
         auto& declarer = table->player(declarerId);
@@ -2659,7 +2719,7 @@ TEST_CASE("practice bot declarer offers a proved two-trick split", "[practice]")
         test.send(anna, decline);
         test.run(test.server.deals.on_empty());
         REQUIRE_FALSE(table->practiceOffer);
-        REQUIRE(table->botOfferedThisDeal);
+        REQUIRE(table->botOfferedAt);
         REQUIRE(table->practiceRevealedPlayer == declarerId);
         const auto remaining = table->player(declarerId).hand | rng::to_vector;
         REQUIRE_FALSE(remaining.empty());
@@ -2673,6 +2733,1069 @@ TEST_CASE("practice bot declarer offers a proved two-trick split", "[practice]")
         });
         CHECK(found != cards.end());
         CHECK_FALSE(table->practiceOffer);
+    }
+}
+
+TEST_CASE("practice bot offers the exact open deal only on its turn", "[practice]")
+{
+    const auto withFriend = GENERATE(false, true);
+    const auto botLeads = GENERATE(false, true);
+    CAPTURE(withFriend, botLeads);
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    if (withFriend) {
+        addUser(data, "boris");
+        befriend(data, {"anna", "boris"});
+    }
+    auto& anna = test.auth("anna");
+    const auto humanId = anna.id;
+    const auto table = test.tableOf("anna");
+    auto* friendClient = static_cast<Client*>(nullptr);
+    if (withFriend) {
+        friendClient = &test.auth("boris");
+        test.join(anna, *friendClient);
+        test.send(anna, makeFrom<AddBot>(humanId));
+        test.send(anna, makeReadyCheck(humanId, ReadyCheckState::REQUESTED));
+        test.send(*friendClient, makeReadyCheck(friendClient->id, ReadyCheckState::ACCEPTED));
+    } else {
+        test.send(anna, makeFrom<StartPractice>(humanId));
+    }
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    REQUIRE(table->tableOrder.size() == 3);
+    const auto bot = rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    REQUIRE(bot != table->tableOrder.end());
+    const auto declarerId = *bot;
+    const auto passiveId
+        = *rng::find_if(table->tableOrder, [&](const auto& id) { return id != humanId and id != declarerId; });
+    if (withFriend) { REQUIRE(passiveId == friendClient->id); }
+    const auto prepare = [&]() -> task<> {
+        table->stage = GameStage::HOW_TO_PLAY;
+        table->tableOrder = {humanId, declarerId, passiveId};
+        table->whoseTurnPlayerId = humanId;
+        table->forehandId = botLeads ? declarerId : humanId;
+        table->passGame.clear();
+        table->trump = PREF_SPADES;
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->talon.discardedCards = {"9_of_diamonds", "10_of_diamonds"};
+        table->isDeclarerFirstMiserTurn = false;
+        table->practiceOffer.reset();
+        table->botOfferedAt.reset();
+        table->practiceRevealedPlayer.clear();
+
+        auto& declarer = table->player(declarerId);
+        declarer.bid = PREF_SEVEN PREF_SPADE;
+        declarer.whistingChoice.clear();
+        declarer.howToPlayChoice.clear();
+        declarer.hand = {"7_of_diamonds", "8_of_diamonds"};
+        declarer.tricksTaken = 0;
+        auto& human = table->player(humanId);
+        human.bid = PREF_PASS;
+        human.whistingChoice = PREF_WHIST;
+        human.howToPlayChoice.clear();
+        human.hand = {"ace_of_diamonds", "king_of_diamonds"};
+        human.tricksTaken = 0;
+        auto& passive = table->player(passiveId);
+        passive.bid = PREF_PASS;
+        passive.whistingChoice = PREF_PASS;
+        passive.howToPlayChoice.clear();
+        passive.hand = {"queen_of_diamonds", "jack_of_diamonds"};
+        passive.tricksTaken = 0;
+        for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+            declarer.hand.insert(fmt::format("{}_of_spades", rank));
+            human.hand.insert(fmt::format("{}_of_clubs", rank));
+            passive.hand.insert(fmt::format("{}_of_hearts", rank));
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare()));
+    auto howToPlay = makeFrom<HowToPlay>(humanId);
+    howToPlay.set_choice(PREF_OPENLY);
+    test.send(anna, howToPlay);
+    test.run(test.server.deals.on_empty());
+
+    if (botLeads) {
+        REQUIRE(table->practiceOffer);
+        CHECK(table->practiceOffer->request.player_id() == declarerId);
+        CHECK(table->practiceOffer->request.tricks() == 8);
+        CHECK(table->trick.empty());
+        CHECK(table->whoseTurnId() == declarerId);
+        return;
+    }
+    REQUIRE_FALSE(table->practiceOffer);
+    CHECK(table->whoseTurnId() == humanId);
+    CHECK(table->trick.empty());
+    const auto offersBeforeLead = received<MakeOffer>(anna).size();
+    test.send(anna, makePlayCard(humanId, "ace_of_diamonds"));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->practiceOffer);
+    CHECK(received<MakeOffer>(anna).size() == offersBeforeLead + 1);
+    CHECK(table->practiceOffer->request.player_id() == declarerId);
+    CHECK(table->practiceOffer->request.tricks() == 8);
+    CHECK(table->trick.size() == 1);
+    CHECK(table->trickHistory.empty());
+    CHECK(table->whoseTurnId() == declarerId);
+    CHECK(table->player(declarerId).hand.size() == 10);
+
+    if (withFriend) {
+        friendClient = &test.auth("boris");
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(*friendClient);
+        REQUIRE_FALSE(offers.empty());
+        CHECK(offers.back().player_id() == declarerId);
+        CHECK(offers.back().offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers.back().tricks() == 8);
+        const auto revealed = received<DealCards>(*friendClient);
+        CHECK(rng::any_of(revealed, [&](const DealCards& hand) {
+            return hand.player_id() == declarerId and hand.cards_size() == 10;
+        }));
+        for (const auto action : {Offer::OFFER_ACCEPTED, Offer::OFFER_DECLINED}) {
+            auto notTheirReply = makeFrom<MakeOffer>(passiveId);
+            notTheirReply.set_offer(action);
+            notTheirReply.set_decline_for_deal(true);
+            test.send(*friendClient, notTheirReply);
+            REQUIRE(table->practiceOffer);
+            CHECK_FALSE(table->declarerOffersBlocked);
+            CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_REQUESTED);
+        }
+    }
+    auto response = makeFrom<MakeOffer>(humanId);
+    SECTION("declining plays a card and the next declarer turn offers again")
+    {
+        const auto played = received<PlayCard>(anna).size();
+        response.set_offer(Offer::OFFER_DECLINED);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<PlayCard>(anna).size() == played + 1);
+        CHECK(table->player(declarerId).hand.size() == 9);
+        if (withFriend) { CHECK(received<MakeOffer>(*friendClient).back().offer() == Offer::OFFER_DECLINED); }
+
+        test.send(anna, makePlayCard(passiveId, "queen_of_diamonds"));
+        test.send(anna, makePlayCard(humanId, "king_of_diamonds"));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->practiceOffer);
+        CHECK(table->practiceOffer->request.tricks() == 8);
+        CHECK(table->trickHistory.size() == 1);
+    }
+    SECTION("declining for the deal prevents the bot from offering on its next turn")
+    {
+        response.set_offer(Offer::OFFER_DECLINED);
+        response.set_decline_for_deal(true);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(table->practiceOffer);
+        REQUIRE(table->declarerOffersBlocked);
+
+        auto& reconnected = test.auth("anna");
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(received<GameState>(reconnected).empty());
+        CHECK(received<GameState>(reconnected).back().declarer_offers_blocked());
+
+        const auto offers = received<MakeOffer>(reconnected).size();
+        test.send(reconnected, makePlayCard(passiveId, "queen_of_diamonds"));
+        test.send(reconnected, makePlayCard(humanId, "king_of_diamonds"));
+        test.run(test.server.deals.on_empty());
+        CHECK(table->trickHistory.size() == 1);
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<MakeOffer>(reconnected).size() == offers);
+    }
+    SECTION("accepting during a trick settles all ten tricks, including the current one")
+    {
+        const auto deal = table->dealId;
+        response.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        CHECK(table->dealId == deal + 1);
+        for (const auto* client : {&anna, friendClient}) {
+            if (client == nullptr) { continue; }
+            CHECK(received<MakeOffer>(*client).back().offer() == Offer::OFFER_ACCEPTED);
+            const auto states = received<GameState>(*client);
+            REQUIRE_FALSE(states.empty());
+            const auto& taken = states.back().taken_tricks();
+            const auto declarer
+                = rng::find_if(taken, [&](const auto& entry) { return entry.player_id() == declarerId; });
+            REQUIRE(declarer != taken.end());
+            CHECK(declarer->taken() == 8);
+            CHECK(sum(taken | rv::transform([](const auto& entry) { return entry.taken(); })) == 10);
+        }
+    }
+}
+
+TEST_CASE("practice defending bot offers the exact open deal only on its turn", "[practice]")
+{
+    const auto withFriend = GENERATE(false, true);
+    const auto botLeads = GENERATE(false, true);
+    CAPTURE(withFriend, botLeads);
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    if (withFriend) {
+        addUser(data, "boris");
+        befriend(data, {"anna", "boris"});
+    }
+    auto& anna = test.auth("anna");
+    const auto humanId = anna.id;
+    const auto table = test.tableOf("anna");
+    auto* friendClient = static_cast<Client*>(nullptr);
+    if (withFriend) {
+        friendClient = &test.auth("boris");
+        test.join(anna, *friendClient);
+        test.send(anna, makeFrom<AddBot>(humanId));
+        test.send(anna, makeReadyCheck(humanId, ReadyCheckState::REQUESTED));
+        test.send(*friendClient, makeReadyCheck(friendClient->id, ReadyCheckState::ACCEPTED));
+    } else {
+        test.send(anna, makeFrom<StartPractice>(humanId));
+    }
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    REQUIRE(table->tableOrder.size() == 3);
+    const auto bot = rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    REQUIRE(bot != table->tableOrder.end());
+    const auto defenderId = *bot;
+    const auto passiveId
+        = *rng::find_if(table->tableOrder, [&](const auto& id) { return id != humanId and id != defenderId; });
+    if (withFriend) { REQUIRE(passiveId == friendClient->id); }
+
+    const auto prepare = [&]() -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->tableOrder = {humanId, defenderId, passiveId};
+        table->forehandId = botLeads ? defenderId : humanId;
+        table->whoseTurnPlayerId = table->forehandId;
+        table->passGame.clear();
+        table->trump = PREF_SPADES;
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->talon.discardedCards = {"7_of_clubs", "8_of_clubs"};
+        table->isDeclarerFirstMiserTurn = false;
+        table->declarerOffersBlocked = false;
+        table->defenderOffersBlocked = false;
+        table->practiceOffer.reset();
+        table->botOfferedAt.reset();
+        table->practiceRevealedPlayer.clear();
+
+        auto& declarer = table->player(humanId);
+        declarer.bid = PREF_SEVEN PREF_SPADE;
+        declarer.whistingChoice.clear();
+        declarer.howToPlayChoice.clear();
+        declarer.hand = {"7_of_diamonds", "8_of_diamonds", "9_of_diamonds"};
+        declarer.tricksTaken = 6;
+        auto& defender = table->player(defenderId);
+        defender.bid = PREF_PASS;
+        defender.whistingChoice = PREF_WHIST;
+        defender.howToPlayChoice = PREF_OPENLY;
+        defender.hand = {"ace_of_spades", "king_of_spades", "ace_of_diamonds"};
+        defender.tricksTaken = 1;
+        auto& passive = table->player(passiveId);
+        passive.bid = PREF_PASS;
+        passive.whistingChoice = PREF_PASS;
+        passive.howToPlayChoice.clear();
+        passive.hand = {"7_of_hearts", "8_of_hearts", "9_of_hearts"};
+        passive.tricksTaken = 0;
+
+        auto past = std::vector<CardName>{
+            "7_of_spades", "8_of_spades", "9_of_spades", "10_of_spades", "jack_of_spades", "queen_of_spades"};
+        for (const auto* rank : {"9", "10", "jack", "queen", "king", "ace"}) {
+            past.push_back(fmt::format("{}_of_clubs", rank));
+        }
+        for (const auto* rank : {"10", "jack", "queen", "king", "ace"}) {
+            past.push_back(fmt::format("{}_of_hearts", rank));
+        }
+        for (const auto* rank : {"10", "jack", "queen", "king"}) {
+            past.push_back(fmt::format("{}_of_diamonds", rank));
+        }
+        for (auto trick = 0uz; trick < 7; ++trick) {
+            auto& entry = table->trickHistory.emplace_back();
+            for (auto seat = 0uz; seat < 3; ++seat) {
+                entry.plays.push_back({table->tableOrder[seat], past[(trick * 3) + seat]});
+            }
+            entry.winnerPlayerId = trick < 6 ? humanId : defenderId;
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare()));
+
+    if (botLeads) {
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(anna, pause);
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(anna, pause);
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->practiceOffer);
+        CHECK(table->practiceOffer->request.player_id() == defenderId);
+        CHECK(table->practiceOffer->request.tricks() == 0);
+        CHECK(table->trick.empty());
+        CHECK(table->whoseTurnId() == defenderId);
+        return;
+    }
+
+    REQUIRE_FALSE(table->practiceOffer);
+    CHECK(table->whoseTurnId() == humanId);
+    const auto offersBeforeLead = received<MakeOffer>(anna).size();
+    test.send(anna, makePlayCard(humanId, "7_of_diamonds"));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->practiceOffer);
+    CHECK(received<MakeOffer>(anna).size() == offersBeforeLead + 1);
+    CHECK(table->practiceOffer->request.player_id() == defenderId);
+    CHECK(table->practiceOffer->request.tricks() == 0);
+    CHECK(table->trick.size() == 1);
+    CHECK(table->trickHistory.size() == 7);
+    CHECK(table->whoseTurnId() == defenderId);
+
+    if (withFriend) {
+        friendClient = &test.auth("boris");
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(*friendClient);
+        REQUIRE_FALSE(offers.empty());
+        CHECK(offers.back().player_id() == defenderId);
+        CHECK(offers.back().offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers.back().tricks() == 0);
+        for (const auto action : {Offer::OFFER_ACCEPTED, Offer::OFFER_DECLINED}) {
+            auto notTheirReply = makeFrom<MakeOffer>(passiveId);
+            notTheirReply.set_offer(action);
+            notTheirReply.set_decline_for_deal(true);
+            test.send(*friendClient, notTheirReply);
+            REQUIRE(table->practiceOffer);
+            CHECK_FALSE(table->defenderOffersBlocked);
+            CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_REQUESTED);
+        }
+    }
+
+    auto response = makeFrom<MakeOffer>(humanId);
+    SECTION("regular decline waits for the declarer to play before offering again")
+    {
+        const auto played = received<PlayCard>(anna).size();
+        response.set_offer(Offer::OFFER_DECLINED);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        // The defender wins trick 7 and leads trick 8 without re-offering before anna plays again.
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<PlayCard>(anna).size() > played);
+        CHECK(table->trickHistory.size() == 8);
+        CHECK(table->whoseTurnId() == humanId);
+        CHECK(table->trick.size() == 2uz);
+        if (withFriend) { CHECK(received<MakeOffer>(*friendClient).back().offer() == Offer::OFFER_DECLINED); }
+        const auto annaCard = *table->player(humanId).hand.begin();
+        test.send(anna, makePlayCard(humanId, annaCard));
+        test.run(test.server.deals.on_empty());
+        // If trick 8 finished and defender won, defender leads trick 9 and offers.
+        REQUIRE(table->practiceOffer);
+        CHECK(table->practiceOffer->request.player_id() == defenderId);
+        CHECK(table->practiceOffer->request.tricks() == 0);
+    }
+    SECTION("declining for the deal prevents defending bots from offering again")
+    {
+        response.set_offer(Offer::OFFER_DECLINED);
+        response.set_decline_for_deal(true);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(table->practiceOffer);
+        REQUIRE(table->defenderOffersBlocked);
+
+        auto& reconnected = test.auth("anna");
+        test.run(test.server.deals.on_empty());
+        REQUIRE_FALSE(received<GameState>(reconnected).empty());
+        CHECK(received<GameState>(reconnected).back().defender_offers_blocked());
+
+        const auto offers = received<MakeOffer>(reconnected).size();
+        REQUIRE(table->whoseTurnId() == humanId);
+        test.send(reconnected, makePlayCard(humanId, *table->player(humanId).hand.begin()));
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<MakeOffer>(reconnected).size() == offers);
+    }
+    SECTION("accepting during a trick settles all ten tricks, including the current one")
+    {
+        const auto deal = table->dealId;
+        response.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(anna, response);
+        test.run(test.server.deals.on_empty());
+        CHECK(table->dealId == deal + 1);
+        for (const auto* client : {&anna, friendClient}) {
+            if (client == nullptr) { continue; }
+            CHECK(received<MakeOffer>(*client).back().offer() == Offer::OFFER_ACCEPTED);
+            const auto states = received<GameState>(*client);
+            REQUIRE_FALSE(states.empty());
+            const auto& taken = states.back().taken_tricks();
+            const auto declarer = rng::find_if(taken, [&](const auto& entry) { return entry.player_id() == humanId; });
+            REQUIRE(declarer != taken.end());
+            CHECK(declarer->taken() == 6);
+            CHECK(sum(taken | rv::transform([](const auto& entry) { return entry.taken(); })) == 10);
+        }
+    }
+}
+
+TEST_CASE("practice defending bot offers on misere and skips unilateral two-defender offers", "[practice]")
+{
+    SECTION("defending bot offers when catching a misere, not when declarer makes it")
+    {
+        auto test = TestServer{};
+        addUser(test.server.shared.store.data, "anna");
+        auto& anna = test.auth("anna");
+        const auto table = test.tableOf("anna");
+        test.send(anna, makeFrom<StartPractice>(anna.id));
+        test.run(test.server.deals.on_empty());
+
+        auto bots = std::vector<PlayerId>{};
+        for (const auto& id : table->tableOrder) {
+            if (id != anna.id) { bots.push_back(id); }
+        }
+        REQUIRE(bots.size() == 2);
+
+        const auto prepareMiser = [&](const bool caught) -> task<> {
+            table->stage = GameStage::PLAYING;
+            table->tableOrder = {anna.id, bots[0], bots[1]};
+            table->whoseTurnPlayerId = bots[0];
+            table->forehandId = bots[0];
+            table->passGame.clear();
+            table->trump.clear();
+            table->trick.clear();
+            table->trickHistory.clear();
+            table->talon.clear();
+            table->talon.discardedCards
+                = caught ? CardsNames{"queen_of_spades", "jack_of_spades"} : CardsNames{"8_of_spades", "8_of_hearts"};
+            table->isDeclarerFirstMiserTurn = false;
+            table->declarerOffersBlocked = false;
+            table->defenderOffersBlocked = false;
+            table->practiceOffer.reset();
+            table->botOfferedAt.reset();
+            table->practiceRevealedPlayer.clear();
+
+            auto& declarer = table->player(anna.id);
+            declarer.bid = PREF_MISER;
+            declarer.whistingChoice.clear();
+            declarer.howToPlayChoice.clear();
+            declarer.hand = caught ? Hand{"ace_of_spades", "king_of_spades"} : Hand{"7_of_spades", "7_of_hearts"};
+            declarer.tricksTaken = 0;
+
+            auto& bot0 = table->player(bots[0]);
+            bot0.bid = PREF_PASS;
+            bot0.whistingChoice = PREF_WHIST;
+            bot0.howToPlayChoice.clear();
+            bot0.hand = caught ? Hand{"7_of_spades", "7_of_hearts"} : Hand{"ace_of_spades", "ace_of_hearts"};
+            bot0.tricksTaken = 4;
+
+            auto& bot1 = table->player(bots[1]);
+            bot1.bid = PREF_PASS;
+            bot1.whistingChoice = PREF_WHIST;
+            bot1.howToPlayChoice.clear();
+            bot1.hand = caught ? Hand{"8_of_spades", "8_of_hearts"} : Hand{"king_of_spades", "king_of_hearts"};
+            bot1.tricksTaken = 4;
+
+            auto past = caught
+                ? std::vector<CardName>{"9_of_spades", "10_of_spades"}
+                : std::vector<CardName>{"9_of_spades", "10_of_spades", "jack_of_spades", "queen_of_spades"};
+            for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS}) {
+                for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                    past.push_back(fmt::format("{}_of_{}", rank, suit));
+                }
+            }
+            for (const auto* rank : {"9", "10", "jack", "queen", "king", "ace"}) {
+                if (std::size(past) < 24) { past.push_back(fmt::format("{}_of_hearts", rank)); }
+            }
+            REQUIRE(std::size(past) == 24);
+            for (auto trick = 0uz; trick < 8; ++trick) {
+                auto& entry = table->trickHistory.emplace_back();
+                for (auto seat = 0uz; seat < 3; ++seat) {
+                    entry.plays.push_back({table->tableOrder[seat], past[(trick * 3) + seat]});
+                }
+                entry.winnerPlayerId = trick < 4 ? bots[0] : bots[1];
+            }
+            co_return;
+        };
+
+        test.run(stdx::starts_on(table->sch, prepareMiser(true)));
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(anna, pause);
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(anna, pause);
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->practiceOffer);
+        CHECK(table->practiceOffer->request.player_id() == bots[0]);
+        CHECK(table->practiceOffer->request.tricks() == 2);
+
+        // When the declarer is making a clean misere, the defending bot does not offer.
+        test.run(stdx::starts_on(table->sch, prepareMiser(false)));
+        pause.set_pause(true);
+        test.send(anna, pause);
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(anna, pause);
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+    }
+
+    SECTION("defending bot does not offer unilaterally when a human partner also whists")
+    {
+        auto test = TestServer{};
+        auto& data = test.server.shared.store.data;
+        addUser(data, "anna");
+        addUser(data, "boris");
+        befriend(data, {"anna", "boris"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        const auto table = test.tableOf("anna");
+        test.join(anna, boris);
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+
+        const auto botId = *rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+        const auto prepare = [&]() -> task<> {
+            table->stage = GameStage::PLAYING;
+            table->tableOrder = {anna.id, botId, boris.id};
+            table->whoseTurnPlayerId = botId;
+            table->forehandId = botId;
+            table->passGame.clear();
+            table->trump.clear();
+            table->trick.clear();
+            table->trickHistory.clear();
+            table->talon.clear();
+            table->talon.discardedCards = {"7_of_diamonds", "8_of_diamonds"};
+            table->isDeclarerFirstMiserTurn = false;
+            table->declarerOffersBlocked = false;
+            table->defenderOffersBlocked = false;
+            table->practiceOffer.reset();
+            table->botOfferedAt.reset();
+            table->practiceRevealedPlayer.clear();
+
+            auto& declarer = table->player(anna.id);
+            declarer.bid = PREF_TEN;
+            declarer.whistingChoice.clear();
+            declarer.howToPlayChoice.clear();
+            declarer.hand = {"queen_of_spades"};
+            declarer.tricksTaken = 9;
+
+            auto& bot = table->player(botId);
+            bot.bid = PREF_PASS;
+            bot.whistingChoice = PREF_WHIST;
+            bot.howToPlayChoice.clear();
+            bot.hand = {"ace_of_spades"};
+            bot.tricksTaken = 0;
+
+            auto& humanPartner = table->player(boris.id);
+            humanPartner.bid = PREF_PASS;
+            humanPartner.whistingChoice = PREF_WHIST;
+            humanPartner.howToPlayChoice.clear();
+            humanPartner.hand = {"king_of_spades"};
+            humanPartner.tricksTaken = 0;
+
+            auto past
+                = std::vector<CardName>{"7_of_spades", "8_of_spades", "9_of_spades", "10_of_spades", "jack_of_spades"};
+            for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS}) {
+                for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                    if (std::string_view{suit} == PREF_DIAMONDS
+                        and (std::string_view{rank} == "7" or std::string_view{rank} == "8")) {
+                        continue;
+                    }
+                    past.push_back(fmt::format("{}_of_{}", rank, suit));
+                }
+            }
+            for (auto trick = 0uz; trick < 9; ++trick) {
+                auto& entry = table->trickHistory.emplace_back();
+                for (auto seat = 0uz; seat < 3; ++seat) {
+                    entry.plays.push_back({table->tableOrder[seat], past[(trick * 3) + seat]});
+                }
+                entry.winnerPlayerId = anna.id;
+            }
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, prepare()));
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(anna, pause);
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(anna, pause);
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+        CHECK_FALSE(received<PlayCard>(anna).empty());
+    }
+}
+
+namespace {
+
+// Ten spades with three low diamonds left, played open, on the declarer's turn. Whatever the bots can't see is a low
+// diamond, so the declarer takes no more tricks in any deal they imagine: `aces` holds the top diamonds and takes
+// all three, `hearts` holds three low hearts. With `midTrick` the player of `aces` has led the queen.
+auto prepareTenAgainstTwo(Table& table, PlayerId declarer, PlayerId aces, PlayerId hearts, const bool midTrick)
+    -> task<>
+{
+    table.stage = GameStage::PLAYING;
+    table.tableOrder
+        = midTrick ? std::vector<PlayerId>{aces, declarer, hearts} : std::vector<PlayerId>{declarer, hearts, aces};
+    table.forehandId = midTrick ? aces : declarer;
+    table.whoseTurnPlayerId = declarer;
+    table.passGame.clear();
+    table.trump = PREF_SPADES;
+    table.trick.clear();
+    if (midTrick) { table.trick.push_back({aces, "queen_of_diamonds"}); }
+    table.talon.clear();
+    table.talon.discardedCards = {"7_of_diamonds", "8_of_diamonds"};
+    table.isDeclarerFirstMiserTurn = false;
+    table.declarerOffersBlocked = table.defenderOffersBlocked = false;
+    table.practiceOffer.reset();
+    table.botOfferedAt.reset();
+    table.practiceRevealedPlayer.clear();
+    table.player(declarer).bid = PREF_TEN;
+    table.player(declarer).hand = {"9_of_diamonds", "10_of_diamonds", "jack_of_diamonds"};
+    table.player(aces).hand = midTrick ? Hand{"king_of_diamonds", "ace_of_diamonds"}
+                                       : Hand{"queen_of_diamonds", "king_of_diamonds", "ace_of_diamonds"};
+    table.player(hearts).hand = {"7_of_hearts", "8_of_hearts", "9_of_hearts"};
+    for (const auto& id : {aces, hearts}) {
+        table.player(id).bid = PREF_PASS;
+        table.player(id).whistingChoice = PREF_WHIST;
+    }
+
+    // The other 21 cards were played in 7 tricks: 3 of the declarer's, 2 of `aces` and 2 of `hearts`.
+    auto live = std::vector<CardName>{};
+    for (const auto& player : table.players | rv::values) { rng::copy(player.hand, std::back_inserter(live)); }
+    rng::copy(table.talon.discardedCards, std::back_inserter(live));
+    for (const auto& play : table.trick) { live.push_back(play.name); }
+    auto past = std::vector<CardName>{};
+    for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS, PREF_SPADES}) {
+        for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+            if (auto card = fmt::format("{}_of_{}", rank, suit); not rng::contains(live, card)) {
+                past.push_back(std::move(card));
+            }
+        }
+    }
+    REQUIRE(std::size(past) == 21);
+    table.trickHistory.clear();
+    for (auto& player : table.players | rv::values) { player.tricksTaken = 0; }
+    for (auto trick = 0uz; trick < 7; ++trick) {
+        auto& entry = table.trickHistory.emplace_back();
+        for (auto seat = 0uz; seat < 3; ++seat) {
+            entry.plays.push_back({table.tableOrder[seat], past[(trick * 3) + seat]});
+        }
+        entry.winnerPlayerId = trick < 3 ? declarer : trick < 5 ? aces : hearts;
+        ++table.player(entry.winnerPlayerId).tricksTaken;
+    }
+    co_return;
+}
+
+[[nodiscard]] auto makeProposal(const PlayerId& id, const int tricks) -> MakeOffer
+{
+    auto offer = makeFrom<MakeOffer>(id);
+    offer.set_offer(Offer::OFFER_REQUESTED);
+    offer.set_tricks(tricks);
+    return offer;
+}
+
+// The tricks a player has taken by the last state the client was sent
+[[nodiscard]] auto takenIn(const Client& client, const PlayerId& id) -> int
+{
+    const auto states = received<GameState>(client);
+    REQUIRE_FALSE(states.empty());
+    const auto it
+        = rng::find_if(states.back().taken_tricks(), [&](const auto& entry) { return entry.player_id() == id; });
+    REQUIRE(it != states.back().taken_tricks().end());
+    return it->taken();
+}
+
+} // namespace
+
+TEST_CASE("practice human declarer proposes the exact remaining tricks to defending bots", "[practice]")
+{
+    const auto midTrick = GENERATE(false, true);
+    CAPTURE(midTrick);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    test.run(stdx::starts_on(table->sch, prepareTenAgainstTwo(*table, anna.id, bots[0], bots[1], midTrick)));
+    REQUIRE(table->whoseTurnId() == anna.id);
+    const auto deal = table->dealId;
+    const auto offersBefore = received<MakeOffer>(anna).size();
+    const auto cardsBefore = received<DealCards>(anna).size();
+
+    SECTION("both bots accept the exact count and the deal is settled, with 3 tricks left")
+    {
+        test.send(anna, makeProposal(anna.id, 0));
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() == offersBefore + 3);
+        CHECK(offers[offersBefore].player_id() == anna.id);
+        CHECK(offers[offersBefore].offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers[offersBefore + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(offers[offersBefore + 2].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(offers[offersBefore + 1].player_id() != offers[offersBefore + 2].player_id());
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, anna.id) == 3);
+        CHECK(takenIn(anna, bots[0]) == 5);
+        CHECK(takenIn(anna, bots[1]) == 2);
+    }
+    SECTION("a wrong count is declined, shows no hand, and the play resumes")
+    {
+        test.send(anna, makeProposal(anna.id, 1));
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() >= offersBefore + 2);
+        CHECK(offers[offersBefore].player_id() == anna.id);
+        CHECK(offers.back().offer() == Offer::OFFER_DECLINED);
+        CHECK(rng::contains(bots, PlayerId{offers.back().player_id()}));
+        CHECK(received<DealCards>(anna).size() == cardsBefore);
+        CHECK(table->dealId == deal);
+        CHECK(table->whoseTurnId() == anna.id);
+
+        test.send(anna, makePlayCard(anna.id, "jack_of_diamonds"));
+        test.run(test.server.deals.on_empty());
+        CHECK(table->player(anna.id).hand.size() == 2);
+    }
+}
+
+TEST_CASE("practice declarer offer settles the actual defensive winner", "[practice]")
+{
+    const auto spade = GENERATE(false, true);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(*table, anna.id, bots[0], bots[1], false);
+        table->tableOrder = {anna.id, bots[0], bots[1]};
+        table->forehandId = anna.id;
+        table->whoseTurnPlayerId = anna.id;
+        table->trump = PREF_CLUBS;
+        table->player(anna.id).hand = {spade ? "7_of_spades" : "7_of_hearts"};
+        table->player(bots[0]).hand = {"king_of_spades"};
+        table->player(bots[1]).hand = {"ace_of_hearts"};
+        table->talon.discardedCards = {spade ? "7_of_hearts" : "7_of_spades", "8_of_spades"};
+        table->player(anna.id).tricksTaken = 3;
+        table->player(bots[0]).tricksTaken = 3;
+        table->player(bots[1]).tricksTaken = 3;
+
+        // The declarer leads each recorded trick, so neither possible remaining suit is ruled out by a void.
+        auto past = std::vector<CardName>{};
+        for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS, PREF_SPADES}) {
+            for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                auto card = fmt::format("{}_of_{}", rank, suit);
+                if (card != "7_of_spades"
+                    and card != "7_of_hearts"
+                    and card != "8_of_spades"
+                    and card != "king_of_spades"
+                    and card != "ace_of_hearts") {
+                    past.push_back(std::move(card));
+                }
+            }
+        }
+        REQUIRE(past.size() == 27);
+        table->trickHistory.clear();
+        for (auto trick = 0uz; trick < 9; ++trick) {
+            auto& entry = table->trickHistory.emplace_back();
+            for (auto seat = 0uz; seat < 3; ++seat) {
+                entry.plays.push_back({table->tableOrder[seat], past[trick * 3 + seat]});
+            }
+            entry.winnerPlayerId = table->tableOrder[trick % 3];
+        }
+    }()));
+    const auto deal = table->dealId;
+    const auto before = received<MakeOffer>(anna).size();
+    test.send(anna, makeProposal(anna.id, 0));
+    test.run(test.server.deals.on_empty());
+    const auto offers = received<MakeOffer>(anna);
+    REQUIRE(offers.size() == before + 3);
+    CHECK(offers[before].offer() == Offer::OFFER_REQUESTED);
+    CHECK(offers[before + 1].offer() == Offer::OFFER_ACCEPTED);
+    CHECK(offers[before + 2].offer() == Offer::OFFER_ACCEPTED);
+    CHECK(offers[before + 1].player_id() != offers[before + 2].player_id());
+    CHECK(table->dealId == deal + 1);
+    CHECK(takenIn(anna, anna.id) == 3);
+    CHECK(takenIn(anna, bots[0]) == (spade ? 4 : 3));
+    CHECK(takenIn(anna, bots[1]) == (spade ? 3 : 4));
+}
+
+TEST_CASE("practice human defender proposes to a bot declarer once per turn", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    // The bot declares a misère and anna leads with the top diamonds: the declarer takes none of the 3 tricks left,
+    // so one more is worse than it hopes for and is declined.
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(*table, bots[0], anna.id, bots[1], false);
+        table->player(bots[0]).bid = PREF_MISER;
+        table->player(bots[1]).whistingChoice = PREF_PASS;
+        table->declarerOffersBlocked = true;
+        table->trump.clear();
+        table->tableOrder = {anna.id, bots[0], bots[1]};
+        table->forehandId = anna.id;
+        table->whoseTurnPlayerId = anna.id;
+    }()));
+    REQUIRE(table->whoseTurnId() == anna.id);
+
+    test.send(anna, makeProposal(anna.id, 1));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(received<MakeOffer>(anna).size() >= 2);
+    CHECK(received<MakeOffer>(anna).back().player_id() == bots[0]);
+    CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_DECLINED);
+
+    // A second request before a card is played is refused without a word to the table.
+    const auto offers = received<MakeOffer>(anna).size();
+    const auto refusals = received<GamePauseState>(anna).size();
+    test.send(anna, makeProposal(anna.id, 0));
+    test.run(test.server.deals.on_empty());
+    CHECK(received<MakeOffer>(anna).size() == offers);
+    REQUIRE(received<GamePauseState>(anna).size() == refusals + 1);
+    CHECK(received<GamePauseState>(anna).back().blocked_method() == "MakeOffer");
+
+    // The next turn, after a card of the play, allows one more.
+    test.send(anna, makePlayCard(anna.id, "queen_of_diamonds"));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->whoseTurnId() == bots[1]);
+    test.send(anna, makePlayCard(bots[1], "7_of_hearts"));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->whoseTurnId() == anna.id);
+    REQUIRE(table->player(anna.id).hand.size() == 2);
+    test.send(anna, makeProposal(anna.id, 1));
+    test.run(test.server.deals.on_empty());
+    CHECK(received<MakeOffer>(anna).size() > offers);
+    CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_DECLINED);
+    CHECK(received<GamePauseState>(anna).size() == refusals + 1);
+}
+
+TEST_CASE("practice bot declarer judges a human proposal against what it can take", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    // Ten spades, 3 tricks left, anna leads. The bot declarer holds the low diamonds and can take none of them.
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(*table, bots[0], anna.id, bots[1], false);
+        table->tableOrder = {anna.id, bots[0], bots[1]};
+        table->forehandId = anna.id;
+        table->whoseTurnPlayerId = anna.id;
+    }()));
+    const auto deal = table->dealId;
+    const auto swapHands = [&] {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            std::swap(table->player(bots[0]).hand, table->player(anna.id).hand);
+            co_return;
+        }()));
+    };
+    const auto propose = [&](const int tricks) {
+        test.send(anna, makeProposal(anna.id, tricks));
+        test.run(test.server.deals.on_empty());
+        return received<MakeOffer>(anna).back();
+    };
+
+    SECTION("one more trick than the bot expects is accepted and settled as proposed")
+    {
+        const auto answer = propose(1);
+        CHECK(answer.player_id() == bots[0]);
+        CHECK(answer.offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, bots[0]) == 3 + 1);
+    }
+    SECTION("fewer tricks than the bot can take are declined")
+    {
+        swapHands(); // now the bot holds the top diamonds and takes all 3
+        CHECK(propose(2).offer() == Offer::OFFER_DECLINED);
+        CHECK(table->dealId == deal);
+    }
+    SECTION("all the remaining tricks are the best the bot can ask and are accepted")
+    {
+        swapHands();
+        CHECK(propose(3).offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, bots[0]) == 3 + 3);
+    }
+}
+
+TEST_CASE("practice bots propose to each other in open play", "[practice]")
+{
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    const auto declarer = bots[0];
+    const auto whister = bots[1];
+    // Ten spades, 3 tricks left, on the bots' turn. Declarer on the move holds the top diamonds with 7 tricks taken
+    // and sweeps; otherwise the whister holds them and leads, and the contract fails. Anna may only watch.
+    const auto resume = [&](const bool declarerLeads, const bool annaWhists) {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            co_await prepareTenAgainstTwo(*table, declarer, whister, anna.id, false);
+            table->player(anna.id).whistingChoice = annaWhists ? PREF_WHIST : PREF_PASS;
+            if (declarerLeads) {
+                std::swap(table->player(declarer).hand, table->player(whister).hand);
+                table->player(declarer).tricksTaken = 7;
+                table->player(whister).tricksTaken = 0;
+                table->player(anna.id).tricksTaken = 0;
+            } else {
+                table->forehandId = whister;
+                table->whoseTurnPlayerId = whister;
+            }
+        }()));
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(anna, pause);
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(anna, pause);
+        test.run(test.server.deals.on_empty());
+    };
+    const auto deal = table->dealId;
+    const auto offersBefore = received<MakeOffer>(anna).size();
+
+    SECTION("the declaring bot offers its sweep and the defending bot accepts")
+    {
+        resume(true, false);
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() >= offersBefore + 2);
+        CHECK(offers[offersBefore].player_id() == declarer);
+        CHECK(offers[offersBefore].offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers[offersBefore].tricks() == 3);
+        CHECK(offers[offersBefore + 1].player_id() == whister);
+        CHECK(offers[offersBefore + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, declarer) == 10);
+    }
+    SECTION("the defending bot offers the failed contract and the declaring bot accepts")
+    {
+        resume(false, false);
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() >= offersBefore + 2);
+        CHECK(offers[offersBefore].player_id() == whister);
+        CHECK(offers[offersBefore].offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers[offersBefore].tricks() == 0);
+        CHECK(offers[offersBefore + 1].player_id() == declarer);
+        CHECK(offers[offersBefore + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, declarer) == 3);
+    }
+    SECTION("a human who also whists must agree before a bot offer settles")
+    {
+        resume(true, true);
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() > offersBefore);
+        CHECK(offers[offersBefore].player_id() == declarer);
+        CHECK(offers[offersBefore].offer() == Offer::OFFER_REQUESTED);
+        CHECK(table->dealId == deal);
+        auto accept = makeFrom<MakeOffer>(anna.id);
+        accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(anna, accept);
+        test.run(test.server.deals.on_empty());
+        CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, declarer) == 10);
+    }
+    SECTION("a human co-whister can decline the defending bot's offer and the bot plays on")
+    {
+        resume(false, true);
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() >= offersBefore + 2);
+        CHECK(offers[offersBefore].player_id() == whister);
+        CHECK(offers[offersBefore].offer() == Offer::OFFER_REQUESTED);
+        CHECK(offers[offersBefore + 1].player_id() == declarer);
+        CHECK(offers[offersBefore + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal);
+        const auto played = received<PlayCard>(anna).size();
+        auto decline = makeFrom<MakeOffer>(anna.id);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        test.send(anna, decline);
+        test.run(test.server.deals.on_empty());
+        CHECK_FALSE(table->practiceOffer);
+        CHECK(received<MakeOffer>(anna).back().offer() == Offer::OFFER_DECLINED);
+        CHECK(received<PlayCard>(anna).size() > played);
+        CHECK(table->dealId == deal);
+    }
+}
+
+TEST_CASE("practice proposal needs the active human defender too", "[practice]")
+{
+    const auto midTrick = GENERATE(false, true);
+    CAPTURE(midTrick);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    addUser(data, "boris");
+    befriend(data, {"anna", "boris"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    const auto table = test.tableOf("anna");
+    test.join(anna, boris);
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+    test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+    test.run(test.server.deals.on_empty());
+    const auto botId = *rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    test.run(stdx::starts_on(table->sch, prepareTenAgainstTwo(*table, anna.id, botId, boris.id, midTrick)));
+    const auto deal = table->dealId;
+    const auto offersBefore = received<MakeOffer>(boris).size();
+
+    test.send(anna, makeProposal(anna.id, 0));
+    test.run(test.server.deals.on_empty());
+    for (const auto* client : {&anna, &boris}) {
+        const auto offers = received<MakeOffer>(*client);
+        REQUIRE(offers.size() >= offersBefore + 2);
+        CHECK(offers.back().player_id() == botId);
+        CHECK(offers.back().offer() == Offer::OFFER_ACCEPTED);
+    }
+    // The bot agrees, but the human who also defends hasn't yet.
+    CHECK(table->dealId == deal);
+
+    CHECK(table->dealId == deal);
+    auto accept = makeFrom<MakeOffer>(boris.id);
+    accept.set_offer(Offer::OFFER_ACCEPTED);
+    test.send(boris, accept);
+    test.run(test.server.deals.on_empty());
+    CHECK(table->dealId == deal + 1);
+    for (const auto* client : {&anna, &boris}) {
+        CHECK(takenIn(*client, anna.id) == 3);
+        CHECK(takenIn(*client, botId) == 5);
+        CHECK(takenIn(*client, boris.id) == 2);
     }
 }
 
@@ -2735,7 +3858,7 @@ auto practiceMove(TestServer& test, Client& client, const Table& table) -> void
         std::size(table.trick),
         cards,
         table.practiceOffer.has_value(),
-        table.botOfferedThisDeal};
+        table.botOfferedAt};
 }
 
 } // namespace
@@ -8957,6 +10080,248 @@ TEST_CASE("four-player gameplay: sitting on the talon")
         offer.set_tricks(0);
         test.send(byId(dealer), offer);
         REQUIRE(table->player(dealer).offer == Offer::NO_OFFER);
+
+        auto declarerOffer = makeFrom<MakeOffer>(fh);
+        declarerOffer.set_offer(Offer::OFFER_REQUESTED);
+        declarerOffer.set_tricks(7);
+        test.send(byId(fh), declarerOffer);
+        REQUIRE(table->player(fh).offer == Offer::OFFER_REQUESTED);
+
+        auto decline = makeFrom<MakeOffer>(p2);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        decline.set_decline_for_deal(true);
+        test.send(byId(p2), decline);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        auto dealerDecline = makeFrom<MakeOffer>(dealer);
+        dealerDecline.set_offer(Offer::OFFER_DECLINED);
+        dealerDecline.set_decline_for_deal(true);
+        test.send(byId(dealer), dealerDecline);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        auto forged = makeFrom<MakeOffer>(p1);
+        forged.set_offer(Offer::OFFER_DECLINED);
+        forged.set_decline_for_deal(true);
+        test.send(byId(p2), forged);
+        CHECK_FALSE(table->declarerOffersBlocked);
+
+        const auto declarerReplies = received<MakeOffer>(byId(fh)).size();
+        const auto whisterReplies = received<MakeOffer>(byId(p1)).size();
+        const auto passiveReplies = received<MakeOffer>(byId(p2)).size();
+        test.send(byId(p1), forged);
+        REQUIRE(table->declarerOffersBlocked);
+        for (const auto& [client, before] :
+             {std::pair{&byId(fh), declarerReplies},
+              std::pair{&byId(p1), whisterReplies},
+              std::pair{&byId(p2), passiveReplies}}) {
+            const auto replies = received<MakeOffer>(*client);
+            REQUIRE(replies.size() == before + 1);
+            CHECK(replies.back().player_id() == p1);
+            CHECK(replies.back().offer() == Offer::OFFER_DECLINED);
+            CHECK(replies.back().decline_for_deal());
+        }
+        auto& reconnected = test.auth(byId(fh).name);
+        REQUIRE_FALSE(received<GameState>(reconnected).empty());
+        CHECK(received<GameState>(reconnected).back().declarer_offers_blocked());
+
+        const auto offers = received<MakeOffer>(byId(p1)).size();
+        const auto cards = received<DealCards>(byId(p1)).size();
+        test.send(reconnected, declarerOffer);
+        CHECK(received<MakeOffer>(byId(p1)).size() == offers);
+        CHECK(received<DealCards>(byId(p1)).size() == cards);
+
+        // The defender can still propose a settlement, ending this deal without playing the cards.
+        const auto deal = table->dealId;
+        auto defenderOffer = makeFrom<MakeOffer>(p1);
+        defenderOffer.set_offer(Offer::OFFER_REQUESTED);
+        defenderOffer.set_tricks(7);
+        test.send(byId(p1), defenderOffer);
+        REQUIRE(table->player(p1).offer == Offer::OFFER_REQUESTED);
+        auto accept = makeFrom<MakeOffer>(fh);
+        accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(reconnected, accept);
+        REQUIRE(table->dealId == deal + 1);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        auto& nextDealConnection = test.auth(byId(fh).name);
+        REQUIRE_FALSE(received<GameState>(nextDealConnection).empty());
+        CHECK_FALSE(received<GameState>(nextDealConnection).back().declarer_offers_blocked());
+    }
+
+    SECTION("four-player open whist declarer blocks defender offers for the deal")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        const auto fh = order[0];
+        const auto p1 = order[1];
+        const auto p2 = order[2];
+        const auto dealer = order[3];
+
+        test.send(byId(fh), makeBidding(fh, "7♠"));
+        test.send(byId(p1), makeBidding(p1, PREF_PASS));
+        test.send(byId(p2), makeBidding(p2, PREF_PASS));
+        auto it = table->player(fh).hand.begin();
+        const auto c0 = *it++;
+        const auto c1 = *it++;
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.add_cards(c0);
+        discard.add_cards(c1);
+        discard.set_bid("7♠");
+        test.send(byId(fh), discard);
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_PASS);
+        test.send(byId(p2), w2);
+        auto htp = makeFrom<HowToPlay>(p1);
+        htp.set_choice(PREF_OPENLY);
+        test.send(byId(p1), htp);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        auto defenderOffer = makeFrom<MakeOffer>(p1);
+        defenderOffer.set_offer(Offer::OFFER_REQUESTED);
+        defenderOffer.set_tricks(7);
+        test.send(byId(p1), defenderOffer);
+        REQUIRE(table->player(p1).offer == Offer::OFFER_REQUESTED);
+
+        auto passiveDecline = makeFrom<MakeOffer>(p2);
+        passiveDecline.set_offer(Offer::OFFER_DECLINED);
+        passiveDecline.set_decline_for_deal(true);
+        test.send(byId(p2), passiveDecline);
+        CHECK_FALSE(table->defenderOffersBlocked);
+
+        auto dealerDecline = makeFrom<MakeOffer>(dealer);
+        dealerDecline.set_offer(Offer::OFFER_DECLINED);
+        dealerDecline.set_decline_for_deal(true);
+        test.send(byId(dealer), dealerDecline);
+        CHECK_FALSE(table->defenderOffersBlocked);
+
+        auto forged = makeFrom<MakeOffer>(fh);
+        forged.set_offer(Offer::OFFER_DECLINED);
+        forged.set_decline_for_deal(true);
+        test.send(byId(p2), forged);
+        CHECK_FALSE(table->defenderOffersBlocked);
+
+        auto invalidAccept = makeFrom<MakeOffer>(fh);
+        invalidAccept.set_offer(Offer::OFFER_ACCEPTED);
+        invalidAccept.set_decline_for_deal(true);
+        test.send(byId(fh), invalidAccept);
+        CHECK_FALSE(table->defenderOffersBlocked);
+
+        auto selfDecline = makeFrom<MakeOffer>(p1);
+        selfDecline.set_offer(Offer::OFFER_DECLINED);
+        selfDecline.set_decline_for_deal(true);
+        test.send(byId(p1), selfDecline);
+        CHECK_FALSE(table->defenderOffersBlocked);
+        REQUIRE(table->player(p1).offer == Offer::OFFER_REQUESTED);
+
+        const auto declarerReplies = received<MakeOffer>(byId(fh)).size();
+        const auto whisterReplies = received<MakeOffer>(byId(p1)).size();
+        const auto passiveReplies = received<MakeOffer>(byId(p2)).size();
+        test.send(byId(fh), forged);
+        REQUIRE(table->defenderOffersBlocked);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        for (const auto& [client, before] :
+             {std::pair{&byId(fh), declarerReplies},
+              std::pair{&byId(p1), whisterReplies},
+              std::pair{&byId(p2), passiveReplies}}) {
+            const auto replies = received<MakeOffer>(*client);
+            REQUIRE(replies.size() == before + 1);
+            CHECK(replies.back().player_id() == fh);
+            CHECK(replies.back().offer() == Offer::OFFER_DECLINED);
+            CHECK(replies.back().decline_for_deal());
+        }
+
+        auto& reconnected = test.auth(byId(p1).name);
+        REQUIRE_FALSE(received<GameState>(reconnected).empty());
+        CHECK(received<GameState>(reconnected).back().defender_offers_blocked());
+        CHECK_FALSE(received<GameState>(reconnected).back().declarer_offers_blocked());
+
+        const auto offers = received<MakeOffer>(byId(fh)).size();
+        test.send(reconnected, defenderOffer);
+        CHECK(table->player(p1).offer == Offer::NO_OFFER);
+        CHECK(received<MakeOffer>(byId(fh)).size() == offers);
+
+        // The declarer can still propose a settlement, ending this deal without playing the cards.
+        const auto deal = table->dealId;
+        auto declarerOffer = makeFrom<MakeOffer>(fh);
+        declarerOffer.set_offer(Offer::OFFER_REQUESTED);
+        declarerOffer.set_tricks(7);
+        test.send(byId(fh), declarerOffer);
+        REQUIRE(table->player(fh).offer == Offer::OFFER_REQUESTED);
+        auto accept = makeFrom<MakeOffer>(p1);
+        accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(reconnected, accept);
+        REQUIRE(table->dealId == deal + 1);
+        REQUIRE(table->stage == GameStage::BIDDING);
+        CHECK_FALSE(table->defenderOffersBlocked);
+        auto& nextDealConnection = test.auth(byId(p1).name);
+        REQUIRE_FALSE(received<GameState>(nextDealConnection).empty());
+        CHECK_FALSE(received<GameState>(nextDealConnection).back().defender_offers_blocked());
+    }
+
+    SECTION("two-defender open play declarer blocks defender offers for the deal")
+    {
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        const auto fh = order[0];
+        const auto p1 = order[1];
+        const auto p2 = order[2];
+
+        test.send(byId(fh), makeBidding(fh, "10♠"));
+        test.send(byId(p1), makeBidding(p1, PREF_PASS));
+        test.send(byId(p2), makeBidding(p2, PREF_PASS));
+        auto it = table->player(fh).hand.begin();
+        const auto c0 = *it++;
+        const auto c1 = *it++;
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.add_cards(c0);
+        discard.add_cards(c1);
+        discard.set_bid("10♠");
+        test.send(byId(fh), discard);
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_WHIST);
+        test.send(byId(p2), w2);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        auto defenderOffer = makeFrom<MakeOffer>(p1);
+        defenderOffer.set_offer(Offer::OFFER_REQUESTED);
+        defenderOffer.set_tricks(9);
+        test.send(byId(p1), defenderOffer);
+        REQUIRE(table->player(p1).offer == Offer::OFFER_REQUESTED);
+
+        // Another defender cannot block defender offers for the deal.
+        auto otherDefenderDecline = makeFrom<MakeOffer>(p2);
+        otherDefenderDecline.set_offer(Offer::OFFER_DECLINED);
+        otherDefenderDecline.set_decline_for_deal(true);
+        test.send(byId(p2), otherDefenderDecline);
+        CHECK_FALSE(table->defenderOffersBlocked);
+        REQUIRE(table->player(p1).offer == Offer::OFFER_REQUESTED);
+
+        auto p2Accept = makeFrom<MakeOffer>(p2);
+        p2Accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(byId(p2), p2Accept);
+        REQUIRE(table->player(p2).offer == Offer::OFFER_ACCEPTED);
+
+        auto declarerDecline = makeFrom<MakeOffer>(fh);
+        declarerDecline.set_offer(Offer::OFFER_DECLINED);
+        declarerDecline.set_decline_for_deal(true);
+        test.send(byId(fh), declarerDecline);
+        REQUIRE(table->defenderOffersBlocked);
+        CHECK_FALSE(table->declarerOffersBlocked);
+        for (const auto& id : {fh, p1, p2}) { CHECK(table->player(id).offer == Offer::NO_OFFER); }
+
+        const auto offersForDeclarer = received<MakeOffer>(byId(fh)).size();
+        test.send(byId(p1), defenderOffer);
+        auto p2Offer = makeFrom<MakeOffer>(p2);
+        p2Offer.set_offer(Offer::OFFER_REQUESTED);
+        p2Offer.set_tricks(9);
+        test.send(byId(p2), p2Offer);
+        CHECK(table->player(p1).offer == Offer::NO_OFFER);
+        CHECK(table->player(p2).offer == Offer::NO_OFFER);
+        CHECK(received<MakeOffer>(byId(fh)).size() == offersForDeclarer);
     }
 
     SECTION("four-player reconnect for active player and dealer")

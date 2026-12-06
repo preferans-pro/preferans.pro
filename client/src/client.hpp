@@ -397,6 +397,7 @@ enum class GameLang : std::size_t {
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \
     PREF_X(OfferAccepted, "Offer accepted", "Пропозицію прийнято", "Предложение принято")                              \
     PREF_X(OfferDeclined, "Offer declined", "Пропозицію відхилено", "Предложение отклонено")                           \
+    PREF_X(OfferDeclineForDeal, "Don't ask again", "Більше не пропонувати", "Больше не предлагать")                     \
     PREF_X(Ok, "OK", "OK", "OK")                                                                                       \
     PREF_X(Openly, PREF_OPENLY, "У світлу", "В светлую")                                                               \
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \

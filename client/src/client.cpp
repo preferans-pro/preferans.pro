@@ -1871,20 +1871,20 @@ struct OfferButton {
 struct OfferPopUp {
     bool isVisible{};
     PlayerId requesterId;
+    bool declineForDeal{};
+    double botProposalUntil{}; // practice replay: give a spectator time to read before a bot replies (ms)
 };
 
 struct OfferStatusMessage {
-    bool isVisible{};
+    GameText text = GameText::None;
     PlayerName name;
-    double visibleUntil = 0.0;
+    double visibleUntil{};
 
     auto clear() -> void
-    {
-        isVisible = false;
-        name.clear();
-        visibleUntil = 0.0;
-    }
+    { *this = {}; }
 };
+
+inline constexpr auto PracticeOfferCaptionMs = 1000.0;
 
 // The quota and the current pause belong to the game, not to a deal.
 struct GamePause {
@@ -2008,7 +2008,8 @@ struct GameInput {
     std::optional<CardPlay> cardPlay;
     std::optional<PlayerId> cardPress; // armed for this hand, not for the card originally pressed
     std::optional<std::vector<CardNameView>> downThree;
-    bool offerInFlight{}; // a practice request or answer waits for the server's echo or refusal
+    bool offerInFlight{}; // practice offers and deal-wide declines wait for the server's reply
+    bool defenderOfferedThisTurn{};
     // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
     std::map<std::string_view, std::function<void()>, std::less<>> undo;
     std::uint64_t offerRevision{};
@@ -2390,6 +2391,8 @@ struct Context {
     OfferButton offerButton;
     OfferPopUp offerPopUp;
     OfferStatusMessage offerStatusMessage;
+    bool declarerOffersBlocked{};
+    bool defenderOffersBlocked{};
     GamePause gamePause;
     GameClock gameClock;
     TimeControl timeControl;
@@ -2474,9 +2477,10 @@ struct Context {
         isDealFinished = false;
         isGameOver = false;
         offerButton.clear();
-        offerPopUp.isVisible = false;
-        offerPopUp.requesterId.clear();
+        offerPopUp = {};
         offerStatusMessage.clear();
+        declarerOffersBlocked = false;
+        defenderOffersBlocked = false;
         gameInput = {};
         talonDiscardPopUp.isVisible = false;
         talonDiscardPopUp.isDownThreeTricks = false;
@@ -2965,6 +2969,15 @@ auto preventSilentPasswordAccess() -> void
 [[nodiscard]] auto isActiveWhister(const Player& player) -> bool;
 [[nodiscard]] auto isOfferPending() -> bool;
 [[nodiscard]] auto shouldRespondToOffer(const PlayerId& requesterId) -> bool;
+
+[[nodiscard]] auto areOffersBlockedFor(const Player& player) -> bool
+{
+    return (ctx().declarerOffersBlocked and isDeclarer(player))
+        or (ctx().defenderOffersBlocked and isActiveWhister(player));
+}
+
+[[nodiscard]] auto areMyOffersBlocked() -> bool
+{ return areOffersBlockedFor(ctx().myPlayer()); }
 
 [[nodiscard]] auto isSomeonePlayingOnBehalfOf(const PlayerId& playerId) -> bool
 { return not std::empty(playerId) and rng::any_of(players(), equalTo(playerId), &Player::playsOnBehalfOf); }
@@ -4531,12 +4544,14 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     return result;
 }
 
-[[nodiscard]] auto makeOffer(const std::string& playerId, const Offer offer, const int tricks) -> MakeOffer
+[[nodiscard]] auto makeOffer(
+    const std::string& playerId, const Offer offer, const int tricks, const bool declineForDeal) -> MakeOffer
 {
     auto result = MakeOffer{};
     result.set_player_id(playerId);
     result.set_offer(offer);
     result.set_tricks(tricks);
+    result.set_decline_for_deal(declineForDeal);
     return result;
 }
 
@@ -4934,11 +4949,12 @@ auto sendWhisting(const std::string& choice) -> bool
 auto sendHowToPlay(const std::string& choice) -> bool
 { return sendMessage(ctx().ws, makeMessage(makeHowToPlay(ctx().myPlayerId, choice))); }
 
-auto sendMakeOffer(const Offer offer, const int tricks = 0) -> bool
+auto sendMakeOffer(const Offer offer, const int tricks = 0, const bool declineForDeal = false) -> bool
 {
-    if (isPractice() and hasOtherHuman()) { return false; }
-    const auto sent = sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks)));
-    if (sent and isPractice()) { ctx().gameInput.offerInFlight = true; }
+    if (offer == Offer::OFFER_REQUESTED and areMyOffersBlocked()) { return false; }
+    assert(not declineForDeal or offer == Offer::OFFER_DECLINED);
+    const auto sent = sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks, declineForDeal)));
+    if (sent and (isPractice() or declineForDeal)) { ctx().gameInput.offerInFlight = true; }
     return sent;
 }
 
@@ -5530,8 +5546,7 @@ auto whenOfferDeclined(const PlayerId& playerId) -> void
             it->second.offer = Offer::NO_OFFER;
         }
     }
-    ctx().offerPopUp.isVisible = false;
-    ctx().offerPopUp.requesterId.clear();
+    ctx().offerPopUp = {};
 }
 
 auto handleReadyCheck(const Message& msg) -> void
@@ -6357,8 +6372,9 @@ auto handlePlayerTurn(const Message& msg) -> void
             if (isActiveWhister(ctx().myPlayer())) { return isMyTurn or isMyTurnOnBehalfOfSomeone(); }
             return false;
         };
-        ctx().offerButton.isPossible
-            = ctx().stage == GameStage::PLAYING and (isAllPassGame() ? isMyTurn : canOfferInContractGame());
+        ctx().offerButton.isPossible = ctx().stage == GameStage::PLAYING
+            and not areMyOffersBlocked()
+            and (isAllPassGame() ? isMyTurn : canOfferInContractGame());
         if (ctx().offerPopUp.isVisible) { ctx().offerButton.isPossible = false; }
         if (not ctx().offerButton.isPossible) { ctx().offerButton.isVisible = false; }
     }
@@ -6469,7 +6485,7 @@ auto handleHowToPlay(const Message& msg) -> void
     PREF_DD(playerId, choice);
 }
 
-auto clearPracticeOffer() -> void
+auto clearOffers() -> void
 {
     for (auto& player : players()) {
         player.offer = Offer::NO_OFFER;
@@ -6479,19 +6495,33 @@ auto clearPracticeOffer() -> void
     ctx().offerPopUp = {};
 }
 
+[[nodiscard]] auto isSpectatedBotReply(const MakeOffer& offer) -> bool
+{
+    if (ctx().offerPopUp.botProposalUntil == 0.0
+        or (offer.offer() != Offer::OFFER_ACCEPTED and offer.offer() != Offer::OFFER_DECLINED)) {
+        return false;
+    }
+    const auto responder = ctx().players.find(PlayerId{offer.player_id()});
+    return responder != ctx().players.end() and responder->second.isBot;
+}
+
 auto handleMakeOffer(const Message& msg) -> void
 {
     const auto makeOffer = makeMethod<MakeOffer>(msg);
     if (not makeOffer) { return; }
     const auto playerId = std::string{makeOffer->player_id()};
     const auto offer = makeOffer->offer();
+    if (isPractice() and not ctx().players.contains(playerId)) { return; }
+    if (playerId == ctx().myPlayerId or offer == Offer::OFFER_DECLINED) { ctx().gameInput.offerInFlight = false; }
+    if (offer == Offer::OFFER_REQUESTED and areOffersBlockedFor(ctx().player(playerId))) { return; }
     if (isPractice()) {
-        if (hasOtherHuman() or not ctx().players.contains(playerId)) { return; }
-        if (playerId == ctx().myPlayerId) { ctx().gameInput.offerInFlight = false; }
         // A held click belongs to the old controls, not to an answer that just appeared.
         ctx().gamePause.suppressActionRelease = true;
         if (offer == Offer::OFFER_REQUESTED) {
-            clearPracticeOffer();
+            if (playerId == ctx().myPlayerId and not isAllPassGame() and isActiveWhister(ctx().myPlayer())) {
+                ctx().gameInput.defenderOfferedThisTurn = true;
+            }
+            clearOffers();
             ctx().offerStatusMessage.clear();
         } else if (offer == Offer::OFFER_ACCEPTED and playerId == ctx().myPlayerId) {
             // Other answers may still be due. Keep cards locked until a decline or the end of the deal.
@@ -6507,29 +6537,47 @@ auto handleMakeOffer(const Message& msg) -> void
         ctx().player(playerId).offerTricks);
     if (offer == Offer::OFFER_REQUESTED) {
         ++ctx().gameInput.offerRevision;
-        ctx().offerPopUp.requesterId = playerId;
+        const auto needsMyAnswer = shouldRespondToOffer(playerId);
+        ctx().offerPopUp = {.isVisible = needsMyAnswer, .requesterId = playerId};
+        if (isPractice()
+            and not ctx().practiceReplay.awaitingSnapshot
+            and not isAllPassGame()
+            and not needsMyAnswer
+            and ctx().player(playerId).isBot) {
+            ctx().offerPopUp.botProposalUntil = emscripten_get_now() + PracticeOfferCaptionMs;
+        }
         ctx().offerButton.isPossible = false;
         ctx().offerButton.isVisible = false;
-        ctx().offerPopUp.isVisible = shouldRespondToOffer(playerId);
+        if (ctx().offerPopUp.isVisible) { ctx().gamePause.suppressActionRelease = true; }
         return;
+    }
+    if (offer == Offer::OFFER_ACCEPTED and isSpectatedBotReply(*makeOffer)) {
+        ctx().offerStatusMessage
+            = {.text = GameText::OfferAccepted,
+               .name = ctx().player(playerId).name,
+               .visibleUntil = ctx().window.GetTime() + 1.5};
+        ctx().practiceReplay.resumeAt = emscripten_get_now() + PracticeOfferCaptionMs;
     }
     if (offer == Offer::OFFER_DECLINED) {
         ++ctx().gameInput.offerRevision;
-        ctx().offerStatusMessage.name = ctx().player(playerId).name;
-        ctx().offerStatusMessage.visibleUntil = ctx().window.GetTime() + 1.5;
-        ctx().offerStatusMessage.isVisible = true;
-        if (isPractice()) {
-            clearPracticeOffer();
-            return;
-        }
-        ctx().offerPopUp.isVisible = false;
-        if (not std::empty(ctx().offerPopUp.requesterId) and ctx().offerPopUp.requesterId != playerId) {
-            if (const auto it = ctx().players.find(ctx().offerPopUp.requesterId); it != ctx().players.end()) {
-                it->second.offer = Offer::NO_OFFER;
+        const auto declineForDeal = makeOffer->decline_for_deal();
+        if (declineForDeal) {
+            if (isDeclarer(ctx().player(playerId))) {
+                ctx().defenderOffersBlocked = true;
+            } else {
+                ctx().declarerOffersBlocked = true;
             }
-            ctx().offerPopUp.requesterId.clear();
+            ctx().gamePause.suppressActionRelease = true;
         }
-        whenOfferDeclined(playerId);
+        ctx().offerStatusMessage
+            = {.text = GameText::OfferDeclined,
+               .name = ctx().player(playerId).name,
+               .visibleUntil = ctx().window.GetTime() + 1.5};
+        if (isPractice() or declineForDeal) {
+            clearOffers();
+        } else {
+            whenOfferDeclined(playerId);
+        }
     }
 }
 
@@ -6537,6 +6585,7 @@ auto handlePlayCard(const Message& msg) -> void
 {
     auto playCard = makeMethod<PlayCard>(msg);
     if (not playCard) { return; }
+    ctx().gameInput.defenderOfferedThisTurn = false;
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
     const auto& pending = ctx().gameInput.cardPlay;
@@ -6615,7 +6664,7 @@ auto handleGamePauseState(const Message& msg) -> void
     const auto& method = state->blocked_method();
     if (method == "PlayCard") { ctx().gameInput.cardPlay.reset(); }
     if (method == "DiscardTalon") { ctx().gameInput.downThree.reset(); }
-    if (method == "MakeOffer" and isPractice()) {
+    if (method == "MakeOffer" and (isPractice() or ctx().gameInput.offerInFlight)) {
         ctx().gameInput.offerInFlight = false;
         pause.suppressActionRelease = true;
     }
@@ -6702,6 +6751,9 @@ auto handleGameState(const Message& msg) -> void
     if (not gameState) { return; }
     ctx().isRestoringDeal = false;
     ctx().practiceReplay.awaitingSnapshot = false;
+    ctx().declarerOffersBlocked = gameState->declarer_offers_blocked();
+    ctx().defenderOffersBlocked = gameState->defender_offers_blocked();
+    if (areMyOffersBlocked()) { ctx().offerButton.clear(); }
     ctx().lastTrickOrTalonTransition.reset();
     ctx().pendingLastTrickOrTalon.clear();
     ctx().pendingLastTrickOrTalonAt = 0.0;
@@ -6866,7 +6918,7 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().isDealFinished = true;
     ctx().gameInput = {};
     if (isPractice()) {
-        clearPracticeOffer();
+        clearOffers();
         ctx().offerStatusMessage.clear();
     }
     ctx().offerButton.beenClicked = false;
@@ -7272,6 +7324,14 @@ auto updatePracticeReplay() -> void
             or not std::empty(ctx().talonDiscards);
     };
     while (not std::empty(replay.messages) and not isAnimating()) {
+        const auto proposalUntil = ctx().offerPopUp.botProposalUntil;
+        if (now < proposalUntil and replay.messages.front().method() == "MakeOffer") {
+            const auto answer = makeMethod<MakeOffer>(replay.messages.front());
+            if (answer and isSpectatedBotReply(*answer)) {
+                replay.resumeAt = proposalUntil;
+                return;
+            }
+        }
         const auto msg = std::move(replay.messages.front());
         replay.messages.pop_front();
         dispatchMessage(msg);
@@ -7280,6 +7340,8 @@ auto updatePracticeReplay() -> void
             if (not ctx().isGameOver) { replay.resumeAt = now + 1000.0; }
             return;
         }
+        // A bot's acceptance uses the same replay hold so settlement can't clear the caption in this frame.
+        if (now < replay.resumeAt) { return; }
     }
     if (replay.messages.empty()
         and not replay.lobbyMessages.empty()
@@ -13290,8 +13352,11 @@ struct PlayerNameLayout {
     if (isPractice()) {
         if (isAllPassGame()) { return false; } // a concession has no answer
         const auto& requester = ctx().player(requesterId);
-        return isDeclarer(requester) ? isActiveWhister(ctx().myPlayer())
-                                     : isActiveWhister(requester) and isDeclarer(ctx().myPlayer());
+        if (isDeclarer(requester)) { return isActiveWhister(ctx().myPlayer()); }
+        if (not isActiveWhister(requester)) { return false; }
+        if (isDeclarer(ctx().myPlayer())) { return true; }
+        const auto declarer = declarerId();
+        return requester.isBot and isActiveWhister(ctx().myPlayer()) and declarer and ctx().player(*declarer).isBot;
     }
     if (not isOpenNonPassGame()) { return true; }
     const auto& requester = ctx().player(requesterId);
@@ -13337,25 +13402,42 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto canMakePracticeOffer() -> bool
 {
-    if (hasOtherHuman()
+    if (areMyOffersBlocked()
         or ctx().stage != GameStage::PLAYING
         or ctx().isGameFreezed
         or ctx().isDealFinished
-        or ctx().practiceReplay.awaitingSnapshot
+        or ctx().isRestoringDeal
         or isOfferPending()) {
         return false;
     }
+    const auto allPass = isAllPassGame();
+    if (allPass and hasOtherHuman()) { return false; }
+    if (not allPass and not isOpenNonPassGame()) { return false; }
     const auto& player = ctx().myPlayer();
-    if (std::empty(player.hand)) { return false; }
-    const auto playsOwnHand = isMyTurn() and not isSomeonePlayingOnMyBehalf();
-    if (isAllPassGame()) { return playsOwnHand; }
-    if (std::size(player.hand) != 1 or not std::empty(ctx().cardsOnTable) or not isOpenNonPassGame()) { return false; }
-    // In misère both defending hands may still be closed on the first lead, including after reconnecting.
-    if (rng::any_of(players(), [](const Player& p) { return not isDeclarer(p) and std::empty(p.hand); })) {
-        return false;
+    const auto declarer = isDeclarer(player);
+    const auto whister = isActiveWhister(player);
+    if (not allPass and not declarer and not whister) { return false; }
+    if (not allPass) {
+        const auto botCanAnswer = rng::any_of(
+            players(), [&](const Player& p) { return p.isBot and (declarer ? isActiveWhister(p) : isDeclarer(p)); });
+        const auto hasHumanCoDefender = not declarer and rng::any_of(players(), [&](const Player& p) {
+            return not p.isBot and p.id != player.id and isActiveWhister(p);
+        });
+        if (not botCanAnswer or hasHumanCoDefender) { return false; }
+        // In misère both defending hands may still be closed on the first lead, including after reconnecting.
+        if (isMiser() and rng::any_of(players(), [](const Player& p) {
+                return p.id != ctx().myPlayerId
+                    and not isDeclarer(p)
+                    and p.hand.empty()
+                    and opponentCardCount(p.id) > 0;
+            })) {
+            return false;
+        }
     }
-    return isDeclarer(player) ? playsOwnHand
-                              : isActiveWhister(player) and (playsOwnHand or isMyTurnOnBehalfOfSomeone());
+    const auto playsOwnHand = isMyTurn() and not isSomeonePlayingOnMyBehalf();
+    if (not playsOwnHand and (allPass or declarer or not isMyTurnOnBehalfOfSomeone())) { return false; }
+    if (ctx().gameInput.defenderOfferedThisTurn) { return false; }
+    return not playsOwnHand or not std::empty(player.hand);
 }
 
 [[nodiscard]] auto isOfferUiVisible() -> bool
@@ -13394,7 +13476,7 @@ auto saveOfferUndo() -> void
             ctx().myPlayer().offer = not sameOffer and offer == Offer::OFFER_REQUESTED ? Offer::NO_OFFER : offer;
             ctx().myPlayer().offerTricks = tricks;
             if (not sameOffer) { return; }
-            ctx().offerButton = button;
+            if (not areMyOffersBlocked()) { ctx().offerButton = button; }
             ctx().offerPopUp = popUp;
             if (requesterOffer and ctx().players.contains(popUp.requesterId)) {
                 ctx().player(popUp.requesterId).offer = *requesterOffer;
@@ -13404,6 +13486,47 @@ auto saveOfferUndo() -> void
 
 // The top of the offer's buttons (to make one, to accept or decline one), above the hand
 inline constexpr auto OfferAnswersY = VirtualH - 364.f - layout::PrimaryH;
+
+auto drawOfferDeclineOption(const float top, bool& checked) -> void
+{
+    constexpr auto boxSide = 26.f;
+    constexpr auto rowH = layout::CompactH;
+    constexpr auto pad = layout::PanelPad;
+    const auto label = ctx().localizeText(GameText::OfferDeclineForDeal);
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    const auto labelSize = font.MeasureText(label, size, FontSpacing);
+    const auto width = pad * 3.f + boxSide + labelSize.x;
+    const auto row = r::Rectangle{(VirtualW - width) * 0.5f, top, width, rowH};
+    const auto box = r::Rectangle{row.x + pad, row.y + (rowH - boxSide) * 0.5f, boxSide, boxSide};
+    const auto state = guiButtonState(row);
+    if (roundedWindowUi::withoutGuiPaint([&] { return GuiButton(row, nullptr) != 0; })) { checked = not checked; }
+
+    const auto offset = 3 * static_cast<int>(state);
+    const auto disabled = state == STATE_DISABLED;
+    const auto background = getGuiColor(BACKGROUND_COLOR);
+    const auto accent = getGuiColor(BUTTON, BORDER_COLOR_NORMAL + offset);
+    const auto fill
+        = ColorLerp(background, getGuiColor(BUTTON, BASE_COLOR_NORMAL + offset), state == STATE_NORMAL ? 0.36f : 0.68f);
+    roundedWindowUi::surface(row, 12.f, fill, checked ? ColorLerp(fill, accent, 0.42f) : BLANK);
+    const auto boxFill = checked ? accent : background;
+    const auto boxBorder = disabled ? accent : contrastingInk(accent, fill, 3.f);
+    roundedWindowUi::surface(box, 5.f, boxFill, boxBorder, 2.f);
+    const auto textColor = getGuiColor(LABEL, disabled ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
+    if (checked) {
+        const auto mark = disabled ? background : contrastingInk(background, boxFill);
+        const auto corner = r::Vector2{box.x + 11.f, box.y + 18.f};
+        smooth::line({box.x + 6.f, box.y + 13.f}, corner, 2.5f, mark);
+        smooth::line(corner, {box.x + 20.f, box.y + 8.f}, 2.5f, mark);
+        smooth::fillCircle(corner, 1.25f, mark);
+    }
+    font.DrawText(
+        label,
+        {box.x + boxSide + pad, row.y + (rowH - labelSize.y) * 0.5f},
+        size,
+        FontSpacing,
+        disabled ? textColor : contrastingInk(textColor, fill));
+}
 
 auto drawOfferButton() -> void
 {
@@ -13428,30 +13551,49 @@ auto drawOfferButton() -> void
     if (ctx().offerPopUp.isVisible) {
         assert(not ctx().offerButton.isPossible);
         const auto acceptX = (VirtualW * 0.5f) - (totalW * 0.5f);
+        auto& popUp = ctx().offerPopUp;
+        const auto& offerSender = ctx().player(popUp.requesterId);
+        const auto canDeclineDeclarer = not ctx().declarerOffersBlocked
+            and requester.bid == PREF_PASS
+            and isActiveWhister(requester)
+            and isDeclarer(offerSender);
+        const auto canDeclineDefender
+            = not ctx().defenderOffersBlocked and isDeclarer(requester) and isActiveWhister(offerSender);
+        const auto canDeclineForDeal = canDeclineDeclarer or canDeclineDefender;
+        // Leave room for the option without moving the offer caption or overlapping the cards.
+        const auto answerH = canDeclineForDeal ? 84.f : buttonH;
+        if (canDeclineForDeal) {
+            withGuiState(STATE_DISABLED, actionsBlocked, [&] {
+                drawOfferDeclineOption(buttonY + answerH + layout::LineGap, popUp.declineForDeal);
+            });
+        }
         const auto handleOffer = [&](Offer offer) {
-            if (not sendMakeOffer(offer) or isPractice()) { return; }
+            const auto declineForDeal = offer == Offer::OFFER_DECLINED and canDeclineForDeal and popUp.declineForDeal;
+            if (not sendMakeOffer(offer, 0, declineForDeal) or isPractice() or declineForDeal) { return; }
             saveOfferUndo();
             ctx().offerPopUp.isVisible = false;
             ctx().myPlayer().offer = offer;
             whenOfferDeclined(ctx().myPlayerId);
         };
-        const auto answer = [&](const float x, const std::string& text) {
-            return withGuiState(STATE_DISABLED, actionsBlocked, [&] {
-                return drawRoundedButton({x, buttonY, acceptDeclineW, buttonH}, text.c_str());
+        const auto answer = [&](const float x, const std::string& text, const bool disabled = false) {
+            return withGuiState(STATE_DISABLED, actionsBlocked or disabled, [&] {
+                return drawRoundedButton({x, buttonY, acceptDeclineW, answerH}, text.c_str());
             });
         };
-        if (answer(acceptX, textAccept)) {
+        if (answer(acceptX, textAccept, canDeclineForDeal and popUp.declineForDeal)) {
             handleOffer(Offer::OFFER_ACCEPTED);
         } else if (answer(acceptX + gap + acceptDeclineW, textDecline)) {
             handleOffer(Offer::OFFER_DECLINED);
         }
         return;
     }
-    if (ctx().offerButton.isVisible) {
+    if (ctx().offerButton.isVisible and not areMyOffersBlocked()) {
         assert(ctx().offerButton.isPossible);
         assert(not ctx().offerPopUp.isVisible);
         const auto useToggleGroup = isOpenNonPassGame();
-        const auto maxTricks = static_cast<int>(std::ssize(ctx().myPlayer().hand));
+        const auto maxTricks = isPractice() and useToggleGroup
+            ? 10 - sum(players() | rv::transform(&Player::tricksTaken))
+            : static_cast<int>(std::ssize(ctx().myPlayer().hand));
         const auto currentTricks = offerCurrentTricks(requester);
         if (useToggleGroup
             and (ctx().offerButton.selectedTricks < 0 or ctx().offerButton.selectedTricks > maxTricks
@@ -13782,9 +13924,12 @@ auto drawMyHand() -> void
         drawCards(cardFirstLeftTopPos, player, Negative | Horizont, cardCount, gapX);
     }
     auto& offerStatus = ctx().offerStatusMessage;
-    if (offerStatus.isVisible and ctx().window.GetTime() >= offerStatus.visibleUntil) { offerStatus.clear(); }
+    if (offerStatus.text != GameText::None and ctx().window.GetTime() >= offerStatus.visibleUntil) {
+        offerStatus.clear();
+    }
     const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
-    const auto showOfferDeclined = not hasOffer and offerStatus.isVisible;
+    const auto showOfferStatus
+        = offerStatus.text != GameText::None and (not hasOffer or offerStatus.text == GameText::OfferAccepted);
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
     const auto turnBottom = isOwn ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
     drawSeatDecision(cardLastRightCenterPos, player, Positive | Horizont);
@@ -13809,7 +13954,7 @@ auto drawMyHand() -> void
         seats.bottom,
         BubbleTail::Down,
         cardFirstLeftTopPos.y - CardHeight / 10.f - gap);
-    if (hasOffer or showOfferDeclined) {
+    if (hasOffer or showOfferStatus) {
         const auto& font = ctx().fontM;
         const auto offerTextSize = getGuiTextSize();
         const auto box = r::Rectangle{BorderMargin, 0.f, VirtualW - 2.f * BorderMargin, 0.f};
@@ -13819,21 +13964,19 @@ auto drawMyHand() -> void
                 font, offerTextSize, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
         };
         const auto offerLines = [&] {
-            if (hasOffer) {
-                const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
-                return wrap(
-                    requester.name,
-                    isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
-            }
-            return wrap(offerStatus.name, ctx().localizeText(GameText::OfferDeclined));
+            if (showOfferStatus) { return wrap(offerStatus.name, ctx().localizeText(offerStatus.text)); }
+            const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
+            return wrap(
+                requester.name,
+                isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
         }();
         const auto lineH = font.MeasureText("Ag", offerTextSize, FontSpacing).y;
         const auto linesH = lineH * static_cast<float>(offerLines.size());
         // Keep offer captions centered between the own card on the table and the answers (drawOfferButton).
-        // When "Offer declined" shares the center with "Your turn", place it below "Your turn".
+        // When an offer reply shares the center with "Your turn", place it below "Your turn".
         const auto cardBottom = playSlots().bottom.y + CardHeight;
         const auto usualTop = (cardBottom + OfferAnswersY - linesH) * 0.5f;
-        const auto top = showOfferDeclined and turnBottom ? std::max(usualTop, *turnBottom + gap) : usualTop;
+        const auto top = showOfferStatus and turnBottom ? std::max(usualTop, *turnBottom + gap) : usualTop;
         drawCenteredLines(font, offerTextSize, offerLines, box, top, lineH);
     }
     // drawDebugHorzLine(cardCenterY, "cardCenterY");
@@ -15354,7 +15497,7 @@ auto drawGoDownButton() -> void
 
 auto drawHandshakeOfferButton() -> void
 {
-    if (isDealer(ctx().myPlayerId)) { return; }
+    if (isDealer(ctx().myPlayerId) or areMyOffersBlocked()) { return; }
     if (isPractice()) {
         auto& button = ctx().offerButton;
         if (not button.isPossible) { return; }

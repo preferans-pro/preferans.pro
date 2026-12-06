@@ -373,8 +373,11 @@ struct Table : std::enable_shared_from_this<Table> {
         passGame.clear();
         isDeclarerFirstMiserTurn = false;
         isTrustCheckTieBreakPending = false;
+        declarerOffersBlocked = false;
+        defenderOffersBlocked = false;
         practiceOffer.reset();
-        botOfferedThisDeal = false;
+        practiceDefenderOfferedThisTurn = false;
+        botOfferedAt.reset();
         practiceRevealedPlayer.clear();
         for (auto&& [_, p] : players) { p.clear(); }
     }
@@ -421,6 +424,7 @@ struct Table : std::enable_shared_from_this<Table> {
     bool legacyPractice{}; // the older StartPractice request returns the client to a solo seat
     std::int32_t practiceGameId{}; // negative, never persisted; distinct within a table
     unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
+    std::optional<SteadyTimer> practiceOfferBootstrapTimer; // wakes an offer resolver after the last snapshot
     std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
@@ -440,14 +444,18 @@ struct Table : std::enable_shared_from_this<Table> {
     ScoreSheet lastDealScoreSheet;
     std::map<Player::Id, std::int32_t> lastDealMmr;
     bool isDeclarerFirstMiserTurn{};
+    bool declarerOffersBlocked{};
+    bool defenderOffersBlocked{};
     struct PracticeOffer {
         MakeOffer request;
         std::array<int, NumberOfPlayers> tricks;
     };
-    std::optional<PracticeOffer> practiceOffer;
-    bool botOfferedThisDeal{};
+    std::optional<PracticeOffer> practiceOffer; // a proposed split still waiting for a human reply
+    bool practiceDefenderOfferedThisTurn{}; // a human already proposed to the bot declarer on this card turn
+    std::optional<std::pair<bool, std::size_t>>
+        botOfferedAt; // whether the bot declared, and how many cards its opponents had played
     Player::Id practiceRevealedPlayer;
-    bool practiceOfferFinishing{};
+    bool practiceOfferBusy{}; // evaluating a human proposal or settling an accepted offer
     bool isTrustCheckTieBreakPending{};
 
     std::int32_t gameId{};

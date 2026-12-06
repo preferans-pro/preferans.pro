@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 20 of 5 December 2026
+> Version 27 of 6 December 2026
 
 Welcome to Preferans! Please read these terms to the end before creating an account. They apply to everyone who plays here. Press ACCEPT if you agree; DECLINE stops sign-up without creating an account.
 
@@ -27,6 +27,9 @@ Welcome to Preferans! Please read these terms to the end before creating an acco
 - Do not team up with another player against any other player, whether by phone, through another app, with hints in your messages or by sitting in the same room.
 - Do not use bots, scripts or any program that plays for you or advises you during a game.
 - Friends’ parties play with three or four players. Use ADD BOT in the lobby to play with a friend and one built-in bot, or alone with two; parties with bots have three participants. Games with a built-in bot are practice, are not saved and do not affect rating, league or ladder position.
+- In open practice play, a bot may show its cards and offer to finish the deal with the result of optimal play. Bots can make and answer these offers with each other. If a human is the declarer or an active whister, the bots need that player's agreement to settle between themselves. Everyone at the table can see the offer and its outcome.
+- Bots use only information available to their own seats. A bot declarer accepts an offer that is at least as good as the result it expects from play: more tricks in a regular contract, or fewer in misère. A defender can make only one offer per turn to a bot declarer.
+- When a declarer offers to finish a deal, a whister can decline and block further offers from that declarer for the rest of the deal; when a whister offers, the declarer can decline and block further offers from defenders for the rest of the deal. The table sees that choice; it does not carry over to the next deal.
 - Do not exploit bugs. If you find one, report it instead (see section 9).
 - Do not manipulate the ladder: no arranged results, no losing on purpose, no playing against your own accounts.
 

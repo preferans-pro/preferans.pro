@@ -518,10 +518,14 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const TableId tableId,
     const std::span<const CardName> lastTrick,
     const std::span<const std::pair<PlayerId, int>> playersTakenTricks,
-    const std::span<const std::pair<PlayerId, int>> playersCardsLeft) -> std::string
+    const std::span<const std::pair<PlayerId, int>> playersCardsLeft,
+    const bool declarerOffersBlocked,
+    const bool defenderOffersBlocked) -> std::string
 {
     PREF_DD(tableId, lastTrick, playersTakenTricks, playersCardsLeft);
     auto result = GameState{};
+    result.set_declarer_offers_blocked(declarerOffersBlocked);
+    result.set_defender_offers_blocked(defenderOffersBlocked);
     for (const auto& card : lastTrick) { result.add_last_trick(card); }
     for (const auto& [playerId, tricksTaken] : playersTakenTricks) {
         auto* tricks = result.add_taken_tricks();

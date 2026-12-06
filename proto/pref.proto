@@ -536,6 +536,7 @@ message MakeOffer {
     string player_id = 1;
     Offer offer = 2;
     int32 tricks = 3;
+    bool decline_for_deal = 4; // declines the current offer and blocks further offers from that side for the rest of the deal
 }
 
 message MiserCards {
@@ -557,6 +558,8 @@ message GameState {
   repeated string last_trick = 1;
   repeated Tricks taken_tricks = 2;
   repeated CardsLeft cards_left = 3;
+  bool declarer_offers_blocked = 4;
+  bool defender_offers_blocked = 5;
 }
 
 // A player asks to pause the running game or to resume it. The player is the one of the connection (the table session),
