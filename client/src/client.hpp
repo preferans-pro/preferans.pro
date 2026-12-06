@@ -579,6 +579,8 @@ enum class GameLang : std::size_t {
     PREF_X(SevenPlayed, "7 (played)", "7 (зіграною)", "7 (сыгранной)")                                                 \
     PREF_X(Music, "Music", "Музика", "Музыка")                                                                          \
     PREF_X(MyMicrophone, "My microphone", "Мій мікрофон", "Мой микрофон")                                              \
+    PREF_X(VoiceChat, "Voice chat", "Голосовий чат", "Голосовой чат")                                                  \
+    PREF_X(SettingNotSaved, "Could not save the setting.", "Не вдалося зберегти налаштування.", "Не удалось сохранить настройку.") \
     PREF_X(VoiceVolume, "Voice volume", "Гучність голосу", "Громкость голоса")                                         \
     PREF_X(VoiceVolumeTitle, "VOICE VOLUME", "ГУЧНІСТЬ ГОЛОСУ", "ГРОМКОСТЬ ГОЛОСА")                                    \
     PREF_X(ToolbarEnterFullscreen, "Enter fullscreen", "На весь екран", "На весь экран") \

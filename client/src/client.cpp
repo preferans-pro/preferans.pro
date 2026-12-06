@@ -85,6 +85,7 @@ constexpr auto PlayerNameStorageKey = "player_name";
 constexpr auto AuthTokenStorageKey = "auth_token";
 constexpr auto MicMutedStorageKey = "mic_muted";
 constexpr auto VoiceMutedStorageKey = "voice_muted";
+constexpr auto VoiceChatStorageKey = "voice_chat";
 
 [[maybe_unused]] [[nodiscard]] auto operator+(const r::Vector2& lhs, const float rhs) -> r::Vector2
 { return Vector2AddValue(lhs, rhs); }
@@ -1020,6 +1021,7 @@ struct SettingsMenu {
     bool showTimeOfDay = true;
     bool music = true;
     bool soundEffects = true;
+    bool voiceChat = false;
     r::Vector2 grabOffset{};
     bool moving{};
     r::Vector2 windowBoxPos = layout::rightColumn(windowBoxW);
@@ -2081,11 +2083,11 @@ struct WindowStack {
 struct Mic {
     std::string status;
     bool isError{};
-    bool isMuted = false;
+    bool isMuted = true;
 };
 
 struct Voice {
-    bool isMuted = false;
+    bool isMuted = true;
 };
 
 inline constexpr auto ToolbarButtonGap = BorderMargin / 5.f;
@@ -2671,6 +2673,7 @@ auto loadCardShineShader() -> void
 auto initAudioEngine() -> void;
 auto syncAudioPeers() -> void;
 auto teardownAudioEngine() -> void;
+bool voiceSignalingReady = false;
 [[nodiscard]] auto isTalonDiscardSelected(CardNameView name) -> bool;
 [[nodiscard]] auto sideHandGapY(int cardCount, int tricksTaken) -> float;
 auto removeCardsFromHand(Player& player, const std::vector<CardNameView>& cardNames) -> void;
@@ -2691,7 +2694,7 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
 }
 
 [[nodiscard]] auto voiceAvailable() -> bool
-{ return ctx().hasSubscription and not isPractice(); }
+{ return ctx().hasSubscription and not isPractice() and ctx().settingsMenu.voiceChat; }
 
 [[nodiscard]] auto phrasesAvailable() -> bool
 { return not isPractice() or hasOtherHuman(); }
@@ -4982,7 +4985,12 @@ auto sendSpeechBubble(const std::string& text) -> void
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
 {
     PREF_DD(toPlayerId, kind, data);
-    if (not voiceAvailable() or toPlayerId == ctx().myPlayerId) { return; }
+    if (not ctx().hasSubscription
+        or isPractice()
+        or (not ctx().settingsMenu.voiceChat and kind != "bye")
+        or toPlayerId == ctx().myPlayerId) {
+        return;
+    }
     sendMessage(ctx().ws, makeMessage(makeAudioSignal(ctx().myPlayerId, toPlayerId, kind, data)));
 }
 
@@ -5125,9 +5133,10 @@ auto finishLogin(auto& response) -> void
     sendFriendsRequest();
     ctx().friendsPanel.requestedAt = ctx().window.GetTime();
     ctx().isLoginInProgress = false;
+    voiceSignalingReady = true;
     if (voiceAvailable()) {
         initAudioEngine();
-    } else if (isPractice()) {
+    } else {
         teardownAudioEngine();
     }
     if (ctx().isGameStarted) { playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused); }
@@ -6132,9 +6141,13 @@ auto handlePartyState(const Message& msg) -> void
         ctx().phrasesMenu.isVisible = false;
         ctx().phrasesMenu.text.clear();
         teardownAudioEngine();
-    } else if (wasPractice) {
-        ctx().gameOverWindow = {};
-        if (voiceAvailable()) { initAudioEngine(); }
+    } else {
+        if (wasPractice) { ctx().gameOverWindow = {}; }
+        if (voiceAvailable()) {
+            if (wasPractice) { initAudioEngine(); }
+        } else {
+            teardownAudioEngine();
+        }
     }
     if (not addedBot) { ctx().friendsPanel.invited.clear(); }
     sendFriendsRequest();
@@ -6988,6 +7001,16 @@ auto handleAudioSignal(const Message& msg) -> void
 {
     const auto signal = makeMethod<AudioSignal>(msg);
     if (not signal or not voiceAvailable()) { return; }
+    // Apply the same wire limits before even copying a signal into the pre-init queue.
+    if (signal->data().size() > 65536
+        or signal->from_player_id().size() > 128
+        or (signal->kind() != "offer"
+            and signal->kind() != "answer"
+            and signal->kind() != "candidate"
+            and signal->kind() != "ready"
+            and signal->kind() != "bye")) {
+        return;
+    }
     // clang-format off
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
@@ -6995,11 +7018,13 @@ auto handleAudioSignal(const Message& msg) -> void
         {
             if (!Module.prefAudio) {
                 Module.prefAudioPendingSignals = Module.prefAudioPendingSignals || [];
-                Module.prefAudioPendingSignals.push({
-                    from: UTF8ToString($0),
-                    kind: UTF8ToString($1),
-                    data: UTF8ToString($2),
-                });
+                if (Module.prefAudioPendingSignals.length < 256) {
+                    Module.prefAudioPendingSignals.push({
+                        from: UTF8ToString($0),
+                        kind: UTF8ToString($1),
+                        data: UTF8ToString($2),
+                    });
+                }
                 return;
             }
             Module.prefAudio.handleSignal(
@@ -7417,6 +7442,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     PREF_I("wasClean: {}, code: {}, reason: {}", e->wasClean, getCloseReason(e->code), e->reason);
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
+    voiceSignalingReady = false;
+    teardownAudioEngine();
     ctx().lobbyAction = Context::LobbyAction::None;
     ctx().practiceReplay = {};
     std::erase_if(ctx().friendsPanel.invited, [](const auto& entry) {
@@ -15246,11 +15273,7 @@ auto toggleMic() -> void
     }, ctx().microphone.isMuted);
 #pragma GCC diagnostic pop
     // clang-format on
-    if (ctx().microphone.isMuted) {
-        saveToLocalStorage(MicMutedStorageKey, "true");
-    } else {
-        removeFromLocalStorage(MicMutedStorageKey);
-    }
+    saveToLocalStorage(MicMutedStorageKey, ctx().microphone.isMuted ? "true" : "false");
 }
 
 inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
@@ -15620,11 +15643,7 @@ auto toggleVoice() -> void
     }, ctx().voice.isMuted);
 #pragma GCC diagnostic pop
     // clang-format on
-    if (ctx().voice.isMuted) {
-        saveToLocalStorage(VoiceMutedStorageKey, "true");
-    } else {
-        removeFromLocalStorage(VoiceMutedStorageKey);
-    }
+    saveToLocalStorage(VoiceMutedStorageKey, ctx().voice.isMuted ? "true" : "false");
 }
 
 auto drawVoiceButton() -> void
@@ -16665,7 +16684,10 @@ auto drawSettingsMenu() -> void
     const auto lang = nextPanel(choiceH);
     const auto scheme = nextPanel(SchemeListH);
     const auto deck = nextPanel(choiceH + DeckSampleH);
-    const auto other = nextPanel(switchH * 3.f + 4.f);
+    const auto isLoggedIn = ctx().isLoggedIn;
+    const auto showVoiceChat = isLoggedIn and ctx().hasSubscription;
+    const auto otherRows = showVoiceChat ? 4 : 3;
+    const auto other = nextPanel(switchH * static_cast<float>(otherRows) + 2.f * static_cast<float>(otherRows - 1));
     const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
     menu.windowBox = r::Rectangle{pos.x, pos.y, SettingsMenu::windowBoxW, profile.y + profile.height + Pad - pos.y};
     if (drawChrome(
@@ -16680,7 +16702,6 @@ auto drawSettingsMenu() -> void
     const auto schemeChoice = drawSchemeList(
         drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
     // the deck, the time of day and the sound effects are of the game: disabled until a player logs in, as PROFILE is
-    const auto isLoggedIn = ctx().isLoggedIn;
     const auto deckChoice = drawChoices(
         drawPanel(deck, GameText::Deck, palette),
         decks,
@@ -16714,6 +16735,37 @@ auto drawSettingsMenu() -> void
         } else {
             saveToLocalStorage("sound_effects", "false");
             ctx().sound.withoutSoundEffects();
+        }
+    }
+    if (showVoiceChat) {
+        const auto voiceRow = r::Rectangle{toggles.x, toggles.y + (switchH + 2.f) * 3.f, toggles.width, switchH};
+        r::Rectangle{toggles.x + 8.f, toggles.y + switchH * 3.f + 4.f, toggles.width - 16.f, 2.f}.Draw(palette.line);
+        if (drawSwitch(voiceRow, GameText::VoiceChat, menu.voiceChat)) {
+            if (menu.voiceChat) {
+                if (voiceAvailable()) { initAudioEngine(); }
+            } else {
+                teardownAudioEngine();
+            }
+            const auto key = fmt::format("{}{}", LocalStoragePrefix, VoiceChatStorageKey);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+            const auto saved = EM_ASM_INT(
+                {
+                    try {
+                        localStorage.setItem(UTF8ToString($0), $1 ? 'true' : 'false');
+                        return 1;
+                    } catch (error) {
+                        console.warn('Cannot save voice setting', error);
+                        return 0;
+                    }
+                },
+                key.c_str(),
+                menu.voiceChat);
+            if (not saved) {
+                const auto warning = ctx().localizeText(GameText::SettingNotSaved);
+                EM_ASM({ window.alert(UTF8ToString($0)); }, warning.c_str());
+            }
+#pragma GCC diagnostic pop
         }
     }
 
@@ -18296,6 +18348,9 @@ auto syncAudioPeers() -> void
 
 auto teardownAudioEngine() -> void
 {
+    ctx().voiceVolumeMenu.hide();
+    ctx().microphone.isError = false;
+    ctx().microphone.status.clear();
     // clang-format off
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
@@ -18312,7 +18367,7 @@ auto teardownAudioEngine() -> void
 auto initAudioEngine() -> void
 {
     PREF_D();
-    if (std::empty(ctx().myPlayerId)) { return; }
+    if (std::empty(ctx().myPlayerId) or not voiceSignalingReady) { return; }
     const auto peersJson = peerIdsAsJson();
     // clang-format off
 #pragma GCC diagnostic push
@@ -18323,14 +18378,20 @@ auto initAudioEngine() -> void
         if (!Module.prefAudio) {
             Module.prefAudio = (function (selfId, micMuted, voiceMuted) {
                 const peers = new Map();
-                const peerVolumes = new Map();
-                let micVolume = 100;
+                const remoteReady = new Map();
+                const signalQueues = new Map();
+                const MaxPendingSignals = 256;
+                const MaxPendingCandidates = 128;
+                const MaxSignalSize = 65536;
+                const peerVolumes = Module.prefVoicePeerVolumes ||= new Map();
+                let micVolume = Module.prefVoiceMicVolume ?? 100;
                 let capture = null;
                 let rawMic = null;
                 let gainInput = null;
                 let micGain = null;
                 let adjustedMic = null;
                 let closed = false;
+                let micSettled = false;
                 let desiredPeers = new Set();
 
                 function log(...args) {
@@ -18470,11 +18531,17 @@ auto initAudioEngine() -> void
                     let entry;
                     try {
                         const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-                        entry = {pc};
+                        const generation = Array.from(crypto.getRandomValues(new Uint32Array(4)),
+                            value => value.toString(16).padStart(8, '0')).join('');
+                        entry = {pc, generation, remoteGeneration: remoteReady.get(remoteId),
+                            candidates: []};
                         peers.set(remoteId, entry);
                         const isCurrent = () => peers.get(remoteId) === entry;
                         pc.onicecandidate = ev => {
-                            if (isCurrent() && ev.candidate) { send(remoteId, 'candidate', JSON.stringify(ev.candidate)); }
+                            if (isCurrent() && ev.candidate) {
+                                send(remoteId, 'candidate', JSON.stringify({...ev.candidate.toJSON(),
+                                    prefSource: entry.generation, prefTarget: entry.remoteGeneration}));
+                            }
                         };
                         pc.ontrack = ev => {
                             if (!isCurrent() || ev.track.kind !== 'audio' || entry.audio) { return; }
@@ -18490,7 +18557,7 @@ auto initAudioEngine() -> void
                         pc.onconnectionstatechange = () => {
                             if (!isCurrent() || !['failed', 'closed', 'disconnected'].includes(pc.connectionState)) { return; }
                             closePeer(remoteId);
-                            setTimeout(() => { if (desiredPeers.has(remoteId)) { void ensurePeer(remoteId); } }, 1000);
+                            setTimeout(() => { if (desiredPeers.has(remoteId)) { scheduleStart(remoteId); } }, 1000);
                         };
                         // Signals wait for the same connection and its outgoing track.
                         entry.ready = (async () => {
@@ -18504,8 +18571,12 @@ auto initAudioEngine() -> void
                             entry.sender = pc.addTrack(entry.targetTrack, stream);
                             if (selfId < remoteId) {
                                 const offer = await pc.createOffer();
+                                if (!isCurrent()) { return null; }
                                 await pc.setLocalDescription(offer);
-                                if (isCurrent()) { send(remoteId, 'offer', JSON.stringify(offer)); }
+                                if (isCurrent()) { send(remoteId, 'offer', JSON.stringify({...offer,
+                                    prefSource: entry.generation, prefTarget: entry.remoteGeneration})); }
+                            } else if (isCurrent()) {
+                                send(remoteId, 'ready', JSON.stringify({generation: entry.generation}));
                             }
                             return isCurrent() ? pc : null;
                         })().catch(error => {
@@ -18522,53 +18593,180 @@ auto initAudioEngine() -> void
                     }
                 }
 
-                async function handleSignal(from, kind, data) {
+                async function handleSignal(from, kind, payload) {
+                    if (!desiredPeers.has(from)) { return; }
                     const pc = await ensurePeer(from);
                     if (!pc) { return; }
+                    const entry = peers.get(from);
+                    if (!entry || entry.pc !== pc) { return; }
+                    if (payload.prefTarget && payload.prefTarget !== entry.generation) { return; }
+                    if (kind === 'offer' && payload.prefSource) {
+                        // A new client waits for our ready; an initial untargeted offer can be stale.
+                        if (!payload.prefTarget) {
+                            if (selfId > from) {
+                                send(from, 'ready', JSON.stringify({generation: entry.generation}));
+                            }
+                            return;
+                        }
+                        if (entry.remoteGeneration && entry.remoteGeneration !== payload.prefSource) {
+                            closePeer(from);
+                            scheduleStart(from); // advertise the replacement generation
+                            return;
+                        }
+                        entry.remoteGeneration = payload.prefSource;
+                    } else if (payload.prefSource && entry.remoteGeneration
+                        && payload.prefSource !== entry.remoteGeneration) { return; }
                     if (kind === 'offer') {
-                        await pc.setRemoteDescription(JSON.parse(data));
+                        if (pc.signalingState !== 'stable' || pc.currentRemoteDescription) { return; }
+                        await pc.setRemoteDescription(payload);
+                        if (peers.get(from) !== entry) { return; }
+                        for (const candidate of entry.candidates.splice(0)) {
+                            if (!candidate.prefSource || candidate.prefSource === entry.remoteGeneration) {
+                                await pc.addIceCandidate(candidate);
+                            }
+                        }
                         const answer = await pc.createAnswer();
+                        if (peers.get(from) !== entry) { return; }
                         await pc.setLocalDescription(answer);
-                        send(from, 'answer', JSON.stringify(answer));
+                        if (peers.get(from) === entry) { send(from, 'answer', JSON.stringify({...answer,
+                            prefSource: entry.generation, prefTarget: entry.remoteGeneration})); }
                         return;
                     }
                     if (kind === 'answer') {
-                        if (!pc.currentRemoteDescription) {
-                            await pc.setRemoteDescription(JSON.parse(data));
+                        if (!pc.currentRemoteDescription && pc.signalingState === 'have-local-offer') {
+                            entry.remoteGeneration = payload.prefSource || entry.remoteGeneration;
+                            await pc.setRemoteDescription(payload);
+                            if (peers.get(from) !== entry) { return; }
+                            for (const candidate of entry.candidates.splice(0)) {
+                                if (!candidate.prefSource || candidate.prefSource === entry.remoteGeneration) {
+                                    await pc.addIceCandidate(candidate);
+                                }
+                            }
                         }
                         return;
                     }
                     if (kind === 'candidate') {
                         try {
-                            await pc.addIceCandidate(JSON.parse(data));
+                            if (!pc.remoteDescription) {
+                                if (entry.candidates.length < MaxPendingCandidates) { entry.candidates.push(payload); }
+                            }
+                            else { await pc.addIceCandidate(payload); }
                         } catch (e) {
                             log('Failed to add candidate', e);
                         }
                     }
                 }
 
+                // One worker per peer, even across resets. A pending browser operation cannot accumulate
+                // detached promise chains when ready/bye repeatedly replaces the peer.
+                function queueFor(id) {
+                    let queue = signalQueues.get(id);
+                    if (!queue) {
+                        queue = {items: [], running: false};
+                        signalQueues.set(id, queue);
+                    }
+                    return queue;
+                }
+                function pump(id, queue) {
+                    if (queue.running || closed || !micSettled) { return; }
+                    queue.running = true;
+                    void (async () => {
+                        while (!closed && desiredPeers.has(id) && queue.items.length) {
+                            const item = queue.items.shift();
+                            try {
+                                if (item.kind === 'start') { await ensurePeer(id); }
+                                else { await handleSignal(id, item.kind, item.payload); }
+                            } catch (error) { if (!closed) { log('Voice signal failed', error); } }
+                        }
+                        queue.running = false;
+                        if (!desiredPeers.has(id) && signalQueues.get(id) === queue) { signalQueues.delete(id); }
+                    })();
+                }
+                function scheduleStart(id) {
+                    if (closed || !desiredPeers.has(id)) { return; }
+                    const queue = queueFor(id);
+                    if (!queue.items.some(item => item.kind === 'start')) { queue.items.unshift({kind: 'start'}); }
+                    pump(id, queue);
+                }
                 function setPeers(ids) {
                     desiredPeers = new Set(ids);
-                    desiredPeers.forEach(id => { void ensurePeer(id); });
+                    desiredPeers.forEach(id => { if (!peers.has(id)) { scheduleStart(id); } });
                     for (const id of peers.keys()) { if (!desiredPeers.has(id)) { closePeer(id); } }
+                    for (const [id, queue] of signalQueues) {
+                        if (!desiredPeers.has(id)) {
+                            queue.items.length = 0;
+                            remoteReady.delete(id);
+                            if (!queue.running) { signalQueues.delete(id); }
+                        }
+                    }
                 }
 
                 function close() {
                     closed = true;
-                    setPeers([]);
-                    gestureEvents.forEach(event => window.removeEventListener(event, onAudioGesture, true));
-                    if (audioContext) {
-                        audioContext.close().catch(error => log('Cannot close voice audio', error));
-                    }
+                    const remoteIds = [...peers.keys()];
+                    desiredPeers.clear();
+                    for (const queue of signalQueues.values()) { queue.items.length = 0; }
                     capture?.getTracks().forEach(track => track.stop());
                     gainInput?.stop();
                     adjustedMic?.stop();
+                    for (const remoteId of remoteIds) {
+                        try { closePeer(remoteId); } catch (error) { log('Cannot close voice peer', error); }
+                    }
+                    gestureEvents.forEach(event => window.removeEventListener(event, onAudioGesture, true));
+                    if (audioContext) {
+                        try { audioContext.close().catch(error => log('Cannot close voice audio', error)); }
+                        catch (error) { log('Cannot close voice audio', error); }
+                    }
+                    for (const remoteId of remoteIds) {
+                        try { send(remoteId, 'bye', '{}'); } catch (error) { log('Cannot send voice shutdown', error); }
+                    }
                 }
+
+                // Do not create a peer/worker for each occupant while permission is pending.
+                localStream.then(() => {
+                    if (closed) { return; }
+                    micSettled = true;
+                    for (const [id, queue] of signalQueues) { pump(id, queue); }
+                });
 
                 return {
                     setPeers,
                     handleSignal: (from, kind, data) => {
-                        handleSignal(from, kind, data).catch(error => { if (!closed) { log('Voice signal failed', error); } });
+                        if (closed || !desiredPeers.has(from) || typeof data !== 'string'
+                            || data.length > MaxSignalSize
+                            || !['offer', 'answer', 'candidate', 'ready', 'bye'].includes(kind)) { return; }
+                        let payload;
+                        try { payload = JSON.parse(data); } catch { return; }
+                        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { return; }
+                        const validGeneration = value => value === undefined
+                            || (typeof value === 'string' && /^[0-9a-f]{32}$/.test(value));
+                        if (!validGeneration(payload.prefSource) || !validGeneration(payload.prefTarget)) { return; }
+                        if ((kind === 'offer' || kind === 'answer')
+                            && (payload.type !== kind || typeof payload.sdp !== 'string')) { return; }
+                        if (kind === 'candidate' && typeof payload.candidate !== 'string') { return; }
+                        if (kind === 'bye') {
+                            closePeer(from);
+                            const queue = signalQueues.get(from);
+                            if (queue) { queue.items.length = 0; }
+                            remoteReady.delete(from);
+                            return;
+                        }
+                        if (kind === 'ready') {
+                            if (!(selfId < from)) { return; }
+                            const generation = payload.generation;
+                            if (!validGeneration(generation)) { return; }
+                            if (!generation || remoteReady.get(from) === generation) { return; }
+                            remoteReady.set(from, generation);
+                            closePeer(from);
+                            const queue = signalQueues.get(from);
+                            if (queue) { queue.items.length = 0; }
+                            scheduleStart(from);
+                            return;
+                        }
+                        const queue = queueFor(from);
+                        if (queue.items.length >= MaxPendingSignals) { return; }
+                        queue.items.push({kind, payload});
+                        pump(from, queue);
                     },
                     close,
                     getMicVolume: () => micVolume,
@@ -18581,6 +18779,7 @@ auto initAudioEngine() -> void
                             resumeMicGain();
                         }
                         micVolume = volume;
+                        Module.prefVoiceMicVolume = volume;
                         updateMic();
                     },
                     setMicMuted: mute => { micMuted = mute; updateMicMute(); },
@@ -19613,12 +19812,26 @@ int main(const int argc, const char* const argv[])
     pref::loadFromLocalStoragePlayerId();
     pref::loadFromLocalStorageAuthToken();
     pref::loadFromLocalStoragePlayerName();
-    ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) == "true";
-    ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) == "true";
+    ctx.microphone.isMuted = pref::loadFromLocalStorage(pref::MicMutedStorageKey) != "false";
+    ctx.voice.isMuted = pref::loadFromLocalStorage(pref::VoiceMutedStorageKey) != "false";
     ctx.settingsMenu.showPingAndFps = not std::empty(pref::loadFromLocalStorage("show_ping_and_fps"));
     ctx.settingsMenu.showTimeOfDay = std::empty(pref::loadFromLocalStorage("show_time_of_day"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
     ctx.settingsMenu.soundEffects = std::empty(pref::loadFromLocalStorage("sound_effects"));
+    const auto voiceKey = fmt::format("{}{}", pref::LocalStoragePrefix, pref::VoiceChatStorageKey);
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    ctx.settingsMenu.voiceChat = EM_ASM_INT({
+        try {
+            return localStorage.getItem(UTF8ToString($0)) === 'true' ? 1 : 0;
+        } catch (error) {
+            console.warn('Cannot read voice setting', error);
+            return 0;
+        }
+    }, voiceKey.c_str()) != 0;
+#pragma GCC diagnostic pop
+    // clang-format on
     const auto args = docopt::docopt(pref::usage, {std::next(argv), std::next(argv, argc)});
     ctx.url = args.at("--url").asString();
     const auto lang = pref::loadFromLocalStorage("language");

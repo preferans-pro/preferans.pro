@@ -21,8 +21,11 @@ played in the browser and written in C++26.
 - The server is a native binary on Boost.Asio/Beast and stdexec, built against installed packages (`find_package`).
 - They exchange protobuf messages over a WebSocket, each wrapped in a `Message { method, payload }` envelope
   (`proto/pref.proto`; protobuf-lite in the client) whose method is the type name of the payload.
-- Voice chat is WebRTC between the browsers. The server only relays their SDP/ICE as `AudioSignal` messages
-  (`offer`, `answer`, `candidate`, with JSON payloads).
+- Voice chat is WebRTC between the browsers. The server relays JSON `AudioSignal` messages: `offer`, `answer` and
+  `candidate` carry SDP/ICE, `ready` advertises a receiving peer's current connection generation, and `bye` closes
+  the peer when voice stops. The generation on SDP/ICE keeps delayed signals from affecting a replacement
+  connection. After deploying the voice toggle, have players reload any game pages left open before testing or
+  relying on in-game voice restarts: the older client does not understand `ready` or `bye`.
 
 | Path | Contents |
 |---|---|
@@ -42,6 +45,8 @@ played in the browser and written in C++26.
 ## Commands
 
 Run them from the repository root.
+
+Run `node tests/test_voice_engine.js` for the client voice lifecycle checks with simulated WebRTC and media devices.
 
 | Task | Command |
 |---|---|
