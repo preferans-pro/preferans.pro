@@ -34,6 +34,25 @@ namespace pref::bot {
     return defendersTotal >= twoWhistersNeed(level) or defendersFuture == remaining;
 }
 
+// In an all-pass deal there are no trumps: the hand that leads an empty trick takes every remaining trick when each of
+// its cards is higher than every card of its suit that it has not seen (the hands of the others, a closed talon card),
+// so that nobody can overtake it. The talon tricks, which have a talon card to follow, are not led freely.
+[[nodiscard]] inline auto allPassSweepIsCertain(const Play& play) -> bool
+{
+    const auto& p = play.position;
+    if (play.stakes.contract.level != AllPass or p.seat != play.seat or p.played != 0 or p.lead != NoSuit) {
+        return false;
+    }
+    const auto hand = play.knowledge.known[static_cast<std::size_t>(play.seat)];
+    if (hand == 0) { return false; }
+    for (auto suit = 0; suit < 4; ++suit) {
+        const auto mine = hand & suitCards(suit);
+        const auto unseen = play.knowledge.unknown & suitCards(suit);
+        if (mine != 0 and unseen != 0 and lowest(mine) <= highest(unseen)) { return false; }
+    }
+    return true;
+}
+
 namespace detail {
 
 [[nodiscard]] inline auto defenderLeaderSweepsAll(

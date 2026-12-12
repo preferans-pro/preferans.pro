@@ -980,6 +980,66 @@ TEST_CASE("bot declarer offers require a made contract or a sweep of the remaini
     CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1}));
 }
 
+TEST_CASE("a bot concedes an all-pass deal only when no card of its hand can be overtaken", "[bot]")
+{
+    // The bot (seat 0) leads an empty trick of an all-pass deal; what it doesn't hold and hasn't seen out is unknown.
+    auto play = Play{};
+    play.stakes.contract.level = AllPass;
+    play.seat = 0;
+    play.position.seat = 0;
+    play.position.trickNo = 2;
+    const auto hold = [&](const Cards hand, const Cards unknown) {
+        play.knowledge.known[0] = hand;
+        play.knowledge.unknown = unknown;
+    };
+    const auto kingQueenOfSpades = cards({"king_of_spades", "queen_of_spades"});
+
+    hold(cards({"ace_of_spades", "ace_of_hearts"}), cards({"king_of_spades", "7_of_hearts", "king_of_hearts"}));
+    CHECK(allPassSweepIsCertain(play));
+
+    // an unseen card above one of its own, in any suit it holds, may take a trick
+    hold(cards({"ace_of_spades", "king_of_hearts"}), cards({"queen_of_spades", "ace_of_hearts", "7_of_clubs"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    hold(cards({"ace_of_spades", "7_of_hearts"}), cards({"king_of_spades", "8_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // an unseen ace of a suit the bot doesn't hold says nothing: only the unseen cards of its own suits count
+    hold(cards({"queen_of_spades", "ace_of_hearts"}), cards({"jack_of_spades", "king_of_hearts", "ace_of_clubs"}));
+    CHECK(allPassSweepIsCertain(play));
+
+    // a suit that nobody else can hold any more needs no top card (7♠ here), and a suit the bot has none of is never
+    // led
+    hold(cards({"7_of_spades", "ace_of_hearts"}), cards({"king_of_hearts", "ace_of_clubs"}));
+    CHECK(allPassSweepIsCertain(play));
+    hold(cards({"7_of_spades", "8_of_spades"}), kingQueenOfSpades);
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    hold(cards({"ace_of_hearts"}), cards({"king_of_hearts"}));
+    CHECK(allPassSweepIsCertain(play));
+
+    // nothing to take
+    hold(0, cards({"king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+
+    // the other situations are not a free lead
+    hold(cards({"ace_of_spades", "ace_of_hearts"}), cards({"king_of_spades"}));
+    REQUIRE(allPassSweepIsCertain(play));
+    auto talonTrick = play;
+    talonTrick.position.lead = suitOf(encode("9_of_clubs")); // the talon card of the first tricks sets the suit
+    CHECK_FALSE(allPassSweepIsCertain(talonTrick));
+    auto midTrick = play;
+    midTrick.position.played = 1;
+    midTrick.position.lead = suitOf(encode("9_of_clubs"));
+    CHECK_FALSE(allPassSweepIsCertain(midTrick));
+    auto notLeading = play;
+    notLeading.position.played = 1; // cards of the trick are down while the lead says nothing yet: still not free
+    CHECK_FALSE(allPassSweepIsCertain(notLeading));
+    auto otherSeatToMove = play;
+    otherSeatToMove.position.seat = 1;
+    CHECK_FALSE(allPassSweepIsCertain(otherSeatToMove));
+    auto contract = play;
+    contract.stakes.contract.level = 7;
+    CHECK_FALSE(allPassSweepIsCertain(contract));
+}
+
 TEST_CASE("a bot offers an exact optimal continuation with visible hands", "[bot]")
 {
     auto play = Play{};

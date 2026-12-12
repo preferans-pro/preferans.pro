@@ -642,11 +642,10 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarOfferDealFinished, "Deal over", "Роздачу завершено", "Сдача закончилась") \
     PREF_X(ToolbarOfferBeforePlay, "Card play hasn't started", "Розіграш ще не почався", "Розыгрыш ещё не начался") \
     PREF_X(ToolbarOfferPending, "Offer pending", "Очікується відповідь", "Ожидается ответ") \
-    PREF_X(ToolbarOfferSoloPractice, "Solo practice only", "Лише в одиночному тренуванні", "Только в одиночной тренировке") \
     PREF_X(ToolbarOfferWait, "Wait for play to resume", "Зачекайте на продовження гри", "Дождитесь продолжения игры") \
     PREF_X(ToolbarOfferClosedPlay, "Open play or passing only", "Лише відкрита гра чи розпаси", "Только открытая игра или распасы") \
+    PREF_X(ToolbarOfferMiserFirstLead, "Wait for the first card of the misère", "Зачекайте на перший хід у мізері", "Дождитесь первого хода в мизере") \
     PREF_X(ToolbarOfferNotPlaying, "Declarer or active whister only", "Лише розігрувач або активний вістуючий", "Только разыгрывающий или активный вистующий") \
-    PREF_X(ToolbarOfferPracticeOpponents, "Offer unavailable with these practice seats", "З таким складом тренувального столу пропозиція недоступна", "При таком составе тренировочного стола предложение недоступно") \
     PREF_X(ToolbarOfferNextTurn, "Try again on your next turn", "Спробуйте ще раз у свій наступний хід", "Попробуйте снова в свой следующий ход") \
     PREF_X(ToolbarOfferNotTurn, "Not your turn", "Не ваш хід", "Не ваш ход") \
     PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \

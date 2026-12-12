@@ -563,6 +563,11 @@ message GameState {
   bool declarer_offers_blocked = 4;
   bool defender_offers_blocked = 5;
   bool decision_odds_enabled = 6;
+  // Only in the state a reconnecting player gets: whether they have proposed an offer on the turn that goes on (they may
+  // propose once a turn), which their client has lost. Absent in every other state.
+  bool offered_this_turn = 7;
+  // Likewise only for a reconnecting player: their proposal has shown their hand to the others in this deal.
+  bool hand_revealed = 8;
 }
 
 // A player asks to pause the running game or to resume it. The player is the one of the connection (the table session),

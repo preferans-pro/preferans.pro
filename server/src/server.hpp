@@ -98,6 +98,8 @@ struct Player {
     bool isLeaving{};
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
+    bool offeredThisTurn{};
+    bool handRevealed{}; // a proposal of this declarer has shown their hand to the others in this deal
 
     auto clear() -> void
     {
@@ -110,6 +112,8 @@ struct Player {
         readyCheckState = ReadyCheckState::NOT_REQUESTED;
         offer = Offer::NO_OFFER;
         offerTricks = 0;
+        offeredThisTurn = false;
+        handRevealed = false;
     }
 };
 
@@ -377,8 +381,6 @@ struct Table : std::enable_shared_from_this<Table> {
         declarerOffersBlocked = false;
         defenderOffersBlocked = false;
         practiceOffer.reset();
-        practiceDefenderOfferedThisTurn = false;
-        botOfferedAt.reset();
         practiceRevealedPlayer.clear();
         for (auto&& [_, p] : players) { p.clear(); }
     }
@@ -488,11 +490,10 @@ struct Table : std::enable_shared_from_this<Table> {
     struct PracticeOffer {
         MakeOffer request;
         std::array<int, NumberOfPlayers> tricks;
+        std::vector<Player::Id> waiting; // humans who still need to accept
+        std::vector<MakeOffer> accepted; // replies already sent (replayed on reconnect)
     };
     std::optional<PracticeOffer> practiceOffer; // a proposed split still waiting for a human reply
-    bool practiceDefenderOfferedThisTurn{}; // a human already proposed to the bot declarer on this card turn
-    std::optional<std::pair<bool, std::size_t>>
-        botOfferedAt; // whether the bot declared, and how many cards its opponents had played
     Player::Id practiceRevealedPlayer;
     bool practiceOfferBusy{}; // evaluating a human proposal or settling an accepted offer
     bool isTrustCheckTieBreakPending{};

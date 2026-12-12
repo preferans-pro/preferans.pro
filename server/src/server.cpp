@@ -339,18 +339,6 @@ auto restartTrustCheckDecision(Table& table, const Player::IdView secondDefender
     return {table.players.at(w0), table.players.at(w1)};
 }
 
-[[nodiscard]] auto getOneOrTwoWhisters(Table& table) -> std::vector<std::reference_wrapper<Player>>
-{
-    const auto passers = getTwoPassers(table);
-    auto result = passers // clang-format off
-        | rv::filter([](const std::string_view choice) {
-            return std::ranges::contains_subrange(choice, std::string_view{PREF_WHIST});
-        }, &Player::whistingChoice)
-        | rng::to_vector; // clang-format on
-    assert(not std::empty(result) and std::size(result) <= 2);
-    return result;
-}
-
 // The connection of `session` takes the seat of the player over from their previous one. If the seat was waiting for
 // the player (the connection of the previous session was gone), the others are told that they are back at once,
 // before anything is waited for: a newer connection may take the seat over meanwhile, and it finds nothing to tell.
@@ -577,7 +565,6 @@ auto reconnectPlayer(
     }
     // TODO: combine all the messages in a batch
     // TODO: send SpeechBubble after reconnection
-    // TODO: send Offer after reconnection
     co_await sendLadderToOne(table, ch);
     // the player may have left or come back with one more connection while the shared state was asked
     if (not table.isSeated(session) or table.stage == GameStage::UNKNOWN) { co_return; }
@@ -696,10 +683,49 @@ auto reconnectPlayer(
         co_await sendToOne(ch, makeScoreSheetState(table.scoreSheet, table.lastDealMmr, table.lastDealScoreSheet));
     }
     if (not stillPlaying()) { co_return; }
-    co_await sendGameState(table, ch);
-    if (stillPlaying() and table.practiceOffer) {
-        sendToPracticePlayer(
-            table, table.player(playerId), makeMessage(table.practiceOffer->request).SerializeAsString());
+    // the client forgets that its player has proposed on this turn already
+    {
+        const auto& self = table.player(playerId);
+        const auto revealed = self.handRevealed or table.practiceRevealedPlayer == playerId;
+        co_await sendGameState(
+            table, ch, OfferMemory{.offeredThisTurn = self.offeredThisTurn, .handRevealed = revealed});
+    }
+    if (not stillPlaying()) { co_return; }
+    if (table.practiceOffer) {
+        const auto& practicePlayer = table.player(playerId);
+        sendToPracticePlayer(table, practicePlayer, makeMessage(table.practiceOffer->request).SerializeAsString());
+        for (const auto& reply : table.practiceOffer->accepted) {
+            sendToPracticePlayer(table, practicePlayer, makeMessage(reply).SerializeAsString());
+        }
+        co_return;
+    }
+    if (table.kind == PartyKind::PRACTICE) { co_return; }
+    // The hands that proposals of this deal have shown to the table, as practice keeps them shown, whether or not a
+    // proposal is pending now (the hand is current: the cards played since are gone from it)
+    auto shown = std::vector<std::pair<Player::Id, Hand>>{};
+    for (const auto& p : players) {
+        if (p.id != playerId and p.handRevealed) { shown.emplace_back(p.id, p.hand | rng::to<Hand>); }
+    }
+    for (const auto& [id, hand] : shown) {
+        co_await sendDealCardsFor(table, ch, id, hand);
+        if (not stillPlaying()) { co_return; }
+    }
+    // A proposal that waits for answers: the request and the answers so far, for the one who comes back to answer it
+    if (rng::none_of(players, equalTo(Offer::OFFER_REQUESTED), &Player::offer)) { co_return; }
+    auto replay = std::vector<std::string>{};
+    for (const auto& p : players) {
+        if (p.offer != Offer::OFFER_REQUESTED and p.offer != Offer::OFFER_ACCEPTED) { continue; }
+        auto offer = MakeOffer{};
+        offer.set_player_id(p.id);
+        offer.set_offer(p.offer);
+        offer.set_tricks(p.offer == Offer::OFFER_REQUESTED ? p.offerTricks : 0);
+        // the request first: the answers refer to it
+        replay.insert(
+            p.offer == Offer::OFFER_REQUESTED ? replay.begin() : replay.end(), makeMessage(offer).SerializeAsString());
+    }
+    for (const auto& payload : replay) {
+        co_await sendToOne(ch, payload);
+        if (not stillPlaying()) { co_return; }
     }
 }
 
@@ -2378,55 +2404,162 @@ auto resetPassGameIfNeeded(Table& table) -> void
         or rng::any_of(players(table), equalTo(PREF_OPENLY), &Player::howToPlayChoice);
 }
 
+// Whom a proposal asks: the declarer's, the active defenders; a defender's, the declarer and the other active defender
+[[nodiscard]] auto offerOpponent(const Player& requester, const Player& other) -> bool
+{
+    if (std::empty(other.bid)) { return false; } // the dealer of a table of four sits out
+    return requester.bid == PREF_PASS ? other.bid != PREF_PASS : isActiveDefender(other);
+}
+
+[[nodiscard]] auto offerNeedsReply(const Player& requester, const Player& other) -> bool
+{
+    return offerOpponent(requester, other)
+        or (requester.id != other.id and isActiveDefender(requester) and isActiveDefender(other));
+}
+
+[[nodiscard]] auto hasBotOfferResponder(Table& table, const Player& requester) -> bool
+{
+    return rng::any_of(players(table), [&](const Player& p) { return p.isBot and offerNeedsReply(requester, p); });
+}
+
+// The remaining tricks as a proposal of `requested` tricks for the declarer splits them: the active defenders share the
+// rest, the first of them in the table order having the odd one. Indexed by the seats of the table order.
+[[nodiscard]] auto negotiatedTableSplit(Table& table, const int requested) -> std::array<int, MaxPlayers>
+{
+    const auto remaining = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
+    const auto declarerTricks = std::clamp(requested, 0, remaining);
+    auto tricks = std::array<int, MaxPlayers>{};
+    auto whisters = 0;
+    for (const auto& id : table.tableOrder) { whisters += static_cast<int>(isActiveDefender(table.player(id))); }
+    auto defensiveTricks = remaining - declarerTricks;
+    for (auto seat = 0uz; seat < std::size(table.tableOrder); ++seat) {
+        const auto& player = table.player(table.tableOrder[seat]);
+        if (std::empty(player.bid)) { continue; }
+        if (player.bid != PREF_PASS) {
+            tricks[seat] = declarerTricks;
+        } else if (isActiveDefender(player) and whisters > 0) {
+            tricks[seat] = (defensiveTricks + whisters - 1) / whisters;
+            defensiveTricks -= tricks[seat];
+            --whisters;
+        }
+    }
+    return tricks;
+}
+
+// Whether `player` may propose now, for every table (friends, matchmaking, practice) and every kind of play: on their
+// own turn only (the active whister also on the passive one's, playing that hand), once per turn, in open play or an
+// all-pass deal, not after "Don't ask again", and with someone to answer.
+[[nodiscard]] auto mayRequestOffer(Table& table, const Player& player, const int tricks) -> bool
+{
+    if (table.stage != GameStage::PLAYING or clockPlayerId(table) != player.id) { return false; }
+    if (table.passGame.now) { return tricks == 0; }
+    if (not isOpenContractPlay(table) or (table.isDeclarerFirstMiserTurn and hasBotOfferResponder(table, player))) {
+        return false;
+    }
+    const auto isDeclarer = player.bid != PREF_PASS;
+    if (isDeclarer ? table.declarerOffersBlocked : table.defenderOffersBlocked) { return false; }
+    if (player.offeredThisTurn or (not isDeclarer and not isActiveDefender(player))) { return false; }
+    const auto remaining = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
+    return tricks >= 0
+        and tricks <= remaining
+        and rng::any_of(players(table), [&](const Player& p) { return offerNeedsReply(player, p); });
+}
+
+// Every player gets the state of the table as it is when it is sent to them. The channels are taken first: a player
+// may leave while a send waits, and the players can't be iterated across it.
+auto sendGameStateToAll(const Table& table) -> task<>
+{
+    const auto channels = players(table) | rv::transform([](const Player& p) { return p.conn.ch; }) | rng::to_vector;
+    for (const auto& ch : channels) { co_await sendGameState(table, ch); }
+}
+
 auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     const auto makeOffer = makeActiveTableMethod<MakeOffer>(table, msg);
-    if (not makeOffer
-        or makeOffer->player_id() != session.playerId
-        or table.stage != GameStage::PLAYING
-        or table.betweenDeals
-        or table.isGameFinishing) {
-        co_return;
-    }
+    if (not makeOffer or makeOffer->player_id() != session.playerId) { co_return; }
     const auto playerId = makeOffer->player_id();
     const auto offerRequest = makeOffer->offer();
     const auto requestedTricks = makeOffer->tricks();
     PREF_D(
         "{}, {}, offer: {}, tricks: {}", PREF_V(table.id), PREF_V(playerId), Offer_Name(offerRequest), requestedTricks);
     auto& player = table.player(playerId);
-    const auto isPassGame = table.passGame.now;
-    if (not isPassGame and not isOpenContractPlay(table)) { co_return; }
-    auto* declarer = isPassGame ? nullptr : &getDeclarer(table);
-    const auto isMiser = declarer != nullptr and declarer->bid.contains(PREF_MIS);
-    const auto isDeclarerOffer = declarer != nullptr and declarer->id == player.id;
-    const auto isOfferBlocked = [&] {
-        return declarer != nullptr and (isDeclarerOffer ? table.declarerOffersBlocked : table.defenderOffersBlocked);
+    // The sender's client may be waiting for an answer, as in practice: a refusal goes to the sender only. The seat is
+    // looked up again: it may be gone after a wait, and then so is the deal, and there is nobody to tell.
+    const auto refuse = [&](const std::string_view why) {
+        const auto it = table.players.find(playerId);
+        if (it == table.players.end()) { return; }
+        PREF_D("{}, {}, offer refused: {}", PREF_V(table.id), PREF_V(playerId), why);
+        notifyGamePauseToOne(table, it->second.conn.ch, playerId, "MakeOffer");
     };
-    if (makeOffer->decline_for_deal()) {
-        if (offerRequest != Offer::OFFER_DECLINED or declarer == nullptr) { co_return; }
-        const auto requesterIt = rng::find_if(players(table), equalTo(Offer::OFFER_REQUESTED), &Player::offer);
-        if (requesterIt == players(table).end()) { co_return; }
-        if (requesterIt->id == declarer->id and isActiveDefender(player)) {
-            table.declarerOffersBlocked = true;
-        } else if (isActiveDefender(*requesterIt) and player.id == declarer->id) {
-            table.defenderOffersBlocked = true;
-        } else {
+    if (table.stage != GameStage::PLAYING or table.betweenDeals or table.isGameFinishing) {
+        refuse("no card play");
+        co_return;
+    }
+    const auto isPassGame = table.passGame.now;
+    const auto isDeclarerOffer = player.bid != PREF_PASS;
+    const auto isOfferBlocked = [&] {
+        return not isPassGame and (isDeclarerOffer ? table.declarerOffersBlocked : table.defenderOffersBlocked);
+    };
+    const auto findRequester
+        = [&] { return rng::find_if(players(table), equalTo(Offer::OFFER_REQUESTED), &Player::offer); };
+    const auto isDealOn = dealGuard(table);
+    if (makeOffer->decline_for_deal() and offerRequest != Offer::OFFER_DECLINED) {
+        refuse("only a decline blocks the proposals");
+        co_return;
+    }
+    auto requesterIsDeclarer = false;
+    if (offerRequest != Offer::OFFER_REQUESTED) {
+        // Only a player who must answer may, and only while a proposal waits for answers
+        const auto requesterIt = findRequester();
+        if (isPassGame
+            or not isOpenContractPlay(table)
+            or (offerRequest != Offer::OFFER_ACCEPTED and offerRequest != Offer::OFFER_DECLINED)
+            or requesterIt == players(table).end()
+            or not offerNeedsReply(*requesterIt, player)
+            or player.offer == Offer::OFFER_ACCEPTED // who has accepted has answered
+            // two defenders who answer each other have no proposals of the other to block
+            or (makeOffer->decline_for_deal() and (requesterIt->bid == PREF_PASS) == (player.bid == PREF_PASS))) {
+            refuse("nothing to answer");
             co_return;
         }
-        for (auto& p : players(table)) {
-            p.offer = Offer::NO_OFFER;
-            p.offerTricks = 0;
-        }
-        co_return co_await forwardToAll(table, msg);
+        requesterIsDeclarer = requesterIt->bid != PREF_PASS;
     }
-    const auto isDealOn = dealGuard(table);
+    if (offerRequest == Offer::OFFER_DECLINED) {
+        if (makeOffer->decline_for_deal()) {
+            (requesterIsDeclarer ? table.declarerOffersBlocked : table.defenderOffersBlocked) = true;
+            for (auto& p : players(table)) {
+                p.offer = Offer::NO_OFFER;
+                p.offerTricks = 0;
+            }
+            co_return co_await forwardToAll(table, msg);
+        }
+        for (auto& p : players(table)) { p.offer = Offer::NO_OFFER; }
+        co_return co_await forwardToAllExcept(table, msg, playerId);
+    }
     if (offerRequest == Offer::OFFER_REQUESTED) {
-        if (isOfferBlocked()) { co_return; }
+        if (not mayRequestOffer(table, player, requestedTricks)) {
+            refuse("not allowed now");
+            co_return;
+        }
+        // Claim the turn's proposal before waiting for anything: a second request meanwhile is refused.
+        player.offeredThisTurn = true;
         if (player.offer != Offer::OFFER_REQUESTED) {
-            if (isDeclarerOffer) { co_await sendDealCardsExcept(table, player.id, player.hand); }
-            if (not isDealOn() or isOfferBlocked()) { co_return; }
-            if (isMiser) { co_await sendMiserCards(table); }
-            if (not isDealOn() or isOfferBlocked()) { co_return; }
+            if (isDeclarerOffer and not isPassGame) {
+                player.handRevealed = true;
+                co_await sendDealCardsExcept(table, player.id, player.hand);
+            }
+            // a deal that is gone has nobody to tell; a block that came meanwhile is told to the sender
+            if (not isDealOn()) { co_return; }
+            if (isOfferBlocked()) {
+                refuse("blocked meanwhile");
+                co_return;
+            }
+            if (not isPassGame and getDeclarer(table).bid.contains(PREF_MIS)) { co_await sendMiserCards(table); }
+            if (not isDealOn()) { co_return; }
+            if (isOfferBlocked()) {
+                refuse("blocked meanwhile");
+                co_return;
+            }
         }
         for (auto& offer :
              players(table) | rv::filter(notEqualTo(playerId), &Player::id) | rv::transform(&Player::offer)) {
@@ -2437,57 +2570,43 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
             const auto remainingTricks = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
             player.tricksTaken += remainingTricks;
             PREF_DD(table.id, playerId, remainingTricks, player.tricksTaken);
-            for (const auto& p : players(table)) { co_await sendGameState(table, p.conn.ch); }
+            // a concession needs no answer: the others are told of it, then of the settlement, as in practice
+            co_await forwardToAllExcept(table, msg, playerId);
+            if (not isDealOn()) { co_return; }
+            co_await sendGameStateToAll(table);
+            if (not isDealOn()) { co_return; }
             co_return co_await finishDeal(table);
         }
-    }
-    if (offerRequest == Offer::OFFER_REQUESTED) {
         // Record the request before forwarding it so a reply can act on it during the broadcast.
         player.offer = offerRequest;
         co_return co_await forwardToAllExcept(table, msg, playerId);
     }
-    if (offerRequest == Offer::OFFER_DECLINED) {
-        for (auto& p : players(table)) { p.offer = Offer::NO_OFFER; }
-        co_return co_await forwardToAllExcept(table, msg, playerId);
-    }
-    if (offerRequest != Offer::OFFER_ACCEPTED) { co_return; }
+    // OFFER_ACCEPTED, recorded before the others are told, so that the answers that follow count it
+    player.offer = Offer::OFFER_ACCEPTED;
     co_await forwardToAllExcept(table, msg, playerId);
     if (not isDealOn()) { co_return; }
-    const auto requesterIt = rng::find_if(players(table), equalTo(Offer::OFFER_REQUESTED), &Player::offer);
+    const auto requesterIt = findRequester();
     if (requesterIt == players(table).end()) { co_return; }
-    player.offer = offerRequest;
-    if (rng::count_if(players(table), equalTo(Offer::OFFER_ACCEPTED), &Player::offer)
-        == std::ssize(getOneOrTwoWhisters(table))) {
-        auto& requester = *requesterIt;
-        const auto remainingTricks = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
-        if (table.areWhistersWhist()) {
-            auto whisters = getOneOrTwoWhisters(table);
-            assert(std::size(whisters) == 2);
-            assert(declarer != nullptr);
-            const auto declarerTricks = std::clamp(requester.offerTricks, 0, remainingTricks);
-            declarer->tricksTaken += declarerTricks;
-            const auto whisterTricks = remainingTricks - declarerTricks;
-            whisters[0].get().tricksTaken += (whisterTricks / 2) + (whisterTricks % 2);
-            whisters[1].get().tricksTaken += whisterTricks / 2;
-            PREF_DD(table.id, remainingTricks, declarerTricks, declarer->tricksTaken, whisterTricks);
-        } else if (isMiser or table.areWhistersPassAndWhist()) {
-            auto& whister = playerByWhistingChoice(table.players, WhistingChoice::Whist);
-            assert(declarer != nullptr);
-            const auto declarerTricks = std::clamp(requester.offerTricks, 0, remainingTricks);
-            declarer->tricksTaken += declarerTricks;
-            whister.tricksTaken += remainingTricks - declarerTricks;
-            PREF_DD(table.id, remainingTricks, declarerTricks, declarer->tricksTaken, whister.tricksTaken);
-        } else {
-            assert(declarer != nullptr);
-            declarer->tricksTaken += remainingTricks;
-            PREF_DD(table.id, remainingTricks, declarer->tricksTaken);
-        }
-        resetPassGameIfNeeded(table);
-        // TODO: create GameState once
-        // TODO: send only taken tricks
-        for (const auto& p : players(table)) { co_await sendGameState(table, p.conn.ch); }
-        co_await finishDeal(table);
+    const auto& requester = *requesterIt;
+    const auto answered = rng::count_if(players(table), [&](const Player& p) {
+        return offerNeedsReply(requester, p) and p.offer == Offer::OFFER_ACCEPTED;
+    });
+    if (answered != rng::count_if(players(table), [&](const Player& p) { return offerNeedsReply(requester, p); })) {
+        co_return;
     }
+    const auto split = negotiatedTableSplit(table, requester.offerTricks);
+    for (auto seat = 0uz; seat < std::size(table.tableOrder); ++seat) {
+        table.player(table.tableOrder[seat]).tricksTaken += split[seat];
+    }
+    PREF_DD(table.id, requester.id, requester.offerTricks, split);
+    // settled: a late answer finds nothing to answer
+    for (auto& p : players(table)) { p.offer = Offer::NO_OFFER; }
+    resetPassGameIfNeeded(table);
+    // TODO: create GameState once
+    // TODO: send only taken tricks
+    co_await sendGameStateToAll(table);
+    if (not isDealOn()) { co_return; }
+    co_await finishDeal(table);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -2501,7 +2620,7 @@ auto handlePlayCard(Table& table, const Message& msg) -> task<>
     PREF_DD(table.id, playerName, playerId, card);
     table.trick.emplace_back(std::string{playerId}, card);
     removeCardFromHand(table, playerId, std::move(card));
-    table.practiceDefenderOfferedThisTurn = false;
+    for (auto& p : players(table)) { p.offeredThisTurn = false; }
     const auto isDealOn = dealGuard(table);
     co_await forwardToAll(table, msg);
     if (not isDealOn()) { co_return; }
@@ -2602,26 +2721,6 @@ auto handlePlayCard(Table& table, const Message& msg) -> task<>
 [[nodiscard]] auto practicePlayIsOpen(Table& table) -> bool
 { return not table.isDeclarerFirstMiserTurn and isOpenContractPlay(table); }
 
-[[nodiscard]] auto practiceOfferOpponent(const Player& requester, const Player& other) -> bool
-{ return requester.bid == PREF_PASS ? other.bid != PREF_PASS : isActiveDefender(other); }
-
-[[nodiscard]] auto practiceOfferNeedsReply(Table& table, const Player& requester, const Player& other) -> bool
-{
-    return practiceOfferOpponent(requester, other)
-        or (requester.isBot
-            and requester.id != other.id
-            and isActiveDefender(requester)
-            and not other.isBot
-            and isActiveDefender(other)
-            and getDeclarer(table).isBot);
-}
-
-[[nodiscard]] auto hasHumanCoDefender(Table& table, const Player& requester) -> bool
-{
-    return rng::any_of(
-        players(table), [&](const Player& p) { return p.id != requester.id and not p.isBot and isActiveDefender(p); });
-}
-
 [[nodiscard]] auto practiceOfferMessage(const Player::IdView id, const Offer action, const int tricks = 0) -> MakeOffer
 {
     auto offer = MakeOffer{};
@@ -2707,11 +2806,13 @@ auto broadcastPracticeOffer(Table& table, const MakeOffer& offer) -> void
     auto split = std::optional<std::array<int, NumberOfPlayers>>{};
     for (const auto& turn : responders) {
         const auto result = agreedPracticeOfferSplit(turn, requested);
-        const auto accepts = result and (not split or *split == *result);
+        // All of them agree on what the declarer takes; the declarer, if a bot, has the exact split of the rest.
+        const auto declarer = static_cast<std::size_t>(turn.declarer);
+        const auto accepts = result and (not split or (*split)[declarer] == (*result)[declarer]);
         replies.push_back(practiceOfferMessage(
             turn.ids[static_cast<std::size_t>(turn.seat)], accepts ? Offer::OFFER_ACCEPTED : Offer::OFFER_DECLINED));
         if (not accepts) { return {std::move(replies), std::nullopt}; }
-        split = result;
+        if (not split or turn.seat == turn.declarer) { split = result; }
     }
     if (declarerView) {
         // Responses are already decided. Use the actual position only to allocate the agreed tricks.
@@ -2742,17 +2843,6 @@ auto settlePracticeOffer(Table& table, const std::array<int, NumberOfPlayers> tr
     }
 }
 
-[[nodiscard]] auto practiceOfferPosition(const Table& table, const Player& requester) -> std::pair<bool, std::size_t>
-{
-    auto played = 0uz;
-    for (const auto& player : players(table)) {
-        if ((requester.bid == PREF_PASS) != (player.bid == PREF_PASS)) {
-            played += TotalTricksPerDeal - player.hand.size();
-        }
-    }
-    return {requester.bid != PREF_PASS, played};
-}
-
 // Each bot answers from its own view. Bot proposals expose the proposer's hand before the replies are published.
 auto resolvePracticeOffer(
     Table& table, const MakeOffer& offer, const std::optional<std::array<int, NumberOfPlayers>> proposedSplit = {})
@@ -2760,34 +2850,48 @@ auto resolvePracticeOffer(
 {
     const auto& requester = table.player(offer.player_id());
     const auto defenderProposes = requester.bid == PREF_PASS;
-    const auto reveal = proposedSplit and (not defenderProposes or table.practiceRevealedPlayer.empty());
-    auto state = botDealState(table);
-    if (reveal) { state.revealedSeat = static_cast<int>(rng::find(state.ids, requester.id) - state.ids.begin()); }
+    const auto hasOtherHuman
+        = rng::any_of(players(table), [&](const Player& p) { return not p.isBot and p.id != requester.id; });
+    const auto revealHand = proposedSplit.has_value() or (not defenderProposes and hasOtherHuman);
+    const auto reveal = revealHand and (not defenderProposes or table.practiceRevealedPlayer.empty());
+    auto waiting = std::vector<Player::Id>{};
     auto responders = std::vector<bot::Turn>{};
-    auto needsHumanReply = false;
-    for (auto seat = 0; seat < bot::Seats; ++seat) {
-        const auto& responder = table.player(state.ids[static_cast<std::size_t>(seat)]);
-        if (not practiceOfferNeedsReply(table, requester, responder)) { continue; }
+    auto state = std::optional<bot::DealState>{};
+    const auto dealState = [&]() -> bot::DealState& {
+        if (not state) {
+            state = botDealState(table);
+            if (reveal) {
+                state->revealedSeat = static_cast<int>(rng::find(state->ids, requester.id) - state->ids.begin());
+            }
+        }
+        return *state;
+    };
+    for (auto seat = 0uz; seat < NumberOfPlayers; ++seat) {
+        const auto& id = table.tableOrder[seat];
+        const auto& responder = table.player(id);
+        if (not offerNeedsReply(requester, responder)) { continue; }
         if (not responder.isBot) {
-            needsHumanReply = true;
+            waiting.push_back(id);
             continue;
         }
-        state.controller = seat;
-        responders.push_back(bot::makeTurn(state, 0));
+        auto& s = dealState();
+        s.controller = static_cast<int>(seat);
+        responders.push_back(bot::makeTurn(s, 0));
         responders.back().samples = table.botSamples;
     }
 
     auto replies = std::vector<MakeOffer>{};
     auto tricks = proposedSplit;
-    auto declarerView = std::optional<bot::Turn>{};
     const auto splitFromBotDeclarer = proposedSplit and not defenderProposes;
-    const auto& declarer = getDeclarer(table);
-    if (not declarer.isBot) {
-        state.controller = static_cast<int>(rng::find(state.ids, declarer.id) - state.ids.begin());
-        declarerView.emplace(bot::makeTurn(state, 0));
-        declarerView->samples = table.botSamples;
-    }
-    if (not responders.empty() or declarerView) {
+    if (not responders.empty()) {
+        auto declarerView = std::optional<bot::Turn>{};
+        const auto& declarer = getDeclarer(table);
+        if (not declarer.isBot) {
+            auto& s = dealState();
+            s.controller = static_cast<int>(rng::find(s.ids, declarer.id) - s.ids.begin());
+            declarerView.emplace(bot::makeTurn(s, 0));
+            declarerView->samples = table.botSamples;
+        }
         const auto isDealOn = dealGuard(table);
         table.practiceOfferBusy = true;
         const auto answer
@@ -2816,31 +2920,56 @@ auto resolvePracticeOffer(
         }
         replies = std::move(answers);
         tricks = agreed and splitFromBotDeclarer ? proposedSplit : agreed;
+    } else if (not tricks) {
+        const auto split = negotiatedTableSplit(table, offer.tricks());
+        tricks = std::array<int, NumberOfPlayers>{split[0], split[1], split[2]};
     }
 
-    if (proposedSplit) {
+    if (revealHand) {
         const auto& player = table.player(offer.player_id());
-        table.botOfferedAt = practiceOfferPosition(table, player);
+        const auto alreadyRevealed = not proposedSplit and table.practiceRevealedPlayer == player.id;
         if (reveal) { table.practiceRevealedPlayer = player.id; }
-        const auto hand = makeDealCards(table.id, player.id, player.hand | rng::to_vector);
-        for (const auto& other : players(table)) { sendToPracticePlayer(table, other, hand); }
-    } else if (defenderProposes) {
-        table.practiceDefenderOfferedThisTurn = true;
+        if (not alreadyRevealed) {
+            const auto hand = makeDealCards(table.id, player.id, player.hand | rng::to_vector);
+            for (const auto& other : players(table)) {
+                if (proposedSplit or other.id != player.id) { sendToPracticePlayer(table, other, hand); }
+            }
+            if (not proposedSplit and player.bid.contains(PREF_MIS)) {
+                const auto miserCards = makeMiserCards(table);
+                for (const auto& other : players(table)) { sendToPracticePlayer(table, other, miserCards); }
+            }
+        }
     }
-    if (tricks and needsHumanReply) { table.practiceOffer = Table::PracticeOffer{offer, *tricks}; }
+    table.player(offer.player_id()).offeredThisTurn = true;
+    const auto needsHumanReply = not waiting.empty();
+    if (tricks and needsHumanReply) {
+        table.practiceOffer = Table::PracticeOffer{offer, *tricks, std::move(waiting), replies};
+    }
     broadcastPracticeOffer(table, offer);
     for (const auto& reply : replies) { broadcastPracticeOffer(table, reply); }
     if (tricks and not needsHumanReply) {
         co_await settlePracticeOffer(table, *tricks);
     } else if (proposedSplit and not tricks) {
-        // A decline leaves the proposer on turn; the cooldown prevents a second offer at this position.
+        // A decline leaves the proposer on turn; its flag of this turn prevents a second offer before it plays.
         scheduleBotTurn(table);
     }
 }
 
+// An all-pass concession needs no answer: the player takes every remaining trick and the deal is settled.
+auto concedeAllPass(Table& table, const MakeOffer& offer) -> task<>
+{
+    table.player(offer.player_id()).offeredThisTurn = true;
+    broadcastPracticeOffer(table, offer);
+    const auto remaining = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
+    auto tricks = std::array<int, NumberOfPlayers>{};
+    const auto seat = rng::find(table.tableOrder, offer.player_id()) - table.tableOrder.begin();
+    tricks[static_cast<std::size_t>(seat)] = remaining;
+    co_return co_await settlePracticeOffer(table, tricks);
+}
+
 auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeOffer& offer) -> task<>
 {
-    if (offer.offer() != Offer::OFFER_REQUESTED) {
+    if (offer.offer() == Offer::OFFER_DECLINED) {
         auto pending = std::exchange(table.practiceOffer, std::nullopt);
         if (offer.decline_for_deal()) {
             if (table.player(pending->request.player_id()).bid != PREF_PASS) {
@@ -2850,44 +2979,36 @@ auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeO
             }
         }
         broadcastPracticeOffer(table, offer);
-        if (offer.offer() == Offer::OFFER_ACCEPTED) {
-            co_await settlePracticeOffer(table, pending->tricks);
-        } else {
-            scheduleBotTurn(table);
+        scheduleBotTurn(table);
+        co_return;
+    }
+    if (offer.offer() == Offer::OFFER_ACCEPTED) {
+        std::erase(table.practiceOffer->waiting, session.playerId);
+        table.practiceOffer->accepted.push_back(offer);
+        broadcastPracticeOffer(table, offer);
+        if (table.practiceOffer->waiting.empty()) {
+            const auto tricks = table.practiceOffer->tricks;
+            co_await settlePracticeOffer(table, tricks);
         }
         co_return;
     }
-    if (table.passGame.now) {
-        broadcastPracticeOffer(table, offer);
-        const auto remaining = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
-        auto tricks = std::array<int, NumberOfPlayers>{};
-        const auto seat = rng::find(table.tableOrder, session.playerId) - table.tableOrder.begin();
-        tricks[static_cast<std::size_t>(seat)] = remaining;
-        co_return co_await settlePracticeOffer(table, tricks);
-    }
+    if (table.passGame.now) { co_return co_await concedeAllPass(table, offer); }
     co_await resolvePracticeOffer(table, offer);
 }
 
 [[nodiscard]] auto botCanMakePracticeOffer(Table& table, const Player& requester) -> bool
 {
-    if (not practicePlayIsOpen(table) or table.botOfferedAt == practiceOfferPosition(table, requester)) {
-        return false;
-    }
+    if (table.stage != GameStage::PLAYING or requester.offeredThisTurn) { return false; }
+    if (table.passGame.now) { return true; } // a concession needs no answer
+    if (not practicePlayIsOpen(table)) { return false; }
     if (requester.bid == PREF_PASS) {
-        if (table.defenderOffersBlocked
-            or not isActiveDefender(requester)
-            or (not getDeclarer(table).isBot and hasHumanCoDefender(table, requester))) {
-            return false;
-        }
-    } else if (
-        table.declarerOffersBlocked
-        or (not table.areWhistersPassAndWhist()
-            and not rng::any_of(players(table), [](const Player& p) { return p.isBot and isActiveDefender(p); }))) {
+        if (table.defenderOffersBlocked or not isActiveDefender(requester)) { return false; }
+    } else if (table.declarerOffersBlocked) {
         return false;
     }
     auto hasRecipient = false;
     for (const auto& player : players(table)) {
-        if (not practiceOfferNeedsReply(table, requester, player)) { continue; }
+        if (not offerNeedsReply(requester, player)) { continue; }
         if (not player.isBot and (not player.conn.ch or not player.conn.ch->is_open())) { return false; }
         hasRecipient = true;
     }
@@ -2907,8 +3028,17 @@ auto runBotTurn(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn t
     const auto& requesterId = turn.ids[static_cast<std::size_t>(turn.seat)];
     const auto mayOffer = botCanMakePracticeOffer(table, table.player(requesterId));
     const auto [message, tricks] = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer] {
-        auto split = mayOffer ? exactPracticeOfferSplit(turn) : std::nullopt;
-        if (split) {
+        auto split = std::optional<std::array<int, bot::Seats>>{};
+        if (mayOffer and turn.contract.level == bot::AllPass) {
+            // The bot concedes when it takes every remaining trick anyway: all of them go to it.
+            if (bot::allPassSweepIsCertain(turn.play)) {
+                split.emplace();
+                (*split)[static_cast<std::size_t>(turn.seat)] = bot::Tricks - turn.play.position.trickNo;
+            }
+        } else if (mayOffer) {
+            split = exactPracticeOfferSplit(turn);
+        }
+        if (split and turn.contract.level != bot::AllPass) {
             const auto allowed = turn.seat == turn.declarer ? bot::declarerOfferIsAllowed(turn.play, *split)
                                                             : bot::defenderOfferIsAllowed(turn.play, *split);
             if (not allowed) { split.reset(); }
@@ -2941,9 +3071,13 @@ auto runBotTurn(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn t
     } else if (stage == GameStage::PLAYING) {
         if (tricks) {
             if (botCanMakePracticeOffer(table, table.player(requesterId))) {
-                const auto request = practiceOfferMessage(
-                    requesterId, Offer::OFFER_REQUESTED, (*tricks)[static_cast<std::size_t>(turn.declarer)]);
-                co_await resolvePracticeOffer(table, request, tricks);
+                if (table.passGame.now) {
+                    co_await concedeAllPass(table, practiceOfferMessage(requesterId, Offer::OFFER_REQUESTED));
+                } else {
+                    const auto request = practiceOfferMessage(
+                        requesterId, Offer::OFFER_REQUESTED, (*tricks)[static_cast<std::size_t>(turn.declarer)]);
+                    co_await resolvePracticeOffer(table, request, tricks);
+                }
             } else {
                 scheduleBotTurn(table);
             }
@@ -3934,32 +4068,15 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
             const auto& requester = table.player(table.practiceOffer->request.player_id());
             const auto& responder = table.player(session.playerId);
             if (offer->decline_for_deal()
-                and (offer->offer() != Offer::OFFER_DECLINED or not practiceOfferOpponent(requester, responder))) {
+                and (offer->offer() != Offer::OFFER_DECLINED or not offerOpponent(requester, responder))) {
                 return false;
             }
             return (offer->offer() == Offer::OFFER_ACCEPTED or offer->offer() == Offer::OFFER_DECLINED)
-                and practiceOfferNeedsReply(table, requester, responder);
+                and rng::contains(table.practiceOffer->waiting, session.playerId);
         }
         const auto& player = table.player(session.playerId);
-        const auto blocked = not table.passGame.now
-            and (player.bid != PREF_PASS ? table.declarerOffersBlocked : table.defenderOffersBlocked);
-        if (offer->decline_for_deal() or blocked) { return false; }
-        if (offer->offer() != Offer::OFFER_REQUESTED or clockPlayerId(table) != session.playerId) { return false; }
-        if (table.player(turn).hand.empty()) { return false; }
-        if (table.passGame.now) {
-            return offer->tricks() == 0
-                and rng::count_if(players(table), [](const Player& p) { return not p.isBot; }) == 1;
-        }
-        if (not practicePlayIsOpen(table)
-            or (player.bid == PREF_PASS
-                and (table.practiceDefenderOfferedThisTurn or not isActiveDefender(player) or hasHumanCoDefender(table, player)))) {
-            return false;
-        }
-        const auto remaining = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
-        return offer->tricks() >= 0
-            and offer->tricks() <= remaining
-            and rng::any_of(
-                   players(table), [&](const Player& p) { return p.isBot and practiceOfferOpponent(player, p); });
+        if (offer->decline_for_deal() or offer->offer() != Offer::OFFER_REQUESTED) { return false; }
+        return not table.player(turn).hand.empty() and mayRequestOffer(table, player, offer->tricks());
     }
     if (table.practiceOffer or clockPlayerId(table) != session.playerId) { return false; }
     const auto& player = table.player(turn);

@@ -453,7 +453,10 @@ inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeGameState(const Table& table) -> std::string
+// `offerMemory` is for the player who reconnects: they may not know that they have proposed on this turn already, or
+// that their hand is shown
+[[nodiscard]] inline auto makeGameState(const Table& table, const std::optional<OfferMemory> offerMemory = std::nullopt)
+    -> std::string
 {
     const auto playersTakenTricks = players(table)
         | rv::transform([](const Player& player) { return std::pair{player.id, player.tricksTaken}; })
@@ -471,11 +474,13 @@ inline auto notifyTurnClockToOne(const Table& table, const ChannelPtr& ch) -> vo
         cardsLeft,
         table.declarerOffersBlocked,
         table.defenderOffersBlocked,
-        table.isDecisionOddsActive());
+        table.isDecisionOddsActive(),
+        offerMemory);
 }
 
-inline auto sendGameState(const Table& table, const ChannelPtr& ch) -> task<>
-{ co_await sendToOne(ch, makeGameState(table)); }
+inline auto sendGameState(const Table& table, const ChannelPtr& ch, const std::optional<OfferMemory> offerMemory = {})
+    -> task<>
+{ co_await sendToOne(ch, makeGameState(table, offerMemory)); }
 
 inline auto sendPlayedCards(const Table& table, const ChannelPtr& ch) -> task<>
 {

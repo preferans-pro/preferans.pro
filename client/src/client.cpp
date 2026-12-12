@@ -2012,7 +2012,8 @@ struct GameInput {
     std::optional<PlayerId> cardPress; // armed for this hand, not for the card originally pressed
     std::optional<std::vector<CardNameView>> downThree;
     bool offerInFlight{}; // practice offers and deal-wide declines wait for the server's reply
-    bool defenderOfferedThisTurn{};
+    bool offeredThisTurn{};
+    std::uint64_t offeredThisTurnRevision{}; // changes with every change of the flag, so that a rollback can tell
     // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
     std::map<std::string_view, std::function<void()>, std::less<>> undo;
     std::uint64_t offerRevision{};
@@ -6666,6 +6667,13 @@ auto handleHowToPlay(const Message& msg) -> void
     PREF_DD(playerId, choice);
 }
 
+// Every change of the flag counts, so that the rollback of a refused request knows whether it is still its own mark
+auto setOfferedThisTurn(const bool value) -> void
+{
+    ctx().gameInput.offeredThisTurn = value;
+    ++ctx().gameInput.offeredThisTurnRevision;
+}
+
 auto clearOffers() -> void
 {
     for (auto& player : players()) {
@@ -6697,17 +6705,27 @@ auto handleMakeOffer(const Message& msg) -> void
     if (offer == Offer::OFFER_REQUESTED and areOffersBlockedFor(ctx().player(playerId))) { return; }
     if (isPractice()) {
         // A held click belongs to the old controls, not to an answer that just appeared.
-        ctx().gamePause.suppressActionRelease = true;
+        if (offer != Offer::OFFER_ACCEPTED or playerId == ctx().myPlayerId) {
+            ctx().gamePause.suppressActionRelease = true;
+        }
         if (offer == Offer::OFFER_REQUESTED) {
-            if (playerId == ctx().myPlayerId and not isAllPassGame() and isActiveWhister(ctx().myPlayer())) {
-                ctx().gameInput.defenderOfferedThisTurn = true;
-            }
+            if (playerId == ctx().myPlayerId and not isAllPassGame()) { setOfferedThisTurn(true); }
             clearOffers();
             ctx().offerStatusMessage.clear();
+            if (playerId == ctx().myPlayerId
+                and not isAllPassGame()
+                and isDeclarer(ctx().myPlayer())
+                and hasOtherHuman()) {
+                ctx().offerButton.beenClicked = true;
+            }
         } else if (offer == Offer::OFFER_ACCEPTED and playerId == ctx().myPlayerId) {
             // Other answers may still be due. Keep cards locked until a decline or the end of the deal.
             ctx().offerPopUp.isVisible = false;
         }
+    }
+    // the server tells a returning player the answer it already has (nobody else is told of one's own answer)
+    if (not isPractice() and offer == Offer::OFFER_ACCEPTED and playerId == ctx().myPlayerId) {
+        ctx().offerPopUp.isVisible = false;
     }
     ctx().player(playerId).offer = offer;
     ctx().player(playerId).offerTricks = makeOffer->tricks();
@@ -6766,7 +6784,7 @@ auto handlePlayCard(const Message& msg) -> void
 {
     auto playCard = makeMethod<PlayCard>(msg);
     if (not playCard) { return; }
-    ctx().gameInput.defenderOfferedThisTurn = false;
+    setOfferedThisTurn(false);
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
     const auto& pending = ctx().gameInput.cardPlay;
@@ -6940,6 +6958,10 @@ auto handleGameState(const Message& msg) -> void
     ctx().declarerOffersBlocked = gameState->declarer_offers_blocked();
     ctx().defenderOffersBlocked = gameState->defender_offers_blocked();
     ctx().isDecisionOddsEnabled = gameState->decision_odds_enabled();
+    // only the state of a reconnection tells it: the client has lost whether its player proposed on this turn
+    if (gameState->has_offered_this_turn()) { setOfferedThisTurn(gameState->offered_this_turn()); }
+    // the shown hand makes the next proposal an offer, not the reveal of the cards
+    if (gameState->has_hand_revealed()) { ctx().offerButton.beenClicked = gameState->hand_revealed(); }
     if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (areMyOffersBlocked()) { ctx().offerButton.clear(); }
     ctx().lastTrickOrTalonTransition.reset();
@@ -13745,14 +13767,12 @@ struct PlayerNameLayout {
 {
     if (requesterId == ctx().myPlayerId) { return false; }
     if (isDealer(ctx().myPlayerId)) { return false; }
+    if (isAllPassGame()) { return false; } // a concession has no answer
     if (isPractice()) {
-        if (isAllPassGame()) { return false; } // a concession has no answer
         const auto& requester = ctx().player(requesterId);
         if (isDeclarer(requester)) { return isActiveWhister(ctx().myPlayer()); }
         if (not isActiveWhister(requester)) { return false; }
-        if (isDeclarer(ctx().myPlayer())) { return true; }
-        const auto declarer = declarerId();
-        return requester.isBot and isActiveWhister(ctx().myPlayer()) and declarer and ctx().player(*declarer).isBot;
+        return isDeclarer(ctx().myPlayer()) or isActiveWhister(ctx().myPlayer());
     }
     if (not isOpenNonPassGame()) { return true; }
     const auto& requester = ctx().player(requesterId);
@@ -13808,34 +13828,31 @@ struct PlayerNameLayout {
     if (ctx().isGameFreezed or ctx().isRestoringDeal) { return GameText::ToolbarOfferWait; }
 
     const auto allPass = isAllPassGame();
-    if (practice and allPass and hasOtherHuman()) { return GameText::ToolbarOfferSoloPractice; }
     if (not allPass and not isOpenNonPassGame()) { return GameText::ToolbarOfferClosedPlay; }
     const auto& player = ctx().myPlayer();
     const auto declarer = isDeclarer(player);
     const auto whister = isActiveWhister(player);
     if (not allPass and not declarer and not whister) { return GameText::ToolbarOfferNotPlaying; }
     if (practice and not allPass) {
-        const auto botCanAnswer = rng::any_of(
-            players(), [&](const Player& p) { return p.isBot and (declarer ? isActiveWhister(p) : isDeclarer(p)); });
-        const auto hasHumanCoDefender = not declarer and rng::any_of(players(), [&](const Player& p) {
-            return not p.isBot and p.id != player.id and isActiveWhister(p);
+        // the declarer's proposal asks the active defenders; a defender's asks the declarer and the other defender
+        const auto botMustAnswer = rng::any_of(players(), [&](const Player& p) {
+            return p.isBot and p.id != player.id and (isActiveWhister(p) or (not declarer and isDeclarer(p)));
         });
-        if (not botCanAnswer or hasHumanCoDefender) { return GameText::ToolbarOfferPracticeOpponents; }
         // In misère both defending hands may still be closed on the first lead, including after reconnecting.
-        if (isMiser() and rng::any_of(players(), [](const Player& p) {
+        if (botMustAnswer and isMiser() and rng::any_of(players(), [](const Player& p) {
                 return p.id != ctx().myPlayerId
                     and not isDeclarer(p)
                     and p.hand.empty()
                     and opponentCardCount(p.id) > 0;
             })) {
-            return GameText::ToolbarOfferClosedPlay;
+            return GameText::ToolbarOfferMiserFirstLead;
         }
     }
     const auto playsOwnHand = isMyTurn() and (not practice or not isSomeonePlayingOnMyBehalf());
     if (not playsOwnHand and (allPass or declarer or not isMyTurnOnBehalfOfSomeone())) {
         return GameText::ToolbarOfferNotTurn;
     }
-    if (practice and ctx().gameInput.defenderOfferedThisTurn) { return GameText::ToolbarOfferNextTurn; }
+    if (ctx().gameInput.offeredThisTurn) { return GameText::ToolbarOfferNextTurn; }
     if (practice and playsOwnHand and player.hand.empty()) { return GameText::ToolbarOfferWait; }
     return GameText::None;
 }
@@ -13848,14 +13865,16 @@ struct PlayerNameLayout {
 {
     const auto offerTarget = extraTricks ? offerTricksText(requester, *extraTricks) : offerGameText(requester);
     if (isAllPassGame()) { return offerTarget; }
-    const auto offerOrReveal = isPractice() or beenClicked or (isOpenNonPassGame() and isActiveWhister(requester))
+    const auto offerOrReveal
+        = (isPractice() and not hasOtherHuman()) or beenClicked or (isOpenNonPassGame() and isActiveWhister(requester))
         ? GameText::Offer
         : GameText::RevealCards;
     return fmt::format("{}: {}", ctx().localizeText(offerOrReveal), offerTarget);
 }
 
 // Keep a peer's newer offer/decline if it was delivered before the rejection of our own click.
-auto saveOfferUndo() -> void
+// `marksOfferedThisTurn`: the click that is saved is a proposal, which marks the turn
+auto saveOfferUndo(const bool marksOfferedThisTurn = false) -> void
 {
     const auto& context = ctx();
     const auto& player = context.myPlayer();
@@ -13870,11 +13889,20 @@ auto saveOfferUndo() -> void
          tricks = player.offerTricks,
          button = context.offerButton,
          popUp = context.offerPopUp,
+         marksOfferedThisTurn,
+         offeredThisTurn = context.gameInput.offeredThisTurn,
+         markRevision = context.gameInput.offeredThisTurnRevision + 1,
          requesterOffer,
          revision = context.gameInput.offerRevision] {
             const auto sameOffer = revision == ctx().gameInput.offerRevision;
             ctx().myPlayer().offer = not sameOffer and offer == Offer::OFFER_REQUESTED ? Offer::NO_OFFER : offer;
             ctx().myPlayer().offerTricks = tricks;
+            // The refused request didn't count, whatever happened to the other offers meanwhile. The mark is taken
+            // back only if it is still the one it made: a card, or a reconnection, may have changed it since.
+            if (marksOfferedThisTurn and ctx().gameInput.offeredThisTurnRevision == markRevision) {
+                ctx().gameInput.offeredThisTurn = offeredThisTurn;
+                ctx().offerButton.beenClicked = button.beenClicked;
+            }
             if (not sameOffer) { return; }
             if (not areMyOffersBlocked()) { ctx().offerButton = button; }
             ctx().offerPopUp = popUp;
@@ -14042,9 +14070,10 @@ auto drawOfferButton() -> void
         if (sent) {
             const auto tricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
             if (not sendMakeOffer(Offer::OFFER_REQUESTED, tricks) or isPractice()) { return; }
-            saveOfferUndo();
+            saveOfferUndo(not isAllPassGame());
             ctx().myPlayer().offerTricks = tricks;
             ctx().myPlayer().offer = Offer::OFFER_REQUESTED;
+            if (not isAllPassGame()) { setOfferedThisTurn(true); }
             ctx().offerPopUp.requesterId = ctx().myPlayerId;
             ctx().offerButton.beenClicked = true;
             ctx().offerButton.isPossible = false;

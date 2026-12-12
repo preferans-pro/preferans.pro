@@ -516,6 +516,12 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// What a reconnecting player's client has lost of its own proposals
+struct OfferMemory {
+    bool offeredThisTurn{};
+    bool handRevealed{};
+};
+
 [[nodiscard]] inline auto makeGameState(
     const TableId tableId,
     const std::span<const CardName> lastTrick,
@@ -523,10 +529,15 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const std::span<const std::pair<PlayerId, int>> playersCardsLeft,
     const bool declarerOffersBlocked,
     const bool defenderOffersBlocked,
-    const bool decisionOddsEnabled) -> std::string
+    const bool decisionOddsEnabled,
+    const std::optional<OfferMemory> offerMemory = std::nullopt) -> std::string
 {
     PREF_DD(tableId, lastTrick, playersTakenTricks, playersCardsLeft);
     auto result = GameState{};
+    if (offerMemory) {
+        result.set_offered_this_turn(offerMemory->offeredThisTurn);
+        result.set_hand_revealed(offerMemory->handRevealed);
+    }
     result.set_declarer_offers_blocked(declarerOffersBlocked);
     result.set_defender_offers_blocked(defenderOffersBlocked);
     result.set_decision_odds_enabled(decisionOddsEnabled);
