@@ -77,10 +77,9 @@ browser objects.
   | `ASan` | `Debug` | `build-asan-server` | None | `-DENABLE_SANITIZERS=ON` |
   | `TSan` | `Debug` | `build-tsan-server` | None | `-DENABLE_THREAD_SANITIZER=ON` |
 
-  Pass `Bench` to the script; it passes `-DCMAKE_BUILD_TYPE=RelWithDebInfo` to CMake. Release builds the server,
-  pref-cli and client; Debug also builds test_server. Bench,
-  ASan and TSan build only the server, pref-cli and test_server, without requiring Emscripten. `test_server` exists
-  in Debug and RelWithDebInfo configurations.
+  Pass `Bench` to the script; it passes `-DCMAKE_BUILD_TYPE=RelWithDebInfo` to CMake. Release builds the server
+  and client; Debug also builds pref-cli and test_server. Bench, ASan and TSan build only the server, pref-cli
+  and test_server, without requiring Emscripten. `test_server` exists in Debug and RelWithDebInfo configurations.
 - The client build requires ImageMagick (`magick` or `convert`) to resize the separately packed card decks, and
   fontTools (`python-fonttools`) to subset the fonts. index.data has subsets of the fonts with only the glyphs the
   client loads, listed in `client/src/glyphs/`: a glyph added to a list of `client.cpp` (`TextCodepoints`, the

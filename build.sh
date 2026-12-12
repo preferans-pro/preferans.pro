@@ -42,7 +42,6 @@ case "$BUILD_MODE" in
         SERVER_DIR="build-server"
         CLIENT_DIR="build-client"
         SERVER_TARGETS=(server)
-        if (( WITH_PREF_CLI )); then SERVER_TARGETS+=(pref-cli); fi
         ;;
     Debug)
         SERVER_DIR="build-dbg-server"
