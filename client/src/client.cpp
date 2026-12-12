@@ -13541,11 +13541,12 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
     }
 }
 
-[[nodiscard]] auto isBotThinking(const Player& bot) -> bool
+// A player of a practice table whose turn it is and who has not acted yet: a bot choosing, or a human deciding. The
+// other tables have the time control, whose clock shows the turn.
+[[nodiscard]] auto isPlayerThinking(const Player& player) -> bool
 {
-    if (not bot.isBot
-        or not isPractice()
-        or not ctx().isLivePlayer(bot.id)
+    if (not isPractice()
+        or not ctx().isLivePlayer(player.id)
         or ctx().stage == GameStage::UNKNOWN
         or ctx().turnActionSeen
         or ctx().isRestoringDeal
@@ -13555,9 +13556,10 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
         or isOfferPending()) {
         return false;
     }
-    if (ctx().stage != GameStage::PLAYING) { return isPlayerTurn(bot.id); }
+    if (ctx().stage != GameStage::PLAYING) { return isPlayerTurn(player.id); }
     // In open play it is the player controlling the hand who decides.
-    return isPlayerTurnOnBehalfOfSomeone(bot.id) or (isPlayerTurn(bot.id) and not isSomeonePlayingOnBehalfOf(bot.id));
+    return isPlayerTurnOnBehalfOfSomeone(player.id)
+        or (isPlayerTurn(player.id) and not isSomeonePlayingOnBehalfOf(player.id));
 }
 
 // The turn keeps its green name; only the ring and badge change as the time runs down.
@@ -13567,13 +13569,13 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
 [[nodiscard]] auto playerNameColor(const Player& player) -> r::Color
 { return isPlayerNameTurn(player) ? greenColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL); }
 
-// The moving trail around a thinking bot, in the color of its name.
-auto drawBotThinkingRing(const Player& bot, const r::Vector2 center, const float radius) -> void
+// The moving trail around a thinking player, in the color of their name.
+auto drawThinkingRing(const Player& player, const r::Vector2 center, const float radius) -> void
 {
     const auto outer = playerRingOuterRadius(radius);
     const auto thick = radius * PlayerRingThickness;
     const auto middle = outer - thick * 0.5f;
-    drawBorderTrail(smooth::circlePoints(center, middle), thick, playerNameColor(bot), ctx().window.GetTime());
+    drawBorderTrail(smooth::circlePoints(center, middle), thick, playerNameColor(player), ctx().window.GetTime());
 }
 
 // On the player's circle, a green ring while it is their turn and the mark of the forehand when they are the
@@ -13599,8 +13601,8 @@ auto drawPlayerCircle(
         }
         return std::nullopt;
     });
-    if (isBotThinking(player)) {
-        drawBotThinkingRing(player, center, radius);
+    if (isPlayerThinking(player)) {
+        drawThinkingRing(player, center, radius);
     } else if (clock and clock->isActing) {
         drawClockRing(*clock, center, radius, tint);
     } else if (color) {
