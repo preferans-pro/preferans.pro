@@ -810,6 +810,72 @@ TEST_CASE("a bot that declares keeps its trumps and aces and names what it makes
     CHECK(as<DiscardTalon>(decision(makeTurn(state, 5))).bid() == PREF_PASS);
 }
 
+TEST_CASE("a bot leaves the catch of a misère or ten to the human defender", "[bot]")
+{
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::WHISTING;
+    state.toMove = state.controller = 1;
+    state.bids = {GENERATE(std::string{PREF_MISER}, std::string{PREF_TEN}), PREF_PASS, PREF_PASS};
+    state.whisting = {"", "", ""};
+    state.humans = {false, false, true};
+    state.talon = cards({"7_of_hearts", "7_of_diamonds"});
+    state.isTalonShown = true;
+    // a hand that would catch a misère on its own
+    state.hands[1] = cards(
+        {"7_of_clubs",
+         "8_of_clubs",
+         "9_of_clubs",
+         "10_of_clubs",
+         "jack_of_clubs",
+         "7_of_spades",
+         "8_of_spades",
+         "9_of_spades",
+         "10_of_spades",
+         "jack_of_spades"});
+    const auto choice = [&] { return as<Whisting>(decision(makeTurn(state, 3))).choice(); };
+    // first: trusts, waiting for the human
+    CHECK(choice() == PREF_PASS);
+    // after the human's catch: trusts
+    state.whisting[2] = PREF_WHIST;
+    CHECK(choice() == PREF_PASS);
+    // after the human's trust, second or asked again: catches
+    state.whisting[2] = PREF_PASS;
+    CHECK(choice() == PREF_WHIST);
+    state.whisting[1] = PREF_PASS;
+    state.trustCheck = true;
+    CHECK(choice() == PREF_WHIST);
+}
+
+TEST_CASE("against a human's misère or ten, the first bot catches and the other trusts", "[bot]")
+{
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::WHISTING;
+    state.toMove = state.controller = 1;
+    state.bids = {GENERATE(std::string{PREF_MISER}, std::string{PREF_TEN}), PREF_PASS, PREF_PASS};
+    state.whisting = {"", "", ""};
+    state.humans = {true, false, false};
+    state.talon = cards({"7_of_hearts", "7_of_diamonds"});
+    state.isTalonShown = true;
+    // a hand that would trust a misère on its own
+    state.hands[1] = cards(
+        {"ace_of_clubs",
+         "king_of_clubs",
+         "queen_of_clubs",
+         "ace_of_hearts",
+         "king_of_hearts",
+         "ace_of_diamonds",
+         "king_of_diamonds",
+         "queen_of_diamonds",
+         "ace_of_spades",
+         "king_of_spades"});
+    const auto choice = [&] { return as<Whisting>(decision(makeTurn(state, 3))).choice(); };
+    CHECK(choice() == PREF_WHIST);
+    state.whisting[2] = PREF_WHIST;
+    CHECK(choice() == PREF_PASS);
+}
+
 TEST_CASE("a bot whists when the defence pays", "[bot]")
 {
     auto state = DealState{};

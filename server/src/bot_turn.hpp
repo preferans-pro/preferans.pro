@@ -183,6 +183,7 @@ struct DealState {
     int passRound{};
     std::string minBid;
     bool trustCheck{}; // tie-break after both defenders trusted a misère or ten
+    std::array<bool, Seats> humans{}; // the seats played by people
     bool canHalfWhist{};
     bool isDeclarerFirstMiserTurn{}; // the declarer of a misère plays the first card before the hands are opened
     int revealedSeat = -1; // the bot whose offer exposed its hand for the rest of the deal
@@ -220,6 +221,7 @@ struct Turn {
     int passRound{};
     std::string minBid;
     bool trustCheck{};
+    std::array<bool, Seats> humans{};
     bool canHalfWhist{};
     Play play; // the card play
     Cards legal{};
@@ -283,6 +285,7 @@ struct Turn {
     turn.passRound = state.passRound;
     turn.minBid = state.minBid;
     turn.trustCheck = state.trustCheck;
+    turn.humans = state.humans;
     turn.canHalfWhist = state.canHalfWhist;
     turn.seed = seed;
     turn.talon = state.isTalonShown ? state.talon : 0;
@@ -571,8 +574,18 @@ struct Turn {
         auto msg = Whisting{};
         msg.set_player_id(myId);
         auto choice = Whist::Whist;
-        if (turn.contract.level == Miser or turn.contract.level == 10) {
-            const auto partner = static_cast<std::size_t>(Seats - turn.seat - turn.declarer);
+        const auto partner = static_cast<std::size_t>(Seats - turn.seat - turn.declarer);
+        const auto isMiserOrTen = turn.contract.level == Miser or turn.contract.level == 10;
+        if (isMiserOrTen and turn.humans[partner]) {
+            // a bot defending a misère or a ten beside a human leaves the catch to the human: it trusts until the
+            // human has trusted too, and then catches
+            const auto& partnerChoice = turn.whisting[partner];
+            choice
+                = not partnerChoice.empty() and parseWhist(partnerChoice) == Whist::Pass ? Whist::Whist : Whist::Pass;
+        } else if (isMiserOrTen and turn.humans[static_cast<std::size_t>(turn.declarer)]) {
+            // the misère or ten of a human against two bots: the first to answer catches, the other trusts
+            choice = turn.whisting[partner].empty() ? Whist::Whist : Whist::Pass;
+        } else if (isMiserOrTen) {
             const auto& partnerChoice = turn.whisting[partner];
             const auto partnerWhist = partnerChoice.empty() ? std::nullopt : std::optional{parseWhist(partnerChoice)};
             const auto forecast = forecastDefence(
@@ -581,7 +594,6 @@ struct Turn {
                 = trustValues(forecast, turn.contract, turn.seat, turn.declarer, partnerWhist, turn.trustCheck);
             choice = score[0] > score[1] or forecast.samples.empty() ? Whist::Whist : Whist::Pass;
         } else if (turn.contract.level >= 6 and turn.contract.level <= 9) {
-            const auto partner = static_cast<std::size_t>(Seats - turn.seat - turn.declarer);
             const auto& partnerChoice = turn.whisting[partner];
             // a whister who passed before and is asked again: the partner has half-whisted; a partner who hasn't
             // decided yet is guessed in each deal

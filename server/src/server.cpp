@@ -2691,6 +2691,7 @@ auto handlePlayCard(Table& table, const Message& msg) -> task<>
         state.whisting[s] = player.whistingChoice;
         state.howToPlay[s] = player.howToPlayChoice;
         state.tricksTaken[s] = player.tricksTaken;
+        state.humans[s] = not player.isBot;
     }
     for (const auto& trick : table.trickHistory) {
         auto& cards = state.history.emplace_back();
