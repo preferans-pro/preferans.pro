@@ -11807,8 +11807,12 @@ auto drawFriendAction(
     return isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
 }
 
+// The whole row is the invitation's target (easier to hit on a touch screen), except where the removal is.
+// Returns whether the pointer is on it and it shows its tooltip.
 auto drawPartyInviteButton(
     const r::Rectangle& button,
+    const r::Rectangle& row,
+    const std::optional<r::Rectangle>& removal,
     const Color rowFill,
     const PlayerId& id,
     const FriendsPanel::PartyAction action,
@@ -11816,12 +11820,16 @@ auto drawPartyInviteButton(
     const bool isRowHovered,
     const bool isShownOnHover,
     const bool canSend,
-    const bool isPending) -> void
+    const bool isPending) -> bool
 {
     auto& panel = ctx().friendsPanel;
     const auto isInvite = action.kind == PartyInviteKind::INVITE;
     const auto isRevealedByHover = isRowHovered and isShownOnHover;
-    const auto pointsAtButton = isRevealedByHover and r::Mouse::GetPosition().CheckCollision(button);
+    const auto mouse = r::Mouse::GetPosition();
+    const auto pointsAtButton = isRevealedByHover
+        and not panel.removePress
+        and mouse.CheckCollision(row)
+        and not(removal and mouse.CheckCollision(*removal));
     const auto isActionHovered = pointsAtButton and ctx().ws != 0 and (isPending or canSend);
     auto pending = isPending;
     if (isActionHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
@@ -11872,6 +11880,7 @@ auto drawPartyInviteButton(
          .isHeld = isHeld,
          .isEnabled = isEnabled,
          .turns = pending and isActionHovered});
+    return pointsAtButton and isEnabled;
 }
 
 auto drawRemoveFriendButton(
@@ -12254,9 +12263,9 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto botCount = isInViewerParty ? ownBotCount : f.partyBotCount;
                 const auto pending = panel.invited.find(f.id);
                 const auto isPending = pending != std::end(panel.invited);
-                if (not isInViewerParty and not isPending) {
-                    drawRemoveFriendButton(secondButton, rowFill, f.id, now, isHovered);
-                }
+                const auto showsRemoval = not isInViewerParty and not isPending;
+                if (showsRemoval) { drawRemoveFriendButton(secondButton, rowFill, f.id, now, isHovered); }
+                auto isRowAction = false;
                 const auto isReachable = isOnline and not isInViewerParty;
                 const auto showsAction = isPending or isReachable;
                 if (panel.friendToRemove != f.id and (showsAction or panel.inviteMotion.contains(f.id))) {
@@ -12268,8 +12277,20 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                         and action.kind == newKind
                         and (isInParty ? isSolo and f.partySize < static_cast<int>(friendMax) : canInvite);
                     const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
-                    drawPartyInviteButton(
-                        button, rowFill, f.id, action, now, pointsAtRow, showsAction, canSend, isPending);
+                    const auto rowArea = r::Rectangle{bounds.x, rowTop, rowHitRight - bounds.x, rowH};
+                    const auto removal = showsRemoval ? std::optional{secondButton} : std::nullopt;
+                    isRowAction = drawPartyInviteButton(
+                        button,
+                        rowArea,
+                        removal,
+                        rowFill,
+                        f.id,
+                        action,
+                        now,
+                        pointsAtRow,
+                        showsAction,
+                        canSend,
+                        isPending);
                 }
                 // Sending or withdrawing above can change the label in the same frame.
                 const auto showsPending = panel.friendToRemove != f.id and panel.invited.contains(f.id);
@@ -12279,8 +12300,10 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto name = std::string{f.name};
                 const auto nameW = nameRight - nameX - pad * 0.5f;
                 const auto identityLeft = textX - pad * 0.5f;
-                const auto isIdentityHovered
-                    = isMouse and mousePos.CheckCollision({identityLeft, rowTop, nameX + nameW - identityLeft, rowH});
+                // the tooltip of the invitation, when the row is one, rather than the status
+                const auto isIdentityHovered = not isRowAction
+                    and isMouse
+                    and mousePos.CheckCollision({identityLeft, rowTop, nameX + nameW - identityLeft, rowH});
                 // the name over a smaller line of the status, both shrunk rather than cut to fit
                 const auto drawNameAndStatus =
                     [&](const std::string& status, const r::Color nameColor, const r::Color statusColor) {
