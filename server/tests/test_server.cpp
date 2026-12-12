@@ -59,20 +59,32 @@ TEST_CASE("server")
         REQUIRE(threePlayerTablePermutation(6) == expected.front());
     }
 
-    SECTION("gameId drives seating cycle across restarts")
+    SECTION("the forehand of the three-player seating changes every game")
     {
-        REQUIRE(threePlayerTablePermutation(1) == threePlayerTablePermutation(static_cast<std::size_t>(1)));
-        REQUIRE(threePlayerTablePermutation(2) == threePlayerTablePermutation(static_cast<std::size_t>(2)));
-        REQUIRE(threePlayerTablePermutation(0) == threePlayerTablePermutation(static_cast<std::size_t>(6)));
-        REQUIRE(threePlayerTablePermutation(1) == threePlayerTablePermutation(static_cast<std::size_t>(7)));
+        for (auto i = 0uz; i < 12; ++i) {
+            REQUIRE(threePlayerTablePermutation(i).front() != threePlayerTablePermutation(i + 1).front());
+        }
     }
 
     SECTION("fourPlayerTablePermutation cycles through all 24 seatings")
     {
         auto seen = std::set<FourPlayerSeatingPermutation>{};
-        for (auto i = 0uz; i < 24; ++i) { seen.insert(fourPlayerTablePermutation(i)); }
+        for (auto i = 0uz; i < 24; ++i) {
+            auto sorted = fourPlayerTablePermutation(i);
+            rng::sort(sorted);
+            REQUIRE(sorted == FourPlayerSeatingPermutation{{0, 1, 2, 3}});
+            seen.insert(fourPlayerTablePermutation(i));
+        }
         REQUIRE(std::size(seen) == 24);
         REQUIRE(fourPlayerTablePermutation(24) == fourPlayerTablePermutation(0));
+    }
+
+    SECTION("the forehand of the four-player seating changes every game and takes every seat in turn")
+    {
+        for (auto i = 0uz; i < 48; ++i) {
+            REQUIRE(fourPlayerTablePermutation(i).front() != fourPlayerTablePermutation(i + 1).front());
+            REQUIRE(fourPlayerTablePermutation(i).front() == i % 4);
+        }
     }
 
     SECTION("beats")

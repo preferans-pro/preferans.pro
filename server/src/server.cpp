@@ -122,18 +122,21 @@ auto setTableOrderForNewGame(Table& table) -> void
 {
     assert(std::size(table.players) >= MinPlayers and std::size(table.players) <= MaxPlayers and "all players joined");
     const auto partyIds = sortedPartyIds(table);
+    // The same players go through the permutations one game after another, whatever else the server plays. Other
+    // players start at the ID of their first game, so that the players of the matches, which play one game each,
+    // aren't seated alike.
     assert(table.gameId != 0 and "the game has an ID before seating is decided");
-    const auto ordinal = table.kind == PartyKind::PRACTICE ? std::int64_t{table.practiceGames} : table.gameId;
+    if (partyIds != table.seatingRoster) {
+        table.seatingRoster = partyIds;
+        table.seatingGames = static_cast<std::size_t>(table.gameId);
+    }
+    const auto ordinal = table.seatingGames++;
     table.tableOrder.clear();
     table.tableOrder.reserve(std::size(partyIds));
     if (std::size(partyIds) == MaxPlayers) {
-        for (const auto index : fourPlayerTablePermutation(static_cast<std::size_t>(ordinal))) {
-            table.tableOrder.push_back(partyIds[index]);
-        }
+        for (const auto index : fourPlayerTablePermutation(ordinal)) { table.tableOrder.push_back(partyIds[index]); }
     } else {
-        for (const auto index : threePlayerTablePermutation(static_cast<std::size_t>(ordinal))) {
-            table.tableOrder.push_back(partyIds[index]);
-        }
+        for (const auto index : threePlayerTablePermutation(ordinal)) { table.tableOrder.push_back(partyIds[index]); }
     }
     PREF_D("{}, tableOrder: {}", PREF_V(table.id), table.tableOrder);
 }
@@ -1563,7 +1566,6 @@ auto startGame(Table& table) -> task<>
     table.gameStarted = gameStarted;
     table.gameId = gameId;
     if (practice) {
-        ++table.practiceGames;
         table.practiceUserGames.clear();
         for (const auto& id : playerIds) {
             table.practiceUserGames.emplace(id, makeUserGame(gameId, GameType::PRACTICE_GAME, gameStarted));

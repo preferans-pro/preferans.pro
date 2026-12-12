@@ -2371,7 +2371,6 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     test.send(reconnected, makeFrom<StartPractice>(reconnected.id));
     settle();
     REQUIRE(table->gameId > 0);
-    REQUIRE(table->practiceGames == 2);
     REQUIRE(table->phase() == TablePhase::Game);
     test.leaveParty(reconnected);
     settle();
@@ -8041,10 +8040,12 @@ TEST_CASE("the password is checked off the thread of the tables")
     scope.spawn(stdx::starts_on(test.pool.get_scheduler(), test.dispatch(dmitri, makeLoginRequest(dmitri, "secret"))));
     // the login waits for its password check, the game goes on meanwhile
     auto& bidder = test.clientOf(table->whoseTurnId());
-    const auto bids = std::size(received<Bidding>(*clients[0]));
+    // the others are told of the bid, whoever bids first
+    const auto& observer = &bidder == clients[0] ? *clients[1] : *clients[0];
+    const auto bids = std::size(received<Bidding>(observer));
     test.bid(*table, PREF_PASS);
     REQUIRE(table->player(bidder.id).bid == PREF_PASS);
-    REQUIRE(std::size(received<Bidding>(*clients[0])) == bids + 1);
+    REQUIRE(std::size(received<Bidding>(observer)) == bids + 1);
     REQUIRE(dmitri.session.id == 0);
     REQUIRE(std::empty(dmitri.inbox));
 
@@ -10043,6 +10044,64 @@ TEST_CASE("the pause of a game")
         // the pause of the first game doesn't resume the second's
         test.send(anna, makePause(false, firstGamePause));
         REQUIRE(table->isPaused());
+    }
+}
+
+// The same friends at one table go through the seatings one after another, one per game, from the one their first
+// game ID picks, with a new forehand every time, whatever games the rest of the server starts between theirs.
+TEST_CASE("consecutive games of one group rotate the seating")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& data = test.server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara", "dmitri", "elena", "fedor"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    befriend(data, {"dmitri", "elena", "fedor"});
+    auto clients = test.party({"anna", "boris", "clara"});
+    const auto other = test.party({"dmitri", "elena", "fedor"});
+    const auto table = test.tableOf("anna");
+    const auto otherTable = test.tableOf("dmitri");
+    const auto sortedIds = [](std::vector<PlayerId> ids) {
+        rng::sort(ids);
+        return ids;
+    };
+    const auto sorted = sortedIds({idOf("anna"), idOf("boris"), idOf("clara")});
+    const auto otherSorted = sortedIds({idOf("dmitri"), idOf("elena"), idOf("fedor")});
+    const auto seated = [](const std::vector<PlayerId>& ids, const std::size_t index) {
+        auto order = std::vector<PlayerId>{};
+        for (const auto i : threePlayerTablePermutation(index)) { order.push_back(ids[i]); }
+        return order;
+    };
+    const auto cycle = std::size(ThreePlayerTablePermutations);
+
+    auto start = std::size_t{};
+    auto forehands = std::vector<PlayerId>{};
+    for (auto game = 0uz; game < 2 * cycle; ++game) {
+        if (game == 1) { // a game at the other table takes a game ID in between
+            test.readyCheck(other);
+            REQUIRE(otherTable->phase() == TablePhase::Game);
+            // its group has its own first game ID, so it starts at another permutation
+            REQUIRE(static_cast<std::size_t>(otherTable->gameId) != start);
+            REQUIRE(otherTable->tableOrder == seated(otherSorted, static_cast<std::size_t>(otherTable->gameId)));
+            REQUIRE(static_cast<std::size_t>(otherTable->gameId) % cycle != start % cycle);
+        }
+        test.readyCheck(clients);
+        REQUIRE(table->phase() == TablePhase::Game);
+        INFO("game " << game);
+        if (game == 0) { start = static_cast<std::size_t>(table->gameId); }
+        const auto order = seated(sorted, start + game);
+        REQUIRE(table->tableOrder == order);
+        REQUIRE(table->forehandId == order.front());
+        forehands.push_back(table->forehandId);
+        if (game > 0) { REQUIRE(forehands[game] != forehands[game - 1]); }
+        // the game ends when boris leaves, and the friends play another one
+        auto logout = makeFrom<Logout>(clients[1]->id);
+        logout.set_auth_token(clients[1]->authToken);
+        test.send(*clients[1], logout);
+        REQUIRE(table->phase() == TablePhase::Lobby);
+        auto& borisAgain = test.auth("boris");
+        clients[1] = &borisAgain;
+        test.join(*clients[0], borisAgain);
     }
 }
 

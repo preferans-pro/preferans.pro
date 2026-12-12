@@ -463,10 +463,14 @@ struct Table : std::enable_shared_from_this<Table> {
                     return not player.isBot and player.subscription;
                 });
     }
-    std::int32_t practiceGames{}; // how many games against bots the table has started: the order of the seats
     // What every player has in the game against bots so far (the bots too: the deals tell the points of each deal), as
     // it is written to the disk for the humans; the shared state keeps none of it
     std::map<Player::Id, UserGame> practiceUserGames;
+    // The seating of the games of one group (`setTableOrderForNewGame`): the players of the latest game (sorted) and
+    // the index of the permutation of that group's next game, which advances by one per game; a different group starts
+    // at the ID of its first game. Nothing else the server plays changes it.
+    std::vector<Player::Id> seatingRoster;
+    std::size_t seatingGames{};
     unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
     std::optional<SteadyTimer> practiceOfferBootstrapTimer; // wakes an offer resolver after the last snapshot
     std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests
@@ -581,11 +585,13 @@ inline constexpr auto ThreePlayerTablePermutations = std::array<SeatingPermutati
 { return ThreePlayerTablePermutations[gameIndex % std::size(ThreePlayerTablePermutations)]; }
 
 using FourPlayerSeatingPermutation = std::array<std::size_t, MaxPlayers>;
+// The first index is the forehand: it is 0, 1, 2, 3 in turn, so every game of a group has a new forehand, and the
+// rest of the seating changes every 4 games (the 6 orders of the other three players).
 inline constexpr auto FourPlayerTablePermutations = std::array<FourPlayerSeatingPermutation, 24>{{
-    {{0, 1, 2, 3}}, {{0, 1, 3, 2}}, {{0, 2, 1, 3}}, {{0, 2, 3, 1}}, {{0, 3, 1, 2}}, {{0, 3, 2, 1}},
-    {{1, 0, 2, 3}}, {{1, 0, 3, 2}}, {{1, 2, 0, 3}}, {{1, 2, 3, 0}}, {{1, 3, 0, 2}}, {{1, 3, 2, 0}},
-    {{2, 0, 1, 3}}, {{2, 0, 3, 1}}, {{2, 1, 0, 3}}, {{2, 1, 3, 0}}, {{2, 3, 0, 1}}, {{2, 3, 1, 0}},
-    {{3, 0, 1, 2}}, {{3, 0, 2, 1}}, {{3, 1, 0, 2}}, {{3, 1, 2, 0}}, {{3, 2, 0, 1}}, {{3, 2, 1, 0}},
+    {{0, 1, 2, 3}}, {{1, 0, 2, 3}}, {{2, 0, 1, 3}}, {{3, 0, 1, 2}}, {{0, 1, 3, 2}}, {{1, 0, 3, 2}},
+    {{2, 0, 3, 1}}, {{3, 0, 2, 1}}, {{0, 2, 1, 3}}, {{1, 2, 0, 3}}, {{2, 1, 0, 3}}, {{3, 1, 0, 2}},
+    {{0, 2, 3, 1}}, {{1, 2, 3, 0}}, {{2, 1, 3, 0}}, {{3, 1, 2, 0}}, {{0, 3, 1, 2}}, {{1, 3, 0, 2}},
+    {{2, 3, 0, 1}}, {{3, 2, 0, 1}}, {{0, 3, 2, 1}}, {{1, 3, 2, 0}}, {{2, 3, 1, 0}}, {{3, 2, 1, 0}},
 }};
 
 [[nodiscard]] constexpr auto fourPlayerTablePermutation(const std::size_t gameIndex) noexcept
