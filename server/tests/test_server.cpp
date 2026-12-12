@@ -1071,6 +1071,67 @@ TEST_CASE("the store keeps the current season up to date")
     REQUIRE(isUpToDate());
 }
 
+TEST_CASE("practice games count for no season")
+{
+    auto data = GameData{};
+    for (const auto* id : {"alice", "bob"}) {
+        auto& user = *data.add_users();
+        user.set_player_id(id);
+        user.set_player_name(id);
+    }
+    const auto record = [&](const PlayerIdView id,
+                            const std::int32_t gameId,
+                            const GameType type,
+                            const std::int64_t timestamp,
+                            const std::int32_t mmr) {
+        auto game = makeUserGame(gameId, type, timestamp);
+        game.set_mmr(mmr);
+        addOrUpdateUserGame(data, id, game);
+    };
+    record("alice", 1, GameType::RANKED_GAME, 5000, 10);
+    record("bob", 1, GameType::RANKED_GAME, 5000, -10);
+    // practice games, earlier and bigger: nothing of them is anywhere
+    record("alice", 2, GameType::PRACTICE_GAME, 100, 500);
+    record("bob", 3, GameType::PRACTICE_GAME, 200, 900);
+    REQUIRE(isPracticeGame(data.users(0).games(1)));
+    REQUIRE_FALSE(isPracticeGame(data.users(0).games(0)));
+    CHECK(seasonMmr(data, "alice", FirstSeasonId) == 10);
+    CHECK(seasonMmr(data, "bob", FirstSeasonId) == -10);
+    const auto standings = seasonStandings(data, FirstSeasonId);
+    REQUIRE(std::size(standings) == 2);
+    CHECK(standings[0].playerId == "alice");
+    CHECK(standings[0].games == 1);
+    CHECK(standings[1].games == 1);
+    CHECK(seasonGamesTimeSpan(data, FirstSeasonId) == std::pair{std::int64_t{5000}, std::int64_t{5000}});
+    CHECK(firstGameTimestamp(data) == 5000);
+    auto shown = Message{};
+    REQUIRE(shown.ParseFromString(makeUserGames(data, "alice")));
+    CHECK(rng::equal(makeMethod<UserGames>(shown)->games() | rv::transform(&UserGame::id), std::array{1}));
+    // the IDs are the games' all the same: the next game is not one of the practice games
+    CHECK(lastGameId(data) == 3);
+
+    // a player who played practice games only is no one of the season
+    record("bob", 1, GameType::PRACTICE_GAME, 5000, 0); // a ranked game turned into a practice one
+    CHECK(std::size(seasonStandings(data, FirstSeasonId)) == 1);
+
+    // the store, with them in memory (pref-cli has them so), tells the same
+    auto store = GameStore{};
+    store.data = data;
+    CHECK(store.currentSeasonMmr("alice") == 10);
+    CHECK(store.currentSeasonMmr("bob") == 0);
+    CHECK(store.currentSeasonGameCount("bob") == 0);
+    CHECK(store.currentSeasonGames("alice").games_size() == 1);
+    CHECK(std::size(store.currentStandings(0ms).ranked) == 1);
+    CHECK(store.currentSeasonGame("alice", 2) == nullptr);
+
+    // the finished season has the awards of the ranked games alone
+    startNewSeason(data, 9000);
+    CHECK(data.seasons(0).started() == 5000);
+    const auto awards = seasonAwardsByPlayerId(data);
+    REQUIRE(awards.contains("alice"));
+    CHECK_FALSE(awards.contains("bob"));
+}
+
 TEST_CASE("formatSeasonDuration")
 {
     static constexpr auto day = std::int64_t{86'400};

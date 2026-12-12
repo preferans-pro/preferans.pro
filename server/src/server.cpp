@@ -123,7 +123,7 @@ auto setTableOrderForNewGame(Table& table) -> void
     assert(std::size(table.players) >= MinPlayers and std::size(table.players) <= MaxPlayers and "all players joined");
     const auto partyIds = sortedPartyIds(table);
     assert(table.gameId != 0 and "the game has an ID before seating is decided");
-    const auto ordinal = table.kind == PartyKind::PRACTICE ? -std::int64_t{table.gameId} : table.gameId;
+    const auto ordinal = table.kind == PartyKind::PRACTICE ? std::int64_t{table.practiceGames} : table.gameId;
     table.tableOrder.clear();
     table.tableOrder.reserve(std::size(partyIds));
     if (std::size(partyIds) == MaxPlayers) {
@@ -1376,19 +1376,16 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
     table.isGameFinishing = isGameOver;
     table.lastDealScoreSheet = lastDealScoreSheet;
     table.lastDealMmr.clear();
-    if (table.kind == PartyKind::PRACTICE) {
-        co_await sendDealFinished(table, {}, lastDealScoreSheet, isGameOver);
-        if (not isGameOn()) { co_return std::nullopt; }
-        table.clear();
-        table.betweenDeals = true;
-        co_return isGameOver;
-    }
+    const auto practice = table.kind == PartyKind::PRACTICE;
     const auto finalResult = calculateFinalResult(makeFinalScore(table.scoreSheet));
     auto playerDealScores = std::vector<std::pair<Player::Id, DealPlayerScore>>{};
     auto lastDealMmr = std::map<Player::Id, std::int32_t>{};
     auto userGames = std::vector<std::pair<Player::Id, UserGame>>{};
     // what the players had in the game before this deal
-    const auto prevGames = co_await table.shared.userGames(gameId, table.scoreSheet | rv::keys | rng::to_vector);
+    // (a game against bots is not in the shared state: the table has what it wrote of it)
+    const auto prevGames = practice
+        ? std::map<PlayerId, UserGame>{std::begin(table.practiceUserGames), std::end(table.practiceUserGames)}
+        : co_await table.shared.userGames(gameId, table.scoreSheet | rv::keys | rng::to_vector);
     if (not isGameOn()) { co_return std::nullopt; }
     for (const auto& [playerId, score] : table.scoreSheet) {
         auto prevPool = 0;
@@ -1434,6 +1431,27 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
         playerDealScores,
         table.trickHistory);
     PREF_DD(table.id, isGameOver, pools);
+    if (practice) {
+        // Written for Prefbuff, for the humans only: their players don't get the MMR, the games or the ladder
+        auto humanGames = std::vector<std::pair<Player::Id, UserGame>>{};
+        for (auto& [playerId, game] : userGames) {
+            auto& total = table.practiceUserGames[playerId];
+            // set whole: a zero is the new total too, which a merge would leave as it was
+            total.set_duration(game.duration());
+            total.set_pool(game.pool());
+            total.set_dump(game.dump());
+            total.set_whists(game.whists());
+            total.set_mmr(game.mmr());
+            if (not table.player(playerId).isBot) { humanGames.emplace_back(playerId, total); }
+        }
+        co_await table.shared.recordPracticeDeal(gameId, deal, humanGames);
+        if (not isGameOn()) { co_return std::nullopt; }
+        co_await sendDealFinished(table, {}, lastDealScoreSheet, isGameOver);
+        if (not isGameOn()) { co_return std::nullopt; }
+        table.clear();
+        table.betweenDeals = true;
+        co_return isGameOver;
+    }
     co_await table.shared.recordDeal(gameId, deal, userGames);
     if (not isGameOn()) { co_return std::nullopt; }
     PREF_DD(table.id, finalResult);
@@ -1521,8 +1539,13 @@ auto startGame(Table& table) -> task<>
         setKind(table, PartyKind::PRACTICE);
     }
     const auto practice = table.kind == PartyKind::PRACTICE;
-    const auto started = practice ? std::expected<std::int32_t, std::string_view>{--table.practiceGameId}
-                                  : co_await table.shared.startGame(table.id, playerIds, gameStarted);
+    const auto humanIds = players(table)
+        | rv::filter([](const Player& player) { return not player.isBot; })
+        | rv::transform(&Player::id)
+        | rng::to_vector;
+    const auto started = practice
+        ? std::expected<std::int32_t, std::string_view>{co_await table.shared.startPracticeGame(humanIds, gameStarted)}
+        : co_await table.shared.startGame(table.id, playerIds, gameStarted);
     if (not started) {
         co_await refuseGame(table, std::nullopt, started.error());
         co_return;
@@ -1539,6 +1562,13 @@ auto startGame(Table& table) -> task<>
     table.readyRoundId = 0;
     table.gameStarted = gameStarted;
     table.gameId = gameId;
+    if (practice) {
+        ++table.practiceGames;
+        table.practiceUserGames.clear();
+        for (const auto& id : playerIds) {
+            table.practiceUserGames.emplace(id, makeUserGame(gameId, GameType::PRACTICE_GAME, gameStarted));
+        }
+    }
     table.dealId = 0;
     table.pause = {}; // the quota of the pauses and the time played are of a game
     table.pause.runningSince = table.pauseRules.now();
@@ -3065,7 +3095,7 @@ auto runBotTurn(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn t
     if (table.isClosed
         or table.kind != PartyKind::PRACTICE
         or table.gameId != gameId
-        or gameId >= 0
+        or gameId == 0
         or table.isPaused()
         or table.practiceBootstraps != 0
         or table.botTurnSerial != serial
@@ -3325,7 +3355,7 @@ auto scheduleBotTurn(Table& table) -> void
 {
     ++table.botTurnSerial;
     if (table.kind != PartyKind::PRACTICE
-        or table.gameId >= 0
+        or table.gameId == 0
         or table.isClosed
         or table.isPaused()
         or table.stage == GameStage::UNKNOWN

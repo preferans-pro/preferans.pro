@@ -403,6 +403,7 @@ enum class GameLang : std::size_t {
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \
     PREF_X(ScoreboardTitle, "SCOREBOARD", "ТАБЛИЦЯ РЕЗУЛЬТАТІВ", "ТАБЛИЦА РЕЗУЛЬТАТОВ")                              \
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
+    PREF_X(PracticeGame, "Practice", "Тренувальна", "Тренировочная")                                                   \
     PREF_X(PracticeLabel, "Practice — Unranked", "Тренування — без рейтингу", "Тренировка — без рейтинга")              \
     PREF_X(PracticeTitle, "PRACTICE", "ТРЕНУВАННЯ", "ТРЕНИРОВКА")                                                       \
     PREF_X(PracticeLeaveFailed, "Could not leave practice.", "Не вдалося вийти з тренування.", "Не удалось выйти из тренировки.") \

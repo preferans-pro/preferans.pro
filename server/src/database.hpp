@@ -54,14 +54,17 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 7; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 8; // `PRAGMA user_version`
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
 // `friend_requests`: no friend request waits for an answer there.
 // Versions 1 to 4 have no `avatars`: nobody has a picture there. Versions 1 to 5 have no administrators, bans, dates of
 // the users (`users.admin`, `banned`, `created`, ...), `logins` and `events`: nobody is an administrator or banned
-// there. Versions 1 to 6 have no `users.hidden_from_ladder`: everyone is in the ladder there.
+// there. Versions 1 to 6 have no `users.hidden_from_ladder`: everyone is in the ladder there. Versions 1 to 7 have no
+// practice games (`user_games.game_type` of `GameType::PRACTICE_GAME`, games against bots, which count for no season):
+// the schema is the same, and the version only keeps a program that doesn't know them from reading the rows as games of
+// the seasons (an older server or tool refuses the database), so the upgrade only sets the version.
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -515,9 +518,11 @@ namespace detail {
 // The latest game the database knows of, 0 when there are none: the games are not in the data read without them
 [[nodiscard]] inline auto lastStoredGameId(SQLite::Database& db) -> std::int32_t
 {
+    // a practice game is in `user_games` only, and may have no deal yet: its ID is taken all the same
     return std::max(
-        db.execAndGet("SELECT coalesce(max(id), 0) FROM games").getInt(),
-        db.execAndGet("SELECT coalesce(max(game_id), 0) FROM deals").getInt());
+        {db.execAndGet("SELECT coalesce(max(id), 0) FROM games").getInt(),
+         db.execAndGet("SELECT coalesce(max(game_id), 0) FROM deals").getInt(),
+         db.execAndGet("SELECT coalesce(max(game_id), 0) FROM user_games").getInt()});
 }
 
 // The game with its deals, in the order they were added; nothing when the database has no such game
@@ -554,7 +559,9 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
 }
 
 // In the transaction of the caller. With `finished`, the games of the users (User.games) are read of the current
-// season only, and the ones of the finished seasons are summed up there: one pass over all of them, as they lie.
+// season only, and the ones of the finished seasons are summed up there: one pass over all of them, as they lie. The
+// practice games are left out then: the server never uses them (pref-cli and the tests, which read without
+// `finished`, have them, and write them back).
 [[nodiscard]] inline auto readGameData(SQLite::Database& db, const Games which, FinishedSeasons* const finished = {})
     -> GameData
 {
@@ -635,6 +642,9 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
          query.executeStep();) {
         if (auto* user = userOf(query.getColumn(0).getString())) {
             const auto gameId = query.getColumn(1).getInt();
+            if (finished and static_cast<GameType>(query.getColumn(2).getInt()) == GameType::PRACTICE_GAME) {
+                continue;
+            }
             if (const auto season = finished ? seasonIndexByGameId(result, gameId) : finishedCount;
                 season < finishedCount) {
                 auto& [mmr, games] = (*finished)[static_cast<std::size_t>(season)][user];

@@ -185,7 +185,7 @@ class Database(prefdata.DataView):
         """How many games the player has in the season, and the MMR they made in them."""
         return self.db.execute(
             "SELECT count(*), coalesce(sum(mmr), 0) FROM user_games "
-            "WHERE player_id = ? AND game_id >= ? AND game_id < ?",
+            f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {prefdata.RANKED_GAME}",
             (player_id, *self.games_of(season_id)),
         ).fetchone()
 
@@ -206,7 +206,8 @@ class Database(prefdata.DataView):
             }
             for game_id, game_type, timestamp, duration, pool, dump, whists, mmr in self.db.execute(
                 "SELECT game_id, game_type, timestamp, duration, pool, dump, whists, mmr FROM user_games "
-                "WHERE player_id = ? AND game_id >= ? AND game_id < ? ORDER BY game_id DESC",
+                f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {prefdata.RANKED_GAME} "
+                "ORDER BY game_id DESC",
                 (player_id, *self.games_of(season_id)),
             )
         ]

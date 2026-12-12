@@ -2176,6 +2176,16 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     addUser(shared.store.data, "anna");
     addUser(shared.store.data, "boris");
     subscribe(shared.store.data, {"anna"});
+    // a practice game goes to the disk, for Prefbuff only
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-practice-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    shared.store.path = dir / "game.db";
+    shared.saveDelay = 0ms;
+    REQUIRE(storeGameData(shared.store.path, shared.store.data));
     auto& anna = test.auth("anna");
     const auto table = test.tableOf("anna");
     const auto settle = [&] { test.run(test.server.deals.on_empty()); };
@@ -2300,6 +2310,45 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE(shared.counters.gamesStarted == started);
     REQUIRE(shared.counters.deals == deals);
     REQUIRE(shared.store.currentSeasonGames(anna.id).games().empty());
+    {
+        // the game is stored as a practice game of the human, with its deals (and the bots in them), and counts for
+        // no season: the server doesn't keep it, and doesn't read it back
+        const auto practiceGameId = table->gameId;
+        REQUIRE(practiceGameId > 0);
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), shared.saves.on_empty()));
+        const auto stored = loadGameData(shared.store.path);
+        const auto& games = userByPlayerId(std::as_const(stored), anna.id)->get().games();
+        REQUIRE(std::size(games) == 1);
+        const auto& game = games.Get(0);
+        CHECK(game.id() == practiceGameId);
+        CHECK(game.game_type() == GameType::PRACTICE_GAME);
+        CHECK(game.timestamp() > 0);
+        CHECK(std::empty(userByPlayerId(std::as_const(stored), idOf("boris"))->get().games()));
+        const auto storedGame = loadGame(shared.store.path, practiceGameId);
+        REQUIRE(storedGame);
+        REQUIRE(std::ssize(storedGame->deals()) == std::ssize(finished));
+        auto mmr = 0;
+        auto pool = 0;
+        for (const auto& deal : storedGame->deals()) {
+            CHECK(toSet(deal.hands() | rv::keys) == std::set<PlayerId>{anna.id, "bot-1", "bot-2"});
+            CHECK(toSet(deal.scores() | rv::keys) == std::set<PlayerId>{anna.id, "bot-1", "bot-2"});
+            mmr += deal.scores().at(anna.id).mmr();
+            pool += deal.scores().at(anna.id).pool();
+        }
+        CHECK(game.mmr() == mmr);
+        CHECK(game.pool() == pool);
+        CHECK(seasonMmr(stored, anna.id, FirstSeasonId) == 0);
+        CHECK(std::empty(seasonStandings(stored, FirstSeasonId)));
+        auto message = Message{};
+        REQUIRE(message.ParseFromString(makeUserGames(stored, anna.id)));
+        const auto shown = makeMethod<UserGames>(message);
+        REQUIRE(shown);
+        CHECK(shown->games().empty());
+        auto reloaded = GameStore{shared.store.path};
+        CHECK(std::empty(userByPlayerId(std::as_const(reloaded), anna.id)->get().games()));
+        CHECK(reloaded.currentSeasonGames(anna.id).games().empty());
+        CHECK(reloaded.nextGameId() > practiceGameId);
+    }
 
     auto& reconnected = test.auth("anna");
     settle();
@@ -2321,7 +2370,8 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE(received<PartyState>(reconnected).back().kind() == PartyKind::PARTY);
     test.send(reconnected, makeFrom<StartPractice>(reconnected.id));
     settle();
-    REQUIRE(table->gameId == -2);
+    REQUIRE(table->gameId > 0);
+    REQUIRE(table->practiceGames == 2);
     REQUIRE(table->phase() == TablePhase::Game);
     test.leaveParty(reconnected);
     settle();
@@ -5321,6 +5371,15 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         CHECK(friendOfAnna().party_bot_count() == 1);
         const auto started = test.server.shared.counters.gamesStarted.load();
         const auto deals = test.server.shared.counters.deals.load();
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-practice-party-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        test.server.shared.store.path = dir / "game.db";
+        test.server.shared.saveDelay = 0ms;
+        REQUIRE(storeGameData(test.server.shared.store.path, data));
         test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
         REQUIRE(table->phase() != TablePhase::Game);
         test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
@@ -5371,6 +5430,21 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         CHECK(test.server.shared.counters.deals == deals);
         CHECK(test.server.shared.store.currentSeasonGames(anna.id).games().empty());
         CHECK(test.server.shared.store.currentSeasonGames(boris.id).games().empty());
+        // both humans have the game as practice, the bot has none, and it is in no season
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), test.server.shared.saves.on_empty()));
+        const auto stored = loadGameData(test.server.shared.store.path);
+        for (const auto& id : {anna.id, boris.id}) {
+            const auto& games = userByPlayerId(std::as_const(stored), id)->get().games();
+            REQUIRE(std::size(games) == 1);
+            CHECK(games.Get(0).id() == table->gameId);
+            CHECK(games.Get(0).game_type() == GameType::PRACTICE_GAME);
+            CHECK(seasonMmr(stored, id, FirstSeasonId) == 0);
+        }
+        CHECK(std::empty(userByPlayerId(std::as_const(stored), clara.id)->get().games()));
+        CHECK(std::size(stored.users()) == 3);
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        CHECK_FALSE(std::empty(game->deals()));
 
         const auto annaStates = received<PartyState>(anna).size();
         const auto borisStates = received<PartyState>(boris).size();
@@ -12657,6 +12731,37 @@ TEST_CASE("forehand can match the previous bid in a human party", "[lobby]")
     CHECK(table->stage == GameStage::TALON_PICKING);
     CHECK(table->whoseTurnId() == fh);
     CHECK(table->player(fh).bid == PREF_SIX PREF_HEART);
+}
+
+TEST_CASE("the server doesn't read the practice games of the database, and doesn't reuse their IDs", "[database]")
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-practice-load-{}", ::getpid());
+    fs::create_directories(dir);
+    auto _ = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    const auto path = dir / "game.db";
+    auto data = GameData{};
+    addUser(data, "anna");
+    {
+        auto game = makeUserGame(3, GameType::RANKED_GAME, 1000);
+        game.set_mmr(20);
+        addOrUpdateUserGame(data, idOf("anna"), game);
+        game = makeUserGame(9, GameType::PRACTICE_GAME, 2000); // no deal: the ID is known to user_games only
+        game.set_mmr(300);
+        addOrUpdateUserGame(data, idOf("anna"), game);
+    }
+    REQUIRE(storeGameData(path, data, Games::None));
+    // pref-cli and the tests read all of it
+    const auto everything = loadGameData(path);
+    REQUIRE(std::size(userByPlayerId(everything, idOf("anna"))->get().games()) == 2);
+    auto store = GameStore{path};
+    const auto& games = userByPlayerId(std::as_const(store), idOf("anna"))->get().games();
+    REQUIRE(std::size(games) == 1);
+    CHECK(games.Get(0).id() == 3);
+    CHECK(store.currentSeasonMmr(idOf("anna")) == 20);
+    CHECK(store.nextGameId() == 10);
 }
 
 } // namespace pref

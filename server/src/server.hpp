@@ -455,15 +455,18 @@ struct Table : std::enable_shared_from_this<Table> {
     {
         return decisionOddsEnabled
             and kind == PartyKind::PRACTICE
-            and gameId < 0
+            and gameId != 0
             and tableOrder.size() == NumberOfPlayers
             and players.size() == NumberOfPlayers
             and std::ranges::count_if(players | std::views::values, &Player::isBot) == 2
-            and std::ranges::any_of(
-                   players | std::views::values,
-                   [](const Player& player) { return not player.isBot and player.subscription; });
+            and std::ranges::any_of(players | std::views::values, [](const Player& player) {
+                    return not player.isBot and player.subscription;
+                });
     }
-    std::int32_t practiceGameId{}; // negative, never persisted; distinct within a table
+    std::int32_t practiceGames{}; // how many games against bots the table has started: the order of the seats
+    // What every player has in the game against bots so far (the bots too: the deals tell the points of each deal), as
+    // it is written to the disk for the humans; the shared state keeps none of it
+    std::map<Player::Id, UserGame> practiceUserGames;
     unsigned practiceBootstraps{}; // don't make bot moves while a reconnect is receiving its snapshot
     std::optional<SteadyTimer> practiceOfferBootstrapTimer; // wakes an offer resolver after the last snapshot
     std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests

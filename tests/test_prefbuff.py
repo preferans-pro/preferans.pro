@@ -230,6 +230,10 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
                 for game in range(first, first + games):
                     conn.execute('INSERT INTO user_games VALUES (?, ?, 1, ?, 600, 0, 0, 0, ?)',
                                  (ids[name], game, 1_700_000_000 + game, mmr if game == first else 0))
+        # practice games count for no season: the players with only these are ranked in none (here in season 2)
+        for name in names[20:25]:
+            conn.execute('INSERT INTO user_games VALUES (?, 25, 2, 1700000025, 600, 0, 0, 0, 999)', (ids[name],))
+        conn.execute('INSERT INTO user_games VALUES (?, 26, 2, 1700000026, 600, 0, 0, 0, 999)', (ids['p00'],))
     out = subprocess.run([str(cli_path), str(db), 'show', '--seasons'], capture_output=True, text=True, check=True)
     by_cli = {}
     season = None
@@ -246,6 +250,14 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
             award = leagues.get(ids[name])
             assert by_cli[(season, name)] == (award['league'] if award else 'unranked'), (season, name)
     assert {by_cli[(2, name)] for name in names[:5]} == {'bronze'}
+    assert {name for season, name in by_cli if season == 2} == set(names[:5])
+    view = prefdata.DataView(prefdata.open_database(db))
+    try:
+        assert {row['player_id'] for row in view.season_standings(view.seasons()[1])} == {ids[n] for n in names[:5]}
+        assert {row['mmr'] for row in view.season_standings(view.seasons()[1])} == {0}
+        assert view.season_dates(view.seasons()[1]) == (1_700_000_013, 1_700_000_022)
+    finally:
+        view.close()
     # whoever has played in a season is ranked, however few their games
     assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver']
     assert by_cli[(1, names[0])] != 'unranked' and seasons[1][names[0]][1] == 9

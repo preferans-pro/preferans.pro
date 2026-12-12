@@ -369,9 +369,17 @@ struct SeasonStanding {
     return it == rng::begin(seasons) ? seasons.begin()->id() : rng::prev(it)->id();
 }
 
+// A game against bots. It takes an ID like any other game, but it is of no season: it is in no standings, MMR, league
+// or award, which are made of the games of the users that this is not. Prefbuff shows them apart.
+[[nodiscard]] constexpr auto isPracticeGame(const UserGame& game) noexcept -> bool
+{ return game.game_type() == GameType::PRACTICE_GAME; }
+
+// The games of a season that count: the ones with the IDs of the season, but no practice ones
 [[nodiscard]] inline auto isSeasonGame(const GameData& data, const std::int32_t seasonId)
 {
-    return [&data, seasonId](const UserGame& game) { return seasonIdByGameId(data, game.id()) == seasonId; };
+    return [&data, seasonId](const UserGame& game) {
+        return not isPracticeGame(game) and seasonIdByGameId(data, game.id()) == seasonId;
+    };
 }
 
 [[nodiscard]] inline auto seasonMmr(const GameData& data, const User& user, const std::int32_t seasonId) -> std::int32_t
@@ -512,7 +520,7 @@ inline auto addSeasonAwards(
 {
     auto result = std::optional<std::int64_t>{};
     for (const auto& user : data.users()) {
-        for (const auto& game : user.games()) {
+        for (const auto& game : user.games() | rv::filter(std::not_fn(isPracticeGame))) {
             if (game.timestamp() > 0 and (not result or game.timestamp() < *result)) { result = game.timestamp(); }
         }
     }
@@ -874,7 +882,7 @@ struct CurrentStandings {
         if (not isNew) { continue; } // the first one is the one found by userByPlayerId
         for (auto g = 0; g < user.games_size(); ++g) {
             const auto& game = user.games(g);
-            if (seasonIdByGameId(data, game.id()) != result.id) { continue; }
+            if (isPracticeGame(game) or seasonIdByGameId(data, game.id()) != result.id) { continue; }
             it->second.mmr += game.mmr();
             it->second.games.push_back(g);
         }
@@ -1565,6 +1573,16 @@ struct GameStore {
         const auto* game = updateUserGame(playerId, newGame);
         if (not game or std::empty(path)) { return; }
         recordChange(UserGameChange{.playerId = PlayerId{playerId}, .game = *game});
+    }
+
+    // A game against bots goes to the disk only, as the deals do: it is of no season, and the server has no use of it
+    // in its memory (it is never read back, see `readGameData`). The game is written as a whole, each time. Nothing
+    // is written for a player who isn't a user (a bot) or who has deleted their account.
+    auto recordPracticeUserGame(const PlayerIdView playerId, const UserGame& game) -> void
+    {
+        assert(isPracticeGame(game));
+        if (std::empty(path) or not findUser(playerId)) { return; }
+        recordChange(UserGameChange{.playerId = PlayerId{playerId}, .game = game});
     }
 
     // The position of the user in GameData.users, see `userByPlayerId`

@@ -69,8 +69,8 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
 # Version 4 has the friend requests that wait for an answer (`friend_requests`), version 5 the pictures of the users
 # (`avatars`), version 6 the administrators, the bans and the dates of the users (`users.admin`, `banned`, `created`,
 # ...), the sessions (`logins`) and the history of the accounts (`events`), version 7 who is hidden from the ladder
-# (`users.hidden_from_ladder`).
-DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
+# (`users.hidden_from_ladder`), version 8 the practice games (games against bots, see `PRACTICE_GAME_TYPE`).
+DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 
 def announce_serving(name: str, host: str, port: int, *details: str) -> None:
@@ -128,6 +128,12 @@ FIRST_SEASON_ID = 1
 LEAGUE_BANDS = (("diamond", 2), ("platinum", 10), ("gold", 34), ("silver", 60))
 LEAGUES = ("bronze", "silver", "gold", "platinum", "diamond", "champion")  # the lowest first
 ALL_SEASONS = "all"
+# `user_games.game_type` of a game against bots, `GameType::PRACTICE_GAME` of proto/pref.proto: it takes an ID like any
+# game, but it counts for no season, standings, league or award (`isPracticeGame` of game_data.hpp), so every query
+# that makes those leaves it out (`RANKED_GAME`); Prefbuff shows the practice games apart (`PRACTICE_GAME`).
+PRACTICE_GAME_TYPE = 2
+RANKED_GAME = f"game_type <> {PRACTICE_GAME_TYPE}"
+PRACTICE_GAME = f"game_type = {PRACTICE_GAME_TYPE}"
 # The games of a season are the ones with the IDs in [first, last): a season starts with its first game and ends where
 # the next one starts, and the first one has whatever is before it as well. As `seasonGameIds` of the game server.
 ANY_GAME = (-(2**63), 2**63 - 1)
@@ -239,7 +245,7 @@ class DataView:
         """A season is shown as started with its first game and ended with its last one, None without games."""
         return self.db.execute(
             "SELECT min(timestamp), max(timestamp) FROM user_games WHERE game_id >= ? AND game_id < ? "
-            "AND timestamp > 0 AND player_id IN (SELECT player_id FROM users)",
+            f"AND {RANKED_GAME} AND timestamp > 0 AND player_id IN (SELECT player_id FROM users)",
             season["games"],
         ).fetchone()
 
@@ -251,7 +257,7 @@ class DataView:
                 for player_id, player_name, mmr, games in self.db.execute(
                     "SELECT g.player_id, u.player_name, sum(g.mmr), count(*) FROM user_games g "
                     "JOIN users u ON u.player_id = g.player_id WHERE g.game_id >= ? AND g.game_id < ? "
-                    "GROUP BY g.player_id",
+                    f"AND g.{RANKED_GAME} GROUP BY g.player_id",
                     season["games"],
                 )
             ]

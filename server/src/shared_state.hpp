@@ -1210,6 +1210,32 @@ struct SharedState {
         co_return gameId;
     }
 
+    // A game against bots starts at a table that has no say in the lobby (`startBotParty` has taken it already): it
+    // gets an ID like any game, and its humans have it as a game of the type practice, which goes to the disk only
+    // (no season, no standings, and the counters of the games don't count it). It starts even under maintenance, as the
+    // next game of a practice table always did.
+    [[nodiscard]] auto startPracticeGame(const std::vector<PlayerId>& humans, const std::int64_t started)
+        -> task<std::int32_t>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto gameId = store.nextGameId();
+        for (const auto& playerId : humans) {
+            store.recordPracticeUserGame(playerId, makeUserGame(gameId, GameType::PRACTICE_GAME, started));
+        }
+        store.save();
+        co_return gameId;
+    }
+
+    // A deal of a game against bots is over: `games` is what its humans have in the game now (the whole of it)
+    auto recordPracticeDeal(
+        const std::int32_t gameId, const Deal& deal, const std::vector<std::pair<PlayerId, UserGame>>& games) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        for (const auto& [playerId, game] : games) { store.recordPracticeUserGame(playerId, game); }
+        store.recordDeal(gameId, deal);
+        store.save();
+    }
+
     auto endGame(const TableId tableId) -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);

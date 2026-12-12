@@ -185,7 +185,7 @@ def test_login_and_what_is_shown(setup):
     assert client.get('api/moderation')[1]['bans'] == []
     # the events are written a second later, as everything the server changes
     assert wait_for(lambda: any(e['kind'] == 'admin-login' for e in client.get('api/moderation')[1]['audit']))
-    assert client.get('api/database')[1]['version'] == 7
+    assert client.get('api/database')[1]['version'] == 8
     log = client.get('api/log?max_lines=50')[1]['result']
     assert any('admin login' in line['text'] for line in log['lines'])
 
@@ -194,6 +194,24 @@ def test_login_and_what_is_shown(setup):
     # the token of the session is revoked in the server, and so in the database a moment later
     assert wait_for(lambda: query(setup.db, 'SELECT count(*) FROM auth_tokens WHERE player_id = ?',
                                   setup.ids['admin']) == [(0,)])
+
+
+def test_practice_games_are_not_games_of_the_season(setup):
+    """Games against bots (game_type 2) are in the database for Prefbuff: Prefadmin counts the games of the players."""
+    boris, clara = setup.ids['boris'], setup.ids['clara']
+    now = int(time.time())
+    with sqlite3.connect(setup.db) as conn:
+        for player_id, game_id, game_type, mmr in ((boris, 1, 1, 5), (clara, 1, 1, -5), (boris, 2, 2, 99)):
+            conn.execute('INSERT INTO user_games VALUES (?, ?, ?, ?, 600, 0, 0, 0, ?)',
+                         (player_id, game_id, game_type, now, mmr))
+    client = setup.client()
+    assert client.login()[0] == 200
+    by_name = {p['player_name']: p for p in client.get('api/players')[1]}
+    assert (by_name['Boris']['games'], by_name['Boris']['season_mmr']) == (1, 5)
+    games = client.get(f'api/players/{boris}')[1]['games']
+    assert [game['id'] for game in games] == [1]
+    season = client.get('api/seasons')[1][0]
+    assert season['games'] == 1 and [row['mmr'] for row in season['standings']] == [5, -5]
 
 
 def test_the_page_and_its_headers(setup):

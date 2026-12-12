@@ -249,7 +249,8 @@ class AdminDatabase(prefdata.DataView):
             result["active"][name] = active
             result["logins"][name] = logins
             result["games"][name] = self.db.execute(
-                "SELECT count(DISTINCT game_id) FROM user_games WHERE timestamp >= ?", (since,)
+                f"SELECT count(DISTINCT game_id) FROM user_games WHERE timestamp >= ? AND {prefdata.RANKED_GAME}",
+                (since,),
             ).fetchone()[0]
         result["events"] = self.events(limit=40)
         result["season"] = self.seasons()[-1]["id"]
@@ -319,7 +320,7 @@ class AdminDatabase(prefdata.DataView):
             for pid, total, season, mmr, latest in self.db.execute(
                 "SELECT player_id, count(*), sum(game_id >= ?1 AND game_id < ?2), "
                 "coalesce(sum(CASE WHEN game_id >= ?1 AND game_id < ?2 THEN mmr ELSE 0 END), 0), max(timestamp) "
-                "FROM user_games GROUP BY player_id",
+                f"FROM user_games WHERE {prefdata.RANKED_GAME} GROUP BY player_id",
                 (first, last),
             )
         }
@@ -414,7 +415,7 @@ class AdminDatabase(prefdata.DataView):
             }
             for game_id, timestamp, duration, pool, dump, whists, mmr in self.db.execute(
                 "SELECT game_id, timestamp, duration, pool, dump, whists, mmr FROM user_games WHERE player_id = ? "
-                "ORDER BY game_id DESC LIMIT 2000",
+                f"AND {prefdata.RANKED_GAME} ORDER BY game_id DESC LIMIT 2000",
                 (player_id,),
             )
         ]
@@ -432,7 +433,7 @@ class AdminDatabase(prefdata.DataView):
             for pid, count, mmr in self.db.execute(
                 "SELECT o.player_id, count(*), sum(o.mmr) FROM user_games g "
                 "JOIN user_games o ON o.game_id = g.game_id AND o.player_id <> g.player_id "
-                "WHERE g.player_id = ? GROUP BY o.player_id ORDER BY count(*) DESC LIMIT 20",
+                f"WHERE g.player_id = ? AND g.{prefdata.RANKED_GAME} GROUP BY o.player_id ORDER BY count(*) DESC LIMIT 20",
                 (player_id,),
             )
         ]
@@ -503,7 +504,7 @@ class AdminDatabase(prefdata.DataView):
             day: (count, avg)
             for day, count, avg in self.db.execute(
                 "SELECT timestamp / 86400, count(DISTINCT game_id), avg(duration) FROM user_games "
-                "WHERE timestamp >= ? GROUP BY 1",
+                f"WHERE timestamp >= ? AND {prefdata.RANKED_GAME} GROUP BY 1",
                 (since,),
             )
         }
@@ -696,7 +697,8 @@ class AdminDatabase(prefdata.DataView):
                     "ended": ended,
                     "players": len(standings),
                     "games": self.db.execute(
-                        "SELECT count(DISTINCT game_id) FROM user_games WHERE game_id >= ? AND game_id < ?",
+                        "SELECT count(DISTINCT game_id) FROM user_games WHERE game_id >= ? AND game_id < ? "
+                        f"AND {prefdata.RANKED_GAME}",
                         season["games"],
                     ).fetchone()[0],
                     "standings": [

@@ -7292,8 +7292,9 @@ auto updateScoreboardTable() -> void
                   fmt::format("{} ({}{})", result, result == ctx().localizeText(GameText::Win) ? "+" : "", game.mmr()),
                   fmt::format("{}{}", mmrDiff.at(index) <= 0 ? "" : "+", mmrDiff.at(index)),
                   fmt::format("{}/{}/{}", game.dump(), game.pool(), game.whists()),
-                  game.game_type() == GameType::RANKED_GAME ? ctx().localizeText(GameText::Ranked)
-                                                            : ctx().localizeText(GameText::UnknownGame)};
+                  game.game_type() == GameType::RANKED_GAME         ? ctx().localizeText(GameText::Ranked)
+                      : game.game_type() == GameType::PRACTICE_GAME ? ctx().localizeText(GameText::PracticeGame)
+                                                                    : ctx().localizeText(GameText::UnknownGame)};
           });
     std::ranges::copy(view, std::back_inserter(ctx().scoreboard.table));
 }

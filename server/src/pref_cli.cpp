@@ -243,7 +243,9 @@ auto showGames(const GameData& data, const PlayerIdView playerId) -> void
                 formatDate(game.timestamp()),
                 formatTime(game.timestamp()),
                 formatDuration(game.duration()),
-                game.game_type() == GameType::RANKED_GAME ? "Ranked" : "Unknown",
+                game.game_type() == GameType::RANKED_GAME         ? "Ranked"
+                    : game.game_type() == GameType::PRACTICE_GAME ? "Practice"
+                                                                  : "Unknown",
                 game.mmr(),
                 game.dump(),
                 game.pool(),
