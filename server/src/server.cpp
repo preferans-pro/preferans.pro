@@ -1096,7 +1096,11 @@ auto leaveTable(const TablePtr tablePtr, const PlayerSession session, const Move
     if (not table.isSeated(session)) { co_return std::unexpected{std::string{NotSeated}}; }
     if (table.isAddingBot) { co_return std::unexpected{std::string{PlayerIsBusy}}; }
     const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
-    if (isGameOn and not std::holds_alternative<ToSolo>(target)) { co_return std::unexpected{std::string{GameIsOn}}; }
+    // a practice game also ends for a player who accepts an invitation to a party
+    const auto leavesPractice = table.kind == PartyKind::PRACTICE and std::holds_alternative<ToParty>(target);
+    if (isGameOn and not std::holds_alternative<ToSolo>(target) and not leavesPractice) {
+        co_return std::unexpected{std::string{GameIsOn}};
+    }
     auto moved = co_await table.shared.move(table.id, session.playerId, session.id, target);
     if (not moved) { co_return moved; }
     if (not moved->table) {
@@ -3567,7 +3571,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
     for (
-        const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo, partyBotCount] :
+        const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo, partyBotCount, isInPractice] :
         friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
@@ -3579,6 +3583,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
         f->set_party_id(partyId);
         f->set_avatar_version(avatarVersion);
         f->set_party_bot_count(partyBotCount);
+        f->set_in_practice(isInPractice);
         if (lastSeenAgo) { f->set_last_seen_ago_seconds(*lastSeenAgo); }
     }
     const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
@@ -3710,21 +3715,34 @@ auto handleRemoveFriend(Server& server, const PlayerSession& session, const Mess
     PREF_I("{}, {}, {}, removed: {}", PREF_V(session.tableId), PREF_V(session.playerId), PREF_V(friendId), isRemoved);
 }
 
-// The invitation gets to the invited player at their table, unless they play. Returns whether it has.
-auto deliverPartyInvite(const TablePtr tablePtr, const Player::Id playerId, std::string invite) -> task<bool>
+// The invitation gets to the invited player at their table, unless they play a game that isn't a practice one (which
+// accepting it ends). Returns whether it has.
+auto deliverPartyInvite(
+    const TablePtr tablePtr, const Player::Id playerId, std::string invite, const PartyInviteKind kind) -> task<bool>
 {
     const auto& table = *tablePtr;
     const auto it = table.players.find(playerId);
-    if (it == std::end(table.players) or table.stage != GameStage::UNKNOWN or table.isGameStarting) { co_return false; }
-    co_await sendToOne(it->second.conn.ch, std::move(invite));
+    if (it == std::end(table.players)) { co_return false; }
+    const auto isGameOn = table.stage != GameStage::UNKNOWN or table.isGameStarting;
+    const auto isPractice = table.kind == PartyKind::PRACTICE;
+    if (isPractice ? kind != PartyInviteKind::INVITE : isGameOn) { co_return false; }
+    if (isPractice) {
+        sendToPracticePlayer(table, it->second, std::move(invite));
+    } else {
+        co_await sendToOne(it->second.conn.ch, std::move(invite));
+    }
     co_return true;
 }
 
-// The one who invited learns that the invited player has declined
+// The one who invited learns that the invited player has declined, or the invited one that it is withdrawn
 auto deliverPartyInviteReply(const TablePtr tablePtr, const Player::Id playerId, std::string reply) -> task<>
 {
     const auto& table = *tablePtr;
-    if (const auto it = table.players.find(playerId); it != std::end(table.players)) {
+    const auto it = table.players.find(playerId);
+    if (it == std::end(table.players)) { co_return; }
+    if (table.kind == PartyKind::PRACTICE) {
+        sendToPracticePlayer(table, it->second, std::move(reply));
+    } else {
         co_await sendToOne(it->second.conn.ch, std::move(reply));
     }
 }
@@ -3761,7 +3779,8 @@ auto handlePartyInvite(Server& server, const ChannelPtr& ch, const PlayerSession
             deliverPartyInvite(
                 std::move(*table),
                 toId,
-                makePartyInvite(session.tableId, fromId, session.playerName, toId, kind, invite->join_request_id())));
+                makePartyInvite(session.tableId, fromId, session.playerName, toId, kind, invite->join_request_id()),
+                kind));
         if (isDelivered) { co_return; }
         if (kind == PartyInviteKind::JOIN_REQUEST) {
             co_await server.shared.dropFailedJoinRequest(fromId, toId, generation);

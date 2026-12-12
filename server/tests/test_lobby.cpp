@@ -5494,6 +5494,110 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
     }
 }
 
+TEST_CASE("a friend invites a player out of a practice game", "[practice][bot-party]")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    const auto clarasTable = test.tableOf("clara");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    const auto friendOf = [&](Client& viewer, const Client& other) {
+        test.send(viewer, makeFrom<FriendsRequest>(viewer.id));
+        const auto snapshots = received<Friends>(viewer);
+        REQUIRE_FALSE(snapshots.empty());
+        const auto& friends = snapshots.back().friends();
+        const auto it = rng::find(friends, other.id, &Friend::player_id);
+        REQUIRE(it != friends.end());
+        return *it;
+    };
+    const auto lastState = [](const Client& client) {
+        const auto states = received<PartyState>(client);
+        REQUIRE_FALSE(states.empty());
+        return states.back();
+    };
+
+    SECTION("alone against two bots")
+    {
+        const auto practice = test.tableOf("anna");
+        test.send(anna, makeFrom<StartPractice>(anna.id));
+        settle();
+        REQUIRE(practice->phase() == TablePhase::Game);
+        CHECK(friendOf(clara, anna).in_practice());
+        CHECK_FALSE(friendOf(anna, clara).in_practice());
+
+        SECTION("only an invitation reaches the game")
+        {
+            test.send(clara, makePartyInvite(clara.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+            REQUIRE(received<PartyInvite>(anna).empty());
+            const auto replies = received<PartyInviteReply>(clara);
+            REQUIRE_FALSE(replies.empty());
+            REQUIRE(replies.back().state() == PartyInviteState::INVITE_FAILED);
+        }
+
+        SECTION("accepting it ends the game")
+        {
+            test.invite(clara, anna);
+            const auto invitations = received<PartyInvite>(anna);
+            REQUIRE(std::size(invitations) == 1);
+            REQUIRE(invitations.front().kind() == PartyInviteKind::INVITE);
+            REQUIRE(received<PartyInviteReply>(clara).empty());
+            test.answer(clara, anna, PartyInviteState::INVITE_ACCEPTED);
+            settle();
+            REQUIRE(test.tableOf("anna") == clarasTable);
+            REQUIRE(seatedIds(*clarasTable) == idsOf({"anna", "clara"}));
+            REQUIRE(clarasTable->kind == PartyKind::PARTY);
+            REQUIRE(practice->phase() == TablePhase::Closed);
+            const auto state = lastState(anna);
+            REQUIRE(std::empty(state.error()));
+            REQUIRE(state.kind() == PartyKind::PARTY);
+            CHECK_FALSE(friendOf(boris, anna).in_practice());
+        }
+
+        SECTION("declining it leaves the game on")
+        {
+            test.invite(clara, anna);
+            test.answer(clara, anna, PartyInviteState::INVITE_DECLINED);
+            settle();
+            REQUIRE(test.tableOf("anna") == practice);
+            REQUIRE(practice->phase() == TablePhase::Game);
+            const auto replies = received<PartyInviteReply>(clara);
+            REQUIRE(std::size(replies) == 1);
+            REQUIRE(replies.front().state() == PartyInviteState::INVITE_DECLINED);
+        }
+    }
+
+    SECTION("with a friend and a bot")
+    {
+        test.join(anna, boris);
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        test.readyCheck({&anna, &boris});
+        settle();
+        const auto practice = test.tableOf("anna");
+        REQUIRE(practice->phase() == TablePhase::Game);
+        REQUIRE(practice->kind == PartyKind::PRACTICE);
+        CHECK(friendOf(clara, boris).in_practice());
+
+        const auto invitations = std::size(received<PartyInvite>(boris)); // the one of anna's party
+        test.invite(clara, boris);
+        REQUIRE(std::size(received<PartyInvite>(boris)) == invitations + 1);
+        test.answer(clara, boris, PartyInviteState::INVITE_ACCEPTED);
+        settle();
+        REQUIRE(test.tableOf("boris") == clarasTable);
+        REQUIRE(seatedIds(*clarasTable) == idsOf({"boris", "clara"}));
+        // the one who stays is back in the lobby with the bot
+        REQUIRE(test.tableOf("anna") == practice);
+        REQUIRE(practice->phase() == TablePhase::Lobby);
+        REQUIRE(practice->kind == PartyKind::PARTY);
+        REQUIRE(std::size(practice->players) == 2);
+        REQUIRE(lastState(anna).kind() == PartyKind::PARTY);
+        CHECK_FALSE(friendOf(clara, anna).in_practice());
+    }
+}
+
 TEST_CASE("practice goes on whatever the player does while a bot decides", "[practice]")
 {
     auto test = TestServer{};

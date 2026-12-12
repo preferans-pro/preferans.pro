@@ -462,6 +462,10 @@ enum class GameLang : std::size_t {
     PREF_X(FillLastSeat, "Invite a friend or add a bot", "Запросіть друга або додайте бота", "Пригласите друга или добавьте бота") \
     PREF_X(InviteToParty, "Invite to party", "Запросити до групи", "Пригласить в группу")                              \
     PREF_X(InvitesYouToParty, "{} invites you to a party.", "{} запрошує вас до групи.", "{} приглашает вас в группу.") \
+    PREF_X(InvitesYouToPartyFromPractice,                                                                              \
+           "{} invites you to a party. Accepting ends the practice game.",                                             \
+           "{} запрошує вас до групи. Якщо прийняти, тренування завершиться.",                                         \
+           "{} приглашает вас в группу. Если принять, тренировка завершится.")                                         \
     PREF_X(LEAVE, "LEAVE", "ВИЙТИ", "ВЫЙТИ")                                                                           \
     PREF_X(LEAVEPARTY, "LEAVE PARTY", "ПОКИНУТИ ГРУПУ", "ПОКИНУТЬ ГРУППУ")                                             \
     PREF_X(NoAccountSignUp, "Don't have an account? Press Sign Up.", "Немає акаунта? Натисніть «Реєстрація».", "Нет аккаунта? Нажмите «Регистрация».")\

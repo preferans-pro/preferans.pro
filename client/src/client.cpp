@@ -1608,6 +1608,7 @@ struct FriendEntry {
     AvatarVersion avatarVersion{};
     std::optional<std::int64_t> lastSeenAgo{};
     std::uint32_t partyBotCount{};
+    bool isInPractice{}; // plays against bots: invited to a party, which ends that game, never asked to let in
 
     [[nodiscard]] auto isOnline() const noexcept -> bool
     { return status == FriendStatus::ONLINE; }
@@ -6052,7 +6053,8 @@ auto handleFriends(const Message& msg) -> void
              .lastSeenAgo = f.status() == FriendStatus::OFFLINE and f.has_last_seen_ago_seconds()
                  ? std::optional{f.last_seen_ago_seconds()}
                  : std::nullopt,
-             .partyBotCount = f.party_bot_count()});
+             .partyBotCount = f.party_bot_count(),
+             .isInPractice = f.in_practice()});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
@@ -6184,7 +6186,8 @@ auto handleFriendRequestResponse(const Message& msg) -> void
 auto handlePartyInvite(const Message& msg) -> void
 {
     const auto invite = makeMethod<PartyInvite>(msg);
-    if (not invite or isPractice()) { return; }
+    // a player who plays against bots is only invited: accepting ends that game
+    if (not invite or (isPractice() and invite->kind() != PartyInviteKind::INVITE)) { return; }
     auto& popUp = ctx().partyPopUp;
     const auto fromId = PlayerId{invite->from_player_id()};
     const auto kind = invite->kind();
@@ -6281,8 +6284,10 @@ auto handlePartyState(const Message& msg) -> void
                 ctx().isGameStarted ? GameText::PracticeLeaveTitle : GameText::PracticeTitle);
             return;
         }
-        // The player stays where they were. In a game it is the refusal of ABANDON GAME, told at the table.
-        showPartyNotice(localizePartyError(error), ctx().isGameStarted ? GameText::AbandonGameTitle : GameText::PARTY);
+        // The player stays where they were. In a game it is the refusal of ABANDON GAME, or of an invitation accepted
+        // during a practice game, told at the table.
+        const auto gameTitle = isPractice() ? GameText::PracticeLeaveTitle : GameText::AbandonGameTitle;
+        showPartyNotice(localizePartyError(error), ctx().isGameStarted ? gameTitle : GameText::PARTY);
         return;
     }
     ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
@@ -6327,7 +6332,11 @@ auto handlePartyState(const Message& msg) -> void
     if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (addedBot) { ctx().readyCheckHighWater = previousHighWater; }
     if (isPractice()) {
-        ctx().partyPopUp = {};
+        // Invitations stay, since accepting one ends the practice game; requests to join the party are gone.
+        auto& popUp = ctx().partyPopUp;
+        auto invitations = std::exchange(popUp.invitations, {});
+        std::erase_if(invitations, [](const PartyInvitation& item) { return item.kind != PartyInviteKind::INVITE; });
+        popUp = {.invitations = std::move(invitations), .notice = {}, .latestItem = popUp.latestItem};
         ctx().findFriendsWindow.hide();
         ctx().voiceVolumeMenu.isVisible = false;
         ctx().phrasesMenu.isVisible = false;
@@ -12270,12 +12279,14 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto showsAction = isPending or isReachable;
                 if (panel.friendToRemove != f.id and (showsAction or panel.inviteMotion.contains(f.id))) {
                     // Pending uses its original direction even if the friend moves into or out of a party.
-                    const auto newKind = isInParty ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
+                    // A friend who plays against bots is invited: accepting ends that game.
+                    const auto asksToJoin = isInParty and not f.isInPractice;
+                    const auto newKind = asksToJoin ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
                     const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
                     const auto friendMax = f.partyBotCount > 0 ? MinPlayers : MaxPlayers;
                     const auto canSend = isReachable
                         and action.kind == newKind
-                        and (isInParty ? isSolo and f.partySize < static_cast<int>(friendMax) : canInvite);
+                        and (asksToJoin ? isSolo and f.partySize < static_cast<int>(friendMax) : canInvite);
                     const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
                     const auto rowArea = r::Rectangle{bounds.x, rowTop, rowHitRight - bounds.x, rowH};
                     const auto removal = showsRemoval ? std::optional{secondButton} : std::nullopt;
@@ -12639,12 +12650,12 @@ auto drawFindFriendsWindow() -> void
     std::erase_if(window.requestMotion, [](const auto& entry) { return not entry.second.isDrawn; });
 }
 
-// Invitations wait for the lobby and take precedence over notices.
+// Invitations wait for the lobby, except during a practice game, which accepting one ends, and take precedence over
+// notices.
 [[nodiscard]] auto isPartyInvitationShown() -> bool
 {
     return ctx().isLoggedIn
-        and not ctx().isGameStarted
-        and not isPractice()
+        and (isPractice() or not ctx().isGameStarted)
         and ctx().lobbyAction != Context::LobbyAction::AddBot
         and not ctx().partyPopUp.invitations.empty();
 }
@@ -12701,8 +12712,8 @@ auto drawPartyInvitePopUp() -> void
     auto& invitations = popUp.invitations;
     const auto& [fromId, fromName, kind, joinRequestId, itemId] = invitations.front();
     const auto isJoinRequest = kind == PartyInviteKind::JOIN_REQUEST;
-    const auto message
-        = PlayerNoticeText{isJoinRequest ? GameText::AsksToJoinParty : GameText::InvitesYouToParty, fromName};
+    const auto inviteText = isPractice() ? GameText::InvitesYouToPartyFromPractice : GameText::InvitesYouToParty;
+    const auto message = PlayerNoticeText{isJoinRequest ? GameText::AsksToJoinParty : inviteText, fromName};
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::ACCEPT), ctx().localizeText(GameText::DECLINE));
     const auto clicked = drawPartyPopUpMessage(message, buttons);

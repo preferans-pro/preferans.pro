@@ -92,6 +92,7 @@ struct FriendData {
     AvatarVersion avatarVersion{};
     std::optional<std::int64_t> lastSeenAgo;
     std::uint32_t partyBotCount{};
+    bool isInPractice{}; // plays against bots: invited to a party, which ends that game
 };
 
 // A friend request that waits for an answer: who has asked the player, or whom the player has asked
@@ -885,7 +886,8 @@ struct SharedState {
                         .lastSeenAgo = not tableId and lastSeen > 0
                             ? std::optional{std::max<std::int64_t>(0, now - lastSeen)}
                             : std::nullopt,
-                        .partyBotCount = isParty ? static_cast<std::uint32_t>(lobby->botCount) : 0u});
+                        .partyBotCount = isParty ? static_cast<std::uint32_t>(lobby->botCount) : 0u,
+                        .isInPractice = lobby and lobby->kind == PartyKind::PRACTICE});
             });
         }
         const auto requestsOf = [&](const auto& ids) {
@@ -1171,6 +1173,7 @@ struct SharedState {
         }
         lobbies->setKind(tableId, PartyKind::PRACTICE);
         dropInvitesTo(tableId);
+        notifyFriends(*lobby); // they invite the players of a practice game rather than ask to be let in
         co_return std::string_view{};
     }
 
@@ -1475,7 +1478,10 @@ private:
             notifyFriends(*lobby);
             return Moved{.table = {}, .kind = PartyKind::PRACTICE, .playerName = {}};
         }
-        if (lobby->kind == PartyKind::PRACTICE and not std::holds_alternative<ToSolo>(target)) {
+        // a practice game ends for whoever leaves it alone or accepts an invitation to a party
+        if (lobby->kind == PartyKind::PRACTICE
+            and not std::holds_alternative<ToSolo>(target)
+            and not std::holds_alternative<ToParty>(target)) {
             return error(NotSolo);
         }
         if (const auto* toParty = std::get_if<ToParty>(&target)) {

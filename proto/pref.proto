@@ -303,6 +303,8 @@ message Friend {
   int32 avatar_version = 6; // as in PPlayer
   int64 last_seen_ago_seconds = 7; // only when offline and the server knows when the last session ended
   uint32 party_bot_count = 8; // bots included in party_size
+  // Plays a practice game against bots: invited to a party (which ends that game), never asked to let in
+  bool in_practice = 9;
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
