@@ -4103,8 +4103,12 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
             return false;
         }
         if (move->bid() == PREF_PASS) { return true; }
-        auto floor = table.passGame.minBid() == PREF_SEVEN ? bidding::rank(PREF_SIX) : -1;
-        for (const auto& p : players(table)) { floor = std::max(floor, bidding::rank(p.bid)); }
+        auto opponentHighest = -1;
+        for (const auto& p : players(table)) {
+            if (p.id != turn) { opponentHighest = std::max(opponentHighest, bidding::rank(p.bid)); }
+        }
+        const auto floor
+            = bidding::auctionFloor(table.passGame.minBid(), player.bid, opponentHighest, turn == table.forehandId);
         return bidding::rank(move->bid()) > floor;
     }
     if (method == "DiscardTalon" and (table.stage == TALON_PICKING or table.stage == WITHOUT_TALON)) {

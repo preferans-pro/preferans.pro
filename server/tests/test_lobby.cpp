@@ -12464,4 +12464,199 @@ TEST_CASE("practice bot concedes an all-pass deal it surely takes", "[practice][
     CHECK(taken->taken() == 5);
 }
 
+TEST_CASE("forehand can match the previous bid in practice", "[practice]")
+{
+    const auto withFriend = GENERATE(false, true);
+    CAPTURE(withFriend);
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    if (withFriend) {
+        addUser(data, "boris");
+        befriend(data, {"anna", "boris"});
+    }
+    auto& anna = test.auth("anna");
+    const auto humanId = anna.id;
+    const auto table = test.tableOf("anna");
+    auto* friendClient = static_cast<Client*>(nullptr);
+    if (withFriend) {
+        friendClient = &test.auth("boris");
+        test.join(anna, *friendClient);
+        test.send(anna, makeFrom<AddBot>(humanId));
+        test.send(anna, makeReadyCheck(humanId, ReadyCheckState::REQUESTED));
+        test.send(*friendClient, makeReadyCheck(friendClient->id, ReadyCheckState::ACCEPTED));
+    } else {
+        test.send(anna, makeFrom<StartPractice>(humanId));
+    }
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    REQUIRE(table->tableOrder.size() == 3);
+    const auto botIt = rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    REQUIRE(botIt != table->tableOrder.end());
+    const auto botId = *botIt;
+    const auto otherId
+        = *rng::find_if(table->tableOrder, [&](const auto& id) { return id != humanId and id != botId; });
+    if (withFriend) { REQUIRE(otherId == friendClient->id); }
+
+    const auto prepareBidding = [&](const PlayerId& fh,
+                                    const std::string& humanBid,
+                                    const std::string& botBid,
+                                    const std::string& otherBid,
+                                    const int passRound = 0) {
+        const auto fn = [&]() -> task<> {
+            ++table->botTurnSerial;
+            table->stage = GameStage::BIDDING;
+            table->tableOrder = {humanId, botId, otherId};
+            table->forehandId = fh;
+            table->whoseTurnPlayerId = humanId;
+            table->passGame.clear();
+            table->passGame.round = passRound;
+            table->trick.clear();
+            table->trickHistory.clear();
+            table->talon.clear();
+            table->talon.cards = {"8_of_hearts", "king_of_diamonds"};
+            table->practiceOffer.reset();
+
+            auto& human = table->player(humanId);
+            human.bid = humanBid;
+            human.hand
+                = {"ace_of_hearts",
+                   "king_of_hearts",
+                   "queen_of_hearts",
+                   "jack_of_hearts",
+                   "10_of_hearts",
+                   "9_of_hearts",
+                   "ace_of_spades",
+                   "king_of_spades",
+                   "ace_of_clubs",
+                   "ace_of_diamonds"};
+            auto& bot = table->player(botId);
+            bot.bid = botBid;
+            bot.hand
+                = {"7_of_spades",
+                   "8_of_spades",
+                   "7_of_clubs",
+                   "8_of_clubs",
+                   "9_of_clubs",
+                   "10_of_clubs",
+                   "7_of_diamonds",
+                   "8_of_diamonds",
+                   "9_of_diamonds",
+                   "7_of_hearts"};
+            auto& other = table->player(otherId);
+            other.bid = otherBid;
+            other.hand
+                = {"9_of_spades",
+                   "10_of_spades",
+                   "jack_of_spades",
+                   "queen_of_spades",
+                   "jack_of_clubs",
+                   "queen_of_clubs",
+                   "king_of_clubs",
+                   "10_of_diamonds",
+                   "jack_of_diamonds",
+                   "queen_of_diamonds"};
+            co_return;
+        };
+        test.run(stdx::starts_on(table->sch, fn()));
+    };
+
+    SECTION("forehand human matches bot's previous highest bid")
+    {
+        prepareBidding(humanId, PREF_SIX PREF_SPADE, PREF_SIX PREF_HEART, PREF_PASS);
+        const auto pausesBefore = received<GamePauseState>(anna).size();
+        test.send(anna, makeBidding(humanId, PREF_SIX PREF_HEART));
+        test.run(test.server.deals.on_empty());
+
+        const auto pauses = received<GamePauseState>(anna);
+        CHECK(std::none_of(pauses.begin() + static_cast<std::ptrdiff_t>(pausesBefore), pauses.end(), [](const auto& p) {
+            return p.blocked_method() == "Bidding";
+        }));
+        CHECK(table->player(humanId).bid == PREF_SIX PREF_HEART);
+        CHECK(table->stage == GameStage::TALON_PICKING);
+        CHECK(table->whoseTurnId() == humanId);
+    }
+
+    SECTION("non-forehand human cannot match an opponent's highest bid")
+    {
+        prepareBidding(botId, PREF_SIX PREF_SPADE, PREF_SIX PREF_HEART, PREF_PASS);
+        const auto pausesBefore = received<GamePauseState>(anna).size();
+        test.send(anna, makeBidding(humanId, PREF_SIX PREF_HEART));
+        test.run(test.server.deals.on_empty());
+
+        const auto pauses = received<GamePauseState>(anna);
+        REQUIRE(pauses.size() > pausesBefore);
+        CHECK(pauses.back().blocked_method() == "Bidding");
+        CHECK(table->whoseTurnId() == humanId);
+        CHECK(table->player(humanId).bid == PREF_SIX PREF_SPADE);
+    }
+
+    SECTION("forehand respects seven minimum bid after all-pass and can match seven")
+    {
+        prepareBidding(humanId, "", "", "", 1);
+        const auto pausesBefore = received<GamePauseState>(anna).size();
+        test.send(anna, makeBidding(humanId, PREF_SIX));
+        test.run(test.server.deals.on_empty());
+        const auto pauses = received<GamePauseState>(anna);
+        REQUIRE(pauses.size() > pausesBefore);
+        CHECK(pauses.back().blocked_method() == "Bidding");
+        CHECK(table->whoseTurnId() == humanId);
+
+        prepareBidding(humanId, PREF_SEVEN PREF_SPADE, PREF_SEVEN PREF_HEART, PREF_PASS, 1);
+        const auto pausesAfter = received<GamePauseState>(anna).size();
+        test.send(anna, makeBidding(humanId, PREF_SEVEN PREF_HEART));
+        test.run(test.server.deals.on_empty());
+        const auto newPauses = received<GamePauseState>(anna);
+        CHECK(
+            std::none_of(
+                newPauses.begin() + static_cast<std::ptrdiff_t>(pausesAfter), newPauses.end(), [](const auto& p) {
+                    return p.blocked_method() == "Bidding";
+                }));
+        CHECK(table->player(humanId).bid == PREF_SEVEN PREF_HEART);
+        CHECK(table->stage == GameStage::TALON_PICKING);
+    }
+}
+
+TEST_CASE("forehand can match the previous bid in a human party", "[lobby]")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    addUser(data, "boris");
+    addUser(data, "clara");
+    befriend(data, {"anna", "boris", "clara"});
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    test.join(anna, boris);
+    test.join(anna, clara);
+    const auto table = test.tableOf("anna");
+    test.readyCheck({&anna, &boris, &clara});
+
+    auto byId = [&](const PlayerId& id) -> Client& {
+        for (auto* c : {&anna, &boris, &clara}) {
+            if (c->id == id) { return *c; }
+        }
+        FAIL("unknown player id " << id);
+        return anna;
+    };
+
+    const auto& order = table->tableOrder;
+    REQUIRE(order.size() == 3);
+    const auto fh = table->forehandId;
+    const auto fhIdx = static_cast<std::size_t>(rng::find(order, fh) - order.begin());
+    const auto p1 = order[(fhIdx + 1) % 3];
+    const auto p2 = order[(fhIdx + 2) % 3];
+
+    test.send(byId(fh), makeBidding(fh, PREF_SIX PREF_SPADE));
+    test.send(byId(p1), makeBidding(p1, PREF_SIX PREF_HEART));
+    test.send(byId(p2), makeBidding(p2, PREF_PASS));
+    test.send(byId(fh), makeBidding(fh, PREF_SIX PREF_HEART));
+    test.send(byId(p1), makeBidding(p1, PREF_PASS));
+
+    CHECK(table->stage == GameStage::TALON_PICKING);
+    CHECK(table->whoseTurnId() == fh);
+    CHECK(table->player(fh).bid == PREF_SIX PREF_HEART);
+}
+
 } // namespace pref

@@ -102,6 +102,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     odds.set_stage(GameStage::BIDDING);
 
     auto highest = turn.minBid == PREF_SEVEN ? bidRank(PREF_SIX) : -1;
+    auto opponentHighest = -1;
     auto othersPassed = true;
     auto someoneBid = false;
     auto highestBidder = -1;
@@ -109,21 +110,25 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     for (auto s = 0uz; s < Seats; ++s) {
         const auto r = bidRank(turn.bids[s]);
         highest = std::max(highest, r);
-        if (s != mySeat and turn.bids[s] != PREF_PASS) { othersPassed = false; }
+        if (s != mySeat) {
+            opponentHighest = std::max(opponentHighest, r);
+            if (turn.bids[s] != PREF_PASS) { othersPassed = false; }
+        }
         if (not turn.bids[s].empty() and turn.bids[s] != PREF_PASS) {
             someoneBid = true;
-            if (r > highestRank) {
+            if (s != mySeat and (r > highestRank or (r == highestRank and static_cast<int>(s) == turn.forehand))) {
                 highestRank = r;
                 highestBidder = static_cast<int>(s);
             }
         }
     }
     const auto& ownBid = turn.bids[mySeat];
+    const auto floor = bidding::auctionFloor(turn.minBid, ownBid, opponentHighest, turn.seat == turn.forehand);
     const auto canBid
-        = [&](const std::string_view bid) { return highest < bidRank(bid) and bidding::mayName(bid, ownBid, false); };
+        = [&](const std::string_view bid) { return floor < bidRank(bid) and bidding::mayName(bid, ownBid, false); };
 
     auto legalPlain = std::vector<std::string_view>{};
-    for (auto r = std::max(highest + 1, 0); r < static_cast<int>(std::size(BidOrder)); ++r) {
+    for (auto r = std::max(floor + 1, 0); r < static_cast<int>(std::size(BidOrder)); ++r) {
         const auto bid = BidOrder[static_cast<std::size_t>(r)];
         if (isPlainContract(bid) and bidding::mayName(bid, ownBid, false)) { legalPlain.push_back(bid); }
     }

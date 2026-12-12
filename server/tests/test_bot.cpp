@@ -473,11 +473,34 @@ TEST_CASE("the bots bid what their cards are worth", "[bot]")
     CHECK(as<Bidding>(decision(biddingTurn(strong))).bid() == PREF_SIX PREF_SPADE);
     CHECK(as<Bidding>(decision(biddingTurn(weak))).bid() == PREF_PASS);
     CHECK(as<Bidding>(decision(biddingTurn(miser))).bid() == PREF_MISER);
-    // over another's bid: on with the strong hand
-    CHECK(as<Bidding>(decision(biddingTurn(strong, {"", PREF_SEVEN PREF_HEART, ""}))).bid() == PREF_SEVEN);
+    // over another's bid: non-forehand raises with the strong hand; forehand matches without raising
+    auto nonForehand = biddingTurn(strong, {"", PREF_SEVEN PREF_HEART, ""});
+    nonForehand.forehand = 1;
+    CHECK(as<Bidding>(decision(nonForehand)).bid() == PREF_SEVEN);
+    CHECK(
+        as<Bidding>(decision(biddingTurn(strong, {PREF_SIX PREF_SPADE, PREF_SEVEN PREF_HEART, ""}))).bid()
+        == PREF_SEVEN PREF_HEART);
     // a misère is a player's first bid or never: after a bid of their own, the cards are worth nothing more
     CHECK(
         as<Bidding>(decision(biddingTurn(miser, {PREF_SIX PREF_CLUB, PREF_SIX PREF_DIAMOND, ""}))).bid() == PREF_PASS);
+}
+
+TEST_CASE("auction floor allows forehand to match an opponent's bid", "[bot]")
+{
+    CHECK(bidding::auctionFloor(PREF_SIX, "", -1, true) == -1);
+    CHECK(bidding::auctionFloor(PREF_SEVEN, "", -1, true) == bidding::rank(PREF_SIX));
+    CHECK(bidding::auctionFloor(PREF_SEVEN, "", bidding::rank(PREF_SIX PREF_HEART), true) == bidding::rank(PREF_SIX));
+
+    const auto sixHeart = bidding::rank(PREF_SIX PREF_HEART);
+    CHECK(bidding::auctionFloor(PREF_SIX, PREF_SIX PREF_SPADE, sixHeart, true) == sixHeart - 1);
+    CHECK(bidding::auctionFloor(PREF_SIX, PREF_SIX PREF_SPADE, sixHeart, false) == sixHeart);
+    // Forehand still cannot repeat their own highest bid.
+    CHECK(bidding::auctionFloor(PREF_SIX, PREF_SIX PREF_HEART, sixHeart, true) == sixHeart);
+
+    const auto miserWtFloor = bidding::auctionFloor(PREF_SIX, PREF_MISER, bidding::rank(PREF_NINE), true);
+    CHECK(bidding::rank(PREF_MISER_WT) > miserWtFloor);
+    const auto nineWtFloor = bidding::auctionFloor(PREF_SIX, "", bidding::rank(PREF_NINE_WT), true);
+    CHECK(bidding::rank(PREF_NINE_WT) > nineWtFloor);
 }
 
 TEST_CASE("bots declare without touching the talon", "[bot]")
@@ -1578,6 +1601,52 @@ TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play 
         const auto* miserWtOnly = findOption(afterNine, PREF_MISER_WT);
         REQUIRE(miserWtOnly != nullptr);
         CHECK(miserWtOnly->best());
+    }
+
+    SECTION("bidding odds let forehand match an opponent's bid and evaluate defense when matched")
+    {
+        const auto heartHand = cards(
+            {"ace_of_hearts",
+             "king_of_hearts",
+             "queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts",
+             "9_of_hearts",
+             "ace_of_spades",
+             "king_of_spades",
+             "7_of_clubs",
+             "7_of_diamonds"});
+        auto fhTurn = biddingTurn(heartHand, {PREF_SIX PREF_SPADE, PREF_SIX PREF_HEART, PREF_PASS});
+        fhTurn.samples = 16;
+        const auto fhOdds = evaluateDecisionOdds(fhTurn);
+        const auto* matched = findOption(fhOdds, PREF_SIX PREF_HEART);
+        REQUIRE(matched != nullptr);
+        CHECK(matched->best());
+
+        fhTurn.forehand = 1;
+        const auto nonFhOdds = evaluateDecisionOdds(fhTurn);
+        CHECK(findOption(nonFhOdds, PREF_SIX PREF_HEART) == nullptr);
+
+        // Forehand at seat 2 matched seat 0's 6♥: seat 0 cannot repeat 6♥ and evaluates defense against seat 2.
+        const auto defHand = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "ace_of_diamonds",
+             "king_of_diamonds",
+             "ace_of_hearts",
+             "7_of_spades",
+             "7_of_clubs",
+             "7_of_diamonds"});
+        auto defTurn = biddingTurn(defHand, {PREF_SIX PREF_HEART, PREF_PASS, PREF_SIX PREF_HEART});
+        defTurn.forehand = 2;
+        defTurn.samples = 16;
+        const auto defOdds = evaluateDecisionOdds(defTurn);
+        CHECK(findOption(defOdds, PREF_SIX PREF_HEART) == nullptr);
+        const auto* passOpt = findOption(defOdds, PREF_PASS);
+        REQUIRE(passOpt != nullptr);
+        CHECK(passOpt->percent() > 0);
     }
 
     SECTION("miser discard candidates always shed the highest card in each discarded suit")

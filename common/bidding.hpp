@@ -49,4 +49,18 @@ inline constexpr auto Order = std::array<std::string_view, 28>{
     return not isMisere(bid) or ownBid.empty();
 }
 
+// Minimum rank that a non-pass auction bid must strictly exceed.
+// Forehand may match an opponent's highest bid without lowering the deal's minBid or repeating their own bid.
+[[nodiscard]] constexpr auto auctionFloor(
+    const std::string_view minBid, const std::string_view ownBid, const int opponentHighestRank, const bool isForehand)
+    -> int
+{
+    auto floor = minBid == PREF_SEVEN ? rank(PREF_SIX) : -1;
+    floor = std::max(floor, rank(ownBid));
+    if (opponentHighestRank >= 0) {
+        floor = std::max(floor, isForehand ? opponentHighestRank - 1 : opponentHighestRank);
+    }
+    return floor;
+}
+
 } // namespace pref::bidding

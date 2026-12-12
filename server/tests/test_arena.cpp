@@ -175,7 +175,14 @@ struct DealResult {
         ++asked;
         auto bid = std::string{as<Bidding>(ask(seat, seat, GameStage::BIDDING)).bid()};
         const auto& own = state.bids[static_cast<std::size_t>(seat)];
-        const auto valid = bid == PREF_PASS or (bidRank(bid) > topRank and bidding::mayName(bid, own, false));
+        auto opponentHighest = -1;
+        for (auto s = 0uz; s < Seats; ++s) {
+            if (s != static_cast<std::size_t>(seat)) {
+                opponentHighest = std::max(opponentHighest, bidRank(state.bids[s]));
+            }
+        }
+        const auto floor = bidding::auctionFloor(state.minBid, own, opponentHighest, seat == forehand);
+        const auto valid = bid == PREF_PASS or (bidRank(bid) > floor and bidding::mayName(bid, own, false));
         if (not valid) {
             ++result.illegal[static_cast<std::size_t>(seat)];
             bid = PREF_PASS;
@@ -184,7 +191,7 @@ struct DealResult {
         if (bid == PREF_PASS) {
             passed[static_cast<std::size_t>(seat)] = true;
         } else {
-            topRank = bidRank(bid);
+            topRank = std::max(topRank, bidRank(bid));
         }
     }
     const auto declarer = topRank < 0 ? -1 : declarerOf(state);

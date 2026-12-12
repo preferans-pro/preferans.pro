@@ -402,23 +402,28 @@ struct Turn {
 
     if (turn.stage == GameStage::BIDDING) {
         auto highest = turn.minBid == PREF_SEVEN ? bidRank(PREF_SIX) : -1;
+        auto opponentHighest = -1;
         auto othersPassed = true;
         for (auto s = 0uz; s < Seats; ++s) {
-            highest = std::max(highest, bidRank(turn.bids[s]));
-            if (s != mySeat and turn.bids[s] != PREF_PASS) { othersPassed = false; }
+            const auto r = bidRank(turn.bids[s]);
+            highest = std::max(highest, r);
+            if (s != mySeat) {
+                opponentHighest = std::max(opponentHighest, r);
+                if (turn.bids[s] != PREF_PASS) { othersPassed = false; }
+            }
         }
         const auto& ownBid = turn.bids[mySeat];
+        const auto floor = bidding::auctionFloor(turn.minBid, ownBid, opponentHighest, turn.seat == turn.forehand);
         auto next = -1;
-        for (auto r = highest + 1; r < static_cast<int>(std::size(BidOrder)); ++r) {
+        for (auto r = floor + 1; r < static_cast<int>(std::size(BidOrder)); ++r) {
             if (const auto bid = BidOrder[static_cast<std::size_t>(r)];
                 isPlainContract(bid) and bidding::mayName(bid, ownBid, false)) {
                 next = r;
                 break;
             }
         }
-        const auto canBid = [&](const std::string_view bid) {
-            return highest < bidRank(bid) and bidding::mayName(bid, ownBid, false);
-        };
+        const auto canBid
+            = [&](const std::string_view bid) { return floor < bidRank(bid) and bidding::mayName(bid, ownBid, false); };
         const auto miserAllowed = canBid(PREF_MISER);
         // Keep the option to take the talon while the ordinary misère can still be named.
         const auto miserWtAllowed = not miserAllowed and canBid(PREF_MISER_WT);
