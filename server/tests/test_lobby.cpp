@@ -3779,6 +3779,113 @@ TEST_CASE("practice declarer offer settles the actual defensive winner", "[pract
     CHECK(takenIn(anna, bots[1]) == (spade ? 3 : 4));
 }
 
+TEST_CASE("practice defenders accept a proved favorable offer", "[practice][offer]")
+{
+    const auto miser = GENERATE(false, true);
+    CAPTURE(miser);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(*table, anna.id, bots[0], bots[1], false);
+        table->practiceRevealedPlayer = anna.id;
+        if (miser) {
+            table->player(anna.id).bid = PREF_MISER;
+            table->trump.clear();
+        } else {
+            std::swap(table->player(anna.id).hand, table->player(bots[0]).hand);
+        }
+    }()));
+    const auto deal = table->dealId;
+    const auto before = received<MakeOffer>(anna).size();
+
+    SECTION("equal count is accepted and settles the deal")
+    {
+        // The declarer can take all three in the ordinary contract, and none in misère.
+        const auto exact = miser ? 0 : 3;
+        test.send(anna, makeProposal(anna.id, exact));
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() == before + 3);
+        CHECK(offers[before + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(offers[before + 2].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, anna.id) == 3 + exact);
+    }
+
+    SECTION("favorable count is accepted and settles the deal")
+    {
+        // Conceding one trick favors the defense in both ordinary play and misère.
+        const auto favorable = miser ? 1 : 2;
+        test.send(anna, makeProposal(anna.id, favorable));
+        test.run(test.server.deals.on_empty());
+        const auto offers = received<MakeOffer>(anna);
+        REQUIRE(offers.size() == before + 3);
+        CHECK(offers[before + 1].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(offers[before + 2].offer() == Offer::OFFER_ACCEPTED);
+        CHECK(table->dealId == deal + 1);
+        CHECK(takenIn(anna, anna.id) == 3 + favorable);
+    }
+}
+
+TEST_CASE("practice defenders decline an unfavorable offer and block a repeat on the same turn", "[practice][offer]")
+{
+    const auto miser = GENERATE(false, true);
+    CAPTURE(miser);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(*table, anna.id, bots[0], bots[1], false);
+        table->practiceRevealedPlayer = anna.id;
+        if (miser) {
+            table->player(anna.id).bid = PREF_MISER;
+            table->trump.clear();
+            // Swap hands so anna holds the ace/king/queen of diamonds and must take tricks.
+            std::swap(table->player(anna.id).hand, table->player(bots[0]).hand);
+        }
+    }()));
+    const auto deal = table->dealId;
+    const auto before = received<MakeOffer>(anna).size();
+    // Ordinary: anna takes 0, proposes 1 (worse for defense). Misère: anna takes 3, proposes 0 (worse for defense).
+    const auto worse = miser ? 0 : 1;
+    test.send(anna, makeProposal(anna.id, worse));
+    test.run(test.server.deals.on_empty());
+    const auto offers = received<MakeOffer>(anna);
+    REQUIRE(offers.size() >= before + 2);
+    CHECK(offers.back().offer() == Offer::OFFER_DECLINED);
+    CHECK(rng::contains(bots, PlayerId{offers.back().player_id()}));
+    CHECK(table->dealId == deal);
+    CHECK(table->whoseTurnId() == anna.id);
+
+    // A second proposal before playing a card is blocked.
+    const auto offersAfterDecline = received<MakeOffer>(anna).size();
+    const auto refusals = received<GamePauseState>(anna).size();
+    test.send(anna, makeProposal(anna.id, miser ? 3 : 0));
+    test.run(test.server.deals.on_empty());
+    CHECK(received<MakeOffer>(anna).size() == offersAfterDecline);
+    REQUIRE(received<GamePauseState>(anna).size() == refusals + 1);
+    CHECK(received<GamePauseState>(anna).back().blocked_method() == "MakeOffer");
+}
+
 TEST_CASE("practice human defender proposes to a bot declarer once per turn", "[practice]")
 {
     auto test = TestServer{};

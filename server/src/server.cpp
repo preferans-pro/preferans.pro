@@ -2774,15 +2774,23 @@ auto broadcastPracticeOffer(Table& table, const MakeOffer& offer) -> void
     return tricks;
 }
 
-[[nodiscard]] auto agreedPracticeOfferSplit(const bot::Turn& turn, const int requested)
+[[nodiscard]] auto agreedPracticeOfferSplit(const bot::Turn& turn, const int requested, bool& exact)
     -> std::optional<std::array<int, bot::Seats>>
 {
     const auto declarer = static_cast<std::size_t>(turn.declarer);
     if (turn.seat != turn.declarer) {
         const auto result = exactPracticeOfferSplit(turn);
-        // The defensive proof fixes the declarer's count, not the defenders' counts in the actual deal.
-        return result and (*result)[declarer] == requested ? std::optional{negotiatedPracticeSplit(turn, requested)}
-                                                           : std::nullopt;
+        if (not result) { return std::nullopt; }
+        const auto expected = (*result)[declarer];
+        exact = requested == expected;
+        const auto miser = turn.contract.level == bot::Miser;
+        if (miser ? requested < expected : requested > expected) { return std::nullopt; }
+        // Fewer tricks for the declarer (more in misère) is never worse for a defender who answers: an open contract of
+        // six to nine has one active whister, who is credited with every defensive trick (the partner passed), and the
+        // defenders of a misère or a ten have no whists of their own. So how the agreed tricks are shared between the
+        // defenders can't make an offer that is better for the defence worse for one of them.
+        const auto negotiated = negotiatedPracticeSplit(turn, requested);
+        return negotiated;
     }
 
     const auto remaining = bot::Tricks - turn.play.position.trickNo;
@@ -2792,7 +2800,10 @@ auto broadcastPracticeOffer(Table& table, const MakeOffer& offer) -> void
         const auto result = exactPracticeOfferSplit(turn);
         if (not result) { return std::nullopt; }
         const auto expected = (*result)[declarer];
-        if (requested == expected) { return result; }
+        if (requested == expected) {
+            exact = true;
+            return result;
+        }
         if (miser ? requested > expected : requested < expected) { return std::nullopt; }
     }
     return negotiatedPracticeSplit(turn, requested);
@@ -2804,17 +2815,21 @@ auto broadcastPracticeOffer(Table& table, const MakeOffer& offer) -> void
 {
     auto replies = std::vector<MakeOffer>{};
     auto split = std::optional<std::array<int, NumberOfPlayers>>{};
+    auto allExact = true;
     for (const auto& turn : responders) {
-        const auto result = agreedPracticeOfferSplit(turn, requested);
+        auto exact = false;
+        const auto result = agreedPracticeOfferSplit(turn, requested, exact);
         // All of them agree on what the declarer takes; the declarer, if a bot, has the exact split of the rest.
         const auto declarer = static_cast<std::size_t>(turn.declarer);
         const auto accepts = result and (not split or (*split)[declarer] == (*result)[declarer]);
         replies.push_back(practiceOfferMessage(
             turn.ids[static_cast<std::size_t>(turn.seat)], accepts ? Offer::OFFER_ACCEPTED : Offer::OFFER_DECLINED));
         if (not accepts) { return {std::move(replies), std::nullopt}; }
+        allExact = allExact and exact;
         if (not split or turn.seat == turn.declarer) { split = result; }
     }
-    if (declarerView) {
+    if (not allExact and not responders.empty()) { split = negotiatedPracticeSplit(responders.front(), requested); }
+    if (declarerView and allExact) {
         // Responses are already decided. Use the actual position only to allocate the agreed tricks.
         const auto actual = exactPracticeOfferSplit(*declarerView);
         const auto declarer = static_cast<std::size_t>(declarerView->declarer);
