@@ -13457,7 +13457,7 @@ auto drawPauseMark(const Player& player, const r::Vector2 center, const float ra
 // their picture, away from their cards. Hovering it tells what it is. Returns how far it reaches to the side.
 auto drawForehandMark(const r::Vector2 center, const float radius, const bool isAtRight, const bool isSideSeat) -> float
 {
-    const auto markRadius = std::max(radius * 0.35f, 10.f);
+    const auto markRadius = std::max(radius * 0.40f, 12.f);
     const auto rim = std::max(markRadius * 0.12f, 2.f);
     const auto outer = markRadius + rim;
     const auto diagonal = isSideSeat ? radius * std::numbers::sqrt2_v<float> * 0.5f : 0.f;
