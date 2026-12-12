@@ -18776,18 +18776,16 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
             const auto highlight = Fade(textColor, 0.1f);
             if (row.isOwn) { DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, highlight); }
-            const auto fill = row.isOwn ? r::Color{ColorAlphaBlend(background, highlight, WHITE)} : background;
             const auto centerY = y + rowH * 0.5f;
             // the place in the color of the league it would get if the season ended now (the badge after the name is
             // of the finished seasons)
-            // a bar at the left edge of the row and the place, in the color of that league
+            // a bar at the left edge of the row and the place, in the color of that league, as the scheme has it
             const auto barX = left;
             if (row.live != LEAGUE_NONE) {
-                const auto barColor = contrastingInk(leagueColor(row.live), fill, 3.f);
-                smooth::fillRoundedRectangle({barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, barColor);
+                smooth::fillRoundedRectangle({barX, y + rowH * 0.15f, barW, rowH * 0.7f}, 1.f, leagueColor(row.live));
             }
             const auto placeSize = measureGuiText(row.place);
-            const auto placeColor = row.live != LEAGUE_NONE ? contrastingInk(leagueColor(row.live), fill) : textColor;
+            const auto placeColor = row.live != LEAGUE_NONE ? leagueColor(row.live) : textColor;
             const auto placeX = left + barRoom;
             ctx().fontS.DrawText(
                 row.place, {placeX, centerY - placeSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, placeColor);
@@ -18805,9 +18803,8 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 }
             }
             const auto mmrSize = measureGuiText(row.mmr);
-            const auto mmrColor = row.mmrValue > 0 ? contrastingInk(greenColor(), fill)
-                : row.mmrValue < 0                 ? contrastingInk(redColor(), fill)
-                                                   : textColor;
+            // the green and the red of the scheme, untinted, as everywhere else
+            const auto mmrColor = row.mmrValue > 0 ? greenColor() : row.mmrValue < 0 ? redColor() : textColor;
             ctx().fontS.DrawText(
                 row.mmr, {rowRight - mmrSize.x, centerY - mmrSize.y * 0.5f}, ctx().fontSizeS(), FontSpacing, mmrColor);
         };
@@ -18856,7 +18853,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
                 {left, y + (rowH - measureGuiText(footer).y) * 0.5f},
                 ctx().fontSizeS(),
                 FontSpacing,
-                own == LEAGUE_NONE ? textColor : contrastingInk(leagueColor(own), background));
+                own == LEAGUE_NONE ? textColor : leagueColor(own));
             y += rowH;
         }
         // the player and the others at the table
