@@ -2213,6 +2213,28 @@ struct Sound {
         stopSound(clockTick);
     }
 
+    // what the player hears of a game about to start; stopped when they leave. `gameStartEpoch` changes with it, so
+    // that a cue waiting to be played (`waitFor`) is dropped too.
+    std::uint64_t gameStartEpoch{};
+
+    auto withoutGameStartSounds() -> void
+    {
+        ++gameStartEpoch;
+        stopSound(gameAboutToStarted);
+        stopSound(gameStarted);
+    }
+
+    // and of the ready check before it, when they leave the table
+    auto withoutTableSounds() -> void
+    {
+        withoutGameStartSounds();
+        stopSound(readyCheckAccepted);
+        stopSound(readyCheckDeclined);
+        stopSound(readyCheckReceived);
+        stopSound(readyCheckRequested);
+        stopSound(readyCheckSucceeded);
+    }
+
     auto withoutMusic() -> void
     { pauseMusic(soundTrack, isSoundTrackPaused); }
 
@@ -4981,9 +5003,10 @@ auto sendLeaveParty() -> void
     closeDeleteAccountWindow();
     auto request = LeaveParty{};
     request.set_player_id(ctx().myPlayerId);
-    if (sendMessage(ctx().ws, makeMessage(request)) and isPractice()) {
-        ctx().lobbyAction = Context::LobbyAction::LeavePractice;
-    }
+    if (not sendMessage(ctx().ws, makeMessage(request))) { return; }
+    if (isPractice()) { ctx().lobbyAction = Context::LobbyAction::LeavePractice; }
+    // The player is leaving: the cues and the ready check sounds of this table, played or still to be, are over.
+    ctx().sound.withoutTableSounds();
 }
 
 auto clearDecisionOdds() -> void
@@ -5863,6 +5886,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     PREF_DD(playerId);
     // The one who left a game is told so too (with what it costs them), and their next table tells them the rest
     if (playerId == ctx().myPlayerId) {
+        ctx().sound.withoutTableSounds();
         if (isPractice()) { return; }
         ctx().gameOverWindow
             = {.isVisible = true,
@@ -6292,6 +6316,7 @@ auto handlePartyState(const Message& msg) -> void
     // the game the player has left is over for them
     if (ctx().isGameStarted or wasPractice) {
         ctx().sound.stopAllMusic();
+        ctx().sound.withoutGameStartSounds();
         ctx().clear();
         ctx().scoreSheet.clear();
         ctx().isGameStarted = false;
@@ -6361,9 +6386,10 @@ auto handleForehand(const Message& msg) -> void
     if (ctx().isGameStarted and std::exchange(ctx().pendingInitialDeal, false)) { startInitialDealAnimations(); }
 }
 
-auto playGameStartedAfterCue(const std::uint64_t epoch) -> void
+auto playGameStartedAfterCue(const std::uint64_t epoch, const std::uint64_t soundEpoch) -> void
 {
     if (ctx().gameEpoch != epoch
+        or ctx().sound.gameStartEpoch != soundEpoch
         or not ctx().isLoggedIn
         or not ctx().isGameStarted
         or not ctx().settingsMenu.soundEffects) {
@@ -6371,7 +6397,7 @@ auto playGameStartedAfterCue(const std::uint64_t epoch) -> void
     }
     const auto& cue = ctx().sound.gameAboutToStarted;
     if (cue and cue->IsPlaying()) {
-        waitFor(50ms, [epoch] { playGameStartedAfterCue(epoch); });
+        waitFor(50ms, [epoch, soundEpoch] { playGameStartedAfterCue(epoch, soundEpoch); });
     } else {
         playSound(ctx().sound.gameStarted);
     }
@@ -6424,12 +6450,15 @@ auto handleDealCards(const Message& msg) -> void
     if (playerId == ctx().myPlayerId and not ctx().isGameStarted) {
         static constexpr auto GameStartDelay = 500ms;
         const auto epoch = ctx().gameEpoch;
-        const auto isSameGame = [epoch] { return ctx().isLoggedIn and ctx().gameEpoch == epoch; };
+        const auto soundEpoch = ctx().sound.gameStartEpoch;
+        const auto isSameGame = [epoch, soundEpoch] {
+            return ctx().isLoggedIn and ctx().gameEpoch == epoch and ctx().sound.gameStartEpoch == soundEpoch;
+        };
         // The first deal can arrive right after the ready check, so stagger the cue inside the pre-deal wait.
         waitFor(GameStartDelay / 2, [isSameGame] {
             if (isSameGame() and not ctx().isGameStarted) { playSound(ctx().sound.gameAboutToStarted); }
         });
-        waitFor(GameStartDelay, [epoch, isSameGame, shouldAnimateInitialDeal] {
+        waitFor(GameStartDelay, [epoch, soundEpoch, isSameGame, shouldAnimateInitialDeal] {
             if (not isSameGame() or ctx().isGameStarted) { return; }
             ctx().isGameStarted = true;
             ctx().gameOverWindow.isVisible = false; // of the game before
@@ -6442,7 +6471,7 @@ auto handleDealCards(const Message& msg) -> void
                 ctx().pendingInitialDeal = false;
                 startInitialDealAnimations();
             }
-            playGameStartedAfterCue(epoch);
+            playGameStartedAfterCue(epoch, soundEpoch);
             waitFor(2500ms, [isSameGame] {
                 if (isSameGame() and ctx().isGameStarted and not ctx().isGameOver) {
                     playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
@@ -7046,6 +7075,7 @@ auto returnToLobby() -> void
     }
     ++ctx().gameEpoch;
     ctx().sound.stopAllMusic();
+    ctx().sound.withoutTableSounds();
     ctx().clear();
     ctx().scoreSheet.clear();
     ctx().gameOverWindow = {};
@@ -7710,6 +7740,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         teardownAudioEngine();
         clearGamePause();
         ++ctx().gameEpoch; // the seat is lost: nothing of its game is waited for anymore
+        ctx().sound.withoutTableSounds();
         return EM_TRUE;
     }
     // a message of a practice game didn't reach the client (`OutOfSyncReason` of the server): it comes back at once and
@@ -10076,6 +10107,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     ctx().logoutMessage.isVisible = false; // it doesn't come back with the next login
     ctx().gameOverWindow = {};
     ctx().sound.stopAllMusic();
+    ctx().sound.withoutTableSounds();
     ctx().clear();
     ctx().scoreSheet.clear();
     // the games are of the player who logs out, not of the next one
