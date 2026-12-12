@@ -5488,7 +5488,7 @@ auto handleDeleteAccountResponse(const Message& msg) -> void
         return picture ? &*picture : nullptr;
     }
     if (player.id == "bot-2") { // Vistera
-        static const auto picture = loadBotAvatar("resources/avatars/Great_Wave_off_Kanagawa2.jpg");
+        static const auto picture = loadBotAvatar("resources/avatars/Boy_in_a_Turban_holding_a_Nosegay.jpg");
         return picture ? &*picture : nullptr;
     }
     return nullptr;
