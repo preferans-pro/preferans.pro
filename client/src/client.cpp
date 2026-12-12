@@ -6444,7 +6444,7 @@ auto handleDealCards(const Message& msg) -> void
             }
             playGameStartedAfterCue(epoch);
             waitFor(2500ms, [isSameGame] {
-                if (isSameGame() and ctx().isGameStarted) {
+                if (isSameGame() and ctx().isGameStarted and not ctx().isGameOver) {
                     playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
                 }
             });
@@ -7135,6 +7135,7 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().offerButton.beenClicked = false;
     ctx().isGameOver = dealFinished->is_game_over();
     if (ctx().isGameOver) {
+        ctx().sound.stopAllMusic(); // the end screen has no music
         // the end screen keeps the time of the whole game
         const auto now = ctx().window.GetTime();
         auto clock = ctx().gameClock;
