@@ -451,12 +451,17 @@ struct Table : std::enable_shared_from_this<Table> {
     std::int32_t oddsGameId{}; // the game of the latest evaluation: a new one waits as the same turn would
     std::optional<SteadyTimer> oddsTimer;
 
+    // The game started with the odds shown (`canShowDecisionOdds` then): it isn't recorded for Prefbuff, and the odds
+    // are shown in such a game only, so a recorded one never gets them (as when a subscription comes with a login)
+    bool isOddsGame{};
+
     [[nodiscard]] auto isDecisionOddsActive() const -> bool
+    { return isOddsGame and gameId != 0 and tableOrder.size() == NumberOfPlayers and canShowDecisionOdds(); }
+    // The players at the table get the odds in a game of theirs
+    [[nodiscard]] auto canShowDecisionOdds() const -> bool
     {
         return decisionOddsEnabled
             and kind == PartyKind::PRACTICE
-            and gameId != 0
-            and tableOrder.size() == NumberOfPlayers
             and players.size() == NumberOfPlayers
             and std::ranges::count_if(players | std::views::values, &Player::isBot) == 2
             and std::ranges::any_of(players | std::views::values, [](const Player& player) {

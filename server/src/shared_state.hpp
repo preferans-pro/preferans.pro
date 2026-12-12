@@ -1216,12 +1216,13 @@ struct SharedState {
     // A game against bots starts at a table that has no say in the lobby (`startBotParty` has taken it already): it
     // gets an ID like any game, and its humans have it as a game of the type practice, which goes to the disk only
     // (no season, no standings, and the counters of the games don't count it). It starts even under maintenance, as the
-    // next game of a practice table always did.
-    [[nodiscard]] auto startPracticeGame(const std::vector<PlayerId>& humans, const std::int64_t started)
-        -> task<std::int32_t>
+    // next game of a practice table always did. A game with the odds shown (`recorded` false) only takes the ID.
+    [[nodiscard]] auto startPracticeGame(
+        const std::vector<PlayerId>& humans, const std::int64_t started, const bool recorded) -> task<std::int32_t>
     {
         co_await exec::reschedule_coroutine_on(sch);
         const auto gameId = store.nextGameId();
+        if (not recorded) { co_return gameId; }
         for (const auto& playerId : humans) {
             store.recordPracticeUserGame(playerId, makeUserGame(gameId, GameType::PRACTICE_GAME, started));
         }

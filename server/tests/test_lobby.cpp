@@ -2175,7 +2175,9 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     test.server.dealPause = 10ms;
     addUser(shared.store.data, "anna");
     addUser(shared.store.data, "boris");
-    subscribe(shared.store.data, {"anna"});
+    // a game with the odds shown (to a subscriber) isn't recorded
+    const auto withOdds = GENERATE(false, true);
+    if (withOdds) { subscribe(shared.store.data, {"anna"}); }
     // a practice game goes to the disk, for Prefbuff only
     const auto dir = fs::temp_directory_path() / fmt::format("pref-test-practice-{}", ::getpid());
     fs::create_directories(dir);
@@ -2209,7 +2211,7 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE_FALSE(shared.lobbies->findOpenMatch());
     REQUIRE(received<ReadyCheck>(anna).empty());
     REQUIRE(received<TurnClock>(anna).empty());
-    REQUIRE_FALSE(received<DecisionOdds>(anna).empty());
+    REQUIRE(received<DecisionOdds>(anna).empty() != withOdds);
 
     auto pause = GamePauseRequest{};
     pause.set_pause(true);
@@ -2310,7 +2312,15 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE(shared.counters.gamesStarted == started);
     REQUIRE(shared.counters.deals == deals);
     REQUIRE(shared.store.currentSeasonGames(anna.id).games().empty());
-    {
+    if (withOdds) {
+        // it takes a game ID, and nothing goes to the disk
+        const auto practiceGameId = table->gameId;
+        REQUIRE(practiceGameId > 0);
+        stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), shared.saves.on_empty()));
+        const auto stored = loadGameData(shared.store.path);
+        CHECK(std::empty(userByPlayerId(std::as_const(stored), anna.id)->get().games()));
+        CHECK_FALSE(loadGame(shared.store.path, practiceGameId));
+    } else {
         // the game is stored as a practice game of the human, with its deals (and the bots in them), and counts for
         // no season: the server doesn't keep it, and doesn't read it back
         const auto practiceGameId = table->gameId;
@@ -4850,16 +4860,36 @@ TEST_CASE("decision odds require a subscription on login", "[practice][odds]")
     CHECK(received<DecisionOdds>(anna).empty());
 
     test.run(test.server.shared.setUserFlag(anna.id, UserFlag::FLAG_SUBSCRIPTION, true, anna.id));
-    CHECK_FALSE(table->isDecisionOddsActive()); // changes take effect on the next login
     auto& subscribed = test.auth("anna");
     settle();
     CHECK(table->player(anna.id).subscription);
-    CHECK(table->isDecisionOddsActive());
+    // the game started without the odds and is recorded: it doesn't get them
+    CHECK_FALSE(table->isDecisionOddsActive());
     REQUIRE_FALSE(received<GameState>(subscribed).empty());
-    CHECK(received<GameState>(subscribed).back().decision_odds_enabled());
-    REQUIRE_FALSE(received<DecisionOdds>(subscribed).empty());
+    CHECK_FALSE(received<GameState>(subscribed).back().decision_odds_enabled());
+    CHECK(received<DecisionOdds>(subscribed).empty());
+}
+
+TEST_CASE("decision odds end with the subscription on login", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    const auto table = test.tableOf("anna");
+    REQUIRE(table->phase() == TablePhase::Game);
+    CHECK(table->isDecisionOddsActive());
+    REQUIRE_FALSE(received<DecisionOdds>(anna).empty());
+    takeTalonInPractice(test, anna, *table);
+    const auto hand = std::vector<CardName>(table->player(anna.id).hand.begin(), table->player(anna.id).hand.end());
+    REQUIRE(hand.size() == 12U);
 
     test.run(test.server.shared.setUserFlag(anna.id, UserFlag::FLAG_SUBSCRIPTION, false, anna.id));
+    CHECK(table->isDecisionOddsActive()); // changes take effect on the next login
     auto& unsubscribed = test.auth("anna");
     settle();
     CHECK_FALSE(table->player(anna.id).subscription);

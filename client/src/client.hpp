@@ -405,6 +405,9 @@ enum class GameLang : std::size_t {
     PREF_X(FINDMATCH, "FIND MATCH", "ЗНАЙТИ ГРУ", "НАЙТИ ИГРУ")                                                        \
     PREF_X(PracticeGame, "Practice", "Тренувальна", "Тренировочная")                                                   \
     PREF_X(PracticeLabel, "Practice — Unranked", "Тренування — без рейтингу", "Тренировка — без рейтинга")              \
+    PREF_X(PracticeNotRecorded, "Not recorded in statistics", "Не записується в статистику",                           \
+           "Не записывается в статистику")                                                                             \
+    PREF_X(GameNotRecorded, "This game is not recorded", "Ця гра не записується", "Эта игра не записывается")          \
     PREF_X(PracticeTitle, "PRACTICE", "ТРЕНУВАННЯ", "ТРЕНИРОВКА")                                                       \
     PREF_X(PracticeLeaveFailed, "Could not leave practice.", "Не вдалося вийти з тренування.", "Не удалось выйти из тренировки.") \
     PREF_X(PracticeLeaveTitle, "LEAVE PRACTICE", "ВИЙТИ З ТРЕНУВАННЯ", "ВЫЙТИ ИЗ ТРЕНИРОВКИ")                           \
@@ -524,7 +527,7 @@ enum class GameLang : std::size_t {
            "Найвигідніший знос і контракт", "Самый выгодный снос и контракт") \
     PREF_X(OddsCalculating, "Calculating odds", "Розрахунок шансів", "Расчёт шансов")                                \
     PREF_X(OddsUnavailable, "Odds unavailable", "Не вдалося оцінити шанси", "Не удалось оценить шансы")             \
-    PREF_X(ShowDecisionOdds, "Show hints & odds", "Показувати підказки та шанси", "Показывать подсказки и шансы")   \
+    PREF_X(ShowDecisionOdds, "Hints & odds", "Підказки та шанси", "Подсказки и шансы")                                 \
     PREF_X(Pass, PREF_PASS, "Пас", "Пас")                                                                              \
     PREF_X(PauseGame, "Pause game", "Пауза", "Пауза")                                                                  \
     PREF_X(GamePaused, "Paused", "Пауза", "Пауза")                                                                     \

@@ -8092,7 +8092,9 @@ auto surface(
 auto surface(const r::Rectangle& box, float radius, Color fill, Color border = BLANK, float borderWidth = 1.5f) -> void;
 [[nodiscard]] auto drawSwitch(WindowId id, const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true)
     -> bool;
-[[nodiscard]] auto drawSceneSwitch(const r::Rectangle& row, GameText text, bool& isOn, bool isEnabled = true) -> bool;
+[[nodiscard]] auto drawSceneSwitch(
+    const r::Rectangle& row, GameText text, bool& isOn, GameText onNote = GameText::None, bool isEnabled = true)
+    -> bool;
 
 auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
 {
@@ -11563,7 +11565,8 @@ auto drawConnectedPlayers() -> void
         const auto oddsRow = r::Rectangle{mainButton.x, buttonY, buttonW, layout::ControlH};
         const auto palette = roundedWindowUi::currentPalette();
         roundedWindowUi::surface(oddsRow, 15.f, palette.background, palette.line);
-        if (roundedWindowUi::drawSceneSwitch(oddsRow, GameText::ShowDecisionOdds, ctx().practiceDecisionOdds)) {
+        if (roundedWindowUi::drawSceneSwitch(
+                oddsRow, GameText::ShowDecisionOdds, ctx().practiceDecisionOdds, GameText::PracticeNotRecorded)) {
             if (ctx().practiceDecisionOdds) {
                 saveToLocalStorage(PracticeDecisionOddsStorageKey, "true");
             } else {
@@ -16111,19 +16114,30 @@ inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
 auto drawToolbarButton(
     const int index,
     const char* icon,
-    const GameText tooltip,
+    const std::string& tooltip,
     const UiSound sound,
-    const auto onClick,
-    bool isBottom = true,
-    bool isRight = true) -> void
+    std::invocable auto&& onClick,
+    const bool isBottom = true,
+    const bool isRight = true) -> void
 {
     const auto bounds = toolbarButtonRect(index, isBottom, isRight);
-    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(bounds)) {
-        ctx().tooltip = ctx().localizeText(tooltip);
-    }
+    if (sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(bounds)) { ctx().tooltip = tooltip; }
     withGuiFont(ctx().fontAwesome, [&] {
-        if (drawRoundedButton(bounds, icon, sound)) { onClick(); }
+        if (drawRoundedButton(bounds, icon, sound)) { std::invoke(std::forward<decltype(onClick)>(onClick)); }
     });
+}
+
+auto drawToolbarButton(
+    const int index,
+    const char* icon,
+    const GameText tooltip,
+    const UiSound sound,
+    std::invocable auto&& onClick,
+    const bool isBottom = true,
+    const bool isRight = true) -> void
+{
+    drawToolbarButton(
+        index, icon, ctx().localizeText(tooltip), sound, std::forward<decltype(onClick)>(onClick), isBottom, isRight);
 }
 
 // A toolbar button after the upper-left ones (pause, pressed while paused, to resume), with the quota in its tooltip.
@@ -16419,10 +16433,14 @@ auto drawLogoutButton() -> void
 
 auto drawStatButton() -> void
 {
+    const auto tooltip = ctx().isGameStarted and isDecisionOddsActive()
+        ? fmt::format(
+              "{}\n{}", ctx().localizeText(GameText::ToolbarStatistics), ctx().localizeText(GameText::GameNotRecorded))
+        : ctx().localizeText(GameText::ToolbarStatistics);
     drawToolbarButton(
         3,
         StatIcon,
-        GameText::ToolbarStatistics,
+        tooltip,
         UiSound::Open,
         [&] {
 #pragma GCC diagnostic push
@@ -16817,7 +16835,12 @@ auto label(
 }
 
 [[nodiscard]] auto drawSwitchBody(
-    const bool isHovered, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
+    const bool isHovered,
+    const r::Rectangle& row,
+    const GameText text,
+    bool& isOn,
+    const bool isEnabled,
+    const GameText onNote = GameText::None) -> bool
 {
     const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
     if (clicked) { toggleControl(isOn); }
@@ -16828,9 +16851,29 @@ auto label(
     const auto toggle = controlPaint(TOGGLE, isEnabled ? pointerState(isHovered, isOn) : STATE_DISABLED);
     surface(track, h * 0.5f, toggle.fill, toggle.border);
     smooth::fillCircle({track.x + (isOn ? w - h * 0.5f : h * 0.5f), middleY}, 8.f, toggle.text);
+    const auto mainText = ctx().localizeText(text);
+    const auto mainW = ctx().fontS.MeasureText(mainText, fontSize(ctx().fontS), FontSpacing).x;
+    const auto fullLabelW = std::max(0.f, track.x - 12.f - (row.x + 8.f));
+    const auto reservedMainW = std::min(mainW, fullLabelW);
+    auto labelW = fullLabelW;
+    if (isOn and onNote != GameText::None) {
+        static constexpr auto noteGap = 12.f;
+        static constexpr auto noteScale = 0.8f;
+        const auto maxNoteW = std::max(0.f, fullLabelW - reservedMainW - noteGap);
+        if (maxNoteW > 0.f) {
+            const auto noteText = ctx().localizeText(onNote);
+            const auto noteW = ctx().fontS.MeasureText(noteText, fontSize(ctx().fontS) * noteScale, FontSpacing).x;
+            const auto noteBoxW = std::min(noteW, maxNoteW);
+            const auto noteX = track.x - noteGap - noteBoxW;
+            const auto noteColor = isEnabled ? mutedTextColor(LABEL, currentPalette().background)
+                                             : controlPaint(LABEL, STATE_DISABLED).text;
+            label({noteX, row.y, noteBoxW, row.height}, noteText, noteColor, false, ctx().fontS, noteScale);
+            labelW = std::max(0.f, noteX - noteGap - (row.x + 8.f));
+        }
+    }
     label(
-        {row.x + 8.f, row.y, track.x - row.x - 20.f, row.height},
-        ctx().localizeText(text),
+        {row.x + 8.f, row.y, labelW, row.height},
+        mainText,
         controlPaint(LABEL, isEnabled ? pointerState(isHovered) : STATE_DISABLED).text);
     return clicked;
 }
@@ -16841,8 +16884,8 @@ auto label(
     const WindowId id, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
 { return drawSwitchBody(isEnabled and hovered(id, row), row, text, isOn, isEnabled); }
 
-[[nodiscard]] auto drawSceneSwitch(const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled)
-    -> bool
+[[nodiscard]] auto drawSceneSwitch(
+    const r::Rectangle& row, const GameText text, bool& isOn, const GameText onNote, const bool isEnabled) -> bool
 {
     const auto isHovered = isEnabled
         and sceneOwnsMouse()
@@ -16850,7 +16893,8 @@ auto label(
         and not guiControlExclusiveMode
         and GuiGetState() != STATE_DISABLED
         and r::Mouse::GetPosition().CheckCollision(row);
-    return drawSwitchBody(isHovered, {row.x + 12.f, row.y, row.width - 24.f, row.height}, text, isOn, isEnabled);
+    return drawSwitchBody(
+        isHovered, {row.x + 12.f, row.y, row.width - 24.f, row.height}, text, isOn, isEnabled, onNote);
 }
 
 [[nodiscard]] auto closeRect(const r::Vector2& pos, const float width) -> r::Rectangle
@@ -17116,7 +17160,11 @@ auto drawLadderButton() -> void
 }
 
 auto drawTableStatusBadge(
-    const std::string& text, const r::Rectangle& gutter, const bool showBotMark, const Player* dealer = nullptr) -> void
+    const std::string& text,
+    const r::Rectangle& gutter,
+    const bool showBotMark,
+    const Player* dealer = nullptr,
+    const std::string& subtitle = {}) -> void
 {
     static constexpr auto padX = layout::PanelPad + layout::IconGap;
     static constexpr auto avatarInset = 10.f;
@@ -17136,16 +17184,24 @@ auto drawTableStatusBadge(
     const auto joined = reconnecting ? fmt::format("{} {}", text, status) : std::string{};
     const auto& label = reconnecting ? joined : text;
     const auto extent = font.MeasureText(label, size, FontSpacing);
-    const auto botFits = showBotMark and extent.x + botSpace <= available;
+    const auto hasSubtitle = not reconnecting and not subtitle.empty();
+    const auto subSize = size * 0.85f;
+    const auto subtitleExtent = hasSubtitle ? font.MeasureText(subtitle, subSize, FontSpacing) : r::Vector2{};
+    const auto contentExtent = std::max(extent.x, subtitleExtent.x);
+    const auto botFits = showBotMark and contentExtent + botSpace <= available;
     const auto markInset = dealer ? avatarSide + layout::Gap : botFits ? botSpace : 0.f;
     const auto textRoom = available - markInset;
-    if (textRoom <= 0.f or extent.x <= 0.f) { return; }
+    if (textRoom <= 0.f or contentExtent <= 0.f) { return; }
 
     // Keep the countdown together and readable when the toolbar leaves a narrower gutter.
-    const auto stacked = reconnecting and extent.x > textRoom;
-    const auto titleSize = stacked ? font.MeasureText(text, size, FontSpacing) : extent;
-    const auto statusSize = stacked ? font.MeasureText(status, size, FontSpacing) : r::Vector2{};
-    const auto naturalWidth = std::max(titleSize.x, statusSize.x);
+    const auto stacked = hasSubtitle or (reconnecting and extent.x > textRoom);
+    const auto titleSize = reconnecting and stacked ? font.MeasureText(text, size, FontSpacing) : extent;
+    const auto& secondLine = hasSubtitle ? subtitle : status;
+    const auto secondFontSize = hasSubtitle ? subSize : size;
+    const auto secondSize = hasSubtitle ? subtitleExtent
+        : stacked                       ? font.MeasureText(status, size, FontSpacing)
+                                        : r::Vector2{};
+    const auto naturalWidth = std::max(titleSize.x, secondSize.x);
     const auto scale = std::min(1.f, textRoom / naturalWidth);
     const auto width = std::min(gutter.width, naturalWidth * scale + markInset + leadingPad + padX);
     const auto box = r::Rectangle{gutter.x + gutter.width - width, gutter.y, width, height};
@@ -17170,10 +17226,13 @@ auto drawTableStatusBadge(
         drawBotMark({contentX + botWidth * 0.5f, centerY}, botRadius, ink, badgeFill);
     }
     const auto lineStep = (titleSize.y + layout::LineGap * 0.5f) * scale;
-    const auto textTop = centerY - (stacked ? lineStep + statusSize.y * scale : titleSize.y * scale) * 0.5f;
+    const auto textTop = centerY - (stacked ? lineStep + secondSize.y * scale : titleSize.y * scale) * 0.5f;
     const auto textX = contentX + markInset;
     font.DrawText(stacked ? text : label, {textX, textTop}, size * scale, FontSpacing * scale, ink);
-    if (stacked) { font.DrawText(status, {textX, textTop + lineStep}, size * scale, FontSpacing * scale, ink); }
+    if (stacked) {
+        const auto secondInk = hasSubtitle ? fieldHintColor(ink, surfaceFill) : ink;
+        font.DrawText(secondLine, {textX, textTop + lineStep}, secondFontSize * scale, FontSpacing * scale, secondInk);
+    }
 }
 
 // The dealer has no hand on the table, so their avatar and status go together beside the toolbar.
@@ -17196,7 +17255,15 @@ auto drawDealerBadge() -> void
 
 // Keep the game mode visible even when the score sheet is open or the clocks are hidden.
 auto drawPracticeBadge() -> void
-{ drawTableStatusBadge(ctx().localizeText(GameText::PracticeLabel), tableBadgeGutter(), true); }
+{
+    const auto notRecorded = isDecisionOddsActive();
+    drawTableStatusBadge(
+        ctx().localizeText(GameText::PracticeLabel),
+        tableBadgeGutter(),
+        true,
+        nullptr,
+        notRecorded ? ctx().localizeText(GameText::PracticeNotRecorded) : std::string{});
+}
 
 auto speechBubbleCooldown() -> void
 {

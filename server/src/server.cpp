@@ -1454,8 +1454,10 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
             total.set_mmr(game.mmr());
             if (not table.player(playerId).isBot) { humanGames.emplace_back(playerId, total); }
         }
-        co_await table.shared.recordPracticeDeal(gameId, deal, humanGames);
-        if (not isGameOn()) { co_return std::nullopt; }
+        if (not table.isOddsGame) {
+            co_await table.shared.recordPracticeDeal(gameId, deal, humanGames);
+            if (not isGameOn()) { co_return std::nullopt; }
+        }
         co_await sendDealFinished(table, {}, lastDealScoreSheet, isGameOver);
         if (not isGameOn()) { co_return std::nullopt; }
         table.clear();
@@ -1553,8 +1555,11 @@ auto startGame(Table& table) -> task<>
         | rv::filter([](const Player& player) { return not player.isBot; })
         | rv::transform(&Player::id)
         | rng::to_vector;
+    // decided for the whole game: a game with the odds isn't recorded
+    const auto oddsGame = table.canShowDecisionOdds();
     const auto started = practice
-        ? std::expected<std::int32_t, std::string_view>{co_await table.shared.startPracticeGame(humanIds, gameStarted)}
+        ? std::expected<std::int32_t, std::string_view>{co_await table.shared.startPracticeGame(
+              humanIds, gameStarted, not oddsGame)}
         : co_await table.shared.startGame(table.id, playerIds, gameStarted);
     if (not started) {
         co_await refuseGame(table, std::nullopt, started.error());
@@ -1572,6 +1577,7 @@ auto startGame(Table& table) -> task<>
     table.readyRoundId = 0;
     table.gameStarted = gameStarted;
     table.gameId = gameId;
+    table.isOddsGame = oddsGame;
     if (practice) {
         table.practiceUserGames.clear();
         for (const auto& id : playerIds) {
