@@ -46,7 +46,6 @@ namespace {
 [[nodiscard]] auto getTwoPassers(Table& table) -> std::array<std::reference_wrapper<Player>, 2>;
 [[nodiscard]] auto decidePlayerTurn(Table& table) -> PlayerTurnData;
 auto publishPlayerTurn(Table& table) -> task<>;
-auto scheduleBotTurn(Table& table) -> void;
 
 auto setWhoseTurn(Table& table, const Player::IdView playerId) -> void
 {
@@ -899,6 +898,8 @@ auto dealCards(Table& table) -> task<>
     if (dealer and dealerChannel) { co_await sendDealCardsFor(table, dealerChannel, *dealer, Hand{}); }
 }
 
+} // namespace
+
 auto clearGameState(Table& table) -> void
 {
     ++table.botTurnSerial;
@@ -931,6 +932,8 @@ auto clearGameState(Table& table) -> void
     // and the waits for the players who are gone, which it held, go on
     for (auto& [_, player] : table.players) { player.conn.resumeReconnectTimer(); }
 }
+
+namespace {
 
 auto returnBotParty(Table& table) -> task<>
 {
@@ -3063,18 +3066,27 @@ auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeO
     return hasRecipient;
 }
 
-auto runBotTurn(const TablePtr tablePtr, const std::uint64_t serial, bot::Turn turn) -> task<>
+// What a bot's turn is asked for, as the table is when it is: the turn starts later, on the table's strand, and what
+// ran in between (a player who left, taking the bots with them) may have changed the table
+struct BotTurnAsked {
+    std::uint64_t serial{};
+    std::int32_t gameId{};
+    std::int32_t dealId{};
+    bool mayOffer{};
+};
+
+auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn turn) -> task<>
 {
     // The bots think on workers of their own, half the machine's threads, so that the tables never wait for them; a
     // decision has its time from when it is asked for (`bot::Turn::asked`), so a queue of them makes them quicker, not
     // later. The server's deal scope owns this operation until it is back on the table's strand.
     auto& table = *tablePtr;
+    const auto [serial, gameId, dealId, mayOffer] = asked;
+    // A turn asked for before the table changed is not the bot's to take anymore: it reads nothing of the table
+    if (table.botTurnSerial != serial) { co_return; }
     const auto stage = turn.stage;
     const auto playerId = turn.ids[static_cast<std::size_t>(turn.toMove)];
-    const auto dealId = table.dealId;
-    const auto gameId = table.gameId;
     const auto& requesterId = turn.ids[static_cast<std::size_t>(turn.seat)];
-    const auto mayOffer = botCanMakePracticeOffer(table, table.player(requesterId));
     const auto [message, tricks] = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer] {
         auto split = std::optional<std::array<int, bot::Seats>>{};
         if (mayOffer and turn.contract.level == bot::AllPass) {
@@ -3353,6 +3365,8 @@ auto scheduleHumanOdds(Table& table, const bot::Cards fixedDiscard, const bool b
     return true;
 }
 
+} // namespace
+
 auto scheduleBotTurn(Table& table) -> void
 {
     ++table.botTurnSerial;
@@ -3381,10 +3395,18 @@ auto scheduleBotTurn(Table& table) -> void
     turn.serial = &table.botTurnSerial;
     turn.expected = table.botTurnSerial;
     if (turn.stage == GameStage::PLAYING and turn.legal == 0) { return; }
+    const auto asked = BotTurnAsked{
+        .serial = table.botTurnSerial,
+        .gameId = table.gameId,
+        .dealId = table.dealId,
+        .mayOffer = botCanMakePracticeOffer(table, table.player(state.ids[static_cast<std::size_t>(state.controller)])),
+    };
     table.dealScope->spawn(
-        stdx::starts_on(table.sch, runBotTurn(table.shared_from_this(), table.botTurnSerial, std::move(turn)))
+        stdx::starts_on(table.sch, runBotTurn(table.shared_from_this(), asked, std::move(turn)))
         | stdx::upon_error(Detached("runBotTurn")));
 }
+
+namespace {
 
 auto publishPlayerTurn(Table& table) -> task<>
 {

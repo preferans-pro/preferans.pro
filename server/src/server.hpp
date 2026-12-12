@@ -622,6 +622,14 @@ struct Beat {
 // table; declared for the tests.
 auto waitBetweenDeals(Table& table, std::int32_t gameId) -> task<bool>;
 
+// The game of the table is over: its state is cleared, and what was asked for of it (a bot's turn) is stale. On the
+// strand of the table; declared for the tests.
+auto clearGameState(Table& table) -> void;
+
+// The bot whose turn it is at a practice table is asked to decide; its turn runs later, on the strand of the table, and
+// drops out if the table has changed by then. On the strand of the table; declared for the tests.
+auto scheduleBotTurn(Table& table) -> void;
+
 // Handles a message of the connection `ch` that `session` belongs to. It runs where it is called, on the strand of
 // the connection, and goes to the shared state and to the table of the connection by itself.
 auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, std::optional<Message> msg)

@@ -5569,6 +5569,35 @@ TEST_CASE("practice goes on whatever the player does while a bot decides", "[pra
     REQUIRE(test.server.shared.store.currentSeasonGames(idOf("anna")).games().empty());
 }
 
+// A bot's turn starts on the strand of the table after it is asked for, and the player may leave in between, taking
+// the bots with them, as when the result of the shared state's move comes back first (the bots are erased and the game
+// cleared at once, `leaveTable`): the turn reads nothing of the table that is gone
+TEST_CASE("a bot's turn asked for before the player leaves drops out", "[practice]")
+{
+    auto test = TestServer{};
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->stage != GameStage::UNKNOWN);
+    const auto serial = table->botTurnSerial.load();
+    const auto leave = [&]() -> task<> {
+        const auto bot = rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+        REQUIRE(bot != std::end(table->tableOrder));
+        table->whoseTurnPlayerId = *bot;
+        scheduleBotTurn(*table);
+        std::erase_if(table->players, [](const auto& entry) { return entry.second.isBot; });
+        clearGameState(*table);
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, leave()));
+    test.run(test.server.deals.on_empty());
+    CHECK(table->botTurnSerial > serial);
+    CHECK(table->players.size() == 1);
+    CHECK(table->stage == GameStage::UNKNOWN);
+}
+
 TEST_CASE("a deferred close keeps its original channel", "[practice]")
 {
     auto test = TestServer{};
