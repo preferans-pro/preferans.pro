@@ -248,7 +248,7 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   A practice game (against bots, `GameType.PRACTICE_GAME`) takes a game ID like any game but counts for no season,
   standings, league or award: every computation of those leaves it out (`isPracticeGame`, `RANKED_GAME` in
   `prefdata.py`). The server writes it to the database only (`recordPracticeUserGame`) and never reads it back; the
-  humans have its row, the bots appear only inside the deals.
+  humans have its row, the bots appear only inside the deals. Prefbuff shows them apart (`?season=practice`).
 - **Database**: Prefbuff (`Database`) and Prefadmin (`AdminDatabase`) read the tables of `database.hpp` directly; keep
   them in sync. A schema change needs a new `DatabaseVersion`, its upgrade in `openDatabase`, and the new version in
   `DATABASE_VERSIONS` of `prefdata.py`. Readers accept the older versions as they are and leave upgrades to writers.

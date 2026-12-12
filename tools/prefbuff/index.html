@@ -887,6 +887,8 @@
   <script>
     const CURRENT_SEASON = "current";
     const ALL_SEASONS = "all";
+    // The games against bots: of no season, shown apart (the server's `?season=practice`)
+    const PRACTICE = "practice";
     const state = {
       users: [],
       seasons: [],
@@ -923,6 +925,7 @@
       comparisonCacheKey: "",
       signedOut: false,
       hasSubscription: false,
+      hasPractice: false,
       playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
@@ -1248,15 +1251,19 @@
       return state.seasons.find(s => s.current) || null;
     }
 
+    function isPracticeView() {
+      return state.selectedSeason === PRACTICE;
+    }
+
     function selectedSeasonInfo() {
-      if (state.selectedSeason === ALL_SEASONS) return null;
+      if (state.selectedSeason === ALL_SEASONS || isPracticeView()) return null;
       if (state.selectedSeason === CURRENT_SEASON) return currentSeason();
       return state.seasons.find(s => s.id === state.selectedSeason) || null;
     }
 
     // Resolves CURRENT_SEASON to the season number, so that cached stats do not outlive a season.
     function seasonKey() {
-      if (state.selectedSeason === ALL_SEASONS) return ALL_SEASONS;
+      if (state.selectedSeason === ALL_SEASONS || isPracticeView()) return state.selectedSeason;
       const season = selectedSeasonInfo();
       return season ? String(season.id) : CURRENT_SEASON;
     }
@@ -1271,12 +1278,13 @@
 
     function seasonLabel() {
       if (state.selectedSeason === ALL_SEASONS) return "All seasons";
+      if (isPracticeView()) return "Practice";
       const season = selectedSeasonInfo();
       return season ? `Season ${season.id}` : "";
     }
 
     function seasonChipHtml() {
-      return hasSeveralSeasons() ? `<span class="season-chip">${esc(seasonLabel())}</span>` : "";
+      return hasSeveralSeasons() || isPracticeView() ? `<span class="season-chip">${esc(seasonLabel())}</span>` : "";
     }
 
     function formatSeasonDate(epochSec) {
@@ -1322,7 +1330,7 @@
     }
 
     function normalizeSelectedSeason(value) {
-      if (value === CURRENT_SEASON || value === ALL_SEASONS) return value;
+      if (value === CURRENT_SEASON || value === ALL_SEASONS || value === PRACTICE) return value;
       const id = Number(value);
       return Number.isInteger(id) && id > 0 ? id : CURRENT_SEASON;
     }
@@ -1930,7 +1938,7 @@
 
     async function generatePlayerAnalysis() {
       const userId = state.selectedUserId;
-      if (!state.hasSubscription || !userId || !state.handStats || state.handStatsLoading ||
+      if (isPracticeView() || !state.hasSubscription || !userId || !state.handStats || state.handStatsLoading ||
           state.handStatsCacheKey !== handStatsKey()) return;
       const user = state.users.find(u => u.player_id === userId);
       const season = seasonKey();
@@ -2029,16 +2037,17 @@
       const selectEl = document.getElementById("season-select");
       const rangeEl = document.getElementById("season-range");
       if (!selectEl || !rangeEl) return;
-      const visible = !state.signedOut && hasSeveralSeasons();
+      const visible = !state.signedOut && (hasSeveralSeasons() || state.hasPractice);
       selectEl.hidden = !visible;
       // Rebuild the options only when the seasons change: a rebuild closes an open dropdown.
-      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",");
+      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",") + (state.hasPractice ? "+p" : "");
       if (signature !== seasonSelectSignature) {
         seasonSelectSignature = signature;
         const newestFirst = [...state.seasons].reverse();
         selectEl.innerHTML = newestFirst.map(s =>
           `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">Season ${Number(s.id)}</option>`
-        ).join("") + `<option value="${ALL_SEASONS}">All seasons</option>`;
+        ).join("") + `<option value="${ALL_SEASONS}">All seasons</option>`
+          + (state.hasPractice ? `<option value="${PRACTICE}">Practice</option>` : "");
       }
       selectEl.value = String(state.selectedSeason);
       const rangeParts = visible ? seasonRangeParts(selectedSeasonInfo()) : [];
@@ -2260,7 +2269,7 @@
           dump: Number(g.dump || 0),
           whists: Number(g.whists || 0),
           dpw: `${g.dump}/${g.pool}/${g.whists}`,
-          gameType: g.game_type === "RANKED_GAME" ? "Ranked" : "Unknown",
+          gameType: g.game_type === "RANKED_GAME" ? "Ranked" : g.game_type === "PRACTICE_GAME" ? "Practice" : "Unknown",
         };
       });
     }
@@ -3063,7 +3072,9 @@
       const analysisInline = (state.handStats && state.handStats.handsCount > 0) ? (() => {
         const collapsed = state.analysisCollapsed;
         let inner = "";
-        if (!state.hasSubscription) {
+        if (isPracticeView()) {
+          return ""; // the analysis is of the games of a season, not of the ones against bots
+        } else if (!state.hasSubscription) {
           inner = `<span class="muted">AI analysis requires a subscription.</span>`;
         } else {
           const analysisKey = analysisKeyFor(state.selectedUserId);
@@ -3533,6 +3544,7 @@
     async function loadViewer() {
       const me = await api("api/me");
       state.hasSubscription = Boolean(me?.subscription);
+      state.hasPractice = Boolean(me?.practice);
     }
 
     async function loadSeasons() {
@@ -3541,7 +3553,8 @@
       // A finished season stays selected, unless it is gone (e.g., removed with pref-cli).
       const isKnown = typeof state.selectedSeason !== "number"
         || state.seasons.some(s => s.id === state.selectedSeason && !s.current);
-      if (!isKnown || !hasSeveralSeasons()) state.selectedSeason = CURRENT_SEASON;
+      const isPractice = isPracticeView() && state.hasPractice;
+      if (!isPractice && (!isKnown || !hasSeveralSeasons())) state.selectedSeason = CURRENT_SEASON;
     }
 
     async function loadUsers() {

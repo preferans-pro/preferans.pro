@@ -15,8 +15,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import unquote, urlparse
+from typing import Any, Iterable
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 ANALYSIS_CACHE: dict[str, str] = {}
@@ -136,6 +136,12 @@ _rank_standings = prefdata.rank_standings
 _season_leagues = prefdata.season_leagues
 _parse_season = prefdata.parse_season
 
+# The practice games (against bots) are shown apart from the games of the seasons, in a view of their own: its name is
+# given where a season is (`?season=practice`), and it covers all the practice games ever played. The bots are no
+# users, and they are in the deals only, by these IDs (`BotSeats` of server.cpp).
+PRACTICE_VIEW = "practice"
+BOT_NAMES = {"bot-1": "Dealina", "bot-2": "Vistera"}
+
 PLAYER_ID_COOKIE = "preferans_player_id"
 AUTH_TOKEN_COOKIE = "preferans_auth_token"
 _cookie = prefdata.cookie
@@ -144,6 +150,11 @@ _hash_auth_token = prefdata.hash_auth_token
 DATABASE_VERSIONS = prefdata.DATABASE_VERSIONS
 _wal_path = prefdata.wal_path
 _open_database = prefdata.open_database
+
+
+def _game_kind(practice: bool) -> str:
+    """The condition on `user_games.game_type`: the games of the seasons, or the practice games."""
+    return prefdata.PRACTICE_GAME if practice else prefdata.RANKED_GAME
 
 
 class Database(prefdata.DataView):
@@ -181,16 +192,29 @@ class Database(prefdata.DataView):
         friends = self.db.execute("SELECT friend_id FROM friends WHERE player_id = ?", (viewer_id,))
         return frozenset({viewer_id}) | frozenset(friend_id for (friend_id,) in friends)
 
-    def user_totals(self, player_id: str, season_id: int | None) -> tuple[int, int]:
-        """How many games the player has in the season, and the MMR they made in them."""
+    def has_practice_games(self, player_ids: Iterable[str]) -> bool:
+        """Whether any of the players has a practice game."""
+        ids = sorted(set(player_ids))
+        return (
+            self.db.execute(
+                f"SELECT 1 FROM user_games WHERE {prefdata.PRACTICE_GAME} "
+                f"AND player_id IN ({', '.join('?' * len(ids))}) LIMIT 1",
+                ids,
+            ).fetchone()
+            is not None
+        )
+
+    def user_totals(self, player_id: str, season_id: int | None, practice: bool = False) -> tuple[int, int]:
+        """How many games the player has in the season, and the MMR they made in them; the practice games, which are
+        of no season, when `practice` (`season_id` is None then)."""
         return self.db.execute(
             "SELECT count(*), coalesce(sum(mmr), 0) FROM user_games "
-            f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {prefdata.RANKED_GAME}",
+            f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {_game_kind(practice)}",
             (player_id, *self.games_of(season_id)),
         ).fetchone()
 
-    def user_games(self, player_id: str, season_id: int | None) -> list[dict[str, Any]]:
-        """The games of the player in the season, the latest first."""
+    def user_games(self, player_id: str, season_id: int | None, practice: bool = False) -> list[dict[str, Any]]:
+        """The games of the player in the season, the latest first; the practice games when `practice`."""
         seasons = self.seasons()
         return [
             {
@@ -206,7 +230,7 @@ class Database(prefdata.DataView):
             }
             for game_id, game_type, timestamp, duration, pool, dump, whists, mmr in self.db.execute(
                 "SELECT game_id, game_type, timestamp, duration, pool, dump, whists, mmr FROM user_games "
-                f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {prefdata.RANKED_GAME} "
+                f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {_game_kind(practice)} "
                 "ORDER BY game_id DESC",
                 (player_id, *self.games_of(season_id)),
             )
@@ -281,7 +305,9 @@ def _game_payload(
                 "talon": sorted(list(deal.talon)),
                 "discarded_cards": sorted(list(deal.discarded_cards)),
                 "declarer_id": deal.declarer_id,
-                "declarer_name": user_names_by_id.get(deal.declarer_id, deal.declarer_id),
+                "declarer_name": user_names_by_id.get(
+                    deal.declarer_id, BOT_NAMES.get(deal.declarer_id, deal.declarer_id)
+                ),
                 "contract": deal.contract,
                 "hands": hands,
                 "decisions": decisions,
@@ -293,7 +319,7 @@ def _game_payload(
     return {
         "id": game_id,
         "deals": result,
-        "player_names": {pid: user_names_by_id.get(pid, pid) for pid in sorted(players)},
+        "player_names": {pid: user_names_by_id.get(pid, BOT_NAMES.get(pid, pid)) for pid in sorted(players)},
     }
 
 
@@ -354,7 +380,14 @@ def make_handler(store: DataStore):
                 return
             viewer_id, visible, has_subscription = auth
             if path == "/api/me":
-                _json_response(self, {"player_id": viewer_id, "subscription": has_subscription})
+                _json_response(
+                    self,
+                    {
+                        "player_id": viewer_id,
+                        "subscription": has_subscription,
+                        "practice": database.has_practice_games(visible - EXCLUDED_PLAYER_IDS),
+                    },
+                )
                 return
             seasons = database.seasons()
 
@@ -371,7 +404,8 @@ def make_handler(store: DataStore):
                 _json_response(self, result)
                 return
 
-            season_ok, season_id = _parse_season(seasons, query)
+            is_practice = parse_qs(query).get("season", [""])[0].strip() == PRACTICE_VIEW
+            season_ok, season_id = (True, None) if is_practice else _parse_season(seasons, query)
             if not season_ok:
                 _json_response(self, {"error": "Unknown season"}, status=400)
                 return
@@ -381,7 +415,7 @@ def make_handler(store: DataStore):
                 users = []
                 names = database.user_names(pid for pid in visible if pid not in EXCLUDED_PLAYER_IDS)
                 for player_id, player_name in names.items():
-                    games_count, total_mmr = database.user_totals(player_id, season_id)
+                    games_count, total_mmr = database.user_totals(player_id, season_id, is_practice)
                     player_awards = awards.get(player_id, [])
                     users.append(
                         {
@@ -406,7 +440,7 @@ def make_handler(store: DataStore):
                 if player_id in EXCLUDED_PLAYER_IDS or not database.user_names([player_id]):
                     _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
                     return
-                _json_response(self, database.user_games(player_id, season_id))
+                _json_response(self, database.user_games(player_id, season_id, is_practice))
                 return
 
             if path.startswith("/api/games/"):

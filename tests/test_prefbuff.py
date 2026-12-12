@@ -117,9 +117,9 @@ def test_who_may_see_what(prefbuff):
     assert prefbuff('api/users')[0] == 401
 
     status, body = prefbuff('api/me', as_player=bob)
-    assert status == 200 and json.loads(body) == {'player_id': bob, 'subscription': False}
+    assert status == 200 and json.loads(body) == {'player_id': bob, 'subscription': False, 'practice': False}
     status, body = prefbuff('api/me', as_player=alice)
-    assert status == 200 and json.loads(body) == {'player_id': alice, 'subscription': True}
+    assert status == 200 and json.loads(body) == {'player_id': alice, 'subscription': True, 'practice': False}
 
     status, body = prefbuff('api/users', as_player=bob)
     assert status == 200
@@ -154,6 +154,62 @@ def test_who_may_see_what(prefbuff):
     game = json.loads(prefbuff('api/games/1', as_player=alice)[1])
     assert game['deals'][0]['contract'] == '6S'
     assert game['player_names'][alice] == 'Alice'
+
+
+def test_practice_games_are_shown_apart(prefbuff):
+    """Games against bots (user_games.game_type 2) are kept for Prefbuff only: the seasons, the standings, the totals
+    and the games of a player don't have them, and a view of their own (`?season=practice`) has nothing else."""
+    alice, bob, carol = prefbuff.ids
+    deal = pref_pb2.Deal()
+    deal.id = 1
+    deal.declarer_id = 'bot-1'
+    deal.contract = '7H'
+    for player_id in (alice, 'bot-1', 'bot-2'):
+        deal.hands[player_id].cards.extend(['7S', '8S'])
+        deal.scores[player_id].mmr = 5
+    with sqlite3.connect(prefbuff.db) as conn:
+        # early and big, in the range of the season: Alice and Bob (with a bot), Carol on her own
+        for player_id, game_id, mmr in ((alice, 3, 500), (bob, 3, -500), (carol, 4, 900)):
+            conn.execute('INSERT INTO user_games VALUES (?, ?, 2, ?, 600, 3, 2, 1, ?)',
+                         (player_id, game_id, 1_000 + game_id, mmr))
+        conn.execute('INSERT INTO games VALUES (3)')
+        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (deal.SerializeToString(),))
+
+    assert json.loads(prefbuff('api/me', as_player=alice)[1])['practice'] is True
+    assert json.loads(prefbuff('api/me', as_player=bob)[1])['practice'] is True
+    # the seasons: nothing of them changes
+    seasons = json.loads(prefbuff('api/seasons', as_player=alice)[1])
+    assert [(season['started'], season['ended']) for season in seasons] == [(1_700_000_001, 1_700_000_002)]
+    users = json.loads(prefbuff('api/users', as_player=alice)[1])
+    assert [(user['player_name'], user['games_count'], user['total_mmr']) for user in users] == [
+        ('Alice', 2, 2), ('Bob', 2, -2)]
+    games = json.loads(prefbuff(f'api/users/{alice}/games', as_player=alice)[1])
+    assert [game['id'] for game in games] == [2, 1]
+    assert {game['game_type'] for game in games} == {'RANKED_GAME'}
+    users = json.loads(prefbuff('api/users?season=all', as_player=alice)[1])
+    assert [(user['games_count'], user['total_mmr']) for user in users] == [(2, 2), (2, -2)]
+
+    # the practice view: the practice games only, of the viewer and the friends, never of anyone else
+    users = json.loads(prefbuff('api/users?season=practice', as_player=alice)[1])
+    assert [(user['player_name'], user['games_count'], user['total_mmr']) for user in users] == [
+        ('Alice', 1, 500), ('Bob', 1, -500)]
+    games = json.loads(prefbuff(f'api/users/{alice}/games?season=practice', as_player=alice)[1])
+    assert [(game['id'], game['game_type'], game['mmr'], game['pool'], game['dump'], game['whists'])
+            for game in games] == [(3, 'PRACTICE_GAME', 500, 3, 2, 1)]
+    assert json.loads(prefbuff(f'api/users/{bob}/games?season=practice', as_player=alice)[1])[0]['id'] == 3
+    assert prefbuff(f'api/users/{carol}/games?season=practice', as_player=alice)[0] == 403
+    assert prefbuff('api/games/4', as_player=alice)[0] == 403
+
+    # the game of the viewer, with the bots, whom the page names
+    game = json.loads(prefbuff('api/games/3', as_player=bob)[1])
+    assert game['deals'][0]['contract'] == '7H'
+    assert game['deals'][0]['declarer_name'] == 'Dealina'
+    assert game['player_names'] == {alice: 'Alice', bob: 'Bob', 'bot-1': 'Dealina', 'bot-2': 'Vistera'}
+
+    # a player who has none is not told of any
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('DELETE FROM user_games WHERE game_type = 2')
+    assert json.loads(prefbuff('api/me', as_player=alice)[1])['practice'] is False
 
 
 def test_suspension_and_subscription_changes(prefbuff):
