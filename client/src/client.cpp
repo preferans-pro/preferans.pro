@@ -13559,13 +13559,20 @@ auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
     return isPlayerTurnOnBehalfOfSomeone(bot.id) or (isPlayerTurn(bot.id) and not isSomeonePlayingOnBehalfOf(bot.id));
 }
 
-auto drawBotThinkingRing(const r::Vector2 center, const float radius) -> void
+// The turn keeps its green name; only the ring and badge change as the time runs down.
+[[nodiscard]] auto isPlayerNameTurn(const Player& player) -> bool
+{ return player.id == ctx().turnPlayerId and not ctx().isGameFreezed and not ctx().isGameOver; }
+
+[[nodiscard]] auto playerNameColor(const Player& player) -> r::Color
+{ return isPlayerNameTurn(player) ? greenColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL); }
+
+// The moving trail around a thinking bot, in the color of its name.
+auto drawBotThinkingRing(const Player& bot, const r::Vector2 center, const float radius) -> void
 {
     const auto outer = playerRingOuterRadius(radius);
     const auto thick = radius * PlayerRingThickness;
     const auto middle = outer - thick * 0.5f;
-    drawBorderTrail(
-        smooth::circlePoints(center, middle), thick, getGuiColor(BORDER_COLOR_FOCUSED), ctx().window.GetTime());
+    drawBorderTrail(smooth::circlePoints(center, middle), thick, playerNameColor(bot), ctx().window.GetTime());
 }
 
 // On the player's circle, a green ring while it is their turn and the mark of the forehand when they are the
@@ -13592,7 +13599,7 @@ auto drawPlayerCircle(
         return std::nullopt;
     });
     if (isBotThinking(player)) {
-        drawBotThinkingRing(center, radius);
+        drawBotThinkingRing(player, center, radius);
     } else if (clock and clock->isActing) {
         drawClockRing(*clock, center, radius, tint);
     } else if (color) {
@@ -13646,14 +13653,13 @@ struct PlayerNameLayout {
         }
         return r::Vector2{isAtRight ? std::max(pos.x, inwardMin) : std::min(pos.x, VirtualW - inwardMin), pos.y};
     });
-    // The turn keeps its green name; only the ring and badge change as the time runs down.
-    const auto isTurn = player.id == ctx().turnPlayerId and not ctx().isGameFreezed and not ctx().isGameOver;
+    const auto isTurn = isPlayerNameTurn(player);
     const auto drawName = [&] {
         return withGuiStyle(
             LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] { return drawGameText(namePos, name, shift).second; });
     };
     const auto anchor
-        = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(greenColor()), drawName) : drawName();
+        = isTurn ? withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(playerNameColor(player)), drawName) : drawName();
     const auto trickFontSize = trickCounterFontSize();
     const auto trickY = anchor.y - CardHeight * (isBottomSeat ? 0.15f : 0.6f) + static_cast<float>(trickFontSize);
     const auto trickBounds = std::invoke([&] -> std::optional<r::Rectangle> {
