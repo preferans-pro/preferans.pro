@@ -681,8 +681,8 @@ message PingPong {
 }
 
 enum GameType {
-  NORMAL = 0;
-  RANKED = 1;
+  UNKNOWN_GAME = 0;
+  RANKED_GAME = 1;
 }
 
 message UserGame {

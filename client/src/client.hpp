@@ -393,7 +393,7 @@ enum class GameLang : std::size_t {
     PREF_X(NameIsTaken, "This name is taken.", "Це ім'я вже зайняте.", "Это имя уже занято.")                          \
     PREF_X(NameRules, "Name: 3-10 of a-z, A-Z, 0-9, _-.", "Ім'я: 3-10 з a-z, A-Z, 0-9, _-.", "Имя: 3-10 из a-z, A-Z, 0-9, _-.") \
     PREF_X(None, "", "", "")                                                                                           \
-    PREF_X(Normal, "Normal", "Звичайна", "Обычная")                                                                    \
+    PREF_X(UnknownGame, "Unknown", "Невідома", "Неизвестная")                                                                    \
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \
     PREF_X(OfferAccepted, "Offer accepted", "Пропозицію прийнято", "Предложение принято")                              \
     PREF_X(OfferDeclined, "Offer declined", "Пропозицію відхилено", "Предложение отклонено")                           \

@@ -716,7 +716,7 @@ TEST_CASE("seasons")
     const auto play = [&](const std::int32_t gameId, const std::array<std::int32_t, 3> mmr) {
         static constexpr auto ids = std::array{"alice", "bob", "carol"};
         for (auto i = 0uz; i < std::size(ids); ++i) {
-            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId);
             game.set_mmr(mmr[i]);
             addOrUpdateUserGame(data, ids[i], game);
         }
@@ -846,7 +846,7 @@ TEST_CASE("seasons")
         play(1, {100, -30, -70}); // alice leads with this one game
         for (auto i = 2; i <= 10; ++i) {
             for (const auto* id : {"bob", "carol"}) {
-                addOrUpdateUserGame(data, id, makeUserGame(i, GameType::RANKED, 1000 + i));
+                addOrUpdateUserGame(data, id, makeUserGame(i, GameType::RANKED_GAME, 1000 + i));
             }
         }
         startNewSeason(data, 5000);
@@ -1040,7 +1040,7 @@ TEST_CASE("the store keeps the current season up to date")
         return true;
     };
     const auto record = [&](const PlayerIdView id, const std::int32_t gameId, const std::int32_t mmr) {
-        auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+        auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId);
         game.set_mmr(mmr);
         store.recordUserGame(id, game);
     };

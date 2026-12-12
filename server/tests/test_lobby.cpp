@@ -5699,7 +5699,7 @@ TEST_CASE("the database")
         befriend(gameData, {"anna", "boris", "clara"});
         for (const auto gameId : {3, 1, 2}) {
             for (const auto* name : {"clara", "anna"}) {
-                auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+                auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId);
                 game.MergeFrom(makeUserGame(gameId, 60 * gameId, gameId, -gameId, 10 * gameId, name[0] - gameId));
                 addOrUpdateUserGame(gameData, idOf(name), game);
             }
@@ -5901,7 +5901,7 @@ TEST_CASE("the database")
         addUser(data, "clara");
         addUser(data, "dmitri"); // plays in no season
         const auto played = [&](const char* name, const std::int32_t gameId, const std::int32_t mmr) {
-            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId);
             game.MergeFrom(makeUserGame(gameId, 60, 1, 2, 3, mmr));
             addOrUpdateUserGame(data, idOf(name), game);
         };
@@ -5991,7 +5991,7 @@ TEST_CASE("the database")
         REQUIRE_FALSE(store.currentSeasonGame(idOf("nobody"), 32));
 
         // a game played now goes on from what the season has, in the memory and in the database
-        store.recordUserGame(idOf("clara"), makeUserGame(store.nextGameId(), GameType::RANKED, 8000));
+        store.recordUserGame(idOf("clara"), makeUserGame(store.nextGameId(), GameType::RANKED_GAME, 8000));
         store.recordUserGame(idOf("clara"), makeUserGame(33, 60, 1, 2, 3, 5));
         REQUIRE(store.currentSeasonGame(idOf("clara"), 33)->mmr() == 5);
         REQUIRE(store.currentSeasonMmr(idOf("clara")) == -3);
@@ -6208,7 +6208,7 @@ TEST_CASE("the database")
         const auto changes = std::vector<StoreChange>{
             AuthTokenAdded{.playerId = idOf("anna"), .authToken = "one more"},
             AuthTokenRevoked{.playerId = idOf("boris"), .authToken = "token"},
-            UserGameChange{.playerId = idOf("anna"), .game = makeUserGame(7, GameType::RANKED, 1)},
+            UserGameChange{.playerId = idOf("anna"), .game = makeUserGame(7, GameType::RANKED_GAME, 1)},
             DealChange{.gameId = 7, .dealId = 1, .deal = deal.SerializeAsString()},
         };
         REQUIRE(store.db->write(path, changes));
@@ -6506,7 +6506,7 @@ TEST_CASE("the administrators and the activity in the database")
             const auto gameId = store.nextGameId();
             REQUIRE(gameId == game);
             for (const auto& [name, mmr] : mmrOf) {
-                store.recordUserGame(idOf(name), makeUserGame(gameId, GameType::RANKED, 1000 + gameId));
+                store.recordUserGame(idOf(name), makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId));
                 store.recordUserGame(idOf(name), makeUserGame(gameId, 60, 1, 0, 0, mmr));
             }
         }
@@ -8060,7 +8060,7 @@ TEST_CASE("the ladder")
     }
     const auto play = [](User& user, const std::int32_t firstGameId, const std::int32_t count, const std::int32_t mmr) {
         for (auto gameId = firstGameId; gameId < firstGameId + count; ++gameId) {
-            auto game = makeUserGame(gameId, GameType::RANKED, 1000 + gameId);
+            auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1000 + gameId);
             game.set_mmr(gameId == firstGameId ? mmr : 0);
             *user.add_games() = game;
         }
@@ -8850,7 +8850,7 @@ auto addHistory(GameStore& store, const std::vector<PlayerId>& ids, const std::i
             score.set_mmr(mmr);
             tricks.emplace_back(players[i], i == 0 ? 6 : 2);
             choices.emplace_back(players[i], i == 0 ? std::string{PREF_SIX PREF_SPADE} : std::string{PREF_PASS});
-            auto game = makeUserGame(gameId, GameType::RANKED, 1'700'000'000 + gameId);
+            auto game = makeUserGame(gameId, GameType::RANKED_GAME, 1'700'000'000 + gameId);
             game.set_mmr(mmr);
             game.set_duration(600);
             addOrUpdateUserGame(store, players[i], game);
@@ -9396,7 +9396,7 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
         REQUIRE(user->get().games_size() == 1);
         const auto& result = user->get().games(0);
         REQUIRE(result.id() == gameId);
-        REQUIRE(result.game_type() == GameType::RANKED);
+        REQUIRE(result.game_type() == GameType::RANKED_GAME);
         REQUIRE(result.pool() == 10);
         const auto expectedDump = std::array{5, 2, 0, 0}[i];
         REQUIRE(result.dump() == expectedDump);

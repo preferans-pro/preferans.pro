@@ -1203,7 +1203,7 @@ struct SharedState {
         if (lobby->kind == PartyKind::MATCH) { lobbies->setPlayed(tableId); }
         const auto gameId = store.nextGameId();
         for (const auto& playerId : playerIds) {
-            store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED, started));
+            store.recordUserGame(playerId, makeUserGame(gameId, GameType::RANKED_GAME, started));
         }
         ++counters.gamesStarted;
         store.save();

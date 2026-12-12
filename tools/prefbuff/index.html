@@ -2260,7 +2260,7 @@
           dump: Number(g.dump || 0),
           whists: Number(g.whists || 0),
           dpw: `${g.dump}/${g.pool}/${g.whists}`,
-          gameType: g.game_type === "RANKED" ? "Ranked" : "Normal",
+          gameType: g.game_type === "RANKED_GAME" ? "Ranked" : "Unknown",
         };
       });
     }
