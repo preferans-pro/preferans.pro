@@ -36,7 +36,9 @@ played in the browser and written in C++26.
 | `client/src/` | the client: `client.cpp` (one file, ~12,800 lines), `client.hpp` (texts, embedded files), `smooth_shapes.hpp` |
 | `client/resources/` | packed into `index.data` except the cards (resized: the atlas and poker decks, the small cards of the last trick) and the sounds of the game, which load separately; `html/index.html.in` is the page, `text/` has the terms and the phrases |
 | `client/web/` | the static pages around the game (landing pages, rules, sitemap), copied next to it |
-| `client/deps/` | submodules: the libraries of the client (raylib, protobuf, ...) |
+| `client/deps/` | browser-only submodules: raylib, raylib-cpp, raygui and FreeType |
+| `common/deps/` | shared client/server dependency sources and Abseil for static builds |
+| `server/deps/` | server-only static dependency sources: Botan, SQLiteCpp and OpenSSL |
 | `common/` | shared by both: `common.hpp` (rules, constants, the envelope), `logger.hpp` |
 | `proto/` | `pref.proto` (the game), `admin.proto` (the admin API: server and tests only), the generated code |
 | `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `indexnow.py` |
@@ -45,6 +47,9 @@ played in the browser and written in C++26.
 ## Commands
 
 Run them from the repository root.
+
+`build.sh` builds static server executables by default; initialize the submodules first. Use `--dynamic` for
+dynamic linkage.
 
 Run `node tests/test_voice_engine.js` for the client voice lifecycle checks with simulated WebRTC and media devices.
 Run `node tests/test_game_page.js` for the link and language script of the game's page (`index.html.in`) with fake
@@ -55,7 +60,7 @@ browser objects.
 | Initialize the submodules (a new checkout or worktree) | `git submodule update --init --recursive` |
 | Build the server, pref-cli and the Catch2 tests | `cmake --build build-dbg-server --target server pref-cli test_server` |
 | Build the client | `cmake --build build-dbg-client -j $(nproc) --target client` |
-| Configure and build (see Build first) | `./build.sh [--no-cli] [--no-tests] [Release\|Debug\|Bench\|ASan\|TSan\|Dev] [host] [ws\|wss] [port]`, defaults `Debug 0.0.0.0 ws 8080`; the options leave out pref-cli and test_server |
+| Configure and build (see Build first) | `./build.sh [--dynamic] [--no-cli] [--no-tests] [Release\|Debug\|Bench\|ASan\|TSan\|Dev] [host] [ws\|wss] [port]`, defaults `Debug 0.0.0.0 ws 8080`; the options select dynamic linkage or leave out pref-cli and test_server |
 | Run the Catch2 tests | `./build-dbg-server/bin/test_server ["<test case>"]` |
 | Run pytest | `./tests/run-tests.sh [pytest args]`, paths relative to `tests/` (`test_web.py`) |
 | Format C++ files in place | `cmake --build build-dbg-server --target clang-format` |
@@ -72,9 +77,10 @@ browser objects.
   | `ASan` | `Debug` | `build-asan-server` | None | `-DENABLE_SANITIZERS=ON` |
   | `TSan` | `Debug` | `build-tsan-server` | None | `-DENABLE_THREAD_SANITIZER=ON` |
 
-  Pass `Bench` to the script; it passes `-DCMAKE_BUILD_TYPE=RelWithDebInfo` to CMake. Release builds the server
-  and client; Debug also builds pref-cli and test_server. Bench, ASan and TSan build only the server, pref-cli
-  and test_server, without requiring Emscripten. `test_server` exists in Debug and RelWithDebInfo configurations.
+  Pass `Bench` to the script; it passes `-DCMAKE_BUILD_TYPE=RelWithDebInfo` to CMake. Release builds the server,
+  pref-cli and client; Debug also builds test_server. Bench,
+  ASan and TSan build only the server, pref-cli and test_server, without requiring Emscripten. `test_server` exists
+  in Debug and RelWithDebInfo configurations.
 - The client build requires ImageMagick (`magick` or `convert`) to resize the separately packed card decks, and
   fontTools (`python-fonttools`) to subset the fonts. index.data has subsets of the fonts with only the glyphs the
   client loads, listed in `client/src/glyphs/`: a glyph added to a list of `client.cpp` (`TextCodepoints`, the
@@ -82,7 +88,16 @@ browser objects.
 - The client rasterizes its glyphs with FreeType (`client/deps/freetype`), built with only the TrueType driver, the
   auto-hinter and the smooth renderer (`client/freetype/`): a font it loads is TrueType (the Font Awesome icons are
   turned into TrueType outlines as they are subset, `icons.ttf`).
-- `Dev` runs `Debug`, `Bench`, `ASan` and `TSan` in that order with the supplied host, protocol and port.
+- `Dev` runs `Debug`, `Bench`, `ASan` and `TSan` in that order with the supplied host, protocol and port. Debug,
+  Release and Bench are static unless `--dynamic` is passed; ASan and TSan are always dynamic.
+- Static builds use `scripts/static-deps.sh` to build the pinned submodules into `.cache/static-deps/`, without
+  installing anything system-wide. A `wss` build reuses the same base cache and adds OpenSSL separately.
+  Successful dependency builds log to `build/<dependency>.log` inside the cache entry; failures print the log.
+  Set `CMAKE_BUILD_PARALLEL_LEVEL` to limit parallel jobs, and remove the cache to rebuild it after a toolchain
+  update. The build host still needs static C/C++ runtimes and, for Debug and Bench, static Catch2.
+- Check static binaries with `file`, `ldd` and `readelf`: neither `PT_INTERP` nor `DT_NEEDED` should be present.
+  Pytest's WebSocket fixtures use `ws`; test `wss` separately with TLS credentials on loopback. Static binaries
+  still use system timezone data.
 - `wss` builds the server with `-DPREF_SSL=ON`, and it then takes `--cert`,
   `--key` and `--dh`. The client produces `bin/index.{html,js,wasm,data}`, `bin/{atlas,poker,simple}-cards.{js,data}`,
   `bin/game-sounds.{js,data}`, `favicon.ico` and the pages of `client/web/`, which the `web` target copies at every
@@ -94,8 +109,9 @@ browser objects.
 - The server build generates the C++ protobuf code (`proto/*.pb.{h,cc}`, ignored by git), which the client compiles
   too. Build the server before the client after changing `pref.proto`, and before configuring a new client build
   directory: until the code exists, CMake stops with "Cannot find source file".
-- The system `protoc` generates that code, and `pref.pb.h` requires the same protobuf version at compile time
-  (`PROTOBUF_VERSION`), so the submodule `client/deps/protobuf` must stay at the version of the system protobuf.
+- Dynamic server builds use the system `protoc` to generate that code, and `pref.pb.h` requires the same protobuf
+  version at compile time (`PROTOBUF_VERSION`), so `common/deps/protobuf` must stay at the version of the system
+  protobuf. Static server builds use their pinned native `protoc` from that submodule instead.
 - The client links protobuf-lite and absl by path, and its target doesn't build them: in a new client build directory,
   build `--target docopt fmt libprotobuf-lite raylib spdlog` first, as `build.sh` does.
 - A Debug configure of the server fails without `ccache`, `clang-format`, Catch2 and the other programs it looks for.

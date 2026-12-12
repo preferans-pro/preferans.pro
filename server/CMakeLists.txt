@@ -5,6 +5,18 @@
 cmake_minimum_required(VERSION 3.16.3)
 project(server CXX)
 
+option(PREF_STATIC "Link server executables without shared libraries" OFF)
+if(PREF_STATIC)
+    if(ENABLE_SANITIZERS OR ENABLE_THREAD_SANITIZER)
+        message(FATAL_ERROR "PREF_STATIC is incompatible with sanitizers")
+    endif()
+    # Config packages must themselves export static targets; -static also makes a
+    # shared-only imported target fail rather than silently produce a dynamic binary.
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    add_link_options(-static)
+endif()
+
 list(PREPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/../cmake)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
@@ -38,15 +50,48 @@ find_package(range-v3 REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(stdexec REQUIRED)
 
+if(PREF_STATIC)
+    if(NOT TARGET botan::botan-static)
+        message(FATAL_ERROR "PREF_STATIC requires a Botan installation exporting botan::botan-static")
+    endif()
+    get_target_property(BOTAN_STATIC_ARCHIVE botan::botan-static IMPORTED_LOCATION)
+    if(NOT EXISTS "${BOTAN_STATIC_ARCHIVE}")
+        message(FATAL_ERROR "PREF_STATIC requires the Botan archive: ${BOTAN_STATIC_ARCHIVE}")
+    endif()
+    # This application uses stdexec's Asio scheduler, not its TBB backend.
+    # Some installed stdexec packages nevertheless export TBB as an
+    # unconditional dependency; do not require a shared TBB in this build.
+    get_target_property(STDEXEC_LINKS STDEXEC::stdexec INTERFACE_LINK_LIBRARIES)
+    if(STDEXEC_LINKS)
+        list(REMOVE_ITEM STDEXEC_LINKS TBB::tbb)
+        set_property(TARGET STDEXEC::stdexec PROPERTY INTERFACE_LINK_LIBRARIES "${STDEXEC_LINKS}")
+    endif()
+    add_compile_definitions(_GLIBCXX_USE_TBB_PAR_BACKEND=0)
+    set(PREF_BOTAN_TARGET botan::botan-static)
+    if(TARGET docopt_s)
+        set(PREF_DOCOPT_TARGET docopt_s)
+    else()
+        set(PREF_DOCOPT_TARGET docopt)
+    endif()
+else()
+    set(PREF_BOTAN_TARGET botan::botan)
+    set(PREF_DOCOPT_TARGET docopt)
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL Debug OR CMAKE_BUILD_TYPE STREQUAL RelWithDebInfo)
     find_package(Catch2 REQUIRED)
 endif()
 if(PREF_SSL)
-    find_package(OpenSSL REQUIRED)
+    if(PREF_STATIC)
+        find_package(OpenSSL CONFIG REQUIRED PATH_SUFFIXES lib64/cmake/OpenSSL)
+    else()
+        find_package(OpenSSL REQUIRED)
+    endif()
     message(STATUS "PREF_SSL: ${PREF_SSL}")
 endif()
 
 add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto ${PROJECT_SOURCE_DIR}/../proto/admin.proto)
+target_link_libraries(proto-objects PRIVATE protobuf::libprotobuf-lite)
 if(ENABLE_SANITIZERS)
     # Protobuf 36 uses a different default-message layout under ASan. Match the generated code and system library
     # in every translation unit that includes protobuf headers.
@@ -92,10 +137,10 @@ target_link_libraries(
     serverlib
     PUBLIC Boost::headers
            Microsoft.GSL::GSL
-           botan::botan
+           ${PREF_BOTAN_TARGET}
            date::date
            date::date-tz
-           docopt
+           ${PREF_DOCOPT_TARGET}
            fmt::fmt
            proto-objects
            protobuf::libprotobuf-lite
@@ -103,6 +148,10 @@ target_link_libraries(
            SQLiteCpp
            STDEXEC::stdexec
 )
+
+if(PREF_STATIC)
+    target_link_libraries(serverlib PUBLIC spdlog::spdlog_header_only)
+endif()
 
 if(PREF_SSL)
     add_compile_definitions("PREF_SSL")

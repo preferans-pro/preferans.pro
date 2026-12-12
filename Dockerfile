@@ -18,11 +18,13 @@ RUN pacman -Syu --noconfirm \
     ninja \
     onetbb \
     openssl \
+    perl \
     protobuf \
     range-v3 \
     spdlog \
     sqlite \
     sudo \
+    util-linux \
     && pacman -Scc --noconfirm \
     && ln -sf /usr/share/zoneinfo/Europe/Berlin /etc/localtime
 

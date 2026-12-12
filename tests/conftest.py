@@ -20,7 +20,7 @@ def _load_pref_pb2():
     root = Path(__file__).resolve().parents[1]
     gen_dir = Path(__file__).with_name('_generated')
     gen_dir.mkdir(exist_ok=True)
-    protobuf_src = root / 'client' / 'deps' / 'protobuf' / 'src'
+    protobuf_src = root / 'common' / 'deps' / 'protobuf' / 'src'
     subprocess.run(
         ['protoc', f'--python_out={gen_dir}', f'--proto_path={root / "proto"}',
          f'--proto_path={protobuf_src}', str(root / 'proto' / 'pref.proto'),
@@ -41,6 +41,8 @@ pref_pb2 = _load_pref_pb2()
 def pytest_addoption(parser):
     parser.addoption('--project-dir', action='store',
                      help='Path to the project')
+    parser.addoption('--server-build-dir', type=Path, default=Path('build-dbg-server'),
+                     help='Server build directory (absolute or relative to --project-dir)')
 
 
 @pytest.fixture(scope='class')
@@ -53,14 +55,19 @@ def project_dir(request):
     return request.config.getoption('--project-dir')
 
 
-@pytest.fixture
-def server_path(project_dir):
-    yield Path(project_dir) / 'build-dbg-server' / 'bin' / 'server'
+@pytest.fixture(scope='session')
+def server_bin_dir(project_dir, request):
+    return Path(project_dir) / request.config.getoption('--server-build-dir') / 'bin'
 
 
 @pytest.fixture
-def cli_path(project_dir):
-    yield Path(project_dir) / 'build-dbg-server' / 'bin' / 'pref-cli'
+def server_path(server_bin_dir):
+    return server_bin_dir / 'server'
+
+
+@pytest.fixture
+def cli_path(server_bin_dir):
+    return server_bin_dir / 'pref-cli'
 
 
 def free_port():

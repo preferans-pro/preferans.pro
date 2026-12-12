@@ -41,7 +41,7 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
     protos = list(protos)
     with _PROTOS_LOCK:
         gen_dir.mkdir(parents=True, exist_ok=True)
-        protobuf_src = ROOT / "client" / "deps" / "protobuf" / "src"
+        protobuf_src = ROOT / "common" / "deps" / "protobuf" / "src"
         cmd = [
             "protoc",
             f"--python_out={gen_dir}",

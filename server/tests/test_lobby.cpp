@@ -2735,7 +2735,7 @@ TEST_CASE("practice last-trick contract offers", "[practice]")
         // the bot who proposed played its card; the other defender has its own turn to propose in, on which it does
         if (table->practiceOffer) { CHECK(table->practiceOffer->request.player_id() == bots[1]); }
         const auto answers = received<MakeOffer>(reconnected);
-        CHECK(rng::any_of(answers, [](const MakeOffer& offer) { return offer.offer() == Offer::OFFER_DECLINED; }));
+        CHECK(rng::any_of(answers, [](const MakeOffer& answer) { return answer.offer() == Offer::OFFER_DECLINED; }));
     }
 
     SECTION("declaring human can decline defender offers for the deal")

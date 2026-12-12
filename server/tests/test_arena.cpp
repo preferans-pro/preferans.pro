@@ -493,8 +493,10 @@ namespace {
 
 // A variant of the bot against the bot itself, on the same deals: what the variant is worth more, per deal (the three
 // seats of a deal averaged, so that the error is of the deals). For instance:
-//   PREF_TUNE="whistShift=0.5" PREF_ARENA_SAMPLES=24 PREF_ARENA_DEALS=200 \
-//       ./build-bench-server/bin/test_server "[.arena-tune]"
+/*
+    PREF_TUNE="whistShift=0.5" PREF_ARENA_SAMPLES=24 PREF_ARENA_DEALS=200 \
+        ./build-bench-server/bin/test_server "[.arena-tune]"
+*/
 // PREF_ARENA_SAMPLES is the variant's deals for a card, PREF_ARENA_DECISION_SAMPLES for the other decisions (as many
 // by default); PREF_ARENA_BASE_SAMPLES and PREF_ARENA_BASE_DECISION_SAMPLES are those of the bot it is measured against
 // (the variant's by default).

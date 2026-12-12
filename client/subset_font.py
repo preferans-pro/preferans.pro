@@ -76,6 +76,7 @@ def main(source, glyph_list, output, family=None):
     options.layout_features = []  # raylib neither shapes nor kerns
     options.hinting = False  # stb_truetype ignores hints
     options.drop_tables += ["GSUB", "GPOS", "GDEF", "MATH", "gasp"]
+    options.drop_tables.append("FFTM")  # FontForge timestamps, not needed in the subset
     options.name_IDs = ["*"]  # the copyright and the license stay
     options.name_languages = ["*"]
     options.name_legacy = True
