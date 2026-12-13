@@ -2794,14 +2794,24 @@ auto broadcastPracticeOffer(Table& table, const MakeOffer& offer) -> void
     return workers;
 }
 
-[[nodiscard]] auto exactPracticeOfferSplit(const bot::Turn& turn) -> std::optional<std::array<int, bot::Seats>>
+// What a bot may spend on proving an offer of its own before it chooses a card: a fifth of the half second a card has
+// (`decideTurn`), counted from when the turn was asked for, whoever the bot is. The rest is for the card.
+constexpr auto AutomaticOfferProof = std::chrono::milliseconds{100};
+
+// With `window`, the time from when the turn was asked for that the proof may take, and none at all if that has passed
+// already; without, the time of a bot that answers an offer (more for the declarer, who is the one asked for tricks).
+// A turn with a count of samples (a test) has no time limit, only the nodes of the search.
+[[nodiscard]] auto exactPracticeOfferSplit(
+    const bot::Turn& turn, const std::optional<std::chrono::milliseconds> window = std::nullopt)
+    -> std::optional<std::array<int, bot::Seats>>
 {
     using namespace std::chrono_literals;
     const auto declarer = turn.seat == turn.declarer;
     const auto budget = bot::Budget{
-        .deadline = turn.samples ? bot::Budget{}.deadline : turn.asked + (declarer ? 500ms : 250ms),
+        .deadline = turn.samples ? bot::Budget{}.deadline : turn.asked + window.value_or(declarer ? 500ms : 250ms),
         .serial = turn.serial,
         .expected = turn.expected};
+    if (window and not turn.samples and std::chrono::steady_clock::now() >= budget.deadline) { return std::nullopt; }
     return declarer ? bot::optimalRemainingTricks(turn.play, budget) : bot::defenderRemainingTricks(turn.play, budget);
 }
 
@@ -3111,7 +3121,7 @@ auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn tur
                 (*split)[static_cast<std::size_t>(turn.seat)] = bot::Tricks - turn.play.position.trickNo;
             }
         } else if (mayOffer) {
-            split = exactPracticeOfferSplit(turn);
+            split = exactPracticeOfferSplit(turn, AutomaticOfferProof);
         }
         if (split and turn.contract.level != bot::AllPass) {
             const auto allowed = turn.seat == turn.declarer ? bot::declarerOfferIsAllowed(turn.play, *split)

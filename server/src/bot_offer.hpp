@@ -34,21 +34,100 @@ namespace pref::bot {
     return defendersTotal >= twoWhistersNeed(level) or defendersFuture == remaining;
 }
 
-// In an all-pass deal there are no trumps: the hand that leads an empty trick takes every remaining trick when each of
-// its cards is higher than every card of its suit that it has not seen (the hands of the others, a closed talon card),
-// so that nobody can overtake it. The talon tricks, which have a talon card to follow, are not led freely.
+namespace detail {
+
+// Whether a leader of an empty trick takes every remaining trick whatever anyone plays, the leader's own choice of
+// lead included, with the cards of the others as `theirs` (what they may hold: more is safe, less is not): each card of
+// the leader is higher than every card of its suit that the others may play, and, when there is a trump, nobody else
+// may trump in. Unlike `defenderLeaderSweepsAll`, which has the leader draw the trumps first (a strategy: some moves of
+// the leader lose a trick), no move of the leader or of anyone else changes the result.
+[[nodiscard]] inline auto leaderTakesEveryTrick(const Cards leader, const Cards theirs, const int trump) -> bool
+{
+    for (auto suit = 0; suit < 4; ++suit) {
+        const auto mine = leader & suitCards(suit);
+        if (mine == 0) { continue; }
+        const auto others = theirs & suitCards(suit);
+        if (others != 0 and lowest(mine) <= highest(others)) { return false; }
+        if (trump >= 0 and suit != trump and (theirs & suitCards(trump)) != 0) { return false; }
+    }
+    return true;
+}
+
+// The cards that the others of `seat` may still play in an all-pass deal, from what `seat` knows: every card it has not
+// seen, less those that neither other seat can hold (the suits both have shown to be void in, which only the closed
+// talon card may still be of), and the hands of the others that are known.
+[[nodiscard]] inline auto allPassOthersMayPlay(const Knowledge& k, const int seat) -> Cards
+{
+    const auto a = static_cast<std::size_t>((seat + 1) % Seats);
+    const auto b = static_cast<std::size_t>((seat + 2) % Seats);
+    return (k.unknown & ~(k.excluded[a] & k.excluded[b])) | k.known[a] | k.known[b];
+}
+
+// Whether a decision is no longer wanted (the turn has changed) or has no time left
+[[nodiscard]] inline auto isStopped(const Budget& budget) -> bool
+{
+    return (budget.serial != nullptr and budget.serial->load(std::memory_order_relaxed) != budget.expected)
+        or std::chrono::steady_clock::now() >= budget.deadline;
+}
+
+} // namespace detail
+
+// In an all-pass deal there are no trumps, so a hand that wins the trick it is to play to, and then leads every
+// remaining trick with each of its cards higher than every card of its suit that it has not seen (the hands of the
+// others, a closed talon card), takes every remaining trick, and nobody can overtake it. This is the whole of the
+// reasoning: it uses the bot's own hand and what is public, never the hands of the others, and wherever the position
+// does not settle it, it says no.
+//   - An empty trick that the bot leads: nothing to win first. The first tricks, which have a talon card to follow, are
+//     not led freely.
+//   - A trick that is under way, or that a talon card leads, and that the bot follows: every card it may play (those of
+//     the suit led) must beat what is down and whoever plays after it, and leave a hand that takes the rest, so that no
+//     other move of the bot gives a better result than the concession. The bot must also lead the next trick (the
+//     winner of a trick leads from the third; the forehand leads the first three, and the second talon card, not yet
+//     turned over, would decide the suit of the second one).
 [[nodiscard]] inline auto allPassSweepIsCertain(const Play& play) -> bool
 {
     const auto& p = play.position;
-    if (play.stakes.contract.level != AllPass or p.seat != play.seat or p.played != 0 or p.lead != NoSuit) {
+    const auto& k = play.knowledge;
+    const auto seat = play.seat;
+    if (play.stakes.contract.level != AllPass
+        or seat < 0
+        or seat >= Seats
+        or p.seat != seat
+        or p.trickNo < 0
+        or p.trickNo >= Tricks
+        or p.played < 0
+        or p.played >= Seats
+        or count(p.trick) != p.played) {
         return false;
     }
-    const auto hand = play.knowledge.known[static_cast<std::size_t>(play.seat)];
-    if (hand == 0) { return false; }
-    for (auto suit = 0; suit < 4; ++suit) {
-        const auto mine = hand & suitCards(suit);
-        const auto unseen = play.knowledge.unknown & suitCards(suit);
-        if (mine != 0 and unseen != 0 and lowest(mine) <= highest(unseen)) { return false; }
+    const auto hand = k.known[static_cast<std::size_t>(seat)];
+    if (hand == 0 or (hand & (k.unknown | p.trick)) != 0) { return false; }
+    const auto theirs = detail::allPassOthersMayPlay(k, seat);
+
+    if (p.played == 0 and p.lead == NoSuit) {
+        return p.trickNo >= 2 and detail::leaderTakesEveryTrick(hand, theirs, NoSuit);
+    }
+
+    // a trick to win first: the talon card of one of the first two tricks leads it, or other cards are down
+    if (p.lead < 0 or p.lead >= 4) { return false; }
+    if (p.played == 0 ? p.trickNo >= 2 : (p.best < 0 or p.best >= 32 or (p.trick & bit(p.best)) == 0)) { return false; }
+    // the next trick is led by this seat: the winner leads from the third trick, the forehand leads the one before
+    const auto next = p.trickNo + 1;
+    if (next < Tricks and (next < 2 or (next == 2 and play.forehand != seat))) { return false; }
+    const auto behind = Seats - 1 - p.played; // those who play after this seat
+    const auto lead = suitCards(p.lead);
+    // The bot must follow suit, and in an all-pass deal a trick taken is a loss, so a concession that takes everything
+    // is made only when the bot has no choice: every card it may play (there is at least one) wins this trick and
+    // leaves a hand that takes the rest. A card that would duck, or whose remainder could be overtaken, makes the
+    // answer no.
+    const auto follow = hand & lead;
+    if (follow == 0) { return false; }
+    for (auto cards = follow; cards != 0; cards &= cards - 1) {
+        const auto card = lowest(cards);
+        if (p.played != 0 and not beats(card, p.best, p.lead, NoSuit)) { return false; }
+        if (behind != 0 and (theirs & lead) != 0 and card <= highest(theirs & lead)) { return false; }
+        // what is left of the hand, which is empty after the last trick, must take all of the rest
+        if (not detail::leaderTakesEveryTrick(hand & ~bit(card), theirs, NoSuit)) { return false; }
     }
     return true;
 }
@@ -241,6 +320,26 @@ namespace detail {
     buildWorlds(buildWorlds, restCandidates, restNeed, 0);
     if (exceeded or worlds.empty()) { return std::nullopt; }
 
+    // A defender who leads cards that no hand of the declarer or the partner can beat can take every remaining trick,
+    // whatever the declarer holds: no search needed. This is what the defender can enforce (with trumps it has to draw
+    // them first), not an outcome of any moves; the line returned is that strategy, one legal optimal continuation.
+    if (p.played == 0
+        and p.seat != play.stakes.declarer
+        and play.stakes.contract.level != Miser
+        and nodeLimit != 0
+        and not detail::isStopped(budget)) {
+        const auto leader = static_cast<std::size_t>(p.seat);
+        auto declarerUnion = Cards{};
+        for (const auto& w : worlds) { declarerUnion |= w.hands[declarer]; }
+        const auto partner = static_cast<std::size_t>(Seats - p.seat - play.stakes.declarer);
+        if (detail::defenderLeaderSweepsAll(
+                k.known[leader], k.known[partner], declarerUnion, play.stakes.contract.trump)) {
+            auto result = std::array<int, Seats>{};
+            result[leader] = Tricks - p.trickNo;
+            return result;
+        }
+    }
+
     auto& solver = thisThreadSolver();
     solver.reset(solverRules(play.stakes, play.seat, play.forehand));
     return solver.runChecked(
@@ -305,6 +404,19 @@ namespace detail {
             return std::nullopt;
         }
         seen |= k.known[index];
+    }
+    // A declarer who leads cards that nobody can beat takes every remaining trick whatever anyone plays, in a misère
+    // too (the declarer has no say in it): no search needed.
+    if (p.played == 0 and p.seat == play.stakes.declarer) {
+        const auto declarer = static_cast<std::size_t>(p.seat);
+        const auto opponents = k.known[(declarer + 1) % Seats] | k.known[(declarer + 2) % Seats];
+        if (nodeLimit != 0
+            and not detail::isStopped(budget)
+            and detail::leaderTakesEveryTrick(k.known[declarer], opponents, play.stakes.contract.trump)) {
+            auto result = std::array<int, Seats>{};
+            result[declarer] = Tricks - p.trickNo;
+            return result;
+        }
     }
     auto position = p;
     position.hands = k.known;
@@ -411,16 +523,11 @@ namespace detail {
     }
     if ((k.unknown & k.excluded[Rest]) != 0) { return std::nullopt; }
 
-    // The leader can only lead this suit, and wins every trick regardless of the cards played to it.
+    // The leader wins every trick, whatever anyone plays, when no card of its hand can be beaten: forced, not a
+    // strategy.
     const auto leader = static_cast<std::size_t>(p.seat);
-    const auto leadingHand = k.known[leader];
-    const auto suit = suitOf(lowest(leadingHand));
     const auto opponents = k.known[(leader + 1) % Seats] | k.known[(leader + 2) % Seats];
-    const auto opposingSuit = opponents & suitCards(suit);
-    const auto trump = play.stakes.contract.trump;
-    if ((leadingHand & ~suitCards(suit)) == 0
-        and (opposingSuit == 0 or lowest(leadingHand) > highest(opposingSuit))
-        and (suit == trump or (opponents & suitCards(trump)) == 0)) {
+    if (detail::leaderTakesEveryTrick(k.known[leader], opponents, play.stakes.contract.trump)) {
         auto result = std::array<int, Seats>{};
         result[leader] = remaining;
         return result;

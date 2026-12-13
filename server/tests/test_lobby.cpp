@@ -12781,6 +12781,104 @@ TEST_CASE("practice bot concedes an all-pass deal it surely takes", "[practice][
     CHECK(taken->taken() == 5);
 }
 
+TEST_CASE("practice bot concedes an all-pass deal it must win with a trick under way", "[practice][offer]")
+{
+    const auto losingCard = GENERATE(false, true);
+    CAPTURE(losingCard);
+    auto test = TestServer{};
+    test.server.dealPause = 10ms;
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    auto bots = std::vector<PlayerId>{};
+    for (const auto& id : table->tableOrder) {
+        if (id != anna.id) { bots.push_back(id); }
+    }
+    REQUIRE(bots.size() == 2);
+    const auto botId = bots[0];
+    const auto otherId = bots[1];
+    // Eight tricks are played, two of them with a talon card; two cards are left in each hand and anna leads, so that
+    // the bot follows with a trick under way.
+    test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->tableOrder = {anna.id, botId, otherId};
+        table->forehandId = botId;
+        table->whoseTurnPlayerId = anna.id;
+        table->passGame.clear();
+        table->passGame.update();
+        table->trump.clear();
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->isDeclarerFirstMiserTurn = false;
+        table->declarerOffersBlocked = table->defenderOffersBlocked = false;
+        table->practiceOffer.reset();
+        clearOfferedThisTurn(*table);
+        table->practiceRevealedPlayer.clear();
+        for (auto& player : table->players | rv::values) {
+            player.bid = PREF_PASS;
+            player.whistingChoice.clear();
+            player.howToPlayChoice.clear();
+        }
+        table->player(botId).hand
+            = losingCard ? Hand{"ace_of_spades", "7_of_hearts"} : Hand{"ace_of_spades", "ace_of_hearts"};
+        table->player(anna.id).hand = {"king_of_spades", "king_of_hearts"};
+        table->player(otherId).hand = {"queen_of_spades", "queen_of_hearts"};
+        table->player(anna.id).tricksTaken = 3;
+        table->player(botId).tricksTaken = 3;
+        table->player(otherId).tricksTaken = 2;
+        auto live = std::vector<CardName>{};
+        for (const auto& player : table->players | rv::values) { rng::copy(player.hand, std::back_inserter(live)); }
+        auto past = std::vector<CardName>{};
+        for (const auto* suit : {PREF_CLUBS, PREF_DIAMONDS, PREF_HEARTS, PREF_SPADES}) {
+            for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+                if (auto card = fmt::format("{}_of_{}", rank, suit); not rng::contains(live, card)) {
+                    past.push_back(std::move(card));
+                }
+            }
+        }
+        REQUIRE(std::size(past) == 26);
+        auto next = 0uz;
+        for (auto trick = 0uz; trick < 8; ++trick) {
+            auto& entry = table->trickHistory.emplace_back();
+            for (auto seat = 0uz; seat < 3; ++seat) { entry.plays.push_back({table->tableOrder[seat], past[next++]}); }
+            if (trick < 2) {
+                entry.plays.push_back({{}, past[next]});
+                table->talon.cards.push_back(past[next++]);
+            }
+            entry.winnerPlayerId = trick < 3 ? anna.id : trick < 6 ? botId : otherId;
+        }
+        table->talon.open = 2;
+        co_return;
+    }()));
+    const auto deal = table->dealId;
+    const auto offers = received<MakeOffer>(anna).size();
+    test.send(anna, makePlayCard(anna.id, "king_of_spades"));
+    test.run(test.server.deals.on_empty());
+
+    if (losingCard) {
+        // 7♥ may lose to a higher heart that the bot can't see out of the others' hands: it follows, and offers nothing
+        CHECK(received<MakeOffer>(anna).size() == offers);
+        CHECK(rng::any_of(received<PlayCard>(anna), [&](const PlayCard& play) {
+            return play.player_id() == botId and play.card() == "ace_of_spades";
+        }));
+        CHECK(table->dealId == deal);
+        return;
+    }
+    // the ace of spades wins the trick over the king and the queen that may follow; the ace of hearts takes the next
+    CHECK(table->dealId == deal + 1);
+    const auto offersNow = received<MakeOffer>(anna);
+    REQUIRE(offersNow.size() == offers + 1);
+    CHECK(offersNow.back().player_id() == botId);
+    CHECK(offersNow.back().offer() == Offer::OFFER_REQUESTED);
+    CHECK(offersNow.back().tricks() == 0);
+    CHECK(takenIn(anna, botId) == 5);
+    // it concedes at once, with the trick under way: it doesn't play the ace of spades first and concede the last trick
+    CHECK_FALSE(rng::any_of(received<PlayCard>(anna), [&](const PlayCard& play) { return play.player_id() == botId; }));
+}
+
 TEST_CASE("forehand can match the previous bid in practice", "[practice]")
 {
     const auto withFriend = GENERATE(false, true);

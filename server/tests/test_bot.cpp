@@ -1300,8 +1300,8 @@ TEST_CASE("a bot compares playing openly with playing closed", "[bot]")
     SECTION("an advantage opens only when it is beyond one standard error of the paired differences")
     {
         // the sums of the differences of the settled whists, open less closed, of `samples` paired deals
-        const auto opens = [](const int samples, const double sum, const double squares) {
-            return OpenWhistForecast{.samples = samples, .openOk = 0, .closedOk = 0, .sum = sum, .squares = squares}
+        const auto opens = [](const int samples, const double total, const double squares) {
+            return OpenWhistForecast{.samples = samples, .openOk = 0, .closedOk = 0, .sum = total, .squares = squares}
                 .chooseOpen();
         };
         // too few deals, whatever they show
@@ -1471,6 +1471,217 @@ TEST_CASE("a bot concedes an all-pass deal only when no card of its hand can be 
     auto contract = play;
     contract.stakes.contract.level = 7;
     CHECK_FALSE(allPassSweepIsCertain(contract));
+}
+
+TEST_CASE("a bot concedes an all-pass deal that it must win with a trick under way", "[bot]")
+{
+    // The bot (seat 1) follows a spade that seat 0 led; what it doesn't hold and hasn't seen is unknown.
+    auto play = Play{};
+    play.stakes.contract.level = AllPass;
+    play.seat = 1;
+    play.forehand = 0;
+    play.position.seat = 1;
+    play.position.trickNo = 4;
+    play.position.played = 1;
+    play.position.lead = suitOf(encode("9_of_spades"));
+    play.position.best = encode("9_of_spades");
+    play.position.winner = 0;
+    play.position.trick = bit(play.position.best);
+    const auto hold = [&](const Cards hand, const Cards unknown) {
+        play.knowledge.known[1] = hand;
+        play.knowledge.unknown = unknown;
+        play.knowledge.excluded = {};
+    };
+
+    hold(cards({"ace_of_spades", "ace_of_hearts"}), cards({"king_of_spades", "king_of_hearts", "7_of_clubs"}));
+    CHECK(allPassSweepIsCertain(play));
+
+    // the trick must be won: a card that doesn't beat the one down, one that the seat behind may overtake, no card of
+    // the suit led (nothing else wins, and the bot may not choose)
+    hold(cards({"8_of_spades", "ace_of_hearts"}), cards({"king_of_spades", "king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    hold(cards({"queen_of_spades", "ace_of_hearts"}), cards({"king_of_spades", "king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    hold(cards({"ace_of_clubs", "ace_of_hearts"}), cards({"king_of_spades", "king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // and every later trick too, which the bot leads
+    hold(cards({"ace_of_spades", "7_of_hearts"}), cards({"king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // every card that the bot may play must do it, or the concession takes away a better move: the ace wins and leaves
+    // a hand that sweeps, but the 8♠ may be played instead, and ducks under the 9♠
+    hold(cards({"ace_of_spades", "8_of_spades"}), cards({"king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // both win, and both leave a sweep
+    hold(cards({"ace_of_spades", "king_of_spades"}), cards({"queen_of_spades", "king_of_hearts"}));
+    CHECK(allPassSweepIsCertain(play));
+    // the 10♠ doesn't stop the unseen queen, which takes the trick or the next one from either card
+    hold(cards({"ace_of_spades", "10_of_spades"}), cards({"queen_of_spades"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // a card that neither of the others can hold is no danger: both have shown to be void in hearts (seats 2 and 0)
+    hold(cards({"ace_of_spades", "7_of_hearts"}), cards({"king_of_hearts"}));
+    play.knowledge.excluded[0] = play.knowledge.excluded[2] = cards({"king_of_hearts"});
+    CHECK(allPassSweepIsCertain(play));
+    play.knowledge.excluded[2] = 0;
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // the others' hands, where they are known, count in full
+    play.knowledge.excluded[0] = play.knowledge.excluded[2] = cards({"king_of_hearts"});
+    play.knowledge.known[2] = cards({"king_of_hearts"});
+    CHECK_FALSE(allPassSweepIsCertain(play));
+
+    // the last to play beats only the cards down, but each card it may play has to leave a sweep
+    play.knowledge = {};
+    play.position.played = 2;
+    play.position.best = encode("8_of_spades");
+    play.position.trick = bit(play.position.best) | bit(encode("7_of_spades"));
+    hold(cards({"9_of_spades", "ace_of_spades"}), cards({"king_of_hearts"}));
+    CHECK(allPassSweepIsCertain(play));
+    // the ace wins, but would leave the 9♠ under the unseen 10♠, and the bot may play it instead of the 9♠
+    hold(cards({"9_of_spades", "ace_of_spades"}), cards({"10_of_spades", "king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // the ace is the only card that beats the 9♠ down, the 8♠ ducks under it: the bot may play it
+    hold(cards({"8_of_spades", "ace_of_spades"}), cards({"king_of_hearts"}));
+    play.position.best = encode("9_of_spades");
+    play.position.trick = bit(play.position.best) | bit(encode("7_of_spades"));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    play.position.best = encode("8_of_spades");
+    play.position.trick = bit(play.position.best) | bit(encode("7_of_spades"));
+    hold(cards({"jack_of_spades", "queen_of_spades"}), cards({"king_of_spades"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    hold(cards({"7_of_hearts", "queen_of_spades"}), cards({"king_of_hearts"}));
+    CHECK_FALSE(allPassSweepIsCertain(play));
+
+    // the last trick has nothing after it
+    play.position.trickNo = 9;
+    play.position.played = 1;
+    play.position.best = encode("king_of_spades");
+    play.position.trick = bit(play.position.best);
+    hold(cards({"ace_of_spades"}), cards({"queen_of_spades"}));
+    CHECK(allPassSweepIsCertain(play));
+    hold(cards({"queen_of_spades"}), cards({"jack_of_spades"}));
+    CHECK_FALSE(allPassSweepIsCertain(play)); // under the king
+
+    // what is down has to be what the position says
+    hold(cards({"ace_of_spades", "ace_of_hearts"}), cards({"king_of_hearts"}));
+    play.position.trickNo = 4;
+    REQUIRE(allPassSweepIsCertain(play));
+    auto wrongBest = play;
+    wrongBest.position.best = encode("9_of_spades");
+    CHECK_FALSE(allPassSweepIsCertain(wrongBest));
+    auto wrongCount = play;
+    wrongCount.position.played = 2;
+    CHECK_FALSE(allPassSweepIsCertain(wrongCount));
+    auto noSuit = play;
+    noSuit.position.lead = NoSuit;
+    CHECK_FALSE(allPassSweepIsCertain(noSuit));
+    auto cardInTrick = play;
+    cardInTrick.position.trick |= bit(encode("ace_of_spades"));
+    cardInTrick.position.played = 2;
+    CHECK_FALSE(allPassSweepIsCertain(cardInTrick));
+}
+
+TEST_CASE("a bot concedes a talon trick of an all-pass deal only when it leads every trick after it", "[bot]")
+{
+    // The bot (seat 0, the forehand) plays first to a trick led by the talon card, a club.
+    auto play = Play{};
+    play.stakes.contract.level = AllPass;
+    play.seat = 0;
+    play.forehand = 0;
+    play.position.seat = 0;
+    play.position.trickNo = 1;
+    play.position.lead = suitOf(encode("9_of_clubs"));
+    play.knowledge.known[0] = cards({"ace_of_clubs", "ace_of_hearts"});
+    play.knowledge.unknown = cards({"king_of_clubs", "king_of_hearts"});
+    CHECK(allPassSweepIsCertain(play)); // the third trick is the forehand's to lead
+    // the second talon card, which leads the next trick, is not turned over yet
+    play.position.trickNo = 0;
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    // a talon card leads only the first two tricks
+    play.position.trickNo = 2;
+    CHECK_FALSE(allPassSweepIsCertain(play));
+    play.position.trickNo = 1;
+    // the forehand leads the third trick, and the bot does not win it until then
+    auto notForehand = play;
+    notForehand.forehand = 1;
+    CHECK_FALSE(allPassSweepIsCertain(notForehand));
+    auto behind = play;
+    behind.seat = behind.position.seat = 2;
+    behind.knowledge.known = {0, 0, play.knowledge.known[0]};
+    behind.position.played = 2;
+    behind.position.best = encode("10_of_clubs");
+    behind.position.trick = bit(behind.position.best) | bit(encode("8_of_clubs"));
+    CHECK_FALSE(allPassSweepIsCertain(behind));
+    // an empty trick is led freely from the third trick, and from no earlier one
+    auto free = play;
+    free.position.lead = NoSuit;
+    free.position.trickNo = 2;
+    CHECK(allPassSweepIsCertain(free));
+    free.position.trickNo = 1;
+    CHECK_FALSE(allPassSweepIsCertain(free));
+    // the winner of a trick leads the next one from the fourth trick
+    behind.position.trickNo = 2;
+    CHECK(allPassSweepIsCertain(behind));
+}
+
+TEST_CASE("bots prove that a leader of unbeatable cards takes every remaining trick", "[bot]")
+{
+    // Eight tricks to play, which the search of every continuation does not finish. Seat 0 leads the top four cards of
+    // two suits; seat 1 has the rest of them, and seat 2 a suit of its own.
+    auto play = Play{};
+    play.stakes.contract.level = 6;
+    play.stakes.declarer = 0;
+    play.position.trickNo = 2;
+    play.knowledge.sizes = {8, 8, 8};
+    const auto high = [](const int suit) { return suitCards(suit) & (Cards{0xF0} << static_cast<unsigned>(suit * 8)); };
+    const auto low = [](const int suit) { return suitCards(suit) & (Cards{0x0F} << static_cast<unsigned>(suit * 8)); };
+    play.knowledge.known = {high(0) | high(2), low(0) | low(2), suitCards(1)};
+    CHECK(forcedRemainingTricks(play) == std::array{8, 0, 0});
+    CHECK(optimalRemainingTricks(play) == std::array{8, 0, 0});
+    play.stakes.contract.level = Miser; // forced all the same: a misère declarer pays for each of them
+    CHECK(optimalRemainingTricks(play) == std::array{8, 0, 0});
+    play.stakes.contract.level = 6;
+    // the stops of the search stay: no nodes, no time
+    CHECK_FALSE(optimalRemainingTricks(play, {}, 0));
+    auto expired = Budget{};
+    expired.deadline = std::chrono::steady_clock::time_point::min();
+    CHECK_FALSE(optimalRemainingTricks(play, expired));
+
+    // an opponent's heart above the leader's lowest is no sweep, and neither is a trump that an opponent may play
+    auto beaten = play;
+    beaten.knowledge.known[0] = high(0) | (high(2) & ~bit(encode("jack_of_hearts"))) | bit(encode("10_of_hearts"));
+    beaten.knowledge.known[1] = low(0) | (low(2) & ~bit(encode("10_of_hearts"))) | bit(encode("jack_of_hearts"));
+    CHECK_FALSE(forcedRemainingTricks(beaten) == std::array{8, 0, 0});
+    auto trumped = play;
+    trumped.stakes.contract.trump = 1;
+    CHECK_FALSE(forcedRemainingTricks(trumped) == std::array{8, 0, 0});
+    // the leader's own trumps, when they are all there is to lead and nobody's can beat them, still sweep
+    trumped.position.trickNo = 6;
+    trumped.knowledge.sizes = {4, 4, 4};
+    trumped.knowledge.known = {high(1), low(1), low(0)};
+    CHECK(forcedRemainingTricks(trumped) == std::array{4, 0, 0});
+}
+
+TEST_CASE("a defending bot that leads cards nobody can beat takes the rest without searching", "[bot]")
+{
+    // seat 0 declares and holds two of three diamonds that are not in sight; seat 1 leads the spades nobody can beat
+    auto play = Play{};
+    play.stakes.declarer = 0;
+    play.stakes.contract.level = 7;
+    play.seat = 1;
+    play.position.seat = 1;
+    play.position.trickNo = 8;
+    play.knowledge.sizes = {2, 2, 2};
+    play.knowledge.known = {0, cards({"ace_of_spades", "king_of_spades"}), cards({"7_of_hearts", "8_of_hearts"})};
+    play.knowledge.unknown = cards({"9_of_diamonds", "10_of_diamonds", "jack_of_diamonds"});
+    play.knowledge.restSize = 1;
+    CHECK(defenderRemainingTricks(play) == std::array{0, 2, 0});
+    CHECK_FALSE(defenderRemainingTricks(play, {}, 0));
+    auto expired = Budget{};
+    expired.deadline = std::chrono::steady_clock::time_point::min();
+    CHECK_FALSE(defenderRemainingTricks(play, expired));
+    // the declarer may hold a spade above the leader's: the search says what it takes
+    play.knowledge.known[1] = cards({"queen_of_spades", "king_of_spades"});
+    play.knowledge.unknown = cards({"ace_of_spades", "10_of_diamonds", "jack_of_diamonds"});
+    CHECK_FALSE(defenderRemainingTricks(play)); // the worlds disagree
 }
 
 TEST_CASE("a bot offers an exact optimal continuation with visible hands", "[bot]")
