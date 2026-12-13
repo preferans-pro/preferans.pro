@@ -287,12 +287,15 @@ inline constexpr auto AllPassExactCards = 4;
     // the closed talon card, which leads the second trick, can still make the sampled deals differ at the first one
     const auto once = allPassHandsKnown(play) and play.position.trickNo != 0;
     auto samples = 0;
-    for (auto attempts = 0;
-         not(once and samples == 1) and not budget.isOver(samples) and attempts < budget.maxSamples * 4;
+    for (auto attempts = 0; not(once and samples == 1)
+         and not budget.isOver(samples)
+         and not budget.stopped()
+         and attempts < budget.maxSamples * 4;
          ++attempts) {
         const auto layout = sample(play.knowledge, rng);
         if (not layout) { continue; }
         const auto sampled = allPassCardValues(play, *layout, candidates);
+        if (budget.stopped()) { break; }
         for (auto i = 0uz; i < std::size(candidates); ++i) { scores[i] += sampled[i]; }
         ++samples;
     }

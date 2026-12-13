@@ -406,6 +406,7 @@ struct Play {
     auto rng = std::mt19937_64{seed};
     auto& solver = thisThreadSolver();
     auto scores = std::vector<double>(std::size(candidates));
+    auto compared = scores;
     const auto isMiser = play.stakes.contract.level == Miser;
     const auto target = play.stakes.contract.level == AllPass ? play.position.seat : play.stakes.declarer;
     // All the hands known (open play, the last cards): every sampled deal is the same one, which is solved once. Only
@@ -416,8 +417,10 @@ struct Play {
     });
     const auto once = known and not(play.stakes.contract.level == AllPass and play.position.trickNo == 0);
     auto samples = 0;
-    for (auto attempts = 0;
-         not(once and samples == 1) and not budget.isOver(samples) and attempts < budget.maxSamples * 4;
+    for (auto attempts = 0; not(once and samples == 1)
+         and not budget.isOver(samples)
+         and not budget.stopped()
+         and attempts < budget.maxSamples * 4;
          ++attempts) {
         const auto layout = sample(play.knowledge, rng);
         if (not layout) { continue; }
@@ -431,12 +434,17 @@ struct Play {
         }
         solver.reset(rules);
         const auto before = play.taken[static_cast<std::size_t>(target)];
-        for (auto i = 0uz; i < std::size(candidates); ++i) {
-            const auto tricks = before
-                + (isMiser ? miserTricksAfter(solver, position, candidates[i])
-                           : solver.solveAfter(position, candidates[i], Tricks - before));
-            scores[i] += dealValue(play.stakes, play.position.seat, play.taken, tricks);
-        }
+        const auto completed = solveWithin(solver, budget, [&] {
+            for (auto i = 0uz; i < std::size(candidates); ++i) {
+                const auto tricks = before
+                    + (isMiser ? miserTricksAfter(solver, position, candidates[i])
+                               : solver.solveAfter(position, candidates[i], Tricks - before));
+                compared[i] = dealValue(play.stakes, play.position.seat, play.taken, tricks);
+            }
+            return true;
+        });
+        if (not completed) { break; }
+        for (auto i = 0uz; i < scores.size(); ++i) { scores[i] += compared[i]; }
         ++samples;
     }
     if (samples == 0) { return candidates.front(); }
@@ -752,6 +760,7 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     auto& solver = thisThreadSolver();
     const auto target = 1U << static_cast<unsigned>(declarer);
     while (not budget.isOver(static_cast<int>(std::size(forecast.samples)))) {
+        if (budget.stopped()) { break; }
         auto layout = sample(knowledge, rng);
         if (not layout) { break; }
         auto& declarerHand = (*layout)[static_cast<std::size_t>(declarer)];
@@ -763,8 +772,12 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
         position.seat = forehand;
         solver.reset(
             {.trump = contract.trump, .target = target, .maximizers = contract.level == Miser ? 7U & ~target : target});
+        const auto tricks = solveWithin(solver, budget, [&] {
+            return contract.level == Miser ? miserTricks(solver, position) : solver.solve(position);
+        });
+        if (not tricks) { break; }
         auto next = DefenceSample{
-            .declarerTricks = contract.level == Miser ? miserTricks(solver, position) : solver.solve(position),
+            .declarerTricks = *tricks,
             .mine = strength(hand, contract.trump),
             .partner = strength((*layout)[partner], contract.trump)};
         // Only a whist of two settles by the tricks of each: the winners along one best line of the declarer (the
@@ -775,11 +788,7 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
                 next.taken[d] = Tricks;
                 next.line = true;
             } else {
-                const auto cancelled = [&] {
-                    return std::chrono::steady_clock::now() >= budget.deadline
-                        or (budget.serial != nullptr
-                            and budget.serial->load(std::memory_order_relaxed) != budget.expected);
-                };
+                const auto cancelled = [&] { return budget.stopped(); };
                 if (const auto line = solver.optimalLine(position, WhistLineNodes, cancelled);
                     line and (*line)[d] == next.declarerTricks) {
                     next.taken = *line;

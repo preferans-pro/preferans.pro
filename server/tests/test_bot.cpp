@@ -2234,6 +2234,23 @@ TEST_CASE("expired auctions do not complete a partial layout", "[bot]")
     CHECK((fallback.discard & ~twelve) == 0);
 }
 
+TEST_CASE("expired card and whist searches do not start a layout", "[bot]")
+{
+    const auto expired = Budget{.deadline = std::chrono::steady_clock::time_point::min()};
+    auto play = Play{};
+    play.stakes.contract = {.level = 6, .trump = NoSuit};
+    const auto legalCards = cards({"7_of_clubs", "king_of_spades"});
+    const auto before = samplingStats.calls;
+    const auto card = chooseCard(play, legalCards, expired, 0);
+    CHECK((legalCards & bit(card)) != 0);
+    play.stakes.contract.level = AllPass;
+    const auto restore = TuningScope{};
+    tuning.allPassRollout = 1.0;
+    CHECK((legalCards & bit(chooseCard(play, legalCards, expired, 0))) != 0);
+    CHECK(forecastDefence(0, 1, 0, 0, {.level = Miser, .trump = NoSuit}, 0, expired, 0).samples.empty());
+    CHECK(samplingStats.calls == before);
+}
+
 TEST_CASE("a bot decides within its time", "[bot]")
 {
     // without a number of deals set, a decision takes its time and no more: half a second for a card, a second for
