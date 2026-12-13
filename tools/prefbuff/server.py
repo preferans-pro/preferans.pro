@@ -141,6 +141,18 @@ _parse_season = prefdata.parse_season
 # users, and they are in the deals only, by these IDs (`BotSeats` of server.cpp).
 PRACTICE_VIEW = "practice"
 BOT_NAMES = {"bot-1": "Dealina", "bot-2": "Vistera"}
+PLAYERS_SCOPE_ALL = "all"
+PLAYERS_SCOPE_FRIENDS = "friends"
+
+
+def _parse_scope(query: str) -> tuple[bool, str]:
+    """Returns (ok, scope): 'all' (the default) or 'friends'."""
+    raw = parse_qs(query).get("scope", [""])[0].strip()
+    if raw in ("", PLAYERS_SCOPE_ALL):
+        return True, PLAYERS_SCOPE_ALL
+    if raw == PLAYERS_SCOPE_FRIENDS:
+        return True, PLAYERS_SCOPE_FRIENDS
+    return False, PLAYERS_SCOPE_ALL
 
 PLAYER_ID_COOKIE = "preferans_player_id"
 AUTH_TOKEN_COOKIE = "preferans_auth_token"
@@ -415,13 +427,24 @@ def make_handler(store: DataStore):
             if auth is None or database is None:
                 return
             viewer_id, visible, has_subscription = auth
+            is_admin = visible is None
             if path == "/api/me":
+                scope_ok, scope = _parse_scope(query)
+                if not scope_ok:
+                    _json_response(self, {"error": "Unknown scope"}, status=400)
+                    return
+                listed_visible = (
+                    database.visible_player_ids(viewer_id) if is_admin and scope == PLAYERS_SCOPE_FRIENDS else visible
+                )
                 _json_response(
                     self,
                     {
                         "player_id": viewer_id,
+                        "admin": is_admin,
                         "subscription": has_subscription,
-                        "practice": database.has_practice_games(None if visible is None else visible - EXCLUDED_PLAYER_IDS),
+                        "practice": database.has_practice_games(
+                            None if listed_visible is None else listed_visible - EXCLUDED_PLAYER_IDS
+                        ),
                     },
                 )
                 return
@@ -447,9 +470,16 @@ def make_handler(store: DataStore):
                 return
 
             if path == "/api/users":
+                scope_ok, scope = _parse_scope(query)
+                if not scope_ok:
+                    _json_response(self, {"error": "Unknown scope"}, status=400)
+                    return
+                listed_visible = (
+                    database.visible_player_ids(viewer_id) if is_admin and scope == PLAYERS_SCOPE_FRIENDS else visible
+                )
                 awards = _finished_seasons(database)["awards"]
                 users = []
-                if visible is None:
+                if listed_visible is None:
                     names = {
                         pid: name for pid, name in database.all_user_names().items() if pid not in EXCLUDED_PLAYER_IDS
                     }
@@ -469,7 +499,7 @@ def make_handler(store: DataStore):
                             }
                         )
                 else:
-                    names = database.user_names(pid for pid in visible if pid not in EXCLUDED_PLAYER_IDS)
+                    names = database.user_names(pid for pid in listed_visible if pid not in EXCLUDED_PLAYER_IDS)
                     for player_id, player_name in names.items():
                         games_count, total_mmr = database.user_totals(player_id, season_id, is_practice)
                         player_awards = awards.get(player_id, [])

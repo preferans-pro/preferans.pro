@@ -626,6 +626,99 @@
       cursor: pointer;
     }
     .compare-toggle:hover { border-color: var(--accent); }
+    .players-scope-toggle {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      width: 100%;
+      border: 1px solid var(--table-border);
+      border-radius: 8px;
+      background: var(--table-bg-alt);
+      overflow: hidden;
+    }
+    .players-scope-toggle:hover { border-color: var(--accent); }
+    .players-scope-toggle[hidden] { display: none; }
+    .players-scope-option {
+      min-width: 0;
+      padding: 6px 4px;
+      border: 0;
+      background: transparent;
+      color: #b6b9c8;
+      font: inherit;
+      font-weight: 700;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+    }
+    .players-scope-option + .players-scope-option {
+      border-left: 1px solid var(--table-border);
+    }
+    .players-scope-option:not(.is-active):hover { color: var(--text); }
+    .players-scope-option.is-active {
+      background: rgba(139, 233, 253, 0.12);
+      color: var(--accent);
+    }
+    .players-scope-option:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    .filter-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--table-border);
+      border-radius: 8px;
+      background: var(--table-bg-alt);
+      color: #b6b9c8;
+      font: inherit;
+      font-weight: 700;
+      font-size: 11px;
+      line-height: 1.2;
+      text-align: left;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+    }
+    .filter-toggle:hover { border-color: var(--accent); color: var(--text); }
+    .filter-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .filter-toggle[hidden] { display: none; }
+    .filter-toggle.is-active {
+      border-color: var(--accent);
+      background: rgba(139, 233, 253, 0.12);
+      color: var(--accent);
+    }
+    .filter-switch {
+      position: relative;
+      flex: none;
+      width: 24px;
+      height: 14px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--table-border);
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .filter-switch::after {
+      content: "";
+      position: absolute;
+      top: 1px;
+      left: 1px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #b6b9c8;
+      transition: transform 0.15s, background 0.15s;
+    }
+    .filter-toggle.is-active .filter-switch {
+      background: rgba(139, 233, 253, 0.25);
+      border-color: var(--accent);
+    }
+    .filter-toggle.is-active .filter-switch::after {
+      transform: translateX(10px);
+      background: var(--accent);
+    }
     .season-select {
       width: 100%;
       /* The sidebar is narrow: a small custom arrow instead of the native one and a compact font
@@ -874,6 +967,14 @@
         <select id="season-select" class="season-select" aria-label="Season" title="Season" hidden></select>
         <div id="season-range" class="season-range" hidden></div>
         <button id="compare-toggle" class="compare-toggle" type="button">Overview</button>
+        <div id="players-scope-toggle" class="players-scope-toggle" role="group" aria-label="Players shown" hidden>
+          <button type="button" class="players-scope-option" data-players-scope="all" aria-pressed="true" title="Show all players">All</button>
+          <button type="button" class="players-scope-option" data-players-scope="friends" aria-pressed="false" title="Show only friends">Friends</button>
+        </div>
+        <button id="hide-zero-games-toggle" class="filter-toggle" type="button" role="switch" aria-checked="false" title="Hide players with 0 games in the selected view" hidden>
+          <span>Hide 0 games</span>
+          <span class="filter-switch" aria-hidden="true"></span>
+        </button>
       </div>
       <div id="users"></div>
     </aside>
@@ -894,6 +995,8 @@
     const ALL_SEASONS = "all";
     // The games against bots: of no season, shown apart (the server's `?season=practice`)
     const PRACTICE = "practice";
+    const PLAYERS_SCOPE_ALL = "all";
+    const PLAYERS_SCOPE_FRIENDS = "friends";
     const state = {
       users: [],
       seasons: [],
@@ -929,14 +1032,18 @@
       comparisonError: "",
       comparisonCacheKey: "",
       signedOut: false,
+      isAdmin: false,
       hasSubscription: false,
       hasPractice: false,
+      playersScope: PLAYERS_SCOPE_ALL,
+      hideZeroGameUsers: false,
       playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
     let refreshTimer = null;
     let refreshInFlight = false;
     let lastDataVersion = null;
+    let playersScopeRequestId = 0;
 
     async function fetchDataVersion() {
       try {
@@ -1282,6 +1389,22 @@
       return state.selectedSeason === CURRENT_SEASON ? "" : `?season=${encodeURIComponent(state.selectedSeason)}`;
     }
 
+    function normalizePlayersScope(value) {
+      return value === PLAYERS_SCOPE_FRIENDS ? PLAYERS_SCOPE_FRIENDS : PLAYERS_SCOPE_ALL;
+    }
+
+    function playersScopeQuery() {
+      return state.playersScope === PLAYERS_SCOPE_FRIENDS ? `?scope=${PLAYERS_SCOPE_FRIENDS}` : "";
+    }
+
+    function usersQuery() {
+      const params = new URLSearchParams();
+      if (state.selectedSeason !== CURRENT_SEASON) params.set("season", String(state.selectedSeason));
+      if (state.playersScope === PLAYERS_SCOPE_FRIENDS) params.set("scope", PLAYERS_SCOPE_FRIENDS);
+      const query = params.toString();
+      return query ? `?${query}` : "";
+    }
+
     function hasSeveralSeasons() {
       return state.seasons.length > 1;
     }
@@ -1431,11 +1554,18 @@
 
     function showSignedOut() {
       state.signedOut = true;
+      state.isAdmin = false;
       state.hasSubscription = false;
+      state.hasPractice = false;
       state.users = [];
       state.games = [];
       state.gameDetails = null;
       render();
+    }
+
+    function visibleUsers() {
+      if (!state.hideZeroGameUsers) return state.users;
+      return state.users.filter(u => Number(u?.games_count || 0) > 0);
     }
 
     function saveViewState() {
@@ -1451,6 +1581,8 @@
           analysisCollapsed: state.analysisCollapsed,
           comparisonMode: state.comparisonMode,
           comparisonSelectedUserIds: state.comparisonSelectedUserIds,
+          playersScope: state.playersScope,
+          hideZeroGameUsers: state.hideZeroGameUsers,
         }));
       } catch (_) {}
     }
@@ -1472,6 +1604,8 @@
         state.comparisonSelectedUserIds = Array.isArray(parsed?.comparisonSelectedUserIds)
           ? parsed.comparisonSelectedUserIds.filter(v => typeof v === "string")
           : [];
+        state.playersScope = normalizePlayersScope(parsed?.playersScope);
+        state.hideZeroGameUsers = Boolean(parsed?.hideZeroGameUsers);
       } catch (_) {}
     }
 
@@ -2083,8 +2217,11 @@
       saveViewState();
       try {
         await loadUsers();
-        if (state.selectedUserId && state.users.some(u => u.player_id === state.selectedUserId)) {
+        if (state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)) {
           await loadGames();
+        } else if (state.selectedUserId) {
+          state.selectedUserId = null;
+          saveViewState();
         }
       } catch (err) {
         if (isUnauthorized(err)) {
@@ -2097,8 +2234,115 @@
       loadHandStatsIfNeeded().catch(() => {});
     }
 
+    function renderPlayersScopeToggle() {
+      const toggleEl = document.getElementById("players-scope-toggle");
+      if (!toggleEl) return;
+      const visible = !state.signedOut && state.isAdmin;
+      toggleEl.hidden = !visible;
+      if (!visible) return;
+      toggleEl.querySelectorAll("[data-players-scope]").forEach(btn => {
+        const active = btn.dataset.playersScope === state.playersScope;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+
+    async function setPlayersScope(value) {
+      if (!state.isAdmin) return;
+      const scope = normalizePlayersScope(value);
+      if (scope === state.playersScope) return;
+      const requestId = ++playersScopeRequestId;
+      const prevSeason = state.selectedSeason;
+      state.playersScope = scope;
+      state.comparisonData = null;
+      state.comparisonError = "";
+      state.comparisonCacheKey = "";
+      saveViewState();
+      renderPlayersScopeToggle();
+      try {
+        await loadViewer();
+        if (requestId !== playersScopeRequestId) return;
+        await loadSeasons();
+        if (requestId !== playersScopeRequestId) return;
+        await loadUsers();
+        if (requestId !== playersScopeRequestId) return;
+        const seasonChanged = state.selectedSeason !== prevSeason;
+        const selectedUserStillVisible = Boolean(
+          state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)
+        );
+        if (!selectedUserStillVisible) {
+          state.selectedUserId = null;
+          state.selectedGameId = null;
+          state.selectedGameDisplayId = null;
+          state.games = [];
+          state.gameDetails = null;
+          state.gameDetailsMessage = "";
+          state.activeHandFilter = "";
+          state.opponentHandStats = {};
+          resetHandStats();
+        } else if (seasonChanged) {
+          state.selectedGameId = null;
+          state.selectedGameDisplayId = null;
+          state.games = [];
+          state.gameDetails = null;
+          state.gameDetailsMessage = "";
+          state.activeHandFilter = "";
+          state.opponentHandStats = {};
+          resetHandStats();
+          await loadGames();
+          if (requestId !== playersScopeRequestId) return;
+        }
+      } catch (err) {
+        if (requestId !== playersScopeRequestId) return;
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          return;
+        }
+        throw err;
+      }
+      saveViewState();
+      render();
+      if (state.selectedUserId && !state.comparisonMode) {
+        loadHandStatsIfNeeded().catch(() => {});
+      }
+    }
+
+    function renderHideZeroGamesToggle() {
+      const btn = document.getElementById("hide-zero-games-toggle");
+      if (!btn) return;
+      const visible = !state.signedOut;
+      btn.hidden = !visible;
+      if (!visible) return;
+      btn.classList.toggle("is-active", state.hideZeroGameUsers);
+      btn.setAttribute("aria-checked", state.hideZeroGameUsers ? "true" : "false");
+    }
+
+    function setHideZeroGameUsers(value) {
+      const next = Boolean(value);
+      if (next === state.hideZeroGameUsers) return;
+      state.hideZeroGameUsers = next;
+      state.comparisonData = null;
+      state.comparisonError = "";
+      state.comparisonCacheKey = "";
+      if (state.selectedUserId && !visibleUsers().some(u => u.player_id === state.selectedUserId)) {
+        state.selectedUserId = null;
+        state.selectedGameId = null;
+        state.selectedGameDisplayId = null;
+        state.games = [];
+        state.gameDetails = null;
+        state.gameDetailsMessage = "";
+        state.activeHandFilter = "";
+        state.opponentHandStats = {};
+        resetHandStats();
+      }
+      saveViewState();
+      render();
+    }
+
     function renderUsers() {
       renderSeasonSelect();
+      renderPlayersScopeToggle();
+      renderHideZeroGamesToggle();
       const usersEl = document.getElementById("users");
       const compareToggle = document.getElementById("compare-toggle");
       if (compareToggle) {
@@ -2107,7 +2351,12 @@
       }
       // The hovered element is about to be replaced and will never report that the mouse left it
       if (usersEl.querySelector("[data-tip]:hover")) hideStatTooltip();
-      usersEl.innerHTML = state.users.map(u => {
+      const users = visibleUsers();
+      if (users.length === 0 && state.hideZeroGameUsers && state.users.length > 0) {
+        usersEl.innerHTML = `<div class="empty">No players with games.</div>`;
+        return;
+      }
+      usersEl.innerHTML = users.map(u => {
         const mmrText = String(u.total_mmr);
         if (state.comparisonMode) {
           return `
@@ -2158,7 +2407,7 @@
 
     function enterComparisonMode() {
       state.comparisonMode = true;
-      state.comparisonSelectedUserIds = state.users.map(u => u.player_id);
+      state.comparisonSelectedUserIds = visibleUsers().map(u => u.player_id);
       state.comparisonData = null;
       state.comparisonError = "";
       state.comparisonCacheKey = "";
@@ -2768,7 +3017,7 @@
     }
 
     async function loadComparisonIfNeeded() {
-      const ids = state.users.map(u => u.player_id);
+      const ids = visibleUsers().map(u => u.player_id);
       state.comparisonSelectedUserIds = [...ids];
       if (ids.length < 2) {
         state.comparisonData = null;
@@ -2784,7 +3033,7 @@
       const seasonAtStart = seasonKey();
       const seasonQueryAtStart = seasonQuery();
       const isStale = () => !state.comparisonMode
-        || state.users.map(u => u.player_id).join("|") !== idsAtStart
+        || visibleUsers().map(u => u.player_id).join("|") !== idsAtStart
         || seasonKey() !== seasonAtStart;
       try {
         const fetchWithTimeout = (path, ms) => new Promise(resolve => {
@@ -2933,7 +3182,7 @@
     }
 
     function renderComparisonView(content) {
-      const ids = state.users.map(u => u.player_id);
+      const ids = visibleUsers().map(u => u.player_id);
       if (ids.length < 2) {
         content.innerHTML = `
           <div class="compare-view-header">
@@ -3051,7 +3300,7 @@
       }
       if (state.comparisonMode) {
         renderComparisonView(content);
-        const overviewIds = state.users.map(u => u.player_id);
+        const overviewIds = visibleUsers().map(u => u.player_id);
         if (overviewIds.length >= 2
             && !state.comparisonLoading
             && state.comparisonCacheKey !== comparisonKey(overviewIds)) {
@@ -3065,7 +3314,7 @@
         content.innerHTML = `<div class="empty">Select a user to view games and deals.</div>`;
         return;
       }
-      const user = state.users.find(u => u.player_id === state.selectedUserId);
+      const user = visibleUsers().find(u => u.player_id === state.selectedUserId);
       if (!user) {
         content.innerHTML = `<div class="empty">Selected user is not available.</div>`;
         return;
@@ -3553,7 +3802,10 @@
     }
 
     async function loadViewer() {
-      const me = await api("api/me");
+      const scopeAtStart = state.playersScope;
+      const me = await api(`api/me${playersScopeQuery()}`);
+      if (state.playersScope !== scopeAtStart) return;
+      state.isAdmin = Boolean(me?.admin);
       state.hasSubscription = Boolean(me?.subscription);
       state.hasPractice = Boolean(me?.practice);
     }
@@ -3569,7 +3821,11 @@
     }
 
     async function loadUsers() {
-      state.users = await api(`api/users${seasonQuery()}`);
+      const scopeAtStart = state.playersScope;
+      const seasonAtStart = state.selectedSeason;
+      const users = await api(`api/users${usersQuery()}`);
+      if (state.playersScope !== scopeAtStart || state.selectedSeason !== seasonAtStart) return;
+      state.users = users;
     }
 
     async function loadGames() {
@@ -3595,7 +3851,7 @@
           return;
         }
         state.signedOut = false;
-        if (state.selectedUserId && !state.users.some(u => u.player_id === state.selectedUserId)) {
+        if (state.selectedUserId && !visibleUsers().some(u => u.player_id === state.selectedUserId)) {
           state.selectedUserId = null;
           state.selectedGameId = null;
           state.selectedGameDisplayId = null;
@@ -3759,12 +4015,26 @@
             selectSeason(seasonSelect.value).catch(() => {});
           });
         }
+        const playersScopeToggle = document.getElementById("players-scope-toggle");
+        if (playersScopeToggle) {
+          playersScopeToggle.addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-players-scope]");
+            if (!btn) return;
+            setPlayersScope(btn.dataset.playersScope).catch(() => {});
+          });
+        }
+        const hideZeroGamesToggle = document.getElementById("hide-zero-games-toggle");
+        if (hideZeroGamesToggle) {
+          hideZeroGamesToggle.addEventListener("click", () => {
+            setHideZeroGameUsers(!state.hideZeroGameUsers);
+          });
+        }
         loadViewState();
         const urlSelection = applySelectedUserIdFromUrl();
         await loadViewer();
         await loadSeasons();
         await loadUsers();
-        if (state.selectedUserId && state.users.some(u => u.player_id === state.selectedUserId)) {
+        if (state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)) {
           await loadGames();
           if (urlSelection.selectedUserFromUrl && urlSelection.selectLatestGame) {
             state.selectedGameId = latestGameId(state.games);

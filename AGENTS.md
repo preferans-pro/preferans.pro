@@ -396,7 +396,8 @@ of the game.
   (`open_database`, `DATABASE_VERSIONS`), the season rules mirrored from `game_data.hpp`, and `DataView` (one read
   transaction per request).
 - `prefbuff/server.py <db> [--host] [--port]`: signed-in viewers see their own and their friends' statistics;
-  administrators see every player and all their games.
+  administrators see every player and all their games, and can switch between all players and friends only
+  (`?scope=friends` on `api/me` and `api/users`, persisted in `localStorage`).
   Prefbuff keeps no data between requests except what the finished seasons give, so restart it after changing those
   with pref-cli. Only subscribers can request AI analysis (`POST api/analysis`); the page requests it automatically
   for them. Analysis sends the player's stats to the Anthropic API with `ANTHROPIC_API_KEY` (the model is

@@ -135,9 +135,11 @@ def test_who_may_see_what(prefbuff):
     assert prefbuff('api/users')[0] == 401
 
     status, body = prefbuff('api/me', as_player=bob)
-    assert status == 200 and json.loads(body) == {'player_id': bob, 'subscription': False, 'practice': False}
+    assert status == 200 and json.loads(body) == {
+        'player_id': bob, 'admin': False, 'subscription': False, 'practice': False}
     status, body = prefbuff('api/me', as_player=alice)
-    assert status == 200 and json.loads(body) == {'player_id': alice, 'subscription': True, 'practice': False}
+    assert status == 200 and json.loads(body) == {
+        'player_id': alice, 'admin': False, 'subscription': True, 'practice': False}
 
     status, body = prefbuff('api/users', as_player=bob)
     assert status == 200
@@ -269,7 +271,7 @@ def test_admin_sees_every_player_and_game(prefbuff):
 
     # Before admin is granted, neither Bob nor Alice can see Carol or her games or the orphaned game.
     assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
-        'player_id': bob, 'subscription': False, 'practice': False}
+        'player_id': bob, 'admin': False, 'subscription': False, 'practice': False}
     assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=bob)[1])] == ['Alice', 'Bob']
     for game_id in (3, 4, 5):
         assert prefbuff(f'api/games/{game_id}', as_player=bob)[0] == 403
@@ -282,7 +284,7 @@ def test_admin_sees_every_player_and_game(prefbuff):
         conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (bob,))
 
     assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
-        'player_id': bob, 'subscription': False, 'practice': True}
+        'player_id': bob, 'admin': True, 'subscription': False, 'practice': True}
     users = json.loads(prefbuff('api/users', as_player=bob)[1])
     assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in users] == [
         ('Carol', 1, 6), ('Alice', 2, 2), ('Bob', 2, -2)]
@@ -325,7 +327,7 @@ def test_admin_sees_every_player_and_game(prefbuff):
     with sqlite3.connect(prefbuff.db) as conn:
         conn.execute('UPDATE users SET banned = 0, admin = 0 WHERE player_id = ?', (bob,))
     assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
-        'player_id': bob, 'subscription': False, 'practice': False}
+        'player_id': bob, 'admin': False, 'subscription': False, 'practice': False}
     assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=bob)[1])] == ['Alice', 'Bob']
     assert prefbuff(f'api/users/{carol}/games', as_player=bob)[0] == 403
     assert prefbuff('api/games/3', as_player=bob)[0] == 403
@@ -333,9 +335,75 @@ def test_admin_sees_every_player_and_game(prefbuff):
     # Before database version 6, nobody is treated as an admin even if users.admin = 1.
     with sqlite3.connect(prefbuff.db) as conn:
         conn.execute('PRAGMA user_version = 5')
+    assert json.loads(prefbuff('api/me', as_player=alice)[1])['admin'] is False
     assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=alice)[1])] == ['Alice', 'Bob']
     assert prefbuff(f'api/users/{carol}/games', as_player=alice)[0] == 403
     assert prefbuff('api/games/3', as_player=alice)[0] == 403
+
+
+def test_admin_players_scope_api(prefbuff):
+    """Administrators can narrow /api/me and /api/users to friends only via ?scope=friends, while non-admins always see
+    only friends and invalid scope values return 400."""
+    alice, bob, carol = prefbuff.ids
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('INSERT INTO user_games VALUES (?, 3, 1, 1700000003, 600, 1, 2, 3, 6)', (carol,))
+        conn.execute('INSERT INTO user_games VALUES (?, 4, 2, 1700000004, 500, 2, 1, 0, 9)', (carol,))
+
+    # Non-admins always get admin=False and friends-only results regardless of scope.
+    for scope_query in ('?scope=all', '?scope=friends'):
+        assert json.loads(prefbuff(f'api/me{scope_query}', as_player=bob)[1]) == {
+            'player_id': bob, 'admin': False, 'subscription': False, 'practice': False}
+        assert [u['player_name'] for u in json.loads(prefbuff(f'api/users{scope_query}', as_player=bob)[1])] == [
+            'Alice', 'Bob']
+    assert prefbuff('api/me?scope=invalid', as_player=bob)[0] == 400
+    assert prefbuff('api/users?scope=invalid', as_player=bob)[0] == 400
+
+    # Grant admin to Bob (only non-friend Carol has a practice game so far).
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (bob,))
+
+    assert prefbuff('api/me?scope=invalid', as_player=bob)[0] == 400
+    assert prefbuff('api/users?scope=invalid', as_player=bob)[0] == 400
+
+    for me_path in ('api/me', 'api/me?scope=all'):
+        assert json.loads(prefbuff(me_path, as_player=bob)[1]) == {
+            'player_id': bob, 'admin': True, 'subscription': False, 'practice': True}
+    assert json.loads(prefbuff('api/me?scope=friends', as_player=bob)[1]) == {
+        'player_id': bob, 'admin': True, 'subscription': False, 'practice': False}
+
+    for users_path in ('api/users', 'api/users?scope=all'):
+        users = json.loads(prefbuff(users_path, as_player=bob)[1])
+        assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in users] == [
+            ('Carol', 1, 6), ('Alice', 2, 2), ('Bob', 2, -2)]
+
+    for users_path in ('api/users?scope=friends', 'api/users?season=all&scope=friends'):
+        users = json.loads(prefbuff(users_path, as_player=bob)[1])
+        assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in users] == [
+            ('Alice', 2, 2), ('Bob', 2, -2)]
+
+    practice_friends = json.loads(prefbuff('api/users?season=practice&scope=friends', as_player=bob)[1])
+    assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in practice_friends] == [
+        ('Alice', 0, 0), ('Bob', 0, 0)]
+
+    # Direct game access remains unrestricted for admins regardless of list scope.
+    assert prefbuff('api/games/3', as_player=bob)[0] == 200
+
+    # Adding a practice game for Alice makes friend-scoped practice visible without exposing Carol.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('INSERT INTO user_games VALUES (?, 6, 2, 1700000006, 500, 1, 0, 2, 15)', (alice,))
+
+    assert json.loads(prefbuff('api/me?scope=friends', as_player=bob)[1]) == {
+        'player_id': bob, 'admin': True, 'subscription': False, 'practice': True}
+    practice_friends = json.loads(prefbuff('api/users?season=practice&scope=friends', as_player=bob)[1])
+    assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in practice_friends] == [
+        ('Alice', 1, 15), ('Bob', 0, 0)]
+
+    # Before database version 6, admin is never reported on /api/me.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('PRAGMA user_version = 5')
+    assert json.loads(prefbuff('api/me', as_player=bob)[1])['admin'] is False
+    assert [u['player_name'] for u in json.loads(prefbuff('api/users?scope=all', as_player=bob)[1])] == [
+        'Alice', 'Bob']
 
 
 def test_suspension_and_subscription_changes(prefbuff):
@@ -443,3 +511,604 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
     # whoever has played in a season is ranked, however few their games
     assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver']
     assert by_cli[(1, names[0])] != 'unranked' and seasons[1][names[0]][1] == 9
+
+
+def test_admin_players_scope_toggle(project_dir):
+    """Prefbuff renders an admin-only All/Friends toggle, persists it in localStorage, and handles switching cleanly."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+assert(html.includes('id="players-scope-toggle"'), 'missing players-scope-toggle element');
+assert(html.includes('data-players-scope="all"'), 'missing All scope button');
+assert(html.includes('data-players-scope="friends"'), 'missing Friends scope button');
+
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'const CURRENT_SEASON = "current";',
+  'const ALL_SEASONS = "all";',
+  'const PRACTICE = "practice";',
+  'const PLAYERS_SCOPE_ALL = "all";',
+  'const PLAYERS_SCOPE_FRIENDS = "friends";',
+  'const VIEW_STATE_KEY = "prefbuff_view_state_v1";',
+  'let playersScopeRequestId = 0;',
+  extractFn('isUnauthorized'),
+  extractFn('seasonQuery'),
+  extractFn('normalizePlayersScope'),
+  extractFn('playersScopeQuery'),
+  extractFn('usersQuery'),
+  extractFn('isPracticeView'),
+  extractFn('hasSeveralSeasons'),
+  extractFn('normalizeSelectedSeason'),
+  extractFn('showSignedOut'),
+  extractFn('visibleUsers'),
+  extractFn('saveViewState'),
+  extractFn('loadViewState'),
+  extractFn('renderPlayersScopeToggle'),
+  extractFn('resetHandStats'),
+  extractFn('loadViewer'),
+  extractFn('loadSeasons'),
+  extractFn('loadUsers'),
+  extractFn('loadGames'),
+  extractFn('setPlayersScope'),
+  'return { normalizePlayersScope, playersScopeQuery, usersQuery, showSignedOut, saveViewState, loadViewState, renderPlayersScopeToggle, loadViewer, loadSeasons, loadUsers, setPlayersScope };',
+].join('\n');
+
+const factory = new Function('state', 'document', 'localStorage', 'api', 'render', 'loadHandStatsIfNeeded', code);
+
+function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
+  const store = new Map(Object.entries(storage));
+  const localStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, val) => store.set(key, String(val)),
+  };
+  const buttons = ['all', 'friends'].map(scope => {
+    const classes = new Set();
+    const attrs = new Map();
+    return {
+      dataset: { playersScope: scope },
+      classList: {
+        toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)),
+        contains: name => classes.has(name),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k),
+    };
+  });
+  const toggleEl = {
+    hidden: true,
+    querySelectorAll: selector => (selector === '[data-players-scope]' ? buttons : []),
+  };
+  const document = {
+    getElementById: id => (id === 'players-scope-toggle' ? toggleEl : null),
+  };
+  const calls = { api: [], render: 0, handStats: 0 };
+  const state = {
+    users: [],
+    seasons: [],
+    selectedSeason: 'current',
+    selectedUserId: null,
+    selectedGameId: null,
+    selectedGameDisplayId: null,
+    scoreSortKey: 'game',
+    scoreSortDir: 'desc',
+    filteredDealsSortKey: 'game',
+    filteredDealsSortDir: 'desc',
+    games: [],
+    gameDetails: null,
+    gameDetailsMessage: '',
+    handStats: null,
+    handStatsCacheKey: '',
+    handStatsLoading: false,
+    handStatsError: '',
+    handMatches: { hands: [] },
+    activeHandFilter: '',
+    opponentHandStats: {},
+    analysisCollapsed: false,
+    comparisonMode: false,
+    comparisonSelectedUserIds: [],
+    comparisonData: null,
+    comparisonError: '',
+    comparisonCacheKey: '',
+    signedOut: false,
+    isAdmin: false,
+    hasSubscription: false,
+    hasPractice: false,
+    playersScope: 'all',
+    hideZeroGameUsers: false,
+    ...initialState,
+  };
+  const api = async path => {
+    calls.api.push(path);
+    return apiImpl ? apiImpl(path) : [];
+  };
+  const render = () => {
+    calls.render += 1;
+    fns.renderPlayersScopeToggle();
+  };
+  const loadHandStatsIfNeeded = async () => {
+    calls.handStats += 1;
+  };
+  const fns = factory(state, document, localStorage, api, render, loadHandStatsIfNeeded);
+  return { state, store, toggleEl, buttons, calls, fns };
+}
+
+(async () => {
+  // 1. Persistence: saveViewState / loadViewState round-trip and fallback for invalid/missing values.
+  {
+    const h = makeHarness();
+    h.fns.loadViewState();
+    assert.equal(h.state.playersScope, 'all');
+    h.state.playersScope = 'friends';
+    h.fns.saveViewState();
+    const h2 = makeHarness({ storage: Object.fromEntries(h.store) });
+    h2.fns.loadViewState();
+    assert.equal(h2.state.playersScope, 'friends');
+    const hBad = makeHarness({ storage: { prefbuff_view_state_v1: JSON.stringify({ playersScope: 'bogus' }) } });
+    hBad.fns.loadViewState();
+    assert.equal(hBad.state.playersScope, 'all');
+  }
+
+  // 2. Query helpers across scope and season combinations.
+  {
+    const h = makeHarness();
+    assert.equal(h.fns.playersScopeQuery(), '');
+    assert.equal(h.fns.usersQuery(), '');
+    h.state.selectedSeason = 'all';
+    assert.equal(h.fns.usersQuery(), '?season=all');
+    h.state.playersScope = 'friends';
+    assert.equal(h.fns.playersScopeQuery(), '?scope=friends');
+    assert.equal(h.fns.usersQuery(), '?season=all&scope=friends');
+    h.state.selectedSeason = 'current';
+    assert.equal(h.fns.usersQuery(), '?scope=friends');
+    h.state.selectedSeason = 2;
+    assert.equal(h.fns.usersQuery(), '?season=2&scope=friends');
+    h.state.selectedSeason = 'practice';
+    assert.equal(h.fns.usersQuery(), '?season=practice&scope=friends');
+  }
+
+  // 3. Toggle visibility and active button attributes.
+  {
+    const h = makeHarness({ initialState: { isAdmin: false, signedOut: false, playersScope: 'friends' } });
+    h.fns.renderPlayersScopeToggle();
+    assert.equal(h.toggleEl.hidden, true);
+    h.state.isAdmin = true;
+    h.fns.renderPlayersScopeToggle();
+    assert.equal(h.toggleEl.hidden, false);
+    assert.equal(h.buttons[0].classList.contains('is-active'), false);
+    assert.equal(h.buttons[0].getAttribute('aria-pressed'), 'false');
+    assert.equal(h.buttons[1].classList.contains('is-active'), true);
+    assert.equal(h.buttons[1].getAttribute('aria-pressed'), 'true');
+    h.state.signedOut = true;
+    h.fns.renderPlayersScopeToggle();
+    assert.equal(h.toggleEl.hidden, true);
+  }
+
+  // 4. Non-admin or already-active scope is a no-op.
+  {
+    const h = makeHarness({ initialState: { isAdmin: false, playersScope: 'all' } });
+    await h.fns.setPlayersScope('friends');
+    assert.deepEqual(h.calls.api, []);
+    h.state.isAdmin = true;
+    await h.fns.setPlayersScope('all');
+    assert.deepEqual(h.calls.api, []);
+  }
+
+  // 5. Switching to friends clears non-friend selection & Overview cache, and persists choice.
+  {
+    const h = makeHarness({
+      initialState: {
+        isAdmin: true,
+        playersScope: 'all',
+        selectedUserId: 'carol',
+        selectedGameId: 3,
+        selectedGameDisplayId: 3,
+        games: [{ id: 3 }],
+        gameDetails: { id: 3 },
+        activeHandFilter: 'akq',
+        comparisonData: { stale: true },
+        comparisonError: 'err',
+        comparisonCacheKey: 'cmp:1',
+      },
+      apiImpl: path => {
+        if (path === 'api/me?scope=friends') return { player_id: 'bob', admin: true, subscription: false, practice: false };
+        if (path === 'api/seasons') return [{ id: 1, current: true }];
+        if (path === 'api/users?scope=friends') return [{ player_id: 'alice' }, { player_id: 'bob' }];
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    await h.fns.setPlayersScope('friends');
+    assert.equal(h.state.playersScope, 'friends');
+    assert.equal(h.state.selectedUserId, null);
+    assert.equal(h.state.selectedGameId, null);
+    assert.deepEqual(h.state.games, []);
+    assert.equal(h.state.gameDetails, null);
+    assert.equal(h.state.activeHandFilter, '');
+    assert.equal(h.state.comparisonData, null);
+    assert.equal(h.state.comparisonError, '');
+    assert.equal(h.state.comparisonCacheKey, '');
+    assert.equal(JSON.parse(h.store.get('prefbuff_view_state_v1')).playersScope, 'friends');
+    assert.equal(h.calls.handStats, 0);
+  }
+
+  // 6. Preserves friend selection when season does not change; reloads games when practice falls back to current.
+  {
+    const h = makeHarness({
+      initialState: {
+        isAdmin: true,
+        playersScope: 'all',
+        selectedSeason: 'current',
+        selectedUserId: 'alice',
+        selectedGameId: 1,
+        games: [{ id: 1 }],
+      },
+      apiImpl: path => {
+        if (path === 'api/me?scope=friends') return { player_id: 'bob', admin: true, subscription: false, practice: false };
+        if (path === 'api/seasons') return [{ id: 1, current: true }];
+        if (path === 'api/users?scope=friends') return [{ player_id: 'alice' }, { player_id: 'bob' }];
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    await h.fns.setPlayersScope('friends');
+    assert.equal(h.state.selectedUserId, 'alice');
+    assert.equal(h.state.selectedGameId, 1);
+    assert.equal(h.calls.handStats, 1);
+    assert(!h.calls.api.some(p => p.startsWith('api/users/alice/games')));
+
+    const hFallback = makeHarness({
+      initialState: {
+        isAdmin: true,
+        playersScope: 'all',
+        selectedSeason: 'practice',
+        selectedUserId: 'alice',
+        selectedGameId: 99,
+        games: [{ id: 99 }],
+        hasPractice: true,
+      },
+      apiImpl: path => {
+        if (path === 'api/me?scope=friends') return { player_id: 'bob', admin: true, subscription: false, practice: false };
+        if (path === 'api/seasons') return [{ id: 1, current: true }];
+        if (path === 'api/users?scope=friends') return [{ player_id: 'alice' }, { player_id: 'bob' }];
+        if (path === 'api/users/alice/games') return [{ id: 1 }, { id: 2 }];
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    await hFallback.fns.setPlayersScope('friends');
+    assert.equal(hFallback.state.selectedSeason, 'current');
+    assert.equal(hFallback.state.selectedUserId, 'alice');
+    assert.equal(hFallback.state.selectedGameId, null);
+    assert.deepEqual(hFallback.state.games, [{ id: 1 }, { id: 2 }]);
+    assert.equal(hFallback.calls.handStats, 1);
+  }
+
+  // 7. Rapid switches discard stale out-of-order responses.
+  {
+    let releaseSlowMe;
+    const slowMe = new Promise(resolve => { releaseSlowMe = resolve; });
+    const h = makeHarness({
+      initialState: { isAdmin: true, playersScope: 'all', users: [{ player_id: 'carol' }] },
+      apiImpl: path => {
+        if (path === 'api/me?scope=friends') return slowMe;
+        if (path === 'api/me') return { player_id: 'bob', admin: true, subscription: false, practice: true };
+        if (path === 'api/seasons') return [{ id: 1, current: true }];
+        if (path === 'api/users') return [{ player_id: 'carol' }, { player_id: 'alice' }, { player_id: 'bob' }];
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    const first = h.fns.setPlayersScope('friends');
+    const second = h.fns.setPlayersScope('all');
+    await second;
+    releaseSlowMe({ player_id: 'bob', admin: true, subscription: false, practice: false });
+    await first;
+    assert.equal(h.state.playersScope, 'all');
+    assert.deepEqual(h.state.users.map(u => u.player_id), ['carol', 'alice', 'bob']);
+  }
+
+  // 8. 401 calls showSignedOut while keeping persisted playersScope intact.
+  {
+    const h = makeHarness({
+      initialState: { isAdmin: true, playersScope: 'all', hasPractice: true },
+      apiImpl: () => {
+        const err = new Error('HTTP 401');
+        err.status = 401;
+        throw err;
+      },
+    });
+    await h.fns.setPlayersScope('friends');
+    assert.equal(h.state.signedOut, true);
+    assert.equal(h.state.isAdmin, false);
+    assert.equal(h.state.hasPractice, false);
+    assert.equal(h.toggleEl.hidden, true);
+    assert.equal(h.state.playersScope, 'friends');
+    assert.equal(JSON.parse(h.store.get('prefbuff_view_state_v1')).playersScope, 'friends');
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_hide_zero_game_users_toggle(project_dir):
+    """Prefbuff renders a persisted Hide 0 games toggle that filters zero-game users across views."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+assert(html.includes('id="hide-zero-games-toggle"'), 'missing hide-zero-games-toggle element');
+
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'const CURRENT_SEASON = "current";',
+  'const ALL_SEASONS = "all";',
+  'const PRACTICE = "practice";',
+  'const PLAYERS_SCOPE_ALL = "all";',
+  'const PLAYERS_SCOPE_FRIENDS = "friends";',
+  'const VIEW_STATE_KEY = "prefbuff_view_state_v1";',
+  extractFn('isUnauthorized'),
+  extractFn('seasonQuery'),
+  extractFn('normalizePlayersScope'),
+  extractFn('playersScopeQuery'),
+  extractFn('usersQuery'),
+  extractFn('isPracticeView'),
+  extractFn('normalizeSelectedSeason'),
+  extractFn('visibleUsers'),
+  extractFn('showSignedOut'),
+  extractFn('saveViewState'),
+  extractFn('loadViewState'),
+  extractFn('renderHideZeroGamesToggle'),
+  extractFn('resetHandStats'),
+  extractFn('loadUsers'),
+  extractFn('loadGames'),
+  extractFn('selectSeason'),
+  extractFn('setHideZeroGameUsers'),
+  'return { visibleUsers, showSignedOut, saveViewState, loadViewState, renderHideZeroGamesToggle, selectSeason, setHideZeroGameUsers };',
+].join('\n');
+
+const factory = new Function('state', 'document', 'localStorage', 'api', 'render', 'loadHandStatsIfNeeded', code);
+
+function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
+  const store = new Map(Object.entries(storage));
+  const localStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, val) => store.set(key, String(val)),
+  };
+  const classes = new Set();
+  const attrs = new Map();
+  const toggleBtn = {
+    hidden: true,
+    classList: {
+      toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)),
+      contains: name => classes.has(name),
+    },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: k => attrs.get(k),
+  };
+  const document = {
+    getElementById: id => (id === 'hide-zero-games-toggle' ? toggleBtn : null),
+  };
+  const calls = { api: [], render: 0, handStats: 0 };
+  const state = {
+    users: [],
+    seasons: [{ id: 1, current: false }, { id: 2, current: true }],
+    selectedSeason: 'current',
+    selectedUserId: null,
+    selectedGameId: null,
+    selectedGameDisplayId: null,
+    scoreSortKey: 'game',
+    scoreSortDir: 'desc',
+    filteredDealsSortKey: 'game',
+    filteredDealsSortDir: 'desc',
+    games: [],
+    gameDetails: null,
+    gameDetailsMessage: '',
+    handStats: null,
+    handStatsCacheKey: '',
+    handStatsLoading: false,
+    handStatsError: '',
+    handMatches: { hands: [] },
+    activeHandFilter: '',
+    opponentHandStats: {},
+    analysisCollapsed: false,
+    comparisonMode: false,
+    comparisonSelectedUserIds: [],
+    comparisonData: null,
+    comparisonError: '',
+    comparisonCacheKey: '',
+    signedOut: false,
+    isAdmin: false,
+    hasSubscription: false,
+    hasPractice: false,
+    playersScope: 'all',
+    hideZeroGameUsers: false,
+    ...initialState,
+  };
+  const api = async path => {
+    calls.api.push(path);
+    return apiImpl ? apiImpl(path) : [];
+  };
+  const render = () => {
+    calls.render += 1;
+    fns.renderHideZeroGamesToggle();
+  };
+  const loadHandStatsIfNeeded = async () => {
+    calls.handStats += 1;
+  };
+  const fns = factory(state, document, localStorage, api, render, loadHandStatsIfNeeded);
+  return { state, store, toggleBtn, calls, fns };
+}
+
+(async () => {
+  // 1. Persistence: defaults to false, round-trips true, preserved across showSignedOut.
+  {
+    const h = makeHarness();
+    h.fns.loadViewState();
+    assert.equal(h.state.hideZeroGameUsers, false);
+    h.state.hideZeroGameUsers = true;
+    h.fns.saveViewState();
+    const h2 = makeHarness({ storage: Object.fromEntries(h.store) });
+    h2.fns.loadViewState();
+    assert.equal(h2.state.hideZeroGameUsers, true);
+    h2.fns.showSignedOut();
+    assert.equal(h2.state.signedOut, true);
+    assert.equal(h2.state.hideZeroGameUsers, true);
+  }
+
+  // 2. visibleUsers() filters out 0-game players only when hideZeroGameUsers is enabled.
+  {
+    const sample = [
+      { player_id: 'a', games_count: 3 },
+      { player_id: 'b', games_count: 0 },
+      { player_id: 'c', games_count: 1 },
+    ];
+    const h = makeHarness({ initialState: { users: sample, hideZeroGameUsers: false } });
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['a', 'b', 'c']);
+    h.state.hideZeroGameUsers = true;
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['a', 'c']);
+  }
+
+  // 3. renderHideZeroGamesToggle visibility and state attributes for signed-out, non-admin, and admin.
+  {
+    const h = makeHarness({ initialState: { signedOut: true, isAdmin: false, hideZeroGameUsers: true } });
+    h.fns.renderHideZeroGamesToggle();
+    assert.equal(h.toggleBtn.hidden, true);
+
+    h.state.signedOut = false;
+    h.fns.renderHideZeroGamesToggle();
+    assert.equal(h.toggleBtn.hidden, false);
+    assert.equal(h.toggleBtn.classList.contains('is-active'), true);
+    assert.equal(h.toggleBtn.getAttribute('aria-checked'), 'true');
+
+    h.state.isAdmin = true;
+    h.state.hideZeroGameUsers = false;
+    h.fns.renderHideZeroGamesToggle();
+    assert.equal(h.toggleBtn.hidden, false);
+    assert.equal(h.toggleBtn.classList.contains('is-active'), false);
+    assert.equal(h.toggleBtn.getAttribute('aria-checked'), 'false');
+  }
+
+  // 4. setHideZeroGameUsers(true) persists, clears Overview cache, and clears 0-game selected user.
+  {
+    const h = makeHarness({
+      initialState: {
+        users: [
+          { player_id: 'alice', games_count: 2 },
+          { player_id: 'bob', games_count: 0 },
+        ],
+        selectedUserId: 'bob',
+        selectedGameId: 7,
+        games: [{ id: 7 }],
+        gameDetails: { id: 7 },
+        handStats: { handsCount: 5 },
+        activeHandFilter: 'akq',
+        comparisonData: { stale: true },
+        comparisonError: 'err',
+        comparisonCacheKey: 'cmp:1',
+      },
+    });
+    h.fns.setHideZeroGameUsers(true);
+    assert.equal(h.state.hideZeroGameUsers, true);
+    assert.equal(JSON.parse(h.store.get('prefbuff_view_state_v1')).hideZeroGameUsers, true);
+    assert.equal(h.state.comparisonData, null);
+    assert.equal(h.state.comparisonError, '');
+    assert.equal(h.state.comparisonCacheKey, '');
+    assert.equal(h.state.selectedUserId, null);
+    assert.equal(h.state.selectedGameId, null);
+    assert.deepEqual(h.state.games, []);
+    assert.equal(h.state.gameDetails, null);
+    assert.equal(h.state.handStats, null);
+    assert.equal(h.state.activeHandFilter, '');
+    assert.equal(h.calls.render, 1);
+  }
+
+  // 5. setHideZeroGameUsers(true) preserves selected user and games when games_count > 0.
+  {
+    const h = makeHarness({
+      initialState: {
+        users: [
+          { player_id: 'alice', games_count: 2 },
+          { player_id: 'bob', games_count: 0 },
+        ],
+        selectedUserId: 'alice',
+        selectedGameId: 1,
+        games: [{ id: 1 }],
+        gameDetails: { id: 1 },
+      },
+    });
+    h.fns.setHideZeroGameUsers(true);
+    assert.equal(h.state.selectedUserId, 'alice');
+    assert.equal(h.state.selectedGameId, 1);
+    assert.deepEqual(h.state.games, [{ id: 1 }]);
+    assert.deepEqual(h.state.gameDetails, { id: 1 });
+  }
+
+  // 6. selectSeason with hideZeroGameUsers clears selected user if 0 games in target season, else loads games.
+  {
+    const hClear = makeHarness({
+      initialState: {
+        hideZeroGameUsers: true,
+        selectedSeason: 'current',
+        selectedUserId: 'alice',
+      },
+      apiImpl: path => {
+        if (path === 'api/users?season=practice') {
+          return [{ player_id: 'alice', games_count: 0 }, { player_id: 'bob', games_count: 2 }];
+        }
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    await hClear.fns.selectSeason('practice');
+    assert.equal(hClear.state.selectedSeason, 'practice');
+    assert.equal(hClear.state.selectedUserId, null);
+    assert.equal(JSON.parse(hClear.store.get('prefbuff_view_state_v1')).selectedUserId, null);
+    assert(!hClear.calls.api.some(p => p.includes('/games')));
+
+    const hKeep = makeHarness({
+      initialState: {
+        hideZeroGameUsers: true,
+        selectedSeason: 'current',
+        selectedUserId: 'alice',
+      },
+      apiImpl: path => {
+        if (path === 'api/users?season=1') {
+          return [{ player_id: 'alice', games_count: 3 }, { player_id: 'bob', games_count: 0 }];
+        }
+        if (path === 'api/users/alice/games?season=1') return [{ id: 10 }];
+        throw new Error(`unexpected path: ${path}`);
+      },
+    });
+    await hKeep.fns.selectSeason('1');
+    assert.equal(hKeep.state.selectedSeason, 1);
+    assert.equal(hKeep.state.selectedUserId, 'alice');
+    assert.deepEqual(hKeep.state.games, [{ id: 10 }]);
+    assert.equal(hKeep.calls.handStats, 1);
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
