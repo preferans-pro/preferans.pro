@@ -1,2 +1,30 @@
+Playing Card SFX — Signature Sounds
 https://signaturesounds.org/store/p/playing-card-sfx
 Royalty-Free (CC0): Free to use in any personal or commercial project with zero licensing restrictions.
+
+UI effects — mixed from recordings by Kenney (Kenney Vleugels)
+Creative Commons Zero (CC0 1.0): https://creativecommons.org/publicdomain/zero/1.0/
+
+  Casino Audio 1.1 — https://kenney.nl/assets/casino-audio
+  Impact Sounds 1.0 — https://kenney.nl/assets/impact-sounds
+  RPG Audio — https://kenney.nl/assets/rpg-audio
+
+The sources below are .ogg files in the packs' Audio directories. They were
+trimmed, retimed, filtered and layered with short room reflections, then
+exported as mono WAV. Card and chip sounds are from Casino Audio, sources
+beginning with "impact" from Impact Sounds, and the rest from RPG Audio.
+
+  ui_press.wav      — impactWood_light_002, card-slide-1
+  ui_select.wav     — chip-lay-3, chips-collide-2
+  ui_open.wav       — bookOpen, bookFlip3, cloth2
+  ui_close.wav      — bookClose, handleSmallLeather, card-place-1
+  ui_enable.wav     — metalLatch, chip-lay-3, metalClick, impactWood_light_004
+  ui_disable.wav    — metalClick, bookPlace3, impactWood_medium_002
+  ui_confirm.wav    — bookPlace1, impactWood_medium_003, handleCoins2, impactGlass_light_002
+  ui_cancel.wav     — impactWood_light_003, dropLeather, impactWood_medium_001
+  ui_send.wav       — cloth4, card-slide-4, chips-collide-1
+  ui_add_bot.wav    — handleSmallLeather2, bookPlace2, chip-lay-3
+  ui_find_match.wav — cloth3, impactSoft_medium_004, impactGlass_light_003
+  ui_bid.wav        — chips-stack-3, chip-lay-3, chips-stack-1, impactWood_light_001
+  ui_pass.wav       — card-shove-1, card-place-1, cloth2
+  ui_whist.wav      — impactWood_light_001, card-slide-1, impactWood_light_002

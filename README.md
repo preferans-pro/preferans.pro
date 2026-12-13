@@ -225,6 +225,7 @@ Bundled assets keep their original licenses and are **not** covered by AGPL.
 - **Avatars**: [Public Domain](client/resources/avatars/LICENCE)
 - **Fonts**: [DejaVu / Font Awesome Free (OFL)](client/resources/fonts/LICENSE)
 - **Shell**: [MIT](client/resources/html/LICENSE)
+- **Sounds**: [CC0 (Signature Sounds and Kenney)](client/resources/sounds/LICENSE)
 - **Styles**: [zlib / AGPL-3.0-only](client/resources/styles/LICENSE)
 
 © 2025 Oleksandr Kozlov — AGPL-3.0-only

@@ -2104,6 +2104,7 @@ struct VoiceVolumeMenu {
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos = layout::leftColumn();
     std::optional<PlayerId> draggedPlayer; // the microphone uses our own ID
+    int volumeAtPress{};
 
     auto hide() -> void
     {
@@ -2163,7 +2164,41 @@ auto stopMusic(std::optional<r::Music>& music, bool& isPaused) -> void;
 auto updateMusic(std::optional<r::Music>& music) -> void;
 [[nodiscard]] auto isTalonTransferAnimating() -> bool;
 
+enum class UiSound : std::uint8_t {
+    Press,
+    Select,
+    Open,
+    Close,
+    Enable,
+    Disable,
+    Confirm,
+    Cancel,
+    Send,
+    AddBot,
+    FindMatch,
+    Bid,
+    Pass,
+    Whist,
+    Count,
+};
+
 struct Sound {
+    // In UiSound order. The inner array deduces its size so a missing entry doesn't silently mute a control.
+    std::array<std::optional<r::Sound>, std::to_underlying(UiSound::Count)> ui = std::array{
+        makeSound("ui_press.wav"),
+        makeSound("ui_select.wav"),
+        makeSound("ui_open.wav"),
+        makeSound("ui_close.wav"),
+        makeSound("ui_enable.wav"),
+        makeSound("ui_disable.wav"),
+        makeSound("ui_confirm.wav"),
+        makeSound("ui_cancel.wav"),
+        makeSound("ui_send.wav"),
+        makeSound("ui_add_bot.wav"),
+        makeSound("ui_find_match.wav"),
+        makeSound("ui_bid.wav"),
+        makeSound("ui_pass.wav"),
+        makeSound("ui_whist.wav")};
     std::optional<r::Sound> gameAboutToStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> gameStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> readyCheckAccepted = makeSound("ready_check_accepted.mp3");
@@ -2197,6 +2232,7 @@ struct Sound {
 
     auto withoutSoundEffects() -> void
     {
+        for (auto& sound : ui) { stopSound(sound); }
         // TODO: add sounds to a container and replace with a loop
         stopSound(gameAboutToStarted);
         stopSound(gameStarted);
@@ -2777,6 +2813,27 @@ auto playSound(std::optional<r::Sound>& sound) -> void
 {
     if (not sound or not ctx().settingsMenu.soundEffects) { return; }
     sound->Play();
+}
+
+auto playSound(const UiSound sound) -> void
+{ playSound(ctx().sound.ui[std::to_underlying(sound)]); }
+
+[[nodiscard]] auto withClickSound(const bool clicked, const UiSound sound) -> bool
+{
+    if (clicked) { playSound(sound); }
+    return clicked;
+}
+
+[[nodiscard]] auto switchSound(const bool turningOn) -> UiSound
+{ return turningOn ? UiSound::Enable : UiSound::Disable; }
+
+[[nodiscard]] auto menuSound(const bool isOpen) -> UiSound
+{ return isOpen ? UiSound::Close : UiSound::Open; }
+
+auto toggleControl(bool& isOn) -> void
+{
+    isOn = not isOn;
+    playSound(switchSound(isOn));
 }
 
 auto playMusic(std::optional<r::Music>& music, bool& isPaused) -> void
@@ -6328,6 +6385,10 @@ auto handlePartyState(const Message& msg) -> void
     }
     const auto previousHighWater = ctx().readyCheckHighWater;
     setParty(*state);
+    // Taking the last seat triggers the ready check immediately. Only sound the search if we have to wait.
+    if (action == Context::LobbyAction::FindMatch and ctx().partyKind == PartyKind::MATCH and not ctx().isPartyFull()) {
+        playSound(UiSound::FindMatch);
+    }
     ctx().isDecisionOddsEnabled = state->decision_odds_enabled();
     if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (addedBot) { ctx().readyCheckHighWater = previousHighWater; }
@@ -7965,11 +8026,15 @@ auto withRoundedControl(const r::Rectangle& bounds, const int control, const Gui
     return withGuiStyle(control, base, 0, [&] { return withGuiStyle(control, border, 0, std::forward<Draw>(draw)); });
 }
 
-[[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text) -> bool
+// For buttons whose action has its own sound, or whose caller has more checks before accepting the click.
+[[nodiscard]] auto drawRoundedButtonInput(const r::Rectangle& bounds, const char* text) -> bool
 {
     // Match the bundled GuiButton's state for painting only; raygui still owns the hitbox, text and click.
     return withRoundedControl(bounds, BUTTON, guiButtonState(bounds), [&] { return GuiButton(bounds, text) != 0; });
 }
+
+[[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text, const UiSound sound) -> bool
+{ return withClickSound(drawRoundedButtonInput(bounds, text), sound); }
 
 auto drawRoundedToggle(const r::Rectangle& bounds, const char* text, bool& active) -> void
 {
@@ -8126,7 +8191,7 @@ auto drawMessageLabel(r::Rectangle area, const std::string& message) -> void
     auto button = r::Rectangle{box.x + pad, box.y + box.height - buttonH - pad, buttonW, buttonH};
     withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
         for (auto i = 0; i < count; ++i) {
-            if (drawRoundedButton(button, texts[i])) { clicked = i + 1; }
+            if (drawRoundedButton(button, texts[i], i == 0 ? UiSound::Confirm : UiSound::Cancel)) { clicked = i + 1; }
             button.x += button.width + Gap;
         }
     });
@@ -8444,16 +8509,17 @@ auto drawAgreements(const float reservedTop) -> float
     });
 }
 
-// The eye beside a password, with its tooltip: `isEye`, the password is shown
-auto drawEyeIcon(const r::Rectangle rec, const bool isEye) -> void
+// The eye beside a password, with its tooltip
+auto drawPasswordToggle(const WindowId id, const r::Rectangle rec, bool& isShown) -> void
 {
-    const auto isHovered = guiOwnsMouse and r::Mouse::GetPosition().CheckCollision(rec);
+    const auto isHovered = ownsMouse(id) and r::Mouse::GetPosition().CheckCollision(rec);
+    if (isHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { toggleControl(isShown); }
     const auto state = isHovered ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
                                  : GuiState{STATE_NORMAL};
-    if (isHovered) { ctx().tooltip = ctx().localizeText(isEye ? GameText::HidePassword : GameText::ShowPassword); }
+    if (isHovered) { ctx().tooltip = ctx().localizeText(isShown ? GameText::HidePassword : GameText::ShowPassword); }
     drawRoundedButtonSurface(rec, getGuiColor(BUTTON, BASE + state * 3), getGuiColor(BUTTON, BORDER + state * 3));
     const auto fSize = fontSize(ctx().fontEye);
-    const auto icon = isEye ? EyeIcon : EyeSlashIcon;
+    const auto icon = isShown ? EyeIcon : EyeSlashIcon;
     const auto bounds = ctx().fontEye.MeasureText(icon, fSize, FontSpacing);
     const auto pos = r::Vector2{rec.x + (rec.width - bounds.x) * 0.5f, rec.y + (rec.height - bounds.y) * 0.5f};
     ctx().fontEye.DrawText(icon, pos, fSize, FontSpacing, getGuiColor(BUTTON, TEXT + state * 3));
@@ -8818,10 +8884,12 @@ auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
     static auto isCapsLockOn = false;
     static auto isShiftOn = false;
     const auto drawKey = [](const float x, const float y, const float w, const char* text) {
-        return drawRoundedButton(r::Rectangle{x, y, w, keyH}, text);
+        return drawRoundedButton({x, y, w, keyH}, text, UiSound::Press);
     };
-    const auto drawToggleKey = [&](const float x, const float y, const float w, const char* text, bool& isOn) {
-        if (withGuiState(STATE_PRESSED, isOn, [&] { return drawKey(x, y, w, text); })) { isOn = not isOn; }
+    const auto drawToggleKey = [](const float x, const float y, const float w, const char* text, bool& isOn) {
+        if (withGuiState(STATE_PRESSED, isOn, [&] { return drawRoundedButtonInput({x, y, w, keyH}, text); })) {
+            toggleControl(isOn);
+        }
     };
     const auto type = [&](const char ch) {
         pushKeyInput({.kind = KeyInput::Kind::Character, .codepoint = static_cast<char32_t>(ch)});
@@ -8855,7 +8923,8 @@ auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
             break;
         case 2:
             drawToggleKey(startX, y, wideKeyW(row.offset), "⇪", isCapsLockOn);
-            if (drawKey(x, y, restW, "⏎")) { pushKeyInput({.kind = KeyInput::Kind::Enter}); }
+            // Enter sounds once, when the form accepts it, as on a physical keyboard.
+            if (drawRoundedButtonInput({x, y, restW, keyH}, "⏎")) { pushKeyInput({.kind = KeyInput::Kind::Enter}); }
             break;
         case 3:
             drawToggleKey(startX, y, wideKeyW(row.offset), "⇧", isShiftOn);
@@ -9152,8 +9221,7 @@ auto drawLoginScreen() -> void
         not passwordViewActive,
         isActive(LoginInputField::password),
         GameText::Password);
-    if (isPressed and mousePos.CheckCollision(eye)) { passwordViewActive = not passwordViewActive; }
-    drawEyeIcon(eye, passwordViewActive);
+    drawPasswordToggle(WindowId::Login, eye, passwordViewActive);
 
     // what the server didn't accept is told until the player changes what they have typed
     if (auto nowTyped = typedNow(); nowTyped != typed) {
@@ -9186,18 +9254,18 @@ auto drawLoginScreen() -> void
         const auto enterText = ctx().localizeText(GameText::Enter);
         const auto isDisabled = not canLogIn and (not ctx().isLoginPending or isWaitShown(true));
         return withGuiState(
-            STATE_DISABLED, isDisabled, [&] { return drawRoundedButton(enterButton, enterText.c_str()); });
+            STATE_DISABLED, isDisabled, [&] { return drawRoundedButtonInput(enterButton, enterText.c_str()); });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto signUpText = ctx().localizeText(GameText::SignUpButton);
-            return drawRoundedButton(switchButton, signUpText.c_str());
+            return drawRoundedButton(switchButton, signUpText.c_str(), UiSound::Open);
         })) {
         ctx().loginError = GameText::None;
         ctx().loginNotice = GameText::None;
         ctx().signUp.show();
         return;
     }
-    if (canLogIn and (isEnterClicked or formKey == KeyInput::Kind::Enter)) {
+    if (canLogIn and withClickSound(isEnterClicked or formKey == KeyInput::Kind::Enter, UiSound::Confirm)) {
         ctx().myPlayerName = loginField.text;
         ctx().password = passwordField.text;
         if (canRememberPassword()) { ctx().credentialToRemember.emplace(ctx().myPlayerName, ctx().password); }
@@ -9576,7 +9644,7 @@ enum class TermsAnswer : std::uint8_t {
             font.DrawText(span.text, pos, fontSize, FontSpacing, color);
             const auto underlineY = glyphsTop + fontSize * 0.92f;
             DrawLineEx({pos.x, underlineY}, {pos.x + span.width, underlineY}, 1.5f, color);
-            if (isTextClicked and isUnderMouse) { openUrl(span.url); }
+            if (withClickSound(isTextClicked and isUnderMouse, UiSound::Open)) { openUrl(span.url); }
         }
         if (line.isItemStart) { // in the middle of the indent, at the height of the middle of a small letter
             smooth::fillCircle(
@@ -9614,15 +9682,17 @@ enum class TermsAnswer : std::uint8_t {
         const auto acceptText = ctx().localizeText(GameText::ACCEPT);
         const auto declineText = ctx().localizeText(GameText::DECLINE);
         const auto isAccepted = withGuiState(
-            STATE_DISABLED, not terms.isRead, [&] { return drawRoundedButton(acceptButton, acceptText.c_str()); });
-        const auto isDeclined = drawRoundedButton(declineButton, declineText.c_str());
+            STATE_DISABLED, not terms.isRead, [&] { return drawRoundedButtonInput(acceptButton, acceptText.c_str()); });
+        const auto isDeclined = drawRoundedButtonInput(declineButton, declineText.c_str());
         // a drag of the text that ends over a button doesn't press it
         return std::pair{isAccepted and not wasDragged, isDeclined and not wasDragged};
     });
-    if (isDeclineClicked) { return TermsAnswer::Declined; }
+    if (withClickSound(isDeclineClicked, UiSound::Cancel)) { return TermsAnswer::Declined; }
     const auto isEnterPressed
         = isKeyboard and (r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER));
-    if (terms.isRead and (isAcceptClicked or isEnterPressed)) { return TermsAnswer::Accepted; }
+    if (terms.isRead and withClickSound(isAcceptClicked or isEnterPressed, UiSound::Confirm)) {
+        return TermsAnswer::Accepted;
+    }
     return TermsAnswer::None;
 }
 
@@ -9732,8 +9802,7 @@ auto drawSignUpScreen(const float reservedTop) -> void
 
     const auto passwordRect = fieldRect(Field::Password);
     const auto eye = r::Rectangle{passwordRect.x + passwordRect.width + eyeGap, passwordRect.y, fieldH, fieldH};
-    if (isClicked(eye)) { signUp.isPasswordShown = not signUp.isPasswordShown; }
-    drawEyeIcon(eye, signUp.isPasswordShown);
+    drawPasswordToggle(WindowId::SignUp, eye, signUp.isPasswordShown);
 
     const auto confirmationRect = fieldRect(Field::Confirmation);
     drawLoginHint(
@@ -9746,16 +9815,17 @@ auto drawSignUpScreen(const float reservedTop) -> void
     const auto isSubmitted = withGuiFont(ctx().fontS, [&] {
         const auto createText = ctx().localizeText(GameText::CreateAccount);
         const auto isDisabled = not canSignUp and (not signUp.isPending or isWaitShown(true));
-        return withGuiState(STATE_DISABLED, isDisabled, [&] { return drawRoundedButton(button, createText.c_str()); });
+        return withGuiState(
+            STATE_DISABLED, isDisabled, [&] { return drawRoundedButtonInput(button, createText.c_str()); });
     });
     if (withGuiFont(ctx().fontS, [&] {
             const auto loginText = ctx().localizeText(GameText::LoginButton);
-            return drawRoundedButton(switchButton, loginText.c_str());
+            return drawRoundedButton(switchButton, loginText.c_str(), UiSound::Close);
         })) {
         signUp = {};
         return;
     }
-    if (canSignUp and (isSubmitted or edit.formKey == KeyInput::Kind::Enter)) {
+    if (canSignUp and withClickSound(isSubmitted or edit.formKey == KeyInput::Kind::Enter, UiSound::Confirm)) {
         signUp.isPending = true;
         ctx().pendingSince = ctx().window.GetTime();
         // what was told stays until the answer, as in the login
@@ -10250,12 +10320,7 @@ auto drawDeleteAccountWindow() -> void
         isEnterPressed = edit.formKey == KeyInput::Kind::Enter;
     }
     drawInputField(passwordBox, window.password, not window.isPasswordShown, not window.isPending, GameText::Password);
-    if (ownsMouse(WindowId::DeleteAccount)
-        and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)
-        and r::Mouse::GetPosition().CheckCollision(eye)) {
-        window.isPasswordShown = not window.isPasswordShown;
-    }
-    drawEyeIcon(eye, window.isPasswordShown);
+    drawPasswordToggle(WindowId::DeleteAccount, eye, window.isPasswordShown);
     y += rowH + gap;
     // only what the server didn't accept: an answer comes at once, a wait shown for it would flicker
     if (not window.isPending) { drawLoginHint({inner.x, y, inner.width, lineH}, LoginHint{window.error, true}); }
@@ -10268,16 +10333,17 @@ auto drawDeleteAccountWindow() -> void
         const auto deleteText = ctx().localizeText(GameText::DeleteButton);
         const auto cancelText = ctx().localizeText(GameText::CancelButton);
         const auto isDelete = withGuiState(
-            STATE_DISABLED, not canDelete, [&] { return drawRoundedButton(deleteButton, deleteText.c_str()); });
-        const auto isCancel = withGuiState(
-            STATE_DISABLED, window.isPending, [&] { return drawRoundedButton(cancelButton, cancelText.c_str()); });
+            STATE_DISABLED, not canDelete, [&] { return drawRoundedButtonInput(deleteButton, deleteText.c_str()); });
+        const auto isCancel = withGuiState(STATE_DISABLED, window.isPending, [&] {
+            return drawRoundedButton(cancelButton, cancelText.c_str(), UiSound::Cancel);
+        });
         return std::pair{isDelete, isCancel};
     });
     if (isCancelClicked and not window.isPending) {
         window.hide();
         return;
     }
-    if (canDelete and (isDeleteClicked or isEnterPressed)) {
+    if (canDelete and withClickSound(isDeleteClicked or isEnterPressed, UiSound::Confirm)) {
         window.isPending = true;
         window.error = GameText::None;
         sendDeleteAccount(window.password.text);
@@ -10546,7 +10612,8 @@ auto drawProfileWindow() -> void
     const auto drawButton = [&](const r::Rectangle& rect, const GameText text, const bool isEnabled) {
         return withGuiFont(ctx().fontS, [&] {
             const auto label = ctx().localizeText(text);
-            return withGuiState(STATE_DISABLED, not isEnabled, [&] { return drawRoundedButton(rect, label.c_str()); })
+            return withGuiState(
+                       STATE_DISABLED, not isEnabled, [&] { return drawRoundedButtonInput(rect, label.c_str()); })
                 and isEnabled;
         });
     };
@@ -10568,7 +10635,8 @@ auto drawProfileWindow() -> void
     const auto shortId = ctx().myPlayerId.substr(0, ShortPlayerIdLength);
     const auto playerIdLabel = fmt::format("{} {}", ctx().localizeText(GameText::PlayerIdLabel), shortId);
     const auto playerIdButton = r::Rectangle{avatarButtonX, avatar.y, avatarButtonW, avatarActionH};
-    if (withGuiFont(ctx().fontS, [&] { return drawRoundedButton(playerIdButton, playerIdLabel.c_str()); })) {
+    if (withGuiFont(
+            ctx().fontS, [&] { return drawRoundedButton(playerIdButton, playerIdLabel.c_str(), UiSound::Press); })) {
         copyPlayerId(shortId);
     }
     if (isMouse and mousePos.CheckCollision(playerIdButton)) {
@@ -10595,10 +10663,12 @@ auto drawProfileWindow() -> void
     const auto removeButton
         = r::Rectangle{avatarButtonX, avatar.y + 2.f * avatarActionStep, avatarButtonW, avatarActionH};
     if (drawButton(uploadButton, GameText::UploadButton, not window.isAvatarPending)) {
+        playSound(UiSound::Open);
         window.avatarNotice = {};
         chooseAvatarFile();
     }
     if (drawButton(removeButton, GameText::RemoveButton, canRemoveAvatar)) {
+        playSound(UiSound::Cancel);
         if (sendSetAvatar({})) {
             window.isAvatarPending = true;
             window.avatarNotice = {};
@@ -10620,8 +10690,7 @@ auto drawProfileWindow() -> void
     const auto currentRect = r::Rectangle{password.x, y, password.width - eyeGap - fieldH, fieldH};
     drawField(currentRect, Field::CurrentPassword, GameText::CurrentPassword);
     const auto eye = r::Rectangle{currentRect.x + currentRect.width + eyeGap, y, fieldH, fieldH};
-    if (isClicked(eye)) { window.isPasswordShown = not window.isPasswordShown; }
-    drawEyeIcon(eye, window.isPasswordShown);
+    drawPasswordToggle(WindowId::Profile, eye, window.isPasswordShown);
     y += fieldH + Gap;
     drawField({password.x, y, password.width, fieldH}, Field::NewPassword, GameText::NewPassword);
     y += fieldH + Gap;
@@ -10665,6 +10734,7 @@ auto drawProfileWindow() -> void
             draw);
     }();
     if (isDeleteClicked) {
+        playSound(UiSound::Open);
         if (ctx().deleteAccountWindow.isVisible) {
             raiseWindow(WindowId::DeleteAccount);
         } else {
@@ -10674,6 +10744,7 @@ auto drawProfileWindow() -> void
 
     const auto isEnter = edit.formKey == KeyInput::Kind::Enter;
     if (canChangeName and (isChangeNameClicked or (isEnter and isNameField(window.activeField)))) {
+        playSound(UiSound::Confirm);
         if (sendChangeName(newName)) {
             window.isNamePending = true;
             window.nameNotice = {};
@@ -10682,6 +10753,7 @@ auto drawProfileWindow() -> void
         }
     }
     if (canChangePassword and (isChangePasswordClicked or (isEnter and not isNameField(window.activeField)))) {
+        playSound(UiSound::Confirm);
         if (sendChangePassword(window.currentPassword.text, newPassword)) {
             window.isPasswordPending = true;
             window.passwordNotice = {};
@@ -10696,7 +10768,9 @@ auto drawProfileWindow() -> void
 auto drawGameOverWindow() -> void
 {
     auto& window = ctx().gameOverWindow;
-    if (hasKeyboard(WindowId::GameOver) and r::Keyboard::IsKeyPressed(KEY_ENTER)) { window.isVisible = false; }
+    if (hasKeyboard(WindowId::GameOver) and withClickSound(r::Keyboard::IsKeyPressed(KEY_ENTER), UiSound::Confirm)) {
+        window.isVisible = false;
+    }
     if (not window.isVisible or not ctx().isLoggedIn) { return; }
     static constexpr auto pad = layout::Pad;
     static constexpr auto rowH = layout::ControlH;
@@ -10759,7 +10833,7 @@ auto drawGameOverWindow() -> void
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
     const auto isOk = withGuiFont(ctx().fontS, [&] {
         const auto okText = ctx().localizeText(GameText::Ok);
-        return drawRoundedButton(okButton, okText.c_str());
+        return drawRoundedButton(okButton, okText.c_str(), UiSound::Confirm);
     });
     if (isOk) { window.isVisible = false; }
 }
@@ -10777,7 +10851,8 @@ auto drawAnnouncementWindow() -> void
         return;
     }
     // Enter is OK, Escape closes it as well (see `windowTable`)
-    if (hasKeyboard(WindowId::Announcement) and r::Keyboard::IsKeyPressed(KEY_ENTER)) {
+    if (hasKeyboard(WindowId::Announcement)
+        and withClickSound(r::Keyboard::IsKeyPressed(KEY_ENTER), UiSound::Confirm)) {
         dismissAnnouncement();
         return;
     }
@@ -10827,7 +10902,7 @@ auto drawAnnouncementWindow() -> void
     const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
     const auto isOk = withGuiFont(ctx().fontS, [&] {
         const auto okText = ctx().localizeText(GameText::Ok);
-        return drawRoundedButton(okButton, okText.c_str());
+        return drawRoundedButton(okButton, okText.c_str(), UiSound::Confirm);
     });
     if (isOk) { dismissAnnouncement(); }
 }
@@ -10850,10 +10925,12 @@ auto drawTalonDiscardPopUp() -> void
         auto button = r::Rectangle{
             box.x + pad, box.y + box.height - buttonH - pad, (box.width - 2.f * pad - layout::Gap) * 0.5f, buttonH};
         return withGuiStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
-            const auto confirmed = withGuiState(
-                STATE_DISABLED, gameActionReleaseBlocked(), [&] { return drawRoundedButton(button, yes.c_str()); });
+            // The discard animation plays the sound, even when it waits for DealFinished.
+            const auto confirmed = withGuiState(STATE_DISABLED, gameActionReleaseBlocked(), [&] {
+                return drawRoundedButtonInput(button, yes.c_str());
+            });
             button.x += button.width + layout::Gap;
-            const auto canceled = drawRoundedButton(button, no.c_str());
+            const auto canceled = drawRoundedButton(button, no.c_str(), UiSound::Cancel);
             return confirmed ? PREF_OK_CLICK : canceled ? 0 : PREF_NO_CLICK;
         });
     });
@@ -11461,19 +11538,21 @@ auto drawConnectedPlayers() -> void
     if (not canStart) {
         // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
         if (isMatch) {
-            if (drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
+            if (drawRoundedButton(
+                    mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str(), UiSound::Cancel)) {
                 sendLeaveParty();
             }
         } else if (playerCount == 1) {
             if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                    return drawRoundedButton(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str());
+                    return drawRoundedButtonInput(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str());
                 })) {
                 sendFindMatch();
             }
         } else {
             drawGuiLabelCentered(ctx().localizeText(GameText::FillLastSeat), {centerX, buttonY + buttonH * 0.5f});
             if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                    return drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str());
+                    return drawRoundedButton(
+                        leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel);
                 })) {
                 sendLeaveParty();
             }
@@ -11495,13 +11574,16 @@ auto drawConnectedPlayers() -> void
     // Everyone is ready: the game is about to start, nobody leaves it anymore
     if (not isMatch
         and not isReadyCheckSucceeded()
-        and drawRoundedButton(leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str())) {
+        and drawRoundedButton(
+            leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel)) {
         sendLeaveParty();
         return;
     }
-    if (not isMatch
-        and ctx().startGameButton.isVisible
-        and (isSceneKeyPressed(KEY_ENTER) or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::PLAY)).c_str()))) {
+    // The ready check has its own sounds for requests and answers, whether by button or shortcut.
+    const auto readyButton = [](const r::Rectangle& bounds, const GameText label, const int key) {
+        return isSceneKeyPressed(key) or drawRoundedButtonInput(bounds, upperText(ctx().localizeText(label)).c_str());
+    };
+    if (not isMatch and ctx().startGameButton.isVisible and readyButton(mainButton, GameText::PLAY, KEY_ENTER)) {
         sendReadyCheck(ReadyCheckState::REQUESTED);
         if (ctx().livePartySize() != MaxPlayers) { startReadyCheck(ctx().myPlayerId); }
         return;
@@ -11511,8 +11593,7 @@ auto drawConnectedPlayers() -> void
         and not ctx().startGameButton.isVisible
         and isReadyCheckAccepted(ctx().myPlayerId)
         and not isReadyCheckSucceeded()) {
-        if (isSceneKeyPressed(KEY_ESCAPE)
-            or drawRoundedButton(mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str())) {
+        if (readyButton(mainButton, GameText::CANCEL, KEY_ESCAPE)) {
             ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
             sendReadyCheck(ReadyCheckState::DECLINED);
             evaluateReadyCheck(ctx().myPlayerId);
@@ -11520,12 +11601,12 @@ auto drawConnectedPlayers() -> void
         return;
     }
     if (not ctx().readyCheckPopUp.isVisible) { return; }
-    const auto isAccepted = isSceneKeyPressed(KEY_ENTER)
-        or drawRoundedButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH},
-                             upperText(ctx().localizeText(GameText::ACCEPT)).c_str());
-    const auto isDeclined = isSceneKeyPressed(KEY_ESCAPE)
-        or drawRoundedButton({mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
-                             upperText(ctx().localizeText(GameText::DECLINE)).c_str());
+    const auto isAccepted
+        = readyButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH}, GameText::ACCEPT, KEY_ENTER);
+    const auto isDeclined = readyButton(
+        {mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
+        GameText::DECLINE,
+        KEY_ESCAPE);
     if (not isAccepted and not isDeclined) { return; }
     ctx().readyCheckPopUp.isVisible = false;
     ctx().myPlayer().readyCheckState = (isAccepted) //
@@ -11813,7 +11894,7 @@ auto drawFriendAction(
          .isHeld = isHeld,
          .isEnabled = isEnabled,
          .turns = isWithdraw ? pointsAtButton : isHeld});
-    return isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    return withClickSound(isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON), UiSound::Cancel);
 }
 
 // The whole row is the invitation's target (easier to hit on a touch screen), except where the removal is.
@@ -11850,6 +11931,7 @@ auto drawPartyInviteButton(
         press->isArmed
             = press->isArmed and isActionHovered and press->action == action and press->isCancel == isPending;
         if (press->isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+            playSound(press->isCancel ? UiSound::Cancel : UiSound::Send);
             auto captured = press->action;
             if (press->isCancel) {
                 if (sendCancelPartyInvite(id, captured.kind, captured.joinRequestId)) {
@@ -11914,6 +11996,7 @@ auto drawRemoveFriendButton(
     if (press and press->id == id) {
         press->isArmed = press->isArmed and pointsAtButton and press->isCancel == wasPending;
         if (press->isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+            playSound(press->isCancel ? UiSound::Cancel : UiSound::Open);
             if (press->isCancel) {
                 panel.friendToRemove.reset();
             } else {
@@ -12025,13 +12108,13 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto top = bounds.y + pad;
         const auto addButton
             = r::Rectangle{bounds.x + pad, bounds.y + panelH - pad - addButtonH, panelW - pad * 2.f, addButtonH};
-        if (drawRoundedButton(addButton, ctx().localizeText(GameText::FindFriendsTitle).c_str())) {
+        if (drawRoundedButton(addButton, ctx().localizeText(GameText::FindFriendsTitle).c_str(), UiSound::Open)) {
             ctx().findFriendsWindow.show();
         }
         const auto botButton
             = r::Rectangle{addButton.x, bounds.y + bounds.height + addButtonGap, addButton.width, addButton.height};
         if (withGuiState(STATE_DISABLED, not canAddBot(), [&] {
-                return drawRoundedButton(botButton, ctx().localizeText(GameText::AddBot).c_str());
+                return drawRoundedButton(botButton, ctx().localizeText(GameText::AddBot).c_str(), UiSound::AddBot);
             })) {
             sendAddBot();
         }
@@ -12205,6 +12288,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 drawRowAvatar(request, centerY, false, panelFill);
                 GuiLabel({nameX, rowTop, secondButton.x - nameX - pad * 0.5f, rowH}, request.name.c_str());
                 if (drawAcceptFriendRequestButton(button, isMouse)) {
+                    playSound(UiSound::Confirm);
                     sendFriendRequestReply(request.id, true);
                 } else if (
                     drawPanelFriendRequestButton(
@@ -12503,6 +12587,7 @@ auto drawFindFriendsWindow() -> void
         window.firstRow = 0;
         window.clearRequestMotion();
         if (std::size(trimmed) >= MinSearchIdLength) {
+            if (isEnter) { playSound(UiSound::Press); }
             window.sentQuery = window.query.text;
             sendSearchUsers(window.query.text);
         } else {
@@ -12612,12 +12697,14 @@ auto drawFindFriendsWindow() -> void
                 drawStatus(GameText::FriendMark, list.x + list.width);
             } else if (relation == UserRelation::RELATION_REQUEST_RECEIVED) {
                 if (drawAcceptFriendRequestButton(button, isMouse) and isClicked) {
+                    playSound(UiSound::Confirm);
                     sendFriendRequestReply(user.id, true);
                 }
             } else {
                 const auto wasPending = relation == UserRelation::RELATION_REQUEST_SENT;
                 auto pending = wasPending;
                 if (isClicked) {
+                    playSound(wasPending ? UiSound::Cancel : UiSound::Send);
                     if (wasPending) {
                         if (sendCancelFriendRequest(user.id)) { pending = false; }
                     } else if (sendFriendRequest(user.id, user.name)) {
@@ -14004,7 +14091,7 @@ auto drawOfferDeclineOption(const float top, bool& checked) -> void
     const auto row = r::Rectangle{(VirtualW - width) * 0.5f, top, width, rowH};
     const auto box = r::Rectangle{row.x + pad, row.y + (rowH - boxSide) * 0.5f, boxSide, boxSide};
     const auto state = guiButtonState(row);
-    if (roundedWindowUi::withoutGuiPaint([&] { return GuiButton(row, nullptr) != 0; })) { checked = not checked; }
+    if (roundedWindowUi::withoutGuiPaint([&] { return GuiButton(row, nullptr) != 0; })) { toggleControl(checked); }
 
     const auto offset = 3 * static_cast<int>(state);
     const auto disabled = state == STATE_DISABLED;
@@ -14072,6 +14159,7 @@ auto drawOfferButton() -> void
             });
         }
         const auto handleOffer = [&](Offer offer) {
+            playSound(offer == Offer::OFFER_ACCEPTED ? UiSound::Confirm : UiSound::Cancel);
             const auto declineForDeal = offer == Offer::OFFER_DECLINED and canDeclineForDeal and popUp.declineForDeal;
             if (not sendMakeOffer(offer, 0, declineForDeal) or isPractice() or declineForDeal) { return; }
             saveOfferUndo();
@@ -14081,7 +14169,7 @@ auto drawOfferButton() -> void
         };
         const auto answer = [&](const float x, const std::string& text, const bool disabled = false) {
             return withGuiState(STATE_DISABLED, actionsBlocked or disabled, [&] {
-                return drawRoundedButton({x, buttonY, acceptDeclineW, answerH}, text.c_str());
+                return drawRoundedButtonInput({x, buttonY, acceptDeclineW, answerH}, text.c_str());
             });
         };
         if (answer(acceptX, textAccept, canDeclineForDeal and popUp.declineForDeal)) {
@@ -14112,6 +14200,7 @@ auto drawOfferButton() -> void
         const auto maxOfferText = upperText(currentOfferText(
             ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{maxTricks} : std::nullopt));
         if (isSceneKeyPressed(KEY_ESCAPE)) {
+            playSound(UiSound::Close);
             ctx().offerButton.isVisible = false;
             return;
         }
@@ -14135,13 +14224,16 @@ auto drawOfferButton() -> void
                 withGuiState(STATE_DISABLED, isPractice() and actionsBlocked, [&] {
                     drawRoundedToggle(cell, std::to_string(i).c_str(), toggled);
                 });
-                if (not selected and toggled) { toggleIndex = i; }
+                if (not selected and toggled) {
+                    playSound(UiSound::Select);
+                    toggleIndex = i;
+                }
                 cell.x += cell.width + togglePad;
             }
             ctx().offerButton.selectedTricks = std::clamp(toggleIndex, 0, maxTricks);
         }
         const auto sent = withGuiState(STATE_DISABLED, actionsBlocked, [&] {
-            return drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str());
+            return drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str(), UiSound::Send);
         });
         if (sent) {
             const auto tricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
@@ -14936,6 +15028,7 @@ auto drawBiddingMenu() -> void
                     pctColor);
             }
             if (clicked and (state != STATE_DISABLED)) {
+                playSound(bid == PREF_PASS ? UiSound::Pass : UiSound::Bid);
                 sendBid(std::string{bid}, finalBid, rank);
                 return;
             }
@@ -15109,6 +15202,7 @@ auto drawWhistingOrMiserMenu() -> void
             return std::string{choice};
         });
         if (not sendWhisting(serverChoice)) { return; }
+        playSound(serverChoice == PREF_PASS ? UiSound::Pass : UiSound::Whist);
         auto& player = ctx().myPlayer();
         const auto decisionId = showSeatDecision(player, SeatDecision::Kind::Whist, serverChoice);
         ctx().gameInput.undo.insert_or_assign(
@@ -15195,6 +15289,7 @@ auto drawHowToPlayMenu() -> void
         [&](auto buttonName) {
             const auto choice = std::string{localizeText(buttonName, GameLang::English)};
             if (not sendHowToPlay(choice)) { return; }
+            playSound(UiSound::Select);
             ctx().gameInput.undo.insert_or_assign(
                 "HowToPlay", [before = ctx().howToPlay, ownChoice = ctx().myPlayer().howToPlayChoice] {
                     ctx().howToPlay = before;
@@ -16017,6 +16112,7 @@ auto drawToolbarButton(
     const int index,
     const char* icon,
     const GameText tooltip,
+    const UiSound sound,
     const auto onClick,
     bool isBottom = true,
     bool isRight = true) -> void
@@ -16026,7 +16122,7 @@ auto drawToolbarButton(
         ctx().tooltip = ctx().localizeText(tooltip);
     }
     withGuiFont(ctx().fontAwesome, [&] {
-        if (drawRoundedButton(bounds, icon)) { onClick(); }
+        if (drawRoundedButton(bounds, icon, sound)) { onClick(); }
     });
 }
 
@@ -16113,21 +16209,24 @@ auto drawGamePause() -> void
     }
     const auto clicked = withGuiState(STATE_DISABLED, not available, [&] {
         return withGuiState(STATE_PRESSED, isPaused and available, [&] {
-            return withGuiFont(ctx().fontAwesome, [&] { return drawRoundedButton(button, PauseIcon); });
+            return withGuiFont(ctx().fontAwesome, [&] { return drawRoundedButtonInput(button, PauseIcon); });
         });
     });
     if (r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
         const auto pressed = std::exchange(pause.pressedId, std::nullopt);
         // released where it was pressed: the notice, or the button
         const auto released = pause.isNoticePressed ? available and pointsAtNotice : clicked and pointsAtButton;
-        if (released and pressed == pause.id) { sendGamePauseRequest(pause.id); }
+        if (released and pressed == pause.id) {
+            playSound(switchSound(isPaused));
+            sendGamePauseRequest(pause.id);
+        }
     }
 }
 
 auto drawMenuButton(auto& menu, const int pos, const char* icon, const GameText tooltip) -> void
 {
     withGuiState(STATE_PRESSED, menu.isVisible, [&] {
-        drawToolbarButton(pos, icon, tooltip, [&] { menu.isVisible = not menu.isVisible; });
+        drawToolbarButton(pos, icon, tooltip, menuSound(menu.isVisible), [&] { menu.isVisible = not menu.isVisible; });
     });
 }
 
@@ -16161,6 +16260,7 @@ auto drawFullScreenButton() -> void
             mode == Fullscreen::None ? GameText::ToolbarEnterFullscreen
                 : isBrowser          ? GameText::ToolbarBrowserFullscreen
                                      : GameText::ToolbarExitFullscreen,
+            menuSound(mode != Fullscreen::None),
             [&] {
                 if (mode == Fullscreen::Page) {
                     EM_ASM({ document.exitFullscreen().catch(function(){}); });
@@ -16177,10 +16277,12 @@ auto drawSettingsButton() -> void
 {
     auto& menu = ctx().settingsMenu;
     auto& profile = ctx().profileWindow;
-    withGuiState(STATE_PRESSED, menu.isVisible or profile.isVisible, [&] {
-        drawToolbarButton(2, SettingsIcon, GameText::ToolbarSettings, [&] {
+    const auto state = profile.isVisible and profile.isPending() ? STATE_DISABLED : STATE_PRESSED;
+    const auto isOpen = menu.isVisible or profile.isVisible;
+    withGuiState(state, isOpen, [&] {
+        drawToolbarButton(2, SettingsIcon, GameText::ToolbarSettings, menuSound(isOpen), [&] {
             if (profile.isVisible) {
-                if (not profile.isPending()) { profile.hide(); }
+                profile.hide();
             } else {
                 menu.isVisible = not menu.isVisible;
             }
@@ -16205,9 +16307,10 @@ auto drawPhrasesButton() -> void
     const auto isSittingOut = isDealer(ctx().myPlayerId);
     withGuiState(STATE_DISABLED, isSittingOut, [&] {
         withGuiState(STATE_PRESSED, not isSittingOut and ctx().phrasesMenu.isVisible, [&] {
-            drawToolbarButton(5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, [&] {
-                ctx().phrasesMenu.isVisible = not ctx().phrasesMenu.isVisible;
-            });
+            drawToolbarButton(
+                5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, menuSound(ctx().phrasesMenu.isVisible), [&] {
+                    ctx().phrasesMenu.isVisible = not ctx().phrasesMenu.isVisible;
+                });
         });
     });
     if (isSittingOut
@@ -16237,6 +16340,7 @@ auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
                     index,
                     HandshakeIcon,
                     GameText::DownThree,
+                    UiSound::Open,
                     [&] {
                         ctx().talonDiscardPopUp.isVisible = true;
                         ctx().talonDiscardPopUp.isDownThreeTricks = true;
@@ -16267,8 +16371,9 @@ auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
     });
     withGuiState(STATE_DISABLED, reason != GameText::None, [&] {
         withGuiState(STATE_PRESSED, reason == GameText::None and button.isVisible, [&] {
-            drawToolbarButton(
-                index, HandshakeIcon, GameText::ToolbarMakeOffer, [&] { button.isVisible = not button.isVisible; });
+            drawToolbarButton(index, HandshakeIcon, GameText::ToolbarMakeOffer, menuSound(button.isVisible), [&] {
+                button.isVisible = not button.isVisible;
+            });
         });
     });
     if (reason != GameText::None
@@ -16286,7 +16391,7 @@ auto drawLogoutButton() -> void
     const auto mode = currentLogoutMode();
     if (mode == LogoutMode::AbandonGame and ctx().isGameOver) {
         withGuiState(STATE_DISABLED, isPractice() and not lobbyActionAvailable(), [&] {
-            drawToolbarButton(1, AbandonGameIcon, GameText::ToolbarReturnToLobby, returnToLobby, false);
+            drawToolbarButton(1, AbandonGameIcon, GameText::ToolbarReturnToLobby, UiSound::Close, returnToLobby, false);
         });
         return;
     }
@@ -16300,6 +16405,7 @@ auto drawLogoutButton() -> void
                 isLeavingPractice                     ? GameText::ToolbarLeavePractice
                     : mode == LogoutMode::AbandonGame ? GameText::ToolbarAbandonGame
                                                       : GameText::ToolbarLogOut,
+                UiSound::Open,
                 [&] {
                     ctx().logoutMessage.isVisible = true;
                     ctx().logoutMessage.mode = mode;
@@ -16317,6 +16423,7 @@ auto drawStatButton() -> void
         3,
         StatIcon,
         GameText::ToolbarStatistics,
+        UiSound::Open,
         [&] {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
@@ -16378,6 +16485,7 @@ auto drawVoiceButton() -> void
         1,
         muted ? VoiceOffIcon : VoiceOnIcon,
         muted ? GameText::ToolbarUnmuteVoice : GameText::ToolbarMuteVoice,
+        switchSound(muted),
         [&] { toggleVoice(); },
         false,
         false);
@@ -16391,6 +16499,7 @@ auto drawMicButton() -> void
             2,
             muted ? MicOffIcon : MicOnIcon,
             muted ? GameText::ToolbarUnmuteMic : GameText::ToolbarMuteMic,
+            switchSound(muted),
             [&] { toggleMic(); },
             false,
             false);
@@ -16405,6 +16514,7 @@ auto drawVoiceVolumeButton() -> void
             VoiceToolbarButtons,
             VoiceVolumeIcon,
             GameText::VoiceVolume,
+            menuSound(menu.isVisible),
             [&] {
                 if (menu.isVisible) {
                     menu.hide();
@@ -16710,7 +16820,7 @@ auto label(
     const bool isHovered, const r::Rectangle& row, const GameText text, bool& isOn, const bool isEnabled) -> bool
 {
     const auto clicked = isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
-    if (clicked) { isOn = not isOn; }
+    if (clicked) { toggleControl(isOn); }
     constexpr auto w = 52.f;
     constexpr auto h = 28.f;
     const auto middleY = row.y + row.height * 0.5f;
@@ -16788,7 +16898,7 @@ auto drawChrome(
 {
     const auto close = closeRect({box.x, box.y}, box.width);
     const auto isHovered = buttonMode == CloseButton::Enabled and hovered(id, close);
-    if (isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) { return true; }
+    if (withClickSound(isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON), UiSound::Close)) { return true; }
 
     const auto palette = colors ? *colors : currentPalette();
     paintChrome(box, palette);
@@ -16828,7 +16938,7 @@ auto drawBackButton(const WindowId id, const r::Rectangle& box, const bool isEna
     smooth::line({x + 4.f, y - 7.f}, {x - 3.f, y}, 2.5f, button.text);
     smooth::line({x - 3.f, y}, {x + 4.f, y + 7.f}, 2.5f, button.text);
     if (isHovered) { ctx().tooltip = ctx().localizeText(GameText::ToolbarSettings); }
-    return isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    return withClickSound(isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON), UiSound::Close);
 }
 
 } // namespace roundedWindowUi
@@ -16852,15 +16962,18 @@ auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const
     const auto isMic = playerId == ctx().myPlayerId;
     const auto muted = isMic ? ctx().microphone.isMuted : ctx().voice.isMuted;
     const auto hovered = not muted and ownsPointer and mouse.CheckCollision(track);
-    if (hovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer = playerId; }
+    // Show the effective level without overwriting the setting restored on unmute.
+    auto value = muted ? 0 : isMic ? voiceMicVolume() : voicePeerVolume(playerId);
+    if (hovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        menu.draggedPlayer = playerId;
+        menu.volumeAtPress = value;
+    }
     const auto& windows = ctx().windows;
     // A drag stays on its player even if a peer above it disconnects or the pointer leaves the window.
     const auto dragging = not muted
         and menu.draggedPlayer == playerId
         and windows.isLeftGestureActive
         and windows.leftPressOwner == WindowId::VoiceVolume;
-    // Show the effective level without overwriting the setting restored on unmute.
-    auto value = muted ? 0 : isMic ? voiceMicVolume() : voicePeerVolume(playerId);
     if (dragging) {
         const auto nextValue = static_cast<int>(std::lround(std::clamp((mouse.x - left) / width, 0.f, 1.f) * 100.f));
         if (nextValue != value) {
@@ -16870,6 +16983,9 @@ auto drawVoiceVolumeRow(const r::Rectangle& row, const PlayerId& playerId, const
             } else {
                 setVoicePeerVolume(playerId, value);
             }
+        }
+        if (value != menu.volumeAtPress and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)) {
+            playSound(UiSound::Select);
         }
     }
 
@@ -16981,6 +17097,7 @@ auto drawLadderButton() -> void
             LadderMenu::ToolbarIndex,
             LadderIcon,
             GameText::ToolbarLadder,
+            menuSound(ctx().ladderMenu.isVisible),
             [&] {
                 ctx().ladderMenu.isVisible = not ctx().ladderMenu.isVisible;
                 if (ctx().ladderMenu.isVisible) { sendLadderStandingsRequest(); }
@@ -17227,17 +17344,20 @@ auto drawPhrasesMenu() -> void
             palette.background,
             ctx().localizeText(GameText::PhrasesFieldHint));
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
+            const auto previous = activeIndex;
             drawList(
                 {phrasesListView.x, phrasesListView.y, PhrasesMenu::ListViewW, phrasesListViewH},
                 joinedPhrases,
                 scrollIndex,
                 activeIndex);
+            if (activeIndex != previous and not joinedPhrases.empty()) { playSound(UiSound::Select); }
             withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
-                const auto sent = drawRoundedButton(sendButton, sendText.c_str());
+                const auto sent = drawRoundedButtonInput(sendButton, sendText.c_str());
                 if (sent) {
                     auto text
                         = hasPhrase ? std::string{phrases[static_cast<std::size_t>(activeIndex)]} : std::string{typed};
                     if (not std::empty(text)) {
+                        playSound(UiSound::Send);
                         sendSpeechBubble(text);
                         menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
                         menu.isSendButtonActive = false;
@@ -17397,7 +17517,7 @@ constexpr auto SchemeListH = static_cast<float>(SchemeRows * SchemeStep + 2 * Sc
     const auto y = box.y + box.height * 0.5f;
     smooth::line({x - 4.f, y - 6.f}, {x + 2.f, y}, 2.5f, button.text);
     smooth::line({x + 2.f, y}, {x - 4.f, y + 6.f}, 2.5f, button.text);
-    return isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
+    return withClickSound(isHovered and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON), UiSound::Open);
 }
 
 } // namespace settingsUi
@@ -17441,7 +17561,7 @@ auto drawSettingsMenu() -> void
     const auto langChoice = drawChoices(drawPanel(lang, GameText::Language, palette), langs, menu.langIdSelect);
     const auto schemeChoice = drawSchemeList(
         drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
-    // the deck, the time of day and the sound effects are of the game: disabled until a player logs in, as PROFILE is
+    // the deck and the time of day are of the game: disabled until a player logs in, as PROFILE is
     const auto deckChoice = drawChoices(
         drawPanel(deck, GameText::Deck, palette),
         decks,
@@ -17469,7 +17589,7 @@ auto drawSettingsMenu() -> void
             saveToLocalStorage("show_time_of_day", "false");
         }
     }
-    if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects, isLoggedIn)) {
+    if (drawSwitch(soundRow, GameText::SoundEffects, menu.soundEffects)) {
         if (menu.soundEffects) {
             removeFromLocalStorage("sound_effects");
         } else {
@@ -17512,14 +17632,17 @@ auto drawSettingsMenu() -> void
     const auto showProfile = drawProfileButton(profile, ctx().isLoggedIn);
     // Apply choices once the window has been drawn, so all its labels use the same language for the frame.
     if (langChoice != menu.langIdSelect) {
+        playSound(UiSound::Select);
         loadLang(localizeText(langs[static_cast<std::size_t>(langChoice)], GameLang::English));
         updateScoreboardTable();
     }
     if (schemeChoice != menu.colorSchemeIdSelect) {
+        playSound(UiSound::Select);
         loadColorScheme(localizeText(Schemes[static_cast<std::size_t>(schemeChoice)].first, GameLang::English));
         setDefaultFont();
     }
     if (deckChoice != menu.deckIdSelect) {
+        playSound(UiSound::Select);
         loadDeck(localizeText(decks[static_cast<std::size_t>(deckChoice)], GameLang::English));
     }
 
@@ -20072,7 +20195,10 @@ auto beginWindowFrame() -> void
     });
     if (r::Keyboard::IsKeyPressed(KEY_ESCAPE)) {
         for (const auto id : stack.order | rv::reverse) {
-            if (const auto& window = windowEntry(id); window.close and window.isOpen() and window.close()) { break; }
+            if (const auto& window = windowEntry(id); window.close and window.isOpen() and window.close()) {
+                playSound(UiSound::Close);
+                break;
+            }
         }
     }
     const auto mouse = r::Mouse::GetPosition();
