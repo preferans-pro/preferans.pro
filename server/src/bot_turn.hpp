@@ -541,7 +541,20 @@ struct Turn {
             // the deals of the forecast
             const auto someoneBid
                 = std::ranges::any_of(turn.bids, [](const auto& b) { return not b.empty() and b != PREF_PASS; });
-            const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
+            const auto unanswered = std::ranges::count_if(std::views::iota(0, Seats), [&](const int s) {
+                return s != turn.seat and turn.bids[static_cast<std::size_t>(s)].empty();
+            });
+            const auto openingChance
+                = unanswered == 1 and tuning.allPassChanceLast >= 0.0 ? tuning.allPassChanceLast : tuning.allPassChance;
+            const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : openingChance;
+            // the price of the highest bid of the others, which a pass leaves them to play
+            auto othersPrice = 0;
+            for (auto s = 0; s < Seats; ++s) {
+                const auto& bid = turn.bids[static_cast<std::size_t>(s)];
+                if (s == turn.seat or bid.empty() or bid == PREF_PASS) { continue; }
+                const auto c = parseContract(bid);
+                if (c.level >= 6 or c.level == Miser) { othersPrice = std::max(othersPrice, price(c)); }
+            }
             const auto opening = tuning.openingPass != 0.0 and not someoneBid and not othersPassed;
             const auto contested = tuning.contestedPass != 0.0 ? contestedPass(turn.bids, turn.seat, turn.forehand)
                                                                : std::optional<ContestedPass>{};
@@ -582,7 +595,7 @@ struct Turn {
             }
             const auto allPassValue = forecast.allPass / std::max(1, forecast.samples);
             const auto passValue = contested                         ? pass.value()
-                : someoneBid                                         ? 0.0
+                : someoneBid                                         ? tuning.contestedPassPerPrice * othersPrice
                 : opening and openingStats.samples >= MinPassSamples ? openingStats.mean()
                 : opening ? openingFallback(turn.bids, turn.seat, allPassValue)
                           : allPassChance * allPassValue;
@@ -737,7 +750,15 @@ struct Turn {
                 : partnerChoice.empty()                                 ? std::nullopt
                                                                         : std::optional{parseWhist(partnerChoice)};
             const auto forecast = forecastDefence(
-                turn.hand, turn.seat, turn.declarer, turn.forehand, turn.contract, turn.talon, budget, turn.seed);
+                turn.hand,
+                turn.seat,
+                turn.declarer,
+                turn.forehand,
+                turn.contract,
+                turn.talon,
+                budget,
+                turn.seed,
+                partnerWhist);
             // the legal answers that follow a first defender's pass, or a half-whist, are in the values
             // (`defenceChoices`)
             const auto value

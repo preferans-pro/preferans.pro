@@ -73,14 +73,22 @@ struct Tuning {
     double claimFloor = 0.005;
     // The changes of the layouts and the auction, each switchable so that the arena can measure it against `main` (0:
     // the bots as before them, unless said otherwise). `uniformLayouts`: exact uniform layouts and `claimFloor` (0: the
-    // shuffled dealing and the hard rejection of 300 tries). `anyStrainClaims`: a bid tells strength in its suit (0)
-    // or in the best strain (1). `allPassForecast`: an all-pass deal in the forecast of a bid is valued by the solver capped at five
+    // shuffled dealing and the hard rejection of 300 tries). `anyStrainClaims`: a bid tells strength in its suit (0),
+    // in the best strain (1), or in some contract that ranks at least as high as the bid (2: the next level in a lower
+    // strain). `allPassForecast`: an all-pass deal in the forecast of a bid is valued by the solver capped at five
     // tricks with the rest shared (0), by the rollout of three independent players (1), or by the solver uncapped (2);
     // 1 by default. `downThreeFloor`: a plain bid is worth at least going down three (1 by default).
     double uniformLayouts = 0.0;
     double anyStrainClaims = 0.0;
     double allPassForecast = 1.0;
     double downThreeFloor = 1.0;
+    // A pass over another's bid is worth this many times the price of the highest bid of the others (0: nothing, as on
+    // `main`); and the chance of an all-pass deal when one opponent has yet to speak (below 0: `allPassChance`)
+    double contestedPassPerPrice = 0.0;
+    double allPassChanceLast = -1.0;
+    // A defender reads the other defender's public answer: a whist claims a hand of at least the strength a whister
+    // needs less this margin, a pass or a half-whist at most that strength plus it (0: nothing is read, as on `main`)
+    double partnerWhistClaims = 0.0;
     // The trials of the talon (`bot_talon.hpp`), off by default: the bots decide as they did when these are 0.
     double talonAuction = 0.0; // 1: a bid is worth the best action after the talon, averaged over the talons
     double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
@@ -136,6 +144,11 @@ struct Claim {
     // the suit a bid names is only the next rung and tells nothing of the cards in it; the contract is named in the
     // declaration, whose claim keeps its suit.
     bool anyStrain = false;
+    // With `anyStrain`: a bid is a floor of the auction, so the bidder may hold any contract that ranks at least as
+    // high: the same level in a strain not below the one named, or the next level in a lower strain
+    bool ranked = false;
+    // and no more than this strength (in `trump`): a defender who passed or half-whisted has no hand to whist with
+    double atMost = std::numeric_limits<double>::infinity();
 };
 
 // What a seat knows about where the cards are, for dealing the others: the slots are the three hands and the rest (the
@@ -178,7 +191,18 @@ inline constexpr auto MaxClaimDraws = 400;
 [[nodiscard]] inline auto keeps(const Claim& claim, const Cards dealt) -> bool
 {
     const auto hand = dealt | claim.played;
-    if (not claim.anyStrain) { return strength(hand, claim.trump) >= claim.atLeast; }
+    if (not claim.anyStrain) {
+        const auto value = strength(hand, claim.trump);
+        return value >= claim.atLeast and value <= claim.atMost;
+    }
+    if (claim.ranked) {
+        // the order of the strains in the auction: spades, clubs, diamonds, hearts, no trump
+        const auto rank = [](const int trump) { return trump == NoSuit ? 4 : trump == 2 ? 3 : trump == 3 ? 2 : trump; };
+        return std::ranges::any_of(std::array{NoSuit, 0, 1, 2, 3}, [&](const int trump) {
+            const auto higher = rank(trump) < rank(claim.trump) ? 1.0 : 0.0;
+            return strength(hand, trump) >= claim.atLeast + higher;
+        });
+    }
     return std::ranges::any_of(
         std::array{NoSuit, 0, 1, 2, 3}, [&](const int trump) { return strength(hand, trump) >= claim.atLeast; });
 }
@@ -196,7 +220,8 @@ inline constexpr auto MaxClaimDraws = 400;
                  .trump = contract.trump,
                  .atLeast = contract.level - tuning.bidSlack,
                  .played = 0,
-                 .anyStrain = tuning.anyStrainClaims != 0.0});
+                 .anyStrain = tuning.anyStrainClaims != 0.0,
+                 .ranked = tuning.anyStrainClaims == 2.0});
         }
     }
     return claims;
@@ -588,8 +613,11 @@ struct Play {
 inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
 
 // Whether a whister whists, as the bots guess it of the others: with about the tricks the whisters need
+[[nodiscard]] inline auto whistStrength(const int level) -> double
+{ return (level == 6 ? 2.0 : level == 7 ? 1.5 : 1.0) + tuning.whistShift; }
+
 [[nodiscard]] inline auto wouldWhist(const double handStrength, const int level) -> bool
-{ return handStrength >= (level == 6 ? 2.0 : level == 7 ? 1.5 : 1.0) + tuning.whistShift; }
+{ return handStrength >= whistStrength(level); }
 
 // What the deal is worth to each seat when the declarer `seat` takes `tricks` of `contract`, played out in a sampled
 // deal: the defenders whist as their cards suggest, except at six spades where both must whist. They share their tricks
@@ -824,7 +852,8 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     const Contract contract,
     const Cards talon, // shown to everyone, or none
     const Budget& budget,
-    const std::uint64_t seed) -> WhistForecast
+    const std::uint64_t seed,
+    const std::optional<Whist> partnerSaid = std::nullopt) -> WhistForecast
 {
     auto forecast = WhistForecast{};
     const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
@@ -841,6 +870,17 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     if (contract.level >= 6) {
         knowledge.claims.push_back(
             {.seat = declarer, .trump = contract.trump, .atLeast = contract.level - tuning.declarerSlack, .played = 0});
+    }
+    // what the other defender's answer tells of their hand (`Tuning::partnerWhistClaims`)
+    if (const auto margin = tuning.partnerWhistClaims;
+        margin > 0.0 and partnerSaid and contract.level >= 6 and contract.level <= 9) {
+        const auto needed = whistStrength(contract.level);
+        auto claim = Claim{.seat = static_cast<int>(partner), .trump = contract.trump, .atLeast = needed - margin};
+        if (*partnerSaid != Whist::Whist) {
+            claim.atLeast = -std::numeric_limits<double>::infinity();
+            claim.atMost = needed + margin;
+        }
+        knowledge.claims.push_back(claim);
     }
     auto rng = std::mt19937_64{seed};
     auto& solver = thisThreadSolver();

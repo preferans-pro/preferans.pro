@@ -474,6 +474,75 @@ TEST_CASE("the bots deal the unseen cards exactly uniformly over what is possibl
     }
 }
 
+TEST_CASE("a defender reads the other defender's answer", "[bot]")
+{
+    // seat 1 defends 7♥ of seat 0; seat 2 has answered. With a margin of 0.5, a pass or a half-whist leaves the partner
+    // at most the strength a whister needs plus 0.5, a whist at least that strength less 0.5.
+    const auto restore = TuningScope{};
+    const auto seven = Contract{.level = 7, .trump = 2};
+    const auto hand = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "7_of_spades",
+         "8_of_clubs",
+         "9_of_clubs",
+         "7_of_diamonds",
+         "8_of_diamonds",
+         "9_of_diamonds",
+         "7_of_hearts",
+         "8_of_hearts"});
+    const auto forecastOf = [&](const std::optional<Whist> said) {
+        return forecastDefence(hand, 1, 0, 0, seven, 0, Budget{.maxSamples = 40, .minSamples = 40}, 3, said);
+    };
+    const auto needed = whistStrength(7);
+    tuning.partnerWhistClaims = 0.0;
+    const auto free = forecastOf(Whist::Pass);
+    REQUIRE(std::size(free.samples) == 40);
+    CHECK(std::ranges::any_of(free.samples, [&](const DefenceSample& s) { return s.partner > needed + 0.5; }));
+    tuning.partnerWhistClaims = 0.5;
+    for (const auto said : {Whist::Pass, Whist::HalfWhist}) {
+        const auto weak = forecastOf(said);
+        REQUIRE(std::size(weak.samples) == 40);
+        CHECK(std::ranges::all_of(weak.samples, [&](const DefenceSample& s) { return s.partner <= needed + 0.5; }));
+    }
+    const auto strong = forecastOf(Whist::Whist);
+    REQUIRE(std::size(strong.samples) == 40);
+    CHECK(std::ranges::all_of(strong.samples, [&](const DefenceSample& s) { return s.partner >= needed - 0.5; }));
+    // nothing is read before the partner answers
+    const auto unanswered = forecastOf(std::nullopt);
+    CHECK(std::ranges::any_of(unanswered.samples, [&](const DefenceSample& s) { return s.partner > needed + 0.5; }));
+}
+
+TEST_CASE("a bid claims a contract that ranks at least as high as itself", "[bot]")
+{
+    // 6♥ with a bidder's slack of 2.5: 3.5 in hearts or no trump, 4.5 in spades, clubs or diamonds (7♠ is the lowest
+    // contract of those suits that ranks above 6♥)
+    const auto restore = TuningScope{};
+    tuning.bidSlack = 2.5;
+    const auto claimOf = [](const double mode) {
+        tuning.anyStrainClaims = mode;
+        return bidClaims({"", PREF_SIX PREF_HEART, ""}, 0).front();
+    };
+    const auto fourSpades = cards({"ace_of_spades", "king_of_spades", "queen_of_spades", "9_of_spades"});
+    const auto fiveSpades = fourSpades | cards({"8_of_spades"});
+    const auto fourHearts = cards({"ace_of_hearts", "king_of_hearts", "queen_of_hearts", "9_of_hearts"});
+    REQUIRE(strength(fourSpades, 0) == Catch::Approx(4.0));
+    REQUIRE(strength(fiveSpades, 0) == Catch::Approx(5.0));
+    REQUIRE(strength(fourHearts, 2) == Catch::Approx(4.0));
+    // as on `main`: the suit of the bid
+    CHECK_FALSE(keeps(claimOf(0.0), fourSpades));
+    CHECK_FALSE(keeps(claimOf(0.0), fiveSpades));
+    CHECK(keeps(claimOf(0.0), fourHearts));
+    // the best strain at the level of the bid
+    CHECK(keeps(claimOf(1.0), fourSpades));
+    CHECK(keeps(claimOf(1.0), fiveSpades));
+    CHECK(keeps(claimOf(1.0), fourHearts));
+    // a contract that ranks at least as high: spades need the next level
+    CHECK_FALSE(keeps(claimOf(2.0), fourSpades));
+    CHECK(keeps(claimOf(2.0), fiveSpades));
+    CHECK(keeps(claimOf(2.0), fourHearts));
+}
+
 TEST_CASE("the claims of the bots weigh the layouts, and are observable", "[bot]")
 {
     // a change measured against `main`: on for this test
