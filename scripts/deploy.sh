@@ -37,7 +37,8 @@ Build a WSS release, upload it and install/update it on an Ubuntu 24.04 x86_64
 VPS (apt, nginx, certbot, native systemd services). The first run needs sudo
 (with a password); later routine runs need no password.
 Ports 80, 443 and 8080 must be open in the firewall (not changed here); old
-releases and backups are never deleted.
+releases and backups are never deleted. After a successful preferans.pro deploy,
+changed public web pages are submitted to IndexNow (non-fatal).
 
   SSH_DESTINATION   user@host or an ssh alias (default: $PREFERANS_DEPLOY_SSH)
   VPS_DEPLOY_DIR    absolute path (default: $PREFERANS_DEPLOY_DIR or /srv/preferans)
@@ -269,6 +270,7 @@ build_archive() {
     fi
     local commit protobuf_commit
     commit=$(git rev-parse HEAD)
+    deploy_commit=$commit
     protobuf_commit=$(git rev-parse HEAD:common/deps/protobuf)
     release="${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)"
 
@@ -292,6 +294,20 @@ build_archive() {
     archive=$work/$release.tar.gz
     tar --owner=0 --group=0 --numeric-owner -C "$rel" -czf "$archive" .
     log "Release $release ($(du -h "$archive" | cut -f1))"
+}
+
+# After a production deploy succeeds: notify IndexNow if any public web page changed. Never fails the deploy.
+notify_indexnow() {
+    local root=$1 prev=$2 cur=$3
+    [[ $domain == preferans.pro ]] || return 0
+    local -a args=()
+    if [[ $prev =~ ^[0-9a-f]{40}$ ]]; then
+        args=(--since "$prev" --to "$cur")
+    fi
+    log "Checking IndexNow"
+    if ! python3 "$root/tools/indexnow.py" ${args[@]+"${args[@]}"}; then
+        log "Warning: IndexNow notification failed; the release is live. Run manually: python3 tools/indexnow.py${args:+ ${args[*]}}"
+    fi
 }
 
 # --backup-dir: validates the backups and makes a private snapshot of them in $work (nothing is changed in the
@@ -369,7 +385,7 @@ local_main() {
     local positional=()
     domain=${PREFERANS_PUBLIC_HOST:-preferans.pro}
     email=${PREFERANS_ACME_EMAIL:-}
-    provision=0 reset=0 backup_dir= backup_given=0
+    provision=0 reset=0 backup_dir= backup_given=0 deploy_commit=
     while (( $# )); do
         case $1 in
             -h|--help) usage; exit 0 ;;
@@ -411,8 +427,15 @@ local_main() {
     (( reset )) || build_archive "$root" "$work"
 
     log "Uploading to $vps"
-    local made
-    made=$(ssh "$vps" 'mktemp -d /tmp/preferans-upload.XXXXXXXXXX')
+    local made prev_commit=
+    if (( reset )); then
+        made=$(ssh "$vps" 'mktemp -d /tmp/preferans-upload.XXXXXXXXXX')
+    else
+        local prep
+        # shellcheck disable=SC2029
+        prep=$(ssh "$vps" "d=\$(mktemp -d /tmp/preferans-upload.XXXXXXXXXX) && printf '%s\n' \"\$d\" && { head -n 1 -- '$base/current/RELEASE' 2>/dev/null || true; }")
+        { IFS= read -r made; IFS= read -r prev_commit || true; } <<< "$prep"
+    fi
     [[ $made =~ ^/tmp/preferans-upload\.[A-Za-z0-9]{10}$ ]] || die "Unexpected remote temp directory: refusing to use or remove it."
     remote_tmp=$made
     local envs
@@ -443,6 +466,7 @@ local_main() {
     log "Installing on $vps"
     # shellcheck disable=SC2029
     ssh -t "$vps" "$cmd"
+    (( reset )) || notify_indexnow "$root" "$prev_commit" "$deploy_commit"
 }
 
 # ---------------------------------------------------------------- VPS

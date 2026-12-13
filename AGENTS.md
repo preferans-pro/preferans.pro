@@ -272,9 +272,10 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
 - **Web pages** (`client/web/`): a new page goes into `sitemap.xml` with its hreflang set, and a change of the rules
   of the game goes into all three rules pages (`ru/rules/`, `ua/rules/`, `en/rules/`); `tests/test_web.py` checks
   them. A sitemap entry has a `<lastmod>`, changed only when what the page says changes; links to the game are
-  `/#lang=<language>&signup`, never a query (`robots.txt` has a `Clean-param` for the older ones). After a deploy that
-  changes them, `python3 tools/indexnow.py` tells Bing and Yandex (its key is
-  `client/web/<key>.txt`).
+  `/#lang=<language>&signup`, never a query (`robots.txt` has a `Clean-param` for the older ones). When `scripts/deploy.sh`
+  deploys to `preferans.pro`, it automatically runs `tools/indexnow.py --since` to notify Bing and Yandex if any
+  public web page changed (its key is `client/web/<key>.txt`); `tools/indexnow.py` also works manually (both in a
+  checkout and in a deployed VPS release) and supports `--since` and `--dry-run`.
 - **Cookies**: the client mirrors the login into the cookies `preferans_player_id` and `preferans_auth_token`
   (cookies, unlike the local storage, are shared across ports), which Prefbuff authenticates the viewer by: keep the
   names in sync.
