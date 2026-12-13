@@ -66,6 +66,19 @@ struct Tuning {
     double bidSlack = 2.5; // a bidder of a contract has the strength of its level less this
     double declarerSlack = 0.5; // the declarer has the strength of the contract less this (1.5 before the arena)
     double whistShift = 0.0; // added to the strength a defender needs to whist
+    // The strength a defender of a six, a seven, an eight or nine needs to whist, as the bots guess it of another
+    // (below 0: 2, 1.5 and 1, as on `main`)
+    double whistStrength6 = -1.0;
+    double whistStrength7 = -1.0;
+    double whistStrength89 = -1.0;
+    // How a declarer's forecast guesses the defenders' answers in each sampled deal: by the strength of their hands (0,
+    // as on `main`); each whists when whisting pays them in that deal, the first answering as the second will (1); or
+    // either way (2: when their strength says so, or when it pays)
+    double rationalWhist = 0.0;
+    // How the first defender guesses the answer of the second in each sampled deal: by the strength of the second's
+    // hand (0, as on `main`); the second whists when whisting pays them there, knowing the first's answer (1); or
+    // either way (2: when their strength says so, or when it pays)
+    double rationalPartner = 0.0;
     double miserExact = 1.0; // 0: a misère declarer's tricks counted only up to `MiserCap`, as the bots once did
     // The likelihood of a deal that breaks a claim of a bid or a declaration, against 1 for one that keeps to them all
     // (`sample`): about 1 in 200 is let through, so that no claim is a sure thing, which a bluff or a careless bid
@@ -630,7 +643,12 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
 
 // Whether a whister whists, as the bots guess it of the others: with about the tricks the whisters need
 [[nodiscard]] inline auto whistStrength(const int level) -> double
-{ return (level == 6 ? 2.0 : level == 7 ? 1.5 : 1.0) + tuning.whistShift; }
+{
+    const auto measured = level == 6 ? tuning.whistStrength6
+        : level == 7                 ? tuning.whistStrength7
+                                     : tuning.whistStrength89;
+    return (measured >= 0.0 ? measured : level == 6 ? 2.0 : level == 7 ? 1.5 : 1.0) + tuning.whistShift;
+}
 
 [[nodiscard]] inline auto wouldWhist(const double handStrength, const int level) -> bool
 { return handStrength >= whistStrength(level); }
@@ -644,25 +662,45 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
     const auto d = static_cast<std::size_t>(seat);
     const auto a = (d + 1) % Seats;
     const auto b = (d + 2) % Seats;
-    auto whist = std::array<Whist, Seats>{};
-    auto taken = std::array<int, Seats>{};
     const auto sa = strength(layout[a], contract.trump);
     const auto sb = strength(layout[b], contract.trump);
-    if (contract.level == 6 and contract.trump == suitIndex(PREF_SPADES)) {
-        whist[a] = whist[b] = Whist::Whist;
-    } else if (contract.level >= 6 and contract.level <= 9) {
-        whist[a] = wouldWhist(sa, contract.level) ? Whist::Whist : Whist::Pass;
-        whist[b] = wouldWhist(sb, contract.level) ? Whist::Whist : Whist::Pass;
+    const auto settle = [&](const Whist wa, const Whist wb) {
+        auto whist = std::array<Whist, Seats>{};
+        auto taken = std::array<int, Seats>{};
+        whist[a] = wa;
+        whist[b] = wb;
+        if (contract.level >= 6 and contract.level <= 9 and wa == Whist::Pass and wb == Whist::Pass) {
+            taken[d] = contract.level;
+        } else {
+            taken[d] = tricks;
+            const auto defence = Tricks - tricks;
+            taken[a] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
+            taken[b] = defence - taken[a];
+        }
+        return values(contractOutcome(contract, seat, whist, taken));
+    };
+    if (contract.level == 6 and contract.trump == suitIndex(PREF_SPADES)) { return settle(Whist::Whist, Whist::Whist); }
+    if (contract.level < 6 or contract.level > 9) { return settle(Whist::Pass, Whist::Pass); }
+    auto wa = wouldWhist(sa, contract.level) ? Whist::Whist : Whist::Pass;
+    auto wb = wouldWhist(sb, contract.level) ? Whist::Whist : Whist::Pass;
+    if (tuning.rationalWhist != 0.0) {
+        // the second answers what pays them, knowing the first's answer; the first answers what pays them, knowing that
+        const auto reply = [&](const Whist first) {
+            return settle(first, Whist::Whist)[b] > settle(first, Whist::Pass)[b] ? Whist::Whist : Whist::Pass;
+        };
+        const auto whistPays
+            = settle(Whist::Whist, reply(Whist::Whist))[a] > settle(Whist::Pass, reply(Whist::Pass))[a];
+        const auto first = whistPays ? Whist::Whist : Whist::Pass;
+        const auto second = reply(first);
+        if (tuning.rationalWhist == 2.0) {
+            wa = wa == Whist::Whist or first == Whist::Whist ? Whist::Whist : Whist::Pass;
+            wb = wb == Whist::Whist or second == Whist::Whist ? Whist::Whist : Whist::Pass;
+        } else {
+            wa = first;
+            wb = second;
+        }
     }
-    if (contract.level >= 6 and contract.level <= 9 and whist[a] == Whist::Pass and whist[b] == Whist::Pass) {
-        taken[d] = contract.level;
-    } else {
-        taken[d] = tricks;
-        const auto defence = Tricks - tricks;
-        taken[a] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
-        taken[b] = defence - taken[a];
-    }
-    return values(contractOutcome(contract, seat, whist, taken));
+    return settle(wa, wb);
 }
 
 // What declaring `contract` is worth to `seat` in a sampled deal where they take `tricks` played out
@@ -997,7 +1035,20 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     auto whist = std::array<Whist, Seats>{};
     whist[me] = mine;
     whist[partner] = partnerWhist.value_or(wouldWhist(sample.partner, contract.level) ? Whist::Whist : Whist::Pass);
-    return contractOutcome(contract, declarer, whist, defenceTricks(sample, contract, seat, declarer, whist));
+    const auto settle = [&] {
+        return contractOutcome(contract, declarer, whist, defenceTricks(sample, contract, seat, declarer, whist));
+    };
+    if (not partnerWhist and tuning.rationalPartner != 0.0 and contract.level >= 6 and contract.level <= 9) {
+        const auto guessed = whist[partner];
+        whist[partner] = Whist::Whist;
+        const auto ifWhist = values(settle())[partner];
+        whist[partner] = Whist::Pass;
+        const auto ifPass = values(settle())[partner];
+        const auto pays = ifWhist > ifPass;
+        whist[partner]
+            = pays or (tuning.rationalPartner == 2.0 and guessed == Whist::Whist) ? Whist::Whist : Whist::Pass;
+    }
+    return settle();
 }
 
 // What whisting (or passing) is worth to the whister `seat`; the partner whists or passes as `partnerWhist`, or, when
