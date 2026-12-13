@@ -252,6 +252,16 @@ struct DealResult {
         std::string choice;
     };
     std::vector<WhistAnswer> whistAnswers;
+    // the declarer's tricks of a contract of six to ten as the solver, which sees every hand, foresees them when the
+    // play starts, and as they are taken: the cost of a defence that can't see as much (two whisters, or one playing
+    // closed)
+    struct PlayGap {
+        int level{};
+        std::string mode; // "two closed", "one open", "one closed"
+        int perfect{};
+        int taken{};
+    };
+    std::optional<PlayGap> playGap;
 };
 
 // Synthetic, legal auction prefixes; passRound is the round already completed before this deal.
@@ -519,6 +529,21 @@ struct ArenaStart {
 
     // the play
     const auto openly = std::ranges::any_of(state.howToPlay, [](const auto& c) { return c == PREF_OPENLY; });
+    if (declarer >= 0 and contract.level >= 6) {
+        const auto whisters = std::ranges::count(state.whisting, std::string{PREF_WHIST});
+        auto position = SolverPosition{};
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = state.hands[s]; }
+        position.seat = forehand;
+        auto solver = Solver{};
+        const auto target = 1U << static_cast<unsigned>(declarer);
+        solver.reset({.trump = contract.trump, .target = target, .maximizers = target});
+        result.playGap = DealResult::PlayGap{
+            .level = contract.level,
+            .mode = whisters == 2 ? "two closed"
+                : openly          ? "one open"
+                                  : "one closed",
+            .perfect = solver.solve(position)};
+    }
     state.isDeclarerFirstMiserTurn = contract.level == Miser and declarer == forehand;
     auto leader = forehand;
     for (auto trickNo = 0; trickNo < bot::Tricks; ++trickNo) {
@@ -582,6 +607,7 @@ struct ArenaStart {
     } else {
         result.made = contract.level == Miser ? state.tricksTaken[static_cast<std::size_t>(declarer)] == 0
                                               : state.tricksTaken[static_cast<std::size_t>(declarer)] >= contract.level;
+        if (result.playGap) { result.playGap->taken = state.tricksTaken[static_cast<std::size_t>(declarer)]; }
         auto whisters = std::vector<Whister>{};
         const auto d = static_cast<std::size_t>(declarer);
         for (const auto s : {(d + 1) % Seats, (d + 2) % Seats}) {
@@ -905,7 +931,10 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
     const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
     const auto* named = std::getenv("PREF_ARENA_A");
     const auto which = std::string{named == nullptr ? "candidate" : named};
-    const auto start = ArenaStart{.passRound = fromEnvironment("PREF_ARENA_PASS_ROUND", 0)};
+    const auto* scenario = std::getenv("PREF_ARENA_SCENARIO");
+    const auto start = ArenaStart{
+        .passRound = fromEnvironment("PREF_ARENA_PASS_ROUND", 0),
+        .scenario = scenario == nullptr ? std::string{"opening"} : std::string{scenario}};
     REQUIRE((start.passRound >= 0 and start.passRound <= 3));
     const auto bots = armEngine(
         which, fromEnvironment("PREF_ARENA_SAMPLES", 24), fromEnvironment("PREF_ARENA_DECISION_SAMPLES", 12), 0);
@@ -921,8 +950,12 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
     // a digest of every decision, which a change that must not change them (a faster search) keeps
     auto digest = std::uint64_t{1469598103934665603ULL};
     for (auto n = 0; n < deals; ++n) {
-        const auto result
-            = playDeal({bots, bots, bots}, dealCards(rng), n % Seats, static_cast<std::uint64_t>(n), start);
+        const auto result = playDeal(
+            {bots, bots, bots},
+            scenarioDeal(rng, start.scenario, n % Seats),
+            n % Seats,
+            static_cast<std::uint64_t>(n),
+            start);
         ++contracts[result.contract];
         illegal += illegalIn(result.illegal);
         for (const auto& d : result.decisions) {
@@ -930,6 +963,9 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
             for (const auto c : d.action + ';') {
                 digest = (digest ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
             }
+        }
+        if (const auto& g = result.playGap; g and std::ranges::count(result.contract, ' ') == 0) {
+            fmt::print("play-gap level {} mode {} perfect {} taken {}\n", g->level, g->mode, g->perfect, g->taken);
         }
         for (const auto& w : result.whistAnswers) {
             fmt::print(
@@ -1132,6 +1168,10 @@ namespace {
         {"miserEarlyStop", &Tuning::miserEarlyStop},
         {"legacyWhistRules", &Tuning::legacyWhistRules},
         {"rationalPartner", &Tuning::rationalPartner},
+        {"closedDefenceGap", &Tuning::closedDefenceGap},
+        {"declarerGapTwo", &Tuning::declarerGapTwo},
+        {"declarerGapOne", &Tuning::declarerGapOne},
+        {"declarerHalfWhist", &Tuning::declarerHalfWhist},
         {"miserExact", &Tuning::miserExact},
         {"talonAuction", &Tuning::talonAuction},
         {"talonDeclare", &Tuning::talonDeclare},

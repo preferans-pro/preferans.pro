@@ -85,6 +85,16 @@ struct Tuning {
     // hand (0, as on `main`); the second whists when whisting pays them there, knowing the first's answer (1); or
     // either way (2: when their strength says so, or when it pays)
     double rationalPartner = 0.0;
+    // The tricks more than the solver foresees that a declarer takes when both defenders whist and so play closed, in a
+    // defender's forecast of its answer (0: none, as on `main`; fractions are an average of the two whole numbers next
+    // to it)
+    double closedDefenceGap = 0.0;
+    // A declarer's forecast of a contract of six to nine: the tricks more than the solver it takes when both defenders
+    // whist, and when one does (they play closed, mostly); and whether the second defender half-whists a six or a seven
+    // the first has passed rather than pass too (1), as the bots do (0: the solver's tricks and passes, as on `main`)
+    double declarerGapTwo = 0.0;
+    double declarerGapOne = 0.0;
+    double declarerHalfWhist = 0.0;
     double miserExact = 1.0; // 0: a misère declarer's tricks counted only up to `MiserCap`, as the bots once did
     // The likelihood of a deal that breaks a claim of a bid or a declaration, against 1 for one that keeps to them all
     // (`sample`): about 1 in 200 is let through, so that no claim is a sure thing, which a bluff or a careless bid
@@ -670,20 +680,34 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
     const auto b = (d + 2) % Seats;
     const auto sa = strength(layout[a], contract.trump);
     const auto sb = strength(layout[b], contract.trump);
-    const auto settle = [&](const Whist wa, const Whist wb) {
+    const auto settleFor = [&](const Whist wa, const Whist wb, const int declarerTricks) {
         auto whist = std::array<Whist, Seats>{};
         auto taken = std::array<int, Seats>{};
         whist[a] = wa;
         whist[b] = wb;
-        if (contract.level >= 6 and contract.level <= 9 and wa == Whist::Pass and wb == Whist::Pass) {
+        if (contract.level >= 6 and contract.level <= 9 and wa != Whist::Whist and wb != Whist::Whist) {
             taken[d] = contract.level;
         } else {
-            taken[d] = tricks;
-            const auto defence = Tricks - tricks;
+            taken[d] = declarerTricks;
+            const auto defence = Tricks - declarerTricks;
             taken[a] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
             taken[b] = defence - taken[a];
         }
         return values(contractOutcome(contract, seat, whist, taken));
+    };
+    const auto settle = [&](const Whist wa, const Whist wb) {
+        const auto whisters = (wa == Whist::Whist ? 1 : 0) + (wb == Whist::Whist ? 1 : 0);
+        const auto gap = whisters == 2 ? tuning.declarerGapTwo : whisters == 1 ? tuning.declarerGapOne : 0.0;
+        if (gap <= 0.0 or contract.level < 6 or contract.level > 9) { return settleFor(wa, wb, tricks); }
+        // the defence doesn't see every hand as the solver does: an average of the two whole numbers about the gap
+        const auto whole = static_cast<int>(gap);
+        const auto part = gap - whole;
+        const auto low = settleFor(wa, wb, std::min(Tricks, tricks + whole));
+        if (part <= 0.0) { return low; }
+        const auto high = settleFor(wa, wb, std::min(Tricks, tricks + whole + 1));
+        auto mixed = std::array<double, Seats>{};
+        for (auto i = 0uz; i < Seats; ++i) { mixed[i] = (1.0 - part) * low[i] + part * high[i]; }
+        return mixed;
     };
     if (contract.level == 6 and contract.trump == suitIndex(PREF_SPADES)) { return settle(Whist::Whist, Whist::Whist); }
     if (contract.level < 6 or contract.level > 9) { return settle(Whist::Pass, Whist::Pass); }
@@ -705,6 +729,12 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
             wa = first;
             wb = second;
         }
+    }
+    if (tuning.declarerHalfWhist != 0.0
+        and (contract.level == 6 or contract.level == 7)
+        and wa == Whist::Pass
+        and wb == Whist::Pass) {
+        wb = Whist::HalfWhist;
     }
     return settle(wa, wb);
 }
@@ -1042,7 +1072,39 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     whist[me] = mine;
     whist[partner] = partnerWhist.value_or(wouldWhist(sample.partner, contract.level) ? Whist::Whist : Whist::Pass);
     const auto settle = [&] {
-        return contractOutcome(contract, declarer, whist, defenceTricks(sample, contract, seat, declarer, whist));
+        auto tricks = defenceTricks(sample, contract, seat, declarer, whist);
+        const auto gap = tuning.closedDefenceGap;
+        if (gap <= 0.0
+            or contract.level < 6
+            or contract.level > 9
+            or whist[me] != Whist::Whist
+            or whist[partner] != Whist::Whist) {
+            return contractOutcome(contract, declarer, whist, tricks);
+        }
+        // two whisters play closed, and give the declarer more than the solver, which sees every hand
+        const auto d = static_cast<std::size_t>(declarer);
+        const auto shifted = [&](const int more) {
+            auto t = tricks;
+            for (auto k = 0; k < more and t[d] < Tricks; ++k) {
+                ++t[d];
+                --t[t[me] >= t[partner] ? me : partner];
+            }
+            return contractOutcome(contract, declarer, whist, t);
+        };
+        const auto whole = static_cast<int>(gap);
+        const auto part = gap - whole;
+        const auto low = shifted(whole);
+        if (part <= 0.0) { return low; }
+        const auto high = shifted(whole + 1);
+        auto mixed = Outcome{};
+        for (auto i = 0uz; i < Seats; ++i) {
+            mixed.pool[i] = (1.0 - part) * low.pool[i] + part * high.pool[i];
+            mixed.dump[i] = (1.0 - part) * low.dump[i] + part * high.dump[i];
+            for (auto j = 0uz; j < Seats; ++j) {
+                mixed.whists[i][j] = (1.0 - part) * low.whists[i][j] + part * high.whists[i][j];
+            }
+        }
+        return mixed;
     };
     if (not partnerWhist and tuning.rationalPartner != 0.0 and contract.level >= 6 and contract.level <= 9) {
         const auto guessed = whist[partner];
