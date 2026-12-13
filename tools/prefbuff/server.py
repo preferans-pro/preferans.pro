@@ -172,7 +172,7 @@ class Database(prefdata.DataView):
         ).fetchone()
         if not is_known:
             return None
-        if self.db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+        if self.version() >= 6:
             banned, until = self.db.execute(
                 "SELECT banned, banned_until FROM users WHERE player_id = ?", (player_id,)
             ).fetchone()
@@ -180,9 +180,16 @@ class Database(prefdata.DataView):
                 return None
         return player_id
 
+    def is_admin(self, player_id: str) -> bool:
+        """Whether the user is an administrator; nobody is one before database version 6."""
+        if self.version() < 6:
+            return False
+        row = self.db.execute("SELECT admin FROM users WHERE player_id = ?", (player_id,)).fetchone()
+        return bool(row and row[0])
+
     def has_subscription(self, player_id: str) -> bool:
         """Whether the user has a subscription, which AI analysis is for; nobody has one in a database of version 1."""
-        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
+        if self.version() < 2:
             return False
         row = self.db.execute("SELECT subscription FROM users WHERE player_id = ?", (player_id,)).fetchone()
         return bool(row and row[0])
@@ -192,9 +199,37 @@ class Database(prefdata.DataView):
         friends = self.db.execute("SELECT friend_id FROM friends WHERE player_id = ?", (viewer_id,))
         return frozenset({viewer_id}) | frozenset(friend_id for (friend_id,) in friends)
 
-    def has_practice_games(self, player_ids: Iterable[str]) -> bool:
-        """Whether any of the players has a practice game."""
+    def all_user_names(self) -> dict[str, str]:
+        """The names of all users, in the order of the users."""
+        return dict(self.db.execute("SELECT player_id, player_name FROM users ORDER BY id"))
+
+    def season_totals(self, season_id: int | None, practice: bool = False) -> dict[str, tuple[int, int]]:
+        """How many games each player has in the season and the MMR they made in them; practice games when `practice`."""
+        return {
+            player_id: (games_count, total_mmr)
+            for player_id, games_count, total_mmr in self.db.execute(
+                "SELECT player_id, count(*), coalesce(sum(mmr), 0) FROM user_games "
+                f"WHERE game_id >= ? AND game_id < ? AND {_game_kind(practice)} GROUP BY player_id",
+                self.games_of(season_id),
+            )
+        }
+
+    def has_practice_games(self, player_ids: Iterable[str] | None) -> bool:
+        """Whether any of the players (or any non-excluded user when `player_ids` is None) has a practice game."""
+        if player_ids is None:
+            excluded = sorted(EXCLUDED_PLAYER_IDS)
+            exclude_clause = f" AND player_id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
+            return (
+                self.db.execute(
+                    f"SELECT 1 FROM user_games WHERE {prefdata.PRACTICE_GAME} "
+                    f"AND player_id IN (SELECT player_id FROM users){exclude_clause} LIMIT 1",
+                    excluded,
+                ).fetchone()
+                is not None
+            )
         ids = sorted(set(player_ids))
+        if not ids:
+            return False
         return (
             self.db.execute(
                 f"SELECT 1 FROM user_games WHERE {prefdata.PRACTICE_GAME} "
@@ -360,9 +395,9 @@ def make_handler(store: DataStore):
         def log_message(self, *_: Any) -> None:
             return
 
-        def _authorize(self, database: Database | None) -> tuple[str, frozenset[str], bool] | None:
-            """Returns `(viewer_id, visible_player_ids, has_subscription)`, or sends 401 (not logged in) and returns
-            None."""
+        def _authorize(self, database: Database | None) -> tuple[str, frozenset[str] | None, bool] | None:
+            """Returns `(viewer_id, visible_player_ids, has_subscription)`, where `visible_player_ids` is None for an
+            administrator (unrestricted access), or sends 401 (not logged in) and returns None."""
             cookies = self.headers.get("Cookie", "")
             viewer_id = (
                 database.authenticate(_cookie(cookies, PLAYER_ID_COOKIE), _cookie(cookies, AUTH_TOKEN_COOKIE))
@@ -372,7 +407,8 @@ def make_handler(store: DataStore):
             if viewer_id is None or database is None:
                 _json_response(self, {"error": "Log in to Preferans to view stats"}, status=401)
                 return None
-            return viewer_id, database.visible_player_ids(viewer_id), database.has_subscription(viewer_id)
+            visible = None if database.is_admin(viewer_id) else database.visible_player_ids(viewer_id)
+            return viewer_id, visible, database.has_subscription(viewer_id)
 
         def _get_api(self, database: Database | None, path: str, query: str) -> None:
             auth = self._authorize(database)
@@ -385,7 +421,7 @@ def make_handler(store: DataStore):
                     {
                         "player_id": viewer_id,
                         "subscription": has_subscription,
-                        "practice": database.has_practice_games(visible - EXCLUDED_PLAYER_IDS),
+                        "practice": database.has_practice_games(None if visible is None else visible - EXCLUDED_PLAYER_IDS),
                     },
                 )
                 return
@@ -413,28 +449,48 @@ def make_handler(store: DataStore):
             if path == "/api/users":
                 awards = _finished_seasons(database)["awards"]
                 users = []
-                names = database.user_names(pid for pid in visible if pid not in EXCLUDED_PLAYER_IDS)
-                for player_id, player_name in names.items():
-                    games_count, total_mmr = database.user_totals(player_id, season_id, is_practice)
-                    player_awards = awards.get(player_id, [])
-                    users.append(
-                        {
-                            "player_id": player_id,
-                            "player_name": player_name,
-                            "games_count": games_count,
-                            "total_mmr": total_mmr,
-                            "league": prefdata.latest_league(player_awards),
-                            "champion_titles": prefdata.champion_titles(player_awards),
-                            "awards": player_awards,
-                        }
-                    )
+                if visible is None:
+                    names = {
+                        pid: name for pid, name in database.all_user_names().items() if pid not in EXCLUDED_PLAYER_IDS
+                    }
+                    totals = database.season_totals(season_id, is_practice)
+                    for player_id, player_name in names.items():
+                        games_count, total_mmr = totals.get(player_id, (0, 0))
+                        player_awards = awards.get(player_id, [])
+                        users.append(
+                            {
+                                "player_id": player_id,
+                                "player_name": player_name,
+                                "games_count": games_count,
+                                "total_mmr": total_mmr,
+                                "league": prefdata.latest_league(player_awards),
+                                "champion_titles": prefdata.champion_titles(player_awards),
+                                "awards": player_awards,
+                            }
+                        )
+                else:
+                    names = database.user_names(pid for pid in visible if pid not in EXCLUDED_PLAYER_IDS)
+                    for player_id, player_name in names.items():
+                        games_count, total_mmr = database.user_totals(player_id, season_id, is_practice)
+                        player_awards = awards.get(player_id, [])
+                        users.append(
+                            {
+                                "player_id": player_id,
+                                "player_name": player_name,
+                                "games_count": games_count,
+                                "total_mmr": total_mmr,
+                                "league": prefdata.latest_league(player_awards),
+                                "champion_titles": prefdata.champion_titles(player_awards),
+                                "awards": player_awards,
+                            }
+                        )
                 users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
                 _json_response(self, users)
                 return
 
             if path.startswith("/api/users/") and path.endswith("/games"):
                 player_id = path[len("/api/users/") : -len("/games")].strip("/")
-                if player_id not in visible:
+                if visible is not None and player_id not in visible:
                     _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
                     return
                 if player_id in EXCLUDED_PLAYER_IDS or not database.user_names([player_id]):
@@ -447,7 +503,7 @@ def make_handler(store: DataStore):
                 number = _parse_game_id(path.split("/")[-1])
                 deals = database.game_deals(number) if number is not None else None
                 players = (database.game_players(number) if number is not None else set()) | _game_players(deals or [])
-                if not (players & visible):
+                if visible is not None and not (players & visible):
                     _json_response(self, {"error": "Only friends can see each other's games"}, status=403)
                     return
                 if deals is None or number is None:
@@ -591,7 +647,7 @@ def make_handler(store: DataStore):
                     _json_response(self, {"error": "Missing stats object"}, status=400)
                     return
                 player_id = payload.get("player_id")
-                if not isinstance(player_id, str) or player_id not in visible:
+                if not isinstance(player_id, str) or (visible is not None and player_id not in visible):
                     _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
                     return
                 player_name = database.user_names([player_id]).get(player_id)
@@ -600,6 +656,16 @@ def make_handler(store: DataStore):
                 if player_name is None:
                     _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
                     return
+                raw_opponents = payload.get("opponents") if isinstance(payload.get("opponents"), dict) else {}
+                if raw_opponents:
+                    allowed_opponents = (
+                        set(database.all_user_names()) if visible is None else visible
+                    ) - EXCLUDED_PLAYER_IDS
+                else:
+                    allowed_opponents = set()
+                opponents = {
+                    pid: op for pid, op in raw_opponents.items() if pid in allowed_opponents and pid != player_id
+                }
                 seasons = database.seasons()
             finally:
                 if database is not None:
@@ -619,8 +685,6 @@ def make_handler(store: DataStore):
                     "label": f"Season {current_season['id']}",
                     "current": True,
                 }
-            opponents = payload.get("opponents") if isinstance(payload.get("opponents"), dict) else {}
-            opponents = {pid: op for pid, op in opponents.items() if pid in visible and pid != player_id}
             game_totals = payload.get("gameTotals") if isinstance(payload.get("gameTotals"), dict) else {}
             cache_payload = {
                 "player_name": player_name,

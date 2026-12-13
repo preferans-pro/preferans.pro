@@ -230,6 +230,114 @@ def test_practice_games_are_shown_apart(prefbuff):
     assert json.loads(prefbuff('api/me', as_player=alice)[1])['practice'] is False
 
 
+def test_admin_sees_every_player_and_game(prefbuff):
+    """Administrators (users.admin = 1, not banned, database version >= 6) see every non-excluded player and every
+    recorded game, including practice games and games whose players deleted their accounts."""
+    alice, bob, carol = prefbuff.ids
+    deleted_id = 'deleted-player-id'
+
+    ranked_deal = pref_pb2.Deal()
+    ranked_deal.id = 1
+    ranked_deal.declarer_id = carol
+    ranked_deal.contract = '7S'
+    ranked_deal.scores[carol].mmr = 6
+
+    practice_deal = pref_pb2.Deal()
+    practice_deal.id = 1
+    practice_deal.declarer_id = 'bot-1'
+    practice_deal.contract = '8H'
+    for pid in (carol, 'bot-1', 'bot-2'):
+        practice_deal.hands[pid].cards.extend(['7S', '8S'])
+        practice_deal.scores[pid].mmr = 3
+
+    orphaned_deal = pref_pb2.Deal()
+    orphaned_deal.id = 1
+    orphaned_deal.declarer_id = deleted_id
+    orphaned_deal.contract = '6D'
+    orphaned_deal.hands[deleted_id].cards.extend(['9C', '10C'])
+    orphaned_deal.scores[deleted_id].mmr = 2
+
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('INSERT INTO user_games VALUES (?, 3, 1, 1700000003, 600, 1, 2, 3, 6)', (carol,))
+        conn.execute('INSERT INTO games VALUES (3)')
+        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (ranked_deal.SerializeToString(),))
+        conn.execute('INSERT INTO user_games VALUES (?, 4, 2, 1700000004, 500, 2, 1, 0, 9)', (carol,))
+        conn.execute('INSERT INTO games VALUES (4)')
+        conn.execute('INSERT INTO deals VALUES (4, 1, ?)', (practice_deal.SerializeToString(),))
+        conn.execute('INSERT INTO games VALUES (5)')
+        conn.execute('INSERT INTO deals VALUES (5, 1, ?)', (orphaned_deal.SerializeToString(),))
+
+    # Before admin is granted, neither Bob nor Alice can see Carol or her games or the orphaned game.
+    assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
+        'player_id': bob, 'subscription': False, 'practice': False}
+    assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=bob)[1])] == ['Alice', 'Bob']
+    for game_id in (3, 4, 5):
+        assert prefbuff(f'api/games/{game_id}', as_player=bob)[0] == 403
+        assert prefbuff(f'api/games/{game_id}', as_player=alice)[0] == 403
+    assert prefbuff(f'api/users/{carol}/games', as_player=bob)[0] == 403
+    assert prefbuff(f'api/users/{carol}/games?season=practice', as_player=bob)[0] == 403
+
+    # Grant admin to Bob (no subscription).
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (bob,))
+
+    assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
+        'player_id': bob, 'subscription': False, 'practice': True}
+    users = json.loads(prefbuff('api/users', as_player=bob)[1])
+    assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in users] == [
+        ('Carol', 1, 6), ('Alice', 2, 2), ('Bob', 2, -2)]
+    practice_users = json.loads(prefbuff('api/users?season=practice', as_player=bob)[1])
+    assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in practice_users] == [
+        ('Carol', 1, 9), ('Alice', 0, 0), ('Bob', 0, 0)]
+
+    assert [g['id'] for g in json.loads(prefbuff(f'api/users/{carol}/games', as_player=bob)[1])] == [3]
+    assert [g['id'] for g in json.loads(prefbuff(f'api/users/{carol}/games?season=practice', as_player=bob)[1])] == [4]
+    assert prefbuff('api/users/no-such-user/games', as_player=bob)[0] == 404
+
+    game3 = json.loads(prefbuff('api/games/3', as_player=bob)[1])
+    assert game3['deals'][0]['contract'] == '7S' and game3['player_names'][carol] == 'Carol'
+    game4 = json.loads(prefbuff('api/games/4', as_player=bob)[1])
+    assert game4['deals'][0]['declarer_name'] == 'Dealina'
+    assert game4['player_names'] == {carol: 'Carol', 'bot-1': 'Dealina', 'bot-2': 'Vistera'}
+    game5 = json.loads(prefbuff('api/games/5', as_player=bob)[1])
+    assert game5['deals'][0]['contract'] == '6D' and game5['player_names'] == {deleted_id: deleted_id}
+    assert json.loads(prefbuff('api/games/2', as_player=bob)[1]) is None
+    assert json.loads(prefbuff('api/games/999', as_player=bob)[1]) is None
+
+    # AI analysis still requires a subscription even for an admin.
+    status, body = prefbuff('api/analysis', as_player=bob, data={'player_id': carol, 'stats': {}})
+    assert status == 403 and json.loads(body)['subscription_required'] is True
+
+    # Grant admin to Alice (has subscription): analysis passes authorization for Carol, 404 for unknown user.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (alice,))
+    status, body = prefbuff('api/analysis', as_player=alice, data={'player_id': carol, 'stats': {}})
+    assert status == 500 and 'ANTHROPIC_API_KEY' in json.loads(body)['error']
+    assert prefbuff('api/analysis', as_player=alice, data={'player_id': 'no-such-user', 'stats': {}})[0] == 404
+
+    # Banned admin is locked out.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET banned = 1, banned_until = 0 WHERE player_id = ?', (bob,))
+    assert prefbuff('api/users', as_player=bob)[0] == 401
+    assert prefbuff('api/games/3', as_player=bob)[0] == 401
+
+    # Revoking admin restores friend-only visibility immediately.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET banned = 0, admin = 0 WHERE player_id = ?', (bob,))
+    assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
+        'player_id': bob, 'subscription': False, 'practice': False}
+    assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=bob)[1])] == ['Alice', 'Bob']
+    assert prefbuff(f'api/users/{carol}/games', as_player=bob)[0] == 403
+    assert prefbuff('api/games/3', as_player=bob)[0] == 403
+
+    # Before database version 6, nobody is treated as an admin even if users.admin = 1.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('PRAGMA user_version = 5')
+    assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=alice)[1])] == ['Alice', 'Bob']
+    assert prefbuff(f'api/users/{carol}/games', as_player=alice)[0] == 403
+    assert prefbuff('api/games/3', as_player=alice)[0] == 403
+
+
 def test_suspension_and_subscription_changes(prefbuff):
     alice, bob, _ = prefbuff.ids
     analysis = {'player_id': alice, 'stats': {}}
