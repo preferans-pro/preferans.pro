@@ -1223,6 +1223,8 @@ struct KeyInput {
         Right,
         Home,
         End,
+        SelectAll,
+        Cut, // the clipboard has taken the selection
         // the keys of the form, which a field doesn't take: the next field, the previous one, send it
         Tab,
         ShiftTab,
@@ -1241,27 +1243,35 @@ struct KeyInput {
     Kind kind{};
     char32_t codepoint{};
     Span span = Span::Character;
-    const TextField* target{}; // a paste belongs to the field that had the keys when it came (`pref_on_paste`)
+    bool extend{}; // Shift held while moving the cursor
+    const TextField* target{}; // a cut or paste belongs to the field that had the keys when it came
 };
 
 [[nodiscard]] constexpr auto isFormKey(const KeyInput::Kind kind) noexcept -> bool
 { return kind >= KeyInput::Kind::Tab; }
 
-// What a player types in, as in a text field of the system: the text and the cursor in it, which the keys move, erase
-// before or after and type at (`editTextField`), drawn by `drawInputField`
+// The selection runs from the anchor to the cursor, in either direction. Moving the cursor without Shift leaves
+// the two together, with nothing selected.
 struct TextField {
     std::string text;
     std::size_t cursor{}; // in bytes, at the start of a character (UTF-8)
+    std::size_t anchor{}; // likewise
     // the first character in sight (a character, not a byte), when the text is wider than the field
     std::size_t scroll{};
     double typedAt{}; // the cursor doesn't blink while the player types
+
+    auto moveCursor(const std::size_t to, const bool extend = false) -> void
+    {
+        cursor = to;
+        if (not extend) { anchor = to; }
+    }
 
     // the cursor at the end
     auto set(const std::string_view value) -> void
     {
         wipe();
         text = value;
-        cursor = std::size(text);
+        moveCursor(std::size(text));
     }
 
     // a password isn't left in the memory
@@ -1269,7 +1279,7 @@ struct TextField {
     {
         std::ranges::fill(text, '\0');
         text.clear();
-        cursor = 0;
+        moveCursor(0);
         scroll = 0;
     }
 };
@@ -1286,6 +1296,9 @@ struct KeyInputs {
     const TextField* wasFocused{}; // in the last frame
     bool isFocusedHidden{}; // the field that has taken the keys is a password
     bool wasFocusedHidden{};
+    // The field's character rule for keys still queued when the browser asks for the selection (`selectedText`).
+    // Empty when the field is a password or has handed the keys back to its form.
+    std::function<bool(std::string_view, std::string_view, char32_t)> copyRule;
 };
 
 // The window of the terms of use (`drawTermsWindow`), as the player reads them: at the sign-up, and at a login of a
@@ -8622,17 +8635,30 @@ auto pushKeyInput(const KeyInput input) -> void
     if (std::size(queue) < KeyInputs::MaxSize) { queue.push_back(input); }
 }
 
-// A paste into the text field that has the keys (`pref_on_paste`), of the browser's paste event, so that the keys of
-// the system (Ctrl+V, Cmd+V, Shift+Insert) and its menus work on HTTP as well as HTTPS
-auto listenForPaste() -> void
+// Use the browser's clipboard events: the system's shortcuts (Ctrl or Cmd+C/X/V, Shift+Insert) and its menus work
+// on HTTP as well as HTTPS. Leave other elements alone, including the temporary textarea of `copyPlayerId`.
+auto listenForClipboard() -> void
 {
     // clang-format off
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
     EM_ASM({
         const maxLength = $0;
+        const forGame = (event) => !event.defaultPrevented && event.clipboardData &&
+            (document.activeElement === document.body || document.activeElement === Module.canvas);
+        const copy = (event) => {
+            if (!forGame(event)) { return; }
+            const text = Module.ccall('pref_selected_text', 'string', [], []);
+            if (!text) { return; }
+            event.clipboardData.setData('text/plain', text);
+            event.preventDefault();
+            if (event.type === 'cut') { Module.ccall('pref_on_cut', null, [], []); }
+        };
+        window.addEventListener('copy', copy);
+        window.addEventListener('cut', copy);
         window.addEventListener('paste', (event) => {
-            const text = event.clipboardData?.getData('text/plain')?.slice(0, maxLength);
+            if (!forGame(event)) { return; }
+            const text = event.clipboardData.getData('text/plain').slice(0, maxLength);
             if (text && Module.ccall('pref_on_paste', 'number', ['string'], [text])) { event.preventDefault(); }
         });
     }, KeyInputs::MaxSize);
@@ -8678,6 +8704,13 @@ auto onKeyDown(
     using enum KeyInput::Kind;
     using Span = KeyInput::Span;
     const auto key = std::string_view{event->key};
+    const auto hasField = ctx().keyInputs.wasFocused != nullptr;
+    // Fall back to the physical key for Cyrillic, but not for another Latin letter (Q on AZERTY).
+    const auto isA = key == "a" or key == "A" or (std::size(key) != 1 and std::string_view{event->code} == "KeyA");
+    if (hasField and isA and (event->ctrlKey or event->metaKey) and not event->altKey and not event->shiftKey) {
+        pushKeyInput({.kind = SelectAll});
+        return EM_TRUE;
+    }
     const auto kind = std::invoke([&] -> std::optional<KeyInput::Kind> {
         if (key == "Backspace") { return Backspace; }
         if (key == "Delete") { return Delete; }
@@ -8694,7 +8727,8 @@ auto onKeyDown(
     if (kind) {
         const auto span
             = event->metaKey ? Span::Line : (event->ctrlKey or event->altKey ? Span::Word : Span::Character);
-        pushKeyInput({.kind = *kind, .span = span});
+        pushKeyInput({.kind = *kind, .span = span, .extend = event->shiftKey});
+        if (hasField and not isFormKey(*kind)) { return EM_TRUE; }
     }
     return EM_FALSE;
 }
@@ -8786,39 +8820,15 @@ enum class TextClass : std::uint8_t {
     return at;
 }
 
-// What came of the keys in a text field (`editTextField`)
-struct TextEdit {
-    bool isChanged{}; // the text
-    std::optional<KeyInput::Kind> formKey; // the key of the form (`isFormKey`) that has stopped it, for the form
-};
-
-// What a text field does with the keys, as a field of the system: it takes them in the order they were pressed, and
-// every one counts, the repeats of a held key included, so that the system decides how soon and how fast they come.
-// A character is typed at the cursor if `isAllowed(text, at, codepoint)` (the rules of the field: which characters,
-// how many). Backspace and Delete erase the character before and after the cursor, the arrows, Home and End move it;
-// with Ctrl (Alt on a Mac) a word, with Cmd to the start or the end. A password has no words: a word of it is all of
-// it before or after the cursor, as in the fields of the browsers. The first key of the form (Tab, Shift+Tab, the
-// arrows up and down, Enter) stops it and is returned, for the form to act on: the keys after it are for the next
-// frame. Called every frame for the field that has the focus; a field that gets it has the cursor at its end (a click
-// puts it where it is, `drawInputField`).
-[[nodiscard]] auto editTextField(TextField& field, const bool isPassword, auto&& isAllowed) -> TextEdit
+// One key, returning whether the text changed. Ctrl (Alt on a Mac) goes by words, Cmd to the start or the end.
+// A password has no words: a word of it is all of it before or after the cursor, as in the fields of the browsers.
+auto applyTextKey(TextField& field, const KeyInput& input, const bool isPassword, const auto& isAllowed) -> bool
 {
     using enum KeyInput::Kind;
     using Span = KeyInput::Span;
-    auto& inputs = ctx().keyInputs;
     auto& text = field.text;
-    const auto now = ctx().window.GetTime();
-    if (inputs.wasFocused != &field and inputs.focused != &field) {
-        field.cursor = std::size(text);
-        field.typedAt = now;
-    }
-    inputs.focused = &field;
-    inputs.isFocusedHidden = isPassword;
-    // at the start of a character (the text may have been changed by the form)
-    field.cursor = std::min(field.cursor, std::size(text));
-    while (field.cursor > 0 and field.cursor < std::size(text) and isUtf8Continuation(text[field.cursor])) {
-        --field.cursor;
-    }
+    const auto [first, last] = std::minmax({field.anchor, field.cursor});
+    const auto collapse = first != last and not input.extend and input.span == Span::Character;
     const auto back = [&](const Span span) {
         if (span == Span::Line or (span == Span::Word and isPassword)) { return 0uz; }
         return span == Span::Word ? wordStart(text, field.cursor) : previousCharacter(text, field.cursor);
@@ -8827,12 +8837,83 @@ struct TextEdit {
         if (span == Span::Line or (span == Span::Word and isPassword)) { return std::size(text); }
         return span == Span::Word ? wordEnd(text, field.cursor) : nextCharacter(text, field.cursor);
     };
-    const auto erase = [&](const std::size_t from, const std::size_t to) -> bool {
-        if (from >= to) { return false; }
-        text.erase(from, to - from);
-        field.cursor = from;
+    switch (input.kind) {
+    case Character: {
+        // Check the two sides that would remain. A rejected character must not erase the selection.
+        const auto view = std::string_view{text};
+        if (not isAllowed(view.substr(0, first), view.substr(last), input.codepoint)) { return false; }
+        auto size = 0;
+        const auto* const encoded = CodepointToUTF8(static_cast<int>(input.codepoint), &size);
+        text.replace(first, last - first, encoded, static_cast<std::size_t>(size));
+        field.moveCursor(first + static_cast<std::size_t>(size));
         return true;
-    };
+    }
+    case Cut:
+    case Backspace:
+    case Delete: {
+        const auto from = first == last and input.kind == Backspace ? back(input.span) : first;
+        const auto to = first == last and input.kind == Delete ? forward(input.span) : last;
+        if (from == to) { return false; }
+        text.erase(from, to - from);
+        field.moveCursor(from);
+        return true;
+    }
+    case Left: field.moveCursor(collapse ? first : back(input.span), input.extend); break;
+    case Right: field.moveCursor(collapse ? last : forward(input.span), input.extend); break;
+    case Home: field.moveCursor(0, input.extend); break;
+    case End: field.moveCursor(std::size(text), input.extend); break;
+    case SelectAll:
+        field.anchor = 0;
+        field.cursor = std::size(text);
+        break;
+    case Tab:
+    case ShiftTab:
+    case Up:
+    case Down:
+    case Enter: break; // taken by the form
+    }
+    return false;
+}
+
+// The browser needs the selection during the copy or cut event, not at the next frame. Replay any earlier keys
+// (even Ctrl+A may still be queued) on a copy, leaving the form to take the real edits in order. Never copy passwords
+// or follow a focus change into another field.
+[[nodiscard]] auto selectedText() -> std::string
+{
+    const auto& inputs = ctx().keyInputs;
+    if (not inputs.wasFocused or not inputs.copyRule) { return {}; }
+    auto field = *inputs.wasFocused;
+    for (const auto& input : inputs.queue) {
+        if (isFormKey(input.kind)) { return {}; }
+        if (input.target and input.target != inputs.wasFocused) { continue; }
+        applyTextKey(field, input, false, inputs.copyRule);
+    }
+    const auto [first, last] = std::minmax({field.anchor, field.cursor});
+    return field.text.substr(first, last - first);
+}
+
+// What came of the keys in a text field (`editTextField`)
+struct TextEdit {
+    bool isChanged{}; // the text
+    std::optional<KeyInput::Kind> formKey; // the key of the form (`isFormKey`) that has stopped it, for the form
+};
+
+// Each frame the focused field takes the keys in order, repeats included, up to the first key of its form
+// (Tab, Shift+Tab, the arrows up and down, Enter). The keys after it are for the next frame, after the form has
+// acted on it. A field that gets the focus has the cursor at its end (a click puts it where it is, `drawInputField`).
+[[nodiscard]] auto editTextField(TextField& field, const bool isPassword, auto&& isAllowed) -> TextEdit
+{
+    auto& inputs = ctx().keyInputs;
+    const auto now = ctx().window.GetTime();
+    if (inputs.wasFocused != &field and inputs.focused != &field) {
+        field.moveCursor(std::size(field.text));
+        field.typedAt = now;
+    }
+    inputs.focused = &field;
+    inputs.isFocusedHidden = isPassword;
+    // At the start of a character (the text may have been changed by the form).
+    field.cursor = std::size(fitText(field.text, field.cursor));
+    field.anchor = std::size(fitText(field.text, field.anchor));
     auto edit = TextEdit{};
     while (not std::empty(inputs.queue)) {
         const auto input = inputs.queue.front();
@@ -8844,28 +8925,12 @@ struct TextEdit {
             break;
         }
         field.typedAt = now;
-        switch (input.kind) {
-        case Character:
-            if (isAllowed(std::string_view{text}, field.cursor, input.codepoint)) {
-                auto size = 0;
-                const auto* const encoded = CodepointToUTF8(static_cast<int>(input.codepoint), &size);
-                text.insert(field.cursor, encoded, static_cast<std::size_t>(size));
-                field.cursor += static_cast<std::size_t>(size);
-                edit.isChanged = true;
-            }
-            break;
-        case Backspace: edit.isChanged = erase(back(input.span), field.cursor) or edit.isChanged; break;
-        case Delete: edit.isChanged = erase(field.cursor, forward(input.span)) or edit.isChanged; break;
-        case Left: field.cursor = back(input.span); break;
-        case Right: field.cursor = forward(input.span); break;
-        case Home: field.cursor = 0; break;
-        case End: field.cursor = std::size(text); break;
-        case Tab:
-        case ShiftTab:
-        case Up:
-        case Down:
-        case Enter: break; // the keys of the form, above
-        }
+        if (applyTextKey(field, input, isPassword, isAllowed)) { edit.isChanged = true; }
+    }
+    if (isPassword or edit.formKey) {
+        inputs.copyRule = {};
+    } else {
+        inputs.copyRule = isAllowed;
     }
     return edit;
 }
@@ -8904,11 +8969,12 @@ auto endKeyInputFrame() -> void
     }
 }
 
-// The rules of the fields, for `editTextField`. A password: printable ASCII, `maxSize` characters at most.
-[[nodiscard]] auto passwordCharacters(const std::size_t maxSize)
+// The rules of the fields, given the text before and after the selection. Passwords and friend searches take
+// printable ASCII, `maxSize` characters at most.
+[[nodiscard]] auto asciiCharacters(const std::size_t maxSize)
 {
-    return [maxSize](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
-        return ch < 0x80 and isPrintableAscii(static_cast<char>(ch)) and std::size(text) < maxSize;
+    return [maxSize](const std::string_view before, const std::string_view after, const char32_t ch) {
+        return ch < 0x80 and isPrintableAscii(static_cast<char>(ch)) and std::size(before) + std::size(after) < maxSize;
     };
 }
 
@@ -8916,22 +8982,23 @@ auto endKeyInputFrame() -> void
 // that fits in `maxSize` bytes of UTF-8.
 [[nodiscard]] auto textCharacters(const std::size_t maxSize)
 {
-    return [maxSize](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
-        return ch >= U' ' and ch != 0x7F and std::size(text) + utf8Size(ch) <= maxSize;
+    return [maxSize](const std::string_view before, const std::string_view after, const char32_t ch) {
+        return ch >= U' ' and ch != 0x7F and std::size(before) + std::size(after) + utf8Size(ch) <= maxSize;
     };
 }
 
 // The name at the sign-up: a letter first, a letter or a digit after it, a separator between two of them (or at the
 // end, being typed), as long as a name can be (`isValidPlayerName`)
-[[nodiscard]] auto isSignUpNameCharacter(const std::string_view text, const std::size_t at, const char32_t ch) -> bool
+[[nodiscard]] auto isSignUpNameCharacter(const std::string_view before, const std::string_view after, const char32_t ch)
+    -> bool
 {
-    if (ch >= 0x80 or std::size(text) >= MaxPlayerNameLength) { return false; }
+    if (ch >= 0x80 or std::size(before) + std::size(after) >= MaxPlayerNameLength) { return false; }
     const auto c = static_cast<char>(ch);
-    if (at == 0) { return isAsciiLetter(c); }
+    if (std::empty(before)) { return isAsciiLetter(c); }
     if (isAsciiLetter(c) or isAsciiDigit(c)) { return true; }
     return isNameSeparator(c)
-        and not isNameSeparator(text[at - 1])
-        and (at == std::size(text) or not isNameSeparator(text[at]));
+        and not isNameSeparator(before.back())
+        and (std::empty(after) or not isNameSeparator(after.front()));
 }
 
 // The keys of the login and the sign-up screens, for those without a keyboard: all the printable ASCII, laid out as an
@@ -9087,8 +9154,8 @@ auto drawLoginHint(
 
 // A text field (`TextField`, typed in with `editTextField` while it is active): a password is shown as stars unless the
 // player asks to see it, an empty field tells what it is for. A text wider than the field is scrolled to keep the
-// cursor in sight, and a click in the active field puts the cursor there. The cursor blinks, but not while the player
-// types.
+// cursor in sight. The active field highlights the part of its selection in sight. A click places the cursor and
+// clears the selection, or extends it from its anchor with Shift. The cursor blinks, but not while the player types.
 auto drawInputField(
     const r::Rectangle& rect, TextField& field, const bool isHidden, const bool isActive, const GameText placeholder)
     -> void
@@ -9127,8 +9194,11 @@ auto drawInputField(
         return to <= from ? 0.f
                           : widthsBefore[to] - widthsBefore[from] + FontSpacing * static_cast<float>(to - from - 1);
     };
-    auto cursor = static_cast<std::size_t>(std::ranges::distance(
-        std::begin(starts), std::ranges::lower_bound(starts, std::min(field.cursor, std::size(text)))));
+    const auto characterAt = [&](const std::size_t byte) {
+        return static_cast<std::size_t>(std::ranges::distance(
+            std::begin(starts), std::ranges::lower_bound(starts, std::min(byte, std::size(text)))));
+    };
+    auto cursor = characterAt(field.cursor);
     // of a text wider than the field, what is around the cursor: the field is filled up to its end
     const auto room = rect.width - textPad * 2.f - cursorW;
     auto& first = field.scroll;
@@ -9146,24 +9216,48 @@ auto drawInputField(
         while (cursor < last and pos.x + widthOf(first, cursor + 1) - widthOf(cursor, cursor + 1) * 0.5f < mousePos.x) {
             ++cursor;
         }
-        field.cursor = starts[cursor];
+        const auto extend = r::Keyboard::IsKeyDown(KEY_LEFT_SHIFT) or r::Keyboard::IsKeyDown(KEY_RIGHT_SHIFT);
+        field.moveCursor(starts[cursor], extend);
         field.typedAt = now;
     }
+    const auto markY = rect.y + pad * 0.5f;
+    const auto markH = rect.height - pad;
     if (std::empty(text)) {
         // Fit even the longer hints (the search for a phrase) beside the cursor.
         roundedWindowUi::label(
             {pos.x + cursorW, rect.y, room, rect.height}, ctx().localizeText(placeholder), fieldHintColor(ink, under));
     } else {
-        const auto visible = shown.substr(offset(first), offset(last) - offset(first));
-        font.DrawText(visible, pos, fontSize, FontSpacing, ink);
+        const auto drawRun = [&](const std::size_t from, const std::size_t to, const Color color) {
+            if (from == to) { return; }
+            const auto x = pos.x + widthOf(first, from) + (from > first ? FontSpacing : 0.f);
+            const auto part = shown.substr(offset(from), offset(to) - offset(from));
+            font.DrawText(part, {x, pos.y}, fontSize, FontSpacing, color);
+        };
+        const auto anchor = isActive ? characterAt(field.anchor) : cursor;
+        const auto [low, high] = std::minmax(anchor, cursor);
+        const auto selectedFirst = std::clamp(low, first, last);
+        const auto selectedLast = std::clamp(high, first, last);
+        if (selectedFirst < selectedLast) {
+            // Inside the visible run, split the spacing at each edge of the selection.
+            const auto left
+                = pos.x + widthOf(first, selectedFirst) + (selectedFirst > first ? FontSpacing * 0.5f : 0.f);
+            const auto right = pos.x + widthOf(first, selectedLast) + (selectedLast < last ? FontSpacing * 0.5f : 0.f);
+            auto selectionFill = contrastingInk(getGuiColor(TEXTBOX, BORDER_COLOR_PRESSED), under, 3.f);
+            selectionFill.a = 255;
+            r::Rectangle{left, markY, right - left, markH}.Draw(selectionFill);
+            drawRun(first, selectedFirst, ink);
+            drawRun(selectedFirst, selectedLast, fieldTextColor(ink, selectionFill));
+            drawRun(selectedLast, last, ink);
+        } else {
+            drawRun(first, last, ink);
+        }
     }
     if (isActive and static_cast<int>((now - field.typedAt) * 2.) % 2 == 0) {
         // after the last character, or in the middle of the space between two
         const auto cursorX = pos.x
             + widthOf(first, cursor)
             + (cursor == last ? (cursor > first ? 2.f : 0.f) : (FontSpacing - cursorW) * 0.5f);
-        r::Rectangle{cursorX, rect.y + pad * 0.5f, cursorW, rect.height - pad}.Draw(
-            getGuiColor(TEXTBOX, BORDER_COLOR_PRESSED));
+        r::Rectangle{cursorX, markY, cursorW, markH}.Draw(getGuiColor(TEXTBOX, BORDER_COLOR_PRESSED));
     }
 }
 
@@ -9284,7 +9378,7 @@ auto drawLoginScreen() -> void
         if (activeField == LoginInputField::login) {
             return editTextField(loginField, false, textCharacters(MaxPlayerNameLength)).formKey;
         }
-        return editTextField(passwordField, true, passwordCharacters(MaxPasswordLength)).formKey;
+        return editTextField(passwordField, true, asciiCharacters(MaxPasswordLength)).formKey;
     });
     // of the two fields, the other one (Tab of the virtual keyboard or of the real one)
     if (formKey == KeyInput::Kind::Tab or formKey == KeyInput::Kind::ShiftTab) {
@@ -9847,7 +9941,7 @@ auto drawSignUpScreen(const float reservedTop) -> void
     const auto edit = std::invoke([&] {
         if (not isKeyboard) { return TextEdit{}; }
         if (signUp.activeField == Field::Name) { return editTextField(signUp.name, false, isSignUpNameCharacter); }
-        return editTextField(bufferOf(signUp.activeField), true, passwordCharacters(MaxPasswordLength));
+        return editTextField(bufferOf(signUp.activeField), true, asciiCharacters(MaxPasswordLength));
     });
     if (edit.isChanged) { signUp.error = GameText::None; }
     const auto step = [&](const std::size_t by) {
@@ -10399,7 +10493,7 @@ auto drawDeleteAccountWindow() -> void
     if (not window.isPending and isKeyboard) {
         // users made with pref-cli aren't held to the rules of the passwords: only a bound
         static constexpr auto maxPasswordSize = 256uz;
-        const auto edit = editTextField(window.password, true, passwordCharacters(maxPasswordSize));
+        const auto edit = editTextField(window.password, true, asciiCharacters(maxPasswordSize));
         if (edit.isChanged) { window.error = GameText::None; }
         isEnterPressed = edit.formKey == KeyInput::Kind::Enter;
     }
@@ -10651,7 +10745,7 @@ auto drawProfileWindow() -> void
         if (field == Field::NewName) { return editTextField(window.newName, false, isSignUpNameCharacter); }
         const auto isCurrent = field == Field::CurrentPassword;
         return editTextField(
-            bufferOf(field), true, passwordCharacters(isCurrent ? maxCurrentPassword : MaxPasswordLength));
+            bufferOf(field), true, asciiCharacters(isCurrent ? maxCurrentPassword : MaxPasswordLength));
     });
     if (edit.isChanged) { typed(window.activeField); }
     static constexpr auto fields
@@ -12647,12 +12741,7 @@ auto drawFindFriendsWindow() -> void
     const auto now = ctx().window.GetTime();
     const auto edit = std::invoke([&] {
         if (not hasKeys) { return TextEdit{}; }
-        return editTextField(
-            window.query,
-            false,
-            [](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
-                return ch >= U' ' and ch < 0x7F and std::size(text) < MaxSearchQueryLength;
-            });
+        return editTextField(window.query, false, asciiCharacters(MaxSearchQueryLength));
     });
     if (edit.isChanged) {
         window.typedAt = now;
@@ -20713,7 +20802,24 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_avatar_file(const unsigned char* da
     pref::onAvatarFile(std::string{reinterpret_cast<const char*>(data), bytes});
 }
 
-// The text pasted (`listenForPaste`): 1 when a text field takes it
+// The selection for `listenForClipboard`, kept until ccall has read it.
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_selected_text() -> const char*
+{
+    static auto text = std::string{};
+    text = pref::selectedText();
+    return text.c_str();
+}
+
+// Only after the browser has taken the text. A cut with no selection never deletes a neighbouring character.
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_cut() -> void
+{
+    const auto& inputs = pref::ctx().keyInputs;
+    if (inputs.wasFocused and inputs.copyRule) {
+        pref::pushKeyInput({.kind = pref::KeyInput::Kind::Cut, .target = inputs.wasFocused});
+    }
+}
+
+// The text pasted (`listenForClipboard`): 1 when a text field takes it
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_paste(const char* text) -> int
 { return text != nullptr and pref::onPaste(text) ? 1 : 0; }
 
@@ -20774,7 +20880,7 @@ int main(const int argc, const char* const argv[])
     // the keys for the text fields, in order and with every repeat (`editTextField`)
     emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyDown);
     emscripten_set_keypress_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyPress);
-    pref::listenForPaste();
+    pref::listenForClipboard();
     if (not std::empty(ctx.myPlayerId) and not std::empty(ctx.authToken)) {
         ctx.isLoginInProgress = true;
         pref::setupWebsocket();
