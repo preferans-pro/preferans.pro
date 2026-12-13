@@ -151,6 +151,51 @@ struct Dealt {
     return deal;
 }
 
+// A hand that might be played as a misère: a 7 or an 8 in every suit it holds, and no more than three cards above
+// the ten. Not a sure one: the scenarios below want the decisions that are close.
+[[nodiscard]] auto looksLikeMiser(const Cards hand) -> bool
+{
+    auto high = 0;
+    for (auto suit = 0; suit < 4; ++suit) {
+        const auto cards = hand & suitCards(suit);
+        if (cards == 0) { continue; }
+        if ((cards & (bit(suit * 8) | bit(suit * 8 + 1))) == 0) { return false; }
+        for (auto rank = 4; rank < 8; ++rank) { high += (cards & bit(suit * 8 + rank)) != 0 ? 1 : 0; }
+    }
+    return high <= 3;
+}
+
+[[nodiscard]] auto bestStrength(const Cards hand) -> double
+{
+    auto best = 0.0;
+    for (const auto trump : Trumps) { best = std::max(best, strength(hand, trump)); }
+    return best;
+}
+
+// The deals of a scenario of the auction at its top, with forehand as given: "nine-miser" (forehand has the cards for a
+// nine, the next seat a misère, whose ordinary misère the nine has outbid), "miserwt-nine" (forehand a misère, which
+// it names without the talon, the next seat a nine) and "misere" (forehand a misère, which it names: the others outbid
+// it or catch it). Other scenarios take any deal.
+[[nodiscard]] auto scenarioDeal(std::mt19937_64& rng, const std::string_view scenario, const int forehand) -> Dealt
+{
+    const auto first = static_cast<std::size_t>(forehand);
+    const auto next = static_cast<std::size_t>((forehand + 1) % Seats);
+    for (auto tries = 0; tries < 1'000'000; ++tries) {
+        auto deal = dealCards(rng);
+        if (scenario == "nine-miser") {
+            if (bestStrength(deal.hands[first]) >= 7.0 and looksLikeMiser(deal.hands[next])) { return deal; }
+        } else if (scenario == "misere") {
+            if (looksLikeMiser(deal.hands[first])) { return deal; }
+        } else if (scenario == "miserwt-nine") {
+            if (looksLikeMiser(deal.hands[first]) and bestStrength(deal.hands[next]) >= 7.0) { return deal; }
+        } else {
+            return deal;
+        }
+    }
+    FAIL("no deal of the scenario " << scenario);
+    return {};
+}
+
 // The kinds of decision, which the arena counts apart
 enum class Kind : std::size_t { Bid, Discard, Whist, How, Card };
 inline constexpr auto Kinds = 5uz;
@@ -190,12 +235,34 @@ struct DealResult {
     std::string contract; // what was played
     std::vector<Decision> decisions;
     std::vector<int> talonLead; // the talon cards of an all-pass deal in the order they were led
+    int declarer{-1};
+    bool made{};
+    bool downThree{};
+    // the answers of the defenders of a contract of six to nine, with the strength of their hands in its trump: what
+    // the bots' guess of another's whist (`wouldWhist`) can be measured against
+    struct WhistAnswer {
+        int level{};
+        int turn{}; // 0: the first to answer, 1: the second, 2: the first again after a half-whist
+        std::string partner; // the other defender's answer before this one, if any
+        double strength{};
+        std::string choice;
+    };
+    std::vector<WhistAnswer> whistAnswers;
+};
+
+// Synthetic, legal auction prefixes; passRound is the round already completed before this deal.
+struct ArenaStart {
+    int passRound{};
+    std::string scenario{"opening"};
 };
 
 // One deal, from its cards to its score, by the rules of the server (`calculateDealScore`, `calculateFinalResult`)
 [[nodiscard]] auto playDeal(
-    const std::array<Engine, Seats>& engines, const Dealt& deal, const int forehand, const std::uint64_t seed)
-    -> DealResult
+    const std::array<Engine, Seats>& engines,
+    const Dealt& deal,
+    const int forehand,
+    const std::uint64_t seed,
+    const ArenaStart& start = {}) -> DealResult
 {
     auto result = DealResult{};
     const auto dealt = deal.hands;
@@ -205,7 +272,10 @@ struct DealResult {
     state.hands = dealt;
     state.talon = talon;
     state.forehand = forehand;
-    state.minBid = PREF_SIX;
+    auto passGame = PassGame{};
+    passGame.round = start.passRound;
+    state.passRound = start.passRound;
+    state.minBid = passGame.minBid();
     state.howToPlay = {"", "", ""};
     auto step = std::uint64_t{};
     auto lastMs = 0.0;
@@ -242,7 +312,29 @@ struct DealResult {
     // the bidding, from forehand round the table, until one is left with a bid or everybody has passed
     auto topRank = -1;
     auto passed = std::array<bool, Seats>{};
-    for (auto seat = forehand, asked = 0; asked < 90; seat = (seat + 1) % Seats) {
+    auto firstSeat = forehand;
+    if (start.scenario == "nine-miser" or start.scenario == "miserwt-nine" or start.scenario == "misere") {
+        const auto bid = start.scenario == "nine-miser" ? std::string{PREF_NINE PREF_SPADE}
+            : start.scenario == "misere"                ? std::string{PREF_MISER}
+                                                        : std::string{PREF_MISER_WT};
+        state.bids[static_cast<std::size_t>(forehand)] = bid;
+        topRank = bidRank(bid);
+        firstSeat = (forehand + 1) % Seats;
+    }
+    if (start.scenario == "contested" or start.scenario == "forehand") {
+        state.bids[static_cast<std::size_t>(forehand)] = PREF_SIX PREF_SPADE;
+        topRank = bidRank(PREF_SIX PREF_SPADE);
+        firstSeat = (forehand + 1) % Seats;
+        if (start.scenario == "forehand") {
+            state.bids[static_cast<std::size_t>(firstSeat)] = PREF_SIX PREF_CLUB;
+            topRank = bidRank(PREF_SIX PREF_CLUB);
+            const auto third = (forehand + 2) % Seats;
+            state.bids[static_cast<std::size_t>(third)] = PREF_PASS;
+            passed[static_cast<std::size_t>(third)] = true;
+            firstSeat = forehand;
+        }
+    }
+    for (auto seat = firstSeat, asked = 0; asked < 90; seat = (seat + 1) % Seats) {
         const auto active = std::ranges::count(passed, false);
         if (active == 0 or (active == 1 and topRank >= 0)) { break; }
         if (passed[static_cast<std::size_t>(seat)]) { continue; }
@@ -269,6 +361,7 @@ struct DealResult {
         }
     }
     const auto declarer = topRank < 0 ? -1 : declarerOf(state);
+    result.declarer = declarer;
 
     auto contract = Contract{};
     if (declarer >= 0) {
@@ -294,6 +387,7 @@ struct DealResult {
                 calculateDealScore(sheet, {ids[d], static_cast<ContractLevel>(level - 6), level - 3, true}, whisters));
             settle();
             result.contract = won + " down three";
+            result.downThree = true;
             return result;
         }
         auto final = std::string{discard.bid()};
@@ -331,6 +425,14 @@ struct DealResult {
                     or (choice != PREF_WHIST and choice != PREF_PASS and not(canHalf and choice == PREF_HALF_WHIST));
                 state.whisting[static_cast<std::size_t>(w)] = badWhist ? std::string{PREF_PASS} : std::string{choice};
                 note(w, GameStage::WHISTING, state.whisting[static_cast<std::size_t>(w)], badWhist);
+                if (contract.level >= 6 and contract.level <= 9) {
+                    result.whistAnswers.push_back(
+                        {contract.level,
+                         w == first ? 0 : 1,
+                         w == first ? std::string{} : state.whisting[static_cast<std::size_t>(first)],
+                         strength(state.hands[static_cast<std::size_t>(w)], contract.trump),
+                         state.whisting[static_cast<std::size_t>(w)]});
+                }
             }
             state.canHalfWhist = false;
             auto& firstChoice = state.whisting[static_cast<std::size_t>(first)];
@@ -345,6 +447,12 @@ struct DealResult {
                     secondChoice = PREF_PASS;
                 }
                 note(first, GameStage::WHISTING, response.choice() == PREF_WHIST ? PREF_WHIST : PREF_PASS, badResponse);
+                result.whistAnswers.push_back(
+                    {contract.level,
+                     2,
+                     std::string{PREF_HALF_WHIST},
+                     strength(state.hands[static_cast<std::size_t>(first)], contract.trump),
+                     response.choice() == PREF_WHIST ? std::string{PREF_WHIST} : std::string{PREF_PASS}});
             } else if (
                 (contract.level == Miser or contract.level == 10)
                 and firstChoice == PREF_PASS
@@ -377,6 +485,7 @@ struct DealResult {
             writeScore(calculateDealScore(sheet, {ids[d], level, contract.level, false}, whisters));
             settle();
             result.contract += " unplayed";
+            result.made = true;
             return result;
         }
         // one whister decides whether to play openly (a ten is always open)
@@ -395,7 +504,8 @@ struct DealResult {
         }
     } else {
         state.isAllPass = true;
-        state.passRound = 1;
+        passGame.update();
+        state.passRound = passGame.round;
         result.contract = "all-pass";
     }
 
@@ -454,7 +564,7 @@ struct DealResult {
     state.talonCard = -1;
 
     if (declarer < 0) {
-        const auto score = allPassOutcome(1, state.tricksTaken);
+        const auto score = allPassOutcome(state.passRound, state.tricksTaken);
         auto entry = DealScore{};
         for (auto s = 0uz; s < Seats; ++s) {
             entry[ids[s]].pool = static_cast<std::int32_t>(score.pool[s]);
@@ -462,6 +572,8 @@ struct DealResult {
         }
         writeScore(entry);
     } else {
+        result.made = contract.level == Miser ? state.tricksTaken[static_cast<std::size_t>(declarer)] == 0
+                                              : state.tricksTaken[static_cast<std::size_t>(declarer)] >= contract.level;
         auto whisters = std::vector<Whister>{};
         for (auto s = 0; s < Seats; ++s) {
             if (s == declarer) { continue; }
@@ -523,12 +635,19 @@ struct Estimate {
 // `cardSamples` sampled deals for a card and `decisionSamples` for the other decisions, or with the time of the server
 // when they are empty; `seedShift` moves its random numbers (an A/A comparison with other numbers measures the noise of
 // the sampling).
+// The deals of a bid and of a discard (the talon and the declaration), when they differ from the other decisions'
+struct StageSamples {
+    std::optional<int> bid;
+    std::optional<int> discard;
+};
+
 [[nodiscard]] auto armEngine(
     const std::string_view which,
     const std::optional<int> cardSamples,
     const std::optional<int> decisionSamples,
     const std::uint64_t seedShift,
-    const std::optional<Tuning> policy = std::nullopt) -> Engine
+    const std::optional<Tuning> policy = std::nullopt,
+    const StageSamples stages = {}) -> Engine
 {
     const auto isFrozen = which == "frozen";
     REQUIRE((isFrozen or which == "candidate"));
@@ -536,24 +655,28 @@ struct Estimate {
         FAIL("the frozen control isn't built: configure with -DPREF_ARENA_FROZEN_REV=<commit> (frozen_bot.cmake)");
     }
     REQUIRE_FALSE((isFrozen and policy.has_value()));
-    return
-        [isFrozen, cardSamples, decisionSamples, seedShift, policy](const DealState& state, const std::uint64_t seed) {
-            const auto samples = state.stage == GameStage::PLAYING ? cardSamples : decisionSamples;
+    return [isFrozen, cardSamples, decisionSamples, seedShift, policy, stages](
+               const DealState& state, const std::uint64_t seed) {
+        auto samples = state.stage == GameStage::PLAYING ? cardSamples : decisionSamples;
+        if (state.stage == GameStage::BIDDING and stages.bid) { samples = stages.bid; }
+        if ((state.stage == GameStage::TALON_PICKING or state.stage == GameStage::WITHOUT_TALON) and stages.discard) {
+            samples = stages.discard;
+        }
 #ifdef PREF_ARENA_FROZEN
-            if (isFrozen) { return frozen::decide(state, seed + seedShift, samples); }
+        if (isFrozen) { return frozen::decide(state, seed + seedShift, samples); }
 #endif
-            static_cast<void>(isFrozen);
-            struct Restore {
-                Tuning saved;
-                ~Restore()
-                { tuning = saved; }
-            };
-            const auto restore = Restore{tuning};
-            tuning = policy.value_or(Tuning{});
-            auto turn = makeTurn(state, seed + seedShift);
-            turn.samples = samples;
-            return decideTurn(turn);
+        static_cast<void>(isFrozen);
+        struct Restore {
+            Tuning saved;
+            ~Restore()
+            { tuning = saved; }
         };
+        const auto restore = Restore{tuning};
+        tuning = policy.value_or(Tuning{});
+        auto turn = makeTurn(state, seed + seedShift);
+        turn.samples = samples;
+        return decideTurn(turn);
+    };
 }
 
 [[nodiscard]] auto illegalIn(const std::array<int, Seats>& values) -> int
@@ -650,6 +773,69 @@ TEST_CASE("the arena leads the talon of an all-pass deal in the order dealt", "[
     }
 }
 
+TEST_CASE("the arena starts targeted auction and all-pass positions", "[bot]")
+{
+    auto rng = std::mt19937_64{17};
+    const auto deal = dealCards(rng);
+    for (const auto scenario : {"contested", "forehand"}) {
+        auto seen = std::optional<DealState>{};
+        const auto passive = passiveEngine(Fault::None);
+        const Engine recording = [&](const DealState& state, const std::uint64_t seed) {
+            if (not seen) { seen = state; }
+            return passive(state, seed);
+        };
+        static_cast<void>(playDeal({recording, recording, recording}, deal, 1, 0, {.scenario = scenario}));
+        REQUIRE(seen);
+        CHECK(seen->stage == GameStage::BIDDING);
+        CHECK(seen->toMove == (std::string_view{scenario} == "forehand" ? 1 : 2));
+        CHECK(seen->bids[1] == PREF_SIX PREF_SPADE);
+        if (std::string_view{scenario} == "forehand") {
+            CHECK(seen->bids[2] == PREF_SIX PREF_CLUB);
+            CHECK(seen->bids[0] == PREF_PASS);
+        }
+    }
+    for (auto previous = 0; previous <= 3; ++previous) {
+        auto biddingRound = -1;
+        auto playingRound = -1;
+        auto minimum = std::string{};
+        const auto passive = passiveEngine(Fault::None);
+        const Engine recording = [&](const DealState& state, const std::uint64_t seed) {
+            if (state.stage == GameStage::BIDDING) {
+                biddingRound = state.passRound;
+                minimum = state.minBid;
+            } else {
+                playingRound = state.passRound;
+            }
+            return passive(state, seed);
+        };
+        const auto result = playDeal({recording, recording, recording}, deal, 0, 0, {.passRound = previous});
+        auto passGame = PassGame{};
+        passGame.round = previous;
+        CHECK(biddingRound == previous);
+        CHECK(minimum == passGame.minBid());
+        passGame.update();
+        CHECK(playingRound == passGame.round);
+        CHECK(result.contract == "all-pass");
+        CHECK(illegalIn(result.illegal) == 0);
+    }
+}
+
+TEST_CASE("the arena deals and starts the scenarios of the top of the auction", "[bot]")
+{
+    auto rng = std::mt19937_64{5};
+    const auto bots = botEngine(4);
+    for (const auto scenario : {"nine-miser", "miserwt-nine"}) {
+        const auto deal = scenarioDeal(rng, scenario, 1);
+        const auto strong = std::string_view{scenario} == "nine-miser" ? 1uz : 2uz;
+        CHECK(bestStrength(deal.hands[strong]) >= 7.0);
+        CHECK(looksLikeMiser(deal.hands[strong == 1 ? 2 : 1]));
+        const auto result = playDeal({bots, bots, bots}, deal, 1, 0, {.scenario = scenario});
+        INFO(scenario << ": " << result.contract);
+        CHECK(result.illegal == std::array<int, Seats>{});
+        CHECK(result.declarer >= 0);
+    }
+}
+
 TEST_CASE("the frozen control plays legal deals", "[bot]")
 {
     if (not frozen::Available) { return; } // built without PREF_ARENA_FROZEN_REV
@@ -700,22 +886,76 @@ TEST_CASE("the arena: the frozen control against an unchanged bot", "[.arena-fro
     CHECK(illegal == 0);
 }
 
-// The bots among themselves: what they bid and declare, how often all three pass
-//   PREF_ARENA_DEALS=100 PREF_ARENA_SAMPLES=40 ./build-bench-server/bin/test_server "[.arena-self]"
+// The bots among themselves: what they bid and declare, how often all three pass, and how often a pass of the first
+// to speak, or of the first two, ends in an all-pass deal (what `Tuning::allPassChance` and `allPassChanceLast` guess)
+//   PREF_ARENA_DEALS=100 PREF_ARENA_PASS_ROUND=2 PREF_ARENA_A=frozen ./build-bench-server/bin/test_server
+//   "[.arena-self]"
 TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
 {
     const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
-    const auto strong = botEngine(fromEnvironment("PREF_ARENA_SAMPLES", 40));
+    const auto* named = std::getenv("PREF_ARENA_A");
+    const auto which = std::string{named == nullptr ? "candidate" : named};
+    const auto start = ArenaStart{.passRound = fromEnvironment("PREF_ARENA_PASS_ROUND", 0)};
+    REQUIRE((start.passRound >= 0 and start.passRound <= 3));
+    const auto bots = armEngine(
+        which, fromEnvironment("PREF_ARENA_SAMPLES", 24), fromEnvironment("PREF_ARENA_DECISION_SAMPLES", 12), 0);
     auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
     auto contracts = std::map<std::string, int>{};
     auto illegal = 0;
+    // of the deals whose first k bids are passes (k = 0, 1, 2): how many, and how many of them all pass
+    auto opened = std::array<int, Seats>{};
+    auto allPass = std::array<int, Seats>{};
+    // the time of the decisions of each kind, with the deals they are given: what a machine takes (`[.arena-self]` on
+    // two machines tells how many more deals the faster one gets in a turn's time)
+    auto ms = std::array<std::vector<double>, Kinds>{};
     for (auto n = 0; n < deals; ++n) {
         const auto result
-            = playDeal({strong, strong, strong}, dealCards(rng), n % Seats, static_cast<std::uint64_t>(n));
+            = playDeal({bots, bots, bots}, dealCards(rng), n % Seats, static_cast<std::uint64_t>(n), start);
         ++contracts[result.contract];
         illegal += illegalIn(result.illegal);
+        for (const auto& d : result.decisions) { ms[static_cast<std::size_t>(d.kind)].push_back(d.ms); }
+        for (const auto& w : result.whistAnswers) {
+            fmt::print(
+                "whist-answer level {} turn {} partner {} strength {:.2f} choice {}\n",
+                w.level,
+                w.turn,
+                w.partner.empty() ? std::string{"-"} : w.partner,
+                w.strength,
+                w.choice);
+        }
+        auto passes = 0;
+        for (const auto& d : result.decisions) {
+            if (d.kind != Kind::Bid or d.action != PREF_PASS or passes == Seats) { break; }
+            ++passes;
+        }
+        for (auto k = 0; k < Seats and k <= passes; ++k) {
+            ++opened[static_cast<std::size_t>(k)];
+            if (result.declarer < 0) { ++allPass[static_cast<std::size_t>(k)]; }
+        }
     }
     for (const auto& [contract, times] : contracts) { fmt::print("  {}: {}\n", contract, times); }
+    fmt::print("arena-self: {} bots, previous all-pass round {}, {} deals\n", which, start.passRound, deals);
+    for (auto k = 0uz; k < Seats; ++k) {
+        fmt::print(
+            "  after {} passes: {} deals, all-pass {} ({:.3f})\n",
+            k,
+            opened[k],
+            allPass[k],
+            opened[k] == 0 ? 0.0 : static_cast<double>(allPass[k]) / opened[k]);
+    }
+    for (auto k = 0uz; k < Kinds; ++k) {
+        auto& times = ms[k];
+        if (times.empty()) { continue; }
+        std::ranges::sort(times);
+        const auto mean = std::accumulate(times.begin(), times.end(), 0.0) / static_cast<double>(std::size(times));
+        fmt::print(
+            "  {:<8} {:5} decisions, ms mean {:8.1f} p50 {:8.1f} p90 {:8.1f}\n",
+            KindNames[k],
+            std::size(times),
+            mean,
+            times[std::size(times) / 2],
+            times[std::size(times) * 9 / 10]);
+    }
     CHECK(illegal == 0);
 }
 
@@ -1005,8 +1245,11 @@ auto printArm(const std::string_view name, ArmStats& stats) -> void
 // fixed number of sampled deals for each decision, which makes every game repeatable (the same numbers on every run
 // and on any machine speed):
 /*
-    cmake -S server -B build-bench-server -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPREF_ARENA_FROZEN_REV=aa70b16
-    PREF_ARENA_DEALS=100 PREF_ARENA_SAMPLES=24 ./build-bench-server/bin/test_server "[.arena-compare]"
+    cmake -S server -B build-bench-server -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DPREF_ARENA_FROZEN_REV=05d50e38dc22835f2cdde46e3e4ec9d67b0ab608
+    cmake --build build-bench-server --target test_server
+    PREF_ARENA_DEALS=8 PREF_ARENA_SAMPLES=8 PREF_ARENA_SCENARIO=forehand \
+        ./build-bench-server/bin/test_server "[.arena-compare]"
 */
 // PREF_ARENA_MODE=wall gives each bot the time of the server instead (500 ms for a card, 1 s for the others, so a game
 // takes minutes; run one process at a time on an idle machine, or the latencies mean little). PREF_ARENA_A and
@@ -1018,9 +1261,25 @@ auto printArm(const std::string_view name, ArmStats& stats) -> void
 // numbers by default: an arm's decision number never follows its card number), PREF_ARENA_ROTATIONS (1 or 3) the
 // forehands each deal is played with, PREF_ARENA_SEED the deals. PREF_ARENA_{A,B}_TUNE overrides the candidate
 // policy for that arm (e.g. B: allPassRollout=1); a frozen arm cannot be tuned.
+// PREF_ARENA_SCENARIO=opening|contested|forehand chooses an auction prefix. PREF_ARENA_PASS_ROUND=0..3
+// sets the previous all-pass round, including its min-bid rule and next-round scoring (independent deals, not a game).
+// Prefix scenarios require round 0. Run the same cases with PREF_ARENA_AA=1 as a null.
 TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
 {
     const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
+    REQUIRE(deals > 0);
+    const auto start = ArenaStart{
+        .passRound = fromEnvironment("PREF_ARENA_PASS_ROUND", 0),
+        .scenario = textFromEnvironment("PREF_ARENA_SCENARIO", "opening")};
+    REQUIRE(
+        (start.scenario == "opening"
+         or start.scenario == "contested"
+         or start.scenario == "forehand"
+         or start.scenario == "nine-miser"
+         or start.scenario == "miserwt-nine"
+         or start.scenario == "misere"));
+    REQUIRE((start.passRound >= 0 and start.passRound <= 3));
+    REQUIRE((start.scenario == "opening" or start.passRound == 0));
     const auto rotations = std::clamp(fromEnvironment("PREF_ARENA_ROTATIONS", 1), 1, Seats);
     const auto mode = textFromEnvironment("PREF_ARENA_MODE", "fixed");
     REQUIRE((mode == "fixed" or mode == "wall"));
@@ -1049,11 +1308,26 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
     const auto policy = [](const std::string_view text) {
         return text.empty() ? std::optional<Tuning>{} : std::optional{parseTuning(text)};
     };
-    const auto armA = armEngine(nameA, cardsA, othersA, 0, policy(tuneA));
-    const auto armB = armEngine(nameB, cardsB, othersB, shift, policy(tuneB));
-    const auto describe = [](const std::optional<int> cards, const std::optional<int> others) {
-        return cards ? fmt::format("{}/{} samples", *cards, others.value_or(0)) : std::string{"server time"};
+    // in fixed mode, the deals of a bid or a discard of one arm may differ from its other decisions
+    const auto stagesOf = [&](const char* bid, const char* discard) {
+        return isWall ? StageSamples{}
+                      : StageSamples{optionalFromEnvironment(bid, {}), optionalFromEnvironment(discard, {})};
     };
+    const auto stagesA = stagesOf("PREF_ARENA_A_BID_SAMPLES", "PREF_ARENA_A_DISCARD_SAMPLES");
+    const auto stagesB = stagesOf("PREF_ARENA_B_BID_SAMPLES", "PREF_ARENA_B_DISCARD_SAMPLES");
+    if (isAA and (stagesA.bid != stagesB.bid or stagesA.discard != stagesB.discard)) {
+        FAIL("an A/A comparison has the same deals in both arms");
+    }
+    const auto armA = armEngine(nameA, cardsA, othersA, 0, policy(tuneA), stagesA);
+    const auto armB = armEngine(nameB, cardsB, othersB, shift, policy(tuneB), stagesB);
+    const auto describe
+        = [](const std::optional<int> cards, const std::optional<int> others, const StageSamples stages) {
+              if (not cards) { return std::string{"server time"}; }
+              auto text = fmt::format("{}/{} samples", *cards, others.value_or(0));
+              if (stages.bid) { text += fmt::format(", bid {}", *stages.bid); }
+              if (stages.discard) { text += fmt::format(", discard {}", *stages.discard); }
+              return text;
+          };
 
     auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
     auto statsA = ArmStats{};
@@ -1065,20 +1339,31 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
     auto later = std::array<int, Kinds>{}; // B's decisions after the games differed
     auto anotherContract = 0;
     auto total = 0;
+    auto roleCounts = std::array<std::array<int, 4>, 2>{}; // declarer, made, failed, down three
     const auto weight = 1.0 / (Seats * rotations);
     const auto samplingBefore = samplingStats;
     const auto started = std::chrono::steady_clock::now();
     for (auto n = 0; n < deals; ++n) {
-        const auto deal = dealCards(rng);
+        // a scenario of its own deals holds for the first rotation
+        const auto deal = scenarioDeal(rng, start.scenario, n % Seats);
         for (auto r = 0; r < rotations; ++r) {
             const auto forehand = (n + r) % Seats;
             const auto seed = static_cast<std::uint64_t>(n * rotations + r);
-            const auto reference = playDeal({armA, armA, armA}, deal, forehand, seed);
+            const auto reference = playDeal({armA, armA, armA}, deal, forehand, seed, start);
             account(reference, -1, statsA, statsB);
             for (auto s = 0uz; s < Seats; ++s) {
                 auto engines = std::array<Engine, Seats>{armA, armA, armA};
                 engines[s] = armB;
-                const auto game = playDeal(engines, deal, forehand, seed);
+                const auto game = playDeal(engines, deal, forehand, seed, start);
+                for (const auto [index, result] : {std::pair{0, &reference}, std::pair{1, &game}}) {
+                    if (result->declarer == static_cast<int>(s)) {
+                        auto& counts = roleCounts[static_cast<std::size_t>(index)];
+                        ++counts[0];
+                        counts[1] += result->made ? 1 : 0;
+                        counts[2] += result->made ? 0 : 1;
+                        counts[3] += result->downThree ? 1 : 0;
+                    }
+                }
                 account(game, static_cast<int>(s), statsA, statsB);
                 const auto divergence = firstDivergence(reference, game);
                 auto group = 0uz;
@@ -1117,9 +1402,9 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
         "games\n",
         isAA ? " (A/A)" : "",
         nameB,
-        describe(cardsB, othersB),
+        describe(cardsB, othersB, stagesB),
         nameA,
-        describe(cardsA, othersA),
+        describe(cardsA, othersA, stagesA),
         mode,
         frozenIdentity(),
         deals,
@@ -1127,7 +1412,24 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
         total);
     fmt::print("  tuning A: {}; tuning B: {}\n", tuneA.empty() ? "default" : tuneA, tuneB.empty() ? "default" : tuneB);
     fmt::print(
-        "  B - A: {:+.3f} whists a deal (standard error {:.3f}, by deal); {} of {} games with another contract; "
+        "  start: {}, previous all-pass round {}, min bid {}\n",
+        start.scenario,
+        start.passRound,
+        PassGame{.round = start.passRound}.minBid());
+    for (auto i = 0uz; i < roleCounts.size(); ++i) {
+        const auto& c = roleCounts[i];
+        fmt::print(
+            "  {} seat declarer {}, made {}, failed {} (including {} down three)\n",
+            i == 0 ? "A" : "B",
+            c[0],
+            c[1],
+            c[2],
+            c[3]);
+    }
+    if (isWall) { fmt::print("  Wall-time other-seat divergences are timing disturbances, not candidate effects.\n"); }
+    fmt::print(
+        "  Observed B - A (includes any other-seat timing disturbances): {:+.3f} whists a deal "
+        "(standard error {:.3f}, by deal); {} of {} games with another contract; "
         "B seed shift {}; {:.0f} s\n",
         mean,
         error,
@@ -1135,19 +1437,28 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
         total,
         shift,
         seconds);
-    fmt::print("  by the first decision at which a game differs from the all-A game (effects add up to the above):\n");
+    fmt::print(
+        "  by the first decision at which a game differs (other-seat groups are disturbances, not B effects):\n");
     for (auto g = 0uz; g < Groups; ++g) {
         if (games[g] == 0) { continue; }
         auto part = std::vector<double>{};
         for (const auto& groups : perDeal) { part.push_back(groups[g]); }
         const auto [partMean, partError] = estimate(part);
-        fmt::print(
-            "    {:<18} {:>5} games ({:>5.1f}%): {:+.3f} (standard error {:.3f})\n",
-            groupName(g),
-            games[g],
-            100.0 * games[g] / std::max(1, total),
-            partMean,
-            partError);
+        if (g > Kinds) {
+            fmt::print(
+                "    {:<18} {:>5} games ({:>5.1f}%), excluded from B effects\n",
+                groupName(g),
+                games[g],
+                100.0 * games[g] / std::max(1, total));
+        } else {
+            fmt::print(
+                "    {:<18} {:>5} games ({:>5.1f}%): {:+.3f} (standard error {:.3f})\n",
+                groupName(g),
+                games[g],
+                100.0 * games[g] / std::max(1, total),
+                partMean,
+                partError);
+        }
     }
     fmt::print(
         "  B's decisions in states both games share, and how many of them changed (the first change of a game);\n");

@@ -27,15 +27,6 @@ set(PREF_ARENA_FROZEN_DIR "" CACHE PATH "Directory with the frozen bot headers, 
 set(PREF_ARENA_FROZEN_SHA256 "" CACHE STRING "Expected hash of the frozen snapshot")
 option(PREF_ARENA_FROZEN_ALLOW_SHARED_DRIFT "Allow common/ to differ from the frozen commit" OFF)
 
-# What the decisions of the bot read: `decideTurn` and everything it includes of server/src
-set(PREF_FROZEN_BOT_FILES
-    bot_turn.hpp
-    bot.hpp
-    bot_rules.hpp
-    bot_solver.hpp
-    bot_open_whist.hpp
-    bot_without_talon.hpp)
-
 function(pref_add_frozen_bot TARGET)
     set(root ${PROJECT_SOURCE_DIR}/..)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/frozen)
@@ -67,6 +58,23 @@ function(pref_add_frozen_bot TARGET)
             endif()
         endif()
         set(_PREF_FROZEN_PIN "${PREF_ARENA_FROZEN_REV}=${rev}" CACHE INTERNAL "The commit the frozen control is")
+        # Snapshot all bot headers of this revision, not the current tree's list. New split headers
+        # must never fall through to server/src under the frozen namespace.
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} -C ${root} ls-tree --name-only ${rev} server/src/
+            OUTPUT_VARIABLE listing
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE status)
+        if(NOT status EQUAL 0)
+            message(FATAL_ERROR "Cannot list bot headers of ${rev}")
+        endif()
+        string(REPLACE "\n" ";" listing "${listing}")
+        set(PREF_FROZEN_BOT_FILES "")
+        foreach(path ${listing})
+            if(path MATCHES "^server/src/(bot(_[^/]*)?\\.hpp)$")
+                list(APPEND PREF_FROZEN_BOT_FILES "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
         set(paths "")
         foreach(file ${PREF_FROZEN_BOT_FILES})
             list(APPEND paths server/src/${file})
@@ -93,10 +101,22 @@ function(pref_add_frozen_bot TARGET)
         set(source_dir ${PREF_ARENA_FROZEN_DIR})
         set(stage ${source_dir})
         set(id "dir")
+        file(GLOB bot_headers LIST_DIRECTORIES false "${source_dir}/bot*.hpp")
+        set(PREF_FROZEN_BOT_FILES "")
+        foreach(path ${bot_headers})
+            get_filename_component(file "${path}" NAME)
+            if(file MATCHES "^bot(_.*)?\\.hpp$")
+                list(APPEND PREF_FROZEN_BOT_FILES "${file}")
+            endif()
+        endforeach()
     else()
         message(FATAL_ERROR "pref_add_frozen_bot needs PREF_ARENA_FROZEN_REV or PREF_ARENA_FROZEN_DIR")
     endif()
 
+    list(SORT PREF_FROZEN_BOT_FILES)
+    if(NOT "bot_turn.hpp" IN_LIST PREF_FROZEN_BOT_FILES)
+        message(FATAL_ERROR "The frozen snapshot has no bot_turn.hpp: ${stage}")
+    endif()
     # one hash of the snapshot, to know it is the one that was meant
     set(manifest "")
     foreach(file ${PREF_FROZEN_BOT_FILES})
@@ -171,8 +191,12 @@ function(pref_add_frozen_bot TARGET)
             if(line MATCHES "<([^>]+)>")
                 list(APPEND preincludes "#include <${CMAKE_MATCH_1}>")
             elseif(line MATCHES "\"([^\"]+)\"")
-                if(NOT EXISTS ${snapshot}/${CMAKE_MATCH_1})
-                    list(APPEND preincludes "#include \"${CMAKE_MATCH_1}\"")
+                set(included "${CMAKE_MATCH_1}")
+                if(NOT EXISTS "${snapshot}/${included}")
+                    if(included MATCHES "(^|/)bot(_[^/]*)?\\.hpp$")
+                        message(FATAL_ERROR "Frozen header ${file} includes missing bot header ${included}")
+                    endif()
+                    list(APPEND preincludes "#include \"${included}\"")
                 endif()
             endif()
         endforeach()
