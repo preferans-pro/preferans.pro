@@ -4,6 +4,7 @@
 // The arena of the practice bots: whole deals played by the rules of the server, the bots against a simpler reference
 // bot, or among themselves. The arena tests themselves are hidden and run by hand ([.arena], [.arena-self]).
 
+#include "bot_offer.hpp"
 #include "bot_reference.hpp"
 #include "bot_turn.hpp"
 #include "common/common.hpp"
@@ -969,6 +970,112 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
             times[std::size(times) * 9 / 10]);
     }
     CHECK(illegal == 0);
+}
+
+// Every settlement the bots prove from what they see, checked against the cards as they are: a certain sweep of the
+// rest of an all-pass deal, and the exact split of the rest of a contract, must hold however anyone plays
+//   PREF_ARENA_DEALS=200 ./build-bench-server/bin/test_server "[.offer-proofs]"
+TEST_CASE("the arena: the proofs of the settlements hold", "[.offer-proofs]")
+{
+    const auto deals = fromEnvironment("PREF_ARENA_DEALS", 40);
+    const auto bots = armEngine("candidate", fromEnvironment("PREF_ARENA_SAMPLES", 24), 12, 0);
+    auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
+    auto solver = Solver{};
+    auto checked = std::array<int, 3>{};
+    auto wrong = std::array<int, 3>{};
+    // the fewest and the most tricks `seat` can take from the position, however everyone plays
+    const auto range = [&](const DealState& state, const Play& play, const int seat, const bool allPass) {
+        auto position = play.position;
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = state.hands[s]; }
+        auto rules = SolverRules{.trump = allPass ? NoSuit : play.stakes.contract.trump, .target = 1U << seat};
+        rules.allPass = allPass;
+        rules.forehand = play.forehand;
+        solver.reset(rules);
+        const auto fewest = solver.solve(position);
+        rules.maximizers = 7U;
+        solver.reset(rules);
+        return std::pair{fewest, solver.solve(position)};
+    };
+    const Engine checking = [&](const DealState& state, const std::uint64_t seed) {
+        if (state.stage == GameStage::PLAYING) {
+            const auto turn = makeTurn(state, seed);
+            const auto& play = turn.play;
+            const auto& p = play.position;
+            if (play.stakes.contract.level == AllPass and p.trickNo >= 2 and allPassSweepIsCertain(play)) {
+                ++checked[0];
+                const auto [fewest, most] = range(state, play, play.seat, true);
+                if (fewest != bot::Tricks - p.trickNo) {
+                    ++wrong[0];
+                    fmt::print("a sweep that isn't: trick {}, seat {}, {}..{}\n", p.trickNo, play.seat, fewest, most);
+                }
+            } else if (play.stakes.contract.level != AllPass) {
+                // the declarer's tricks of optimal play, which an offer settles: as the server proves them for the
+                // declarer and for a defender
+                const auto d = play.stakes.declarer;
+                const auto optimal = play.seat == d ? optimalRemainingTricks(play) : defenderRemainingTricks(play);
+                if (optimal and d >= 0) {
+                    ++checked[2];
+                    auto position = play.position;
+                    for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = state.hands[s]; }
+                    const auto isMiser = play.stakes.contract.level == Miser;
+                    const auto target = 1U << static_cast<unsigned>(d);
+                    solver.reset(
+                        {.trump = play.stakes.contract.trump,
+                         .target = target,
+                         .maximizers = isMiser ? 7U & ~target : target});
+                    const auto actual = solver.solve(position);
+                    if (actual != (*optimal)[static_cast<std::size_t>(d)]) {
+                        ++wrong[2];
+                        fmt::print(
+                            "an offer that isn't: trick {}, seat {}, declarer proved {}, takes {}\n",
+                            p.trickNo,
+                            play.seat,
+                            (*optimal)[static_cast<std::size_t>(d)],
+                            actual);
+                    }
+                }
+                if (const auto proved = forcedRemainingTricks(play)) {
+                    ++checked[1];
+                    for (auto s = 0; s < Seats; ++s) {
+                        const auto [fewest, most] = range(state, play, s, false);
+                        const auto expected = (*proved)[static_cast<std::size_t>(s)];
+                        if (fewest != expected or most != expected) {
+                            ++wrong[1];
+                            fmt::print(
+                                "a split that isn't: trick {}, seat {} proved {}, {}..{}\n",
+                                p.trickNo,
+                                s,
+                                expected,
+                                fewest,
+                                most);
+                        }
+                    }
+                }
+            }
+        }
+        return bots(state, seed);
+    };
+    for (auto n = 0; n < deals; ++n) {
+        for (const auto round : {0, 2}) {
+            const auto result = playDeal(
+                {checking, checking, checking},
+                dealCards(rng),
+                n % Seats,
+                static_cast<std::uint64_t>(n),
+                {.passRound = round});
+            CHECK(illegalIn(result.illegal) == 0);
+        }
+    }
+    fmt::print(
+        "offer-proofs: {} deals, {} certain sweeps ({} wrong), {} proved splits ({} wrong), {} offers ({} wrong)\n",
+        deals * 2,
+        checked[0],
+        wrong[0],
+        checked[1],
+        wrong[1],
+        checked[2],
+        wrong[2]);
+    CHECK(wrong == std::array<int, 3>{});
 }
 
 namespace {
