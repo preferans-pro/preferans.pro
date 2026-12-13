@@ -10,6 +10,7 @@ The season rules here mirror server/src/game_data.hpp (`seasonStandings`, `seaso
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import sqlite3
@@ -36,10 +37,19 @@ def data_now() -> int:
 
 
 def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
-    """The Python modules of the protos of proto/ (pref.proto, admin.proto), made with protoc into `gen_dir` (and of
-    cpp_features.proto, which they import and the protobuf package doesn't ship)."""
+    """Load the deployed protobuf bundle or compile the schemas with the local protoc."""
     protos = list(protos)
+    modules = [Path(proto).stem + "_pb2" for proto in protos]
     with _PROTOS_LOCK:
+        if bundle := os.environ.get("PREFERANS_PROTOBUF_BUNDLE"):
+            path = Path(bundle)
+            if not path.is_absolute() or any(not (path / f"{name}.py").is_file() for name in modules):
+                raise RuntimeError(f"Missing generated Python protobuf modules in {bundle}")
+            if bundle not in sys.path:
+                sys.path.insert(0, bundle)
+            return [importlib.import_module(name) for name in modules]
+
+        # The regular Python package does not ship cpp_features.proto, which pref.proto imports.
         gen_dir.mkdir(parents=True, exist_ok=True)
         protobuf_src = ROOT / "common" / "deps" / "protobuf" / "src"
         cmd = [
@@ -61,9 +71,7 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
         extra = gen_dir / "google" / "protobuf"
         if extra.exists() and str(extra) not in google.protobuf.__path__:
             google.protobuf.__path__.append(str(extra))
-        import importlib
-
-        return [importlib.import_module(Path(proto).stem + "_pb2") for proto in protos]
+        return [importlib.import_module(name) for name in modules]
 
 
 # The data is an SQLite database in the WAL mode: the tables follow GameData, a Deal is stored whole, serialized, and

@@ -105,6 +105,24 @@ def test_shared_logo(prefbuff, project_dir):
     assert prefbuff('preferans-logo.woff2') == (200, font.read_bytes())
 
 
+def test_deployment_loads_prebuilt_protos(project_dir, tmp_path):
+    bundle = tmp_path / 'protobuf'
+    bundle.mkdir()
+    (bundle / 'pref_pb2.py').write_text('marker = "prebuilt"\n')
+    generated = tmp_path / 'generated'
+    result = subprocess.run(
+        [sys.executable, '-c',
+         'from pathlib import Path; from prefdata import load_protos; '
+         'print(load_protos(Path("generated"), ["pref.proto"])[0].marker)'],
+        cwd=tmp_path,
+        env={**os.environ, 'PYTHONPATH': str(Path(project_dir) / 'tools'),
+             'PREFERANS_PROTOBUF_BUNDLE': str(bundle), 'PATH': ''},
+        check=True, capture_output=True, text=True,
+    )
+    assert result.stdout.strip() == 'prebuilt'
+    assert not generated.exists()
+
+
 def test_who_may_see_what(prefbuff):
     alice, bob, carol = prefbuff.ids
     assert prefbuff('api/health') == (200, b'{"ok": true}')

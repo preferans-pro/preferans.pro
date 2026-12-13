@@ -106,31 +106,36 @@ Equivalent to:
 ./run.sh 0.0.0.0 8000 8080 8081 9090 9091
 ```
 
-For Release:
-* Obtain and install your TLS certificates using [Certbot Instructions | Certbot](https://certbot.eff.org/instructions?ws=nginx&os=pip) and [configure](server/config/preferans.pro) Nginx accordingly.
-* Start the HTTPS server:
+### Deploy on Ubuntu 24.04
+
+Use `scripts/deploy.sh` from the build host. It deploys the static game server
+and both Python tools as native systemd services. New VPSes do not need Docker.
+
+```sh
+# First release on a clean VPS with DNS and SSH/sudo access ready
+./scripts/deploy.sh --domain preferans.pro --email admin@example.com user@vps
+
+# Subsequent releases (repeat --domain if you changed it)
+./scripts/deploy.sh user@vps
 ```
-nginx
-```
-* Start the WebSocket and HTTP server:
-```
-nohup ./build-server/bin/server <ip-address> 8080 ./server/data/game.db \
-    --threads=1 \
-    --admin-port=9090 \
-    --cert=/path/to/fullchain.pem \
-    --key=/path/to/privkey.pem \
-    --dh=/path/to/ssl-dhparams.pem &
-```
-```
-python3 ./tools/prefbuff/server.py ./server/data/game.db \
-    --host 127.0.0.1 --port 8081  > prefbuff.log 2>&1 &
-```
-* Start Prefadmin, the admin web tool (served by Nginx at `/prefadmin/`). Its administrators are users of the game
-  made so with `pref-cli <data> add --admin <id>` (with the server stopped), who log in with their name and password:
-```
-python3 ./tools/prefadmin/server.py ./server/data/game.db \
-    --host 127.0.0.1 --port 9091 --game-server 127.0.0.1:9090 > prefadmin.log 2>&1 &
-```
+
+The VPS must accept connections on ports 80, 443 and 8080. Ports 8081, 9090 and
+9091 stay on loopback. Updates preserve the existing database and take a
+verified backup before starting the new release. Deployments restart the
+game, so run them when no games are active.
+
+The first deployment (or the first update of an older installation) needs
+interactive sudo to configure the host. After that, the deployment user
+manages releases and backups without root. A sudoers rule permits only
+starting and stopping the three Preferans services without a password.
+Use `--provision` if you need to reapply the system configuration.
+
+To retest provisioning on a dedicated test VPS, use
+`./scripts/deploy.sh --reset user@vps`. It asks for confirmation, takes the site
+offline, archives the installation and certificate under `/var/backups`, and
+purges the Preferans web and certificate packages. It leaves SSH and Ubuntu
+running. Deploy again with `--email` to test certificate issuance, then deploy
+once more to test the passwordless update.
 
 ### Test
 
