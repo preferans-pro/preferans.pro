@@ -5220,8 +5220,8 @@ auto sendGamePauseRequest(const std::uint64_t id) -> void
 [[maybe_unused]] auto sendLog(const std::string& text) -> void
 { sendMessage(ctx().ws, makeMessage(makeLog(ctx().myPlayerId, text))); }
 
-auto sendSpeechBubble(const std::string& text) -> void
-{ sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text))); }
+auto sendSpeechBubble(const std::string& text) -> bool
+{ return sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text))); }
 
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
 {
@@ -17477,10 +17477,13 @@ auto drawPhrasesMenu() -> void
                 if (sent) {
                     auto text
                         = hasPhrase ? std::string{phrases[static_cast<std::size_t>(activeIndex)]} : std::string{typed};
-                    if (not std::empty(text)) {
+                    if (not std::empty(text) and sendSpeechBubble(text)) {
                         playSound(UiSound::Send);
-                        sendSpeechBubble(text);
                         menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
+                        std::ranges::fill(input, '\0');
+                        lastTyped.clear();
+                        activeIndex = -1;
+                        scrollIndex = 0;
                         menu.isSendButtonActive = false;
                         speechBubbleCooldown();
                     }
