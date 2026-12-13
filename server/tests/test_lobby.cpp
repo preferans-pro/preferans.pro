@@ -12466,6 +12466,129 @@ TEST_CASE("four-player gameplay: sitting on the talon")
         test.send(byId(dealer), makePause(false, table->pause.id));
         REQUIRE_FALSE(table->isPaused());
     }
+
+    SECTION("four-player failed contract gives consolation to sitting-out dealer")
+    {
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-four-consolation-{}", ::getpid());
+        fs::create_directories(dir);
+        auto cleanup = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        test.server.shared.store.path = dir / "game.db";
+        test.server.shared.saveDelay = 0ms;
+        REQUIRE(storeGameData(test.server.shared.store.path, data));
+
+        test.readyCheck({&anna, &boris, &vera, &dima});
+        const auto order = table->tableOrder;
+        REQUIRE(order.size() == 4);
+        const auto& fh = order[0];
+        const auto& p1 = order[1];
+        const auto& p2 = order[2];
+        const auto& dealer = order[3];
+
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            table->player(fh).hand
+                = {"ace_of_spades",
+                   "king_of_spades",
+                   "queen_of_spades",
+                   "jack_of_spades",
+                   "10_of_spades",
+                   "9_of_hearts",
+                   "8_of_hearts",
+                   "7_of_hearts",
+                   "9_of_clubs",
+                   "8_of_clubs"};
+            table->player(p1).hand
+                = {"9_of_spades",
+                   "8_of_spades",
+                   "7_of_spades",
+                   "ace_of_hearts",
+                   "king_of_hearts",
+                   "queen_of_hearts",
+                   "ace_of_clubs",
+                   "king_of_clubs",
+                   "queen_of_clubs",
+                   "ace_of_diamonds"};
+            table->player(p2).hand
+                = {"jack_of_hearts",
+                   "10_of_hearts",
+                   "jack_of_clubs",
+                   "10_of_clubs",
+                   "7_of_clubs",
+                   "king_of_diamonds",
+                   "queen_of_diamonds",
+                   "jack_of_diamonds",
+                   "10_of_diamonds",
+                   "9_of_diamonds"};
+            table->talon.cards = {"7_of_diamonds", "8_of_diamonds"};
+            co_return;
+        }()));
+
+        test.send(byId(fh), makeBidding(fh, PREF_SIX PREF_SPADE));
+        test.send(byId(p1), makeBidding(p1, PREF_PASS));
+        test.send(byId(p2), makeBidding(p2, PREF_PASS));
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.add_cards("7_of_diamonds");
+        discard.add_cards("8_of_diamonds");
+        discard.set_bid(PREF_SIX PREF_SPADE);
+        test.send(byId(fh), discard);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        const auto tricks = std::vector<std::array<CardName, 3>>{
+            {"ace_of_spades", "7_of_spades", "jack_of_hearts"},
+            {"king_of_spades", "8_of_spades", "10_of_hearts"},
+            {"queen_of_spades", "9_of_spades", "7_of_clubs"},
+            {"jack_of_spades", "ace_of_diamonds", "9_of_diamonds"},
+            {"10_of_spades", "queen_of_clubs", "10_of_diamonds"},
+            {"7_of_hearts", "ace_of_hearts", "10_of_clubs"},
+            {"king_of_hearts", "jack_of_clubs", "8_of_hearts"},
+            {"queen_of_hearts", "jack_of_diamonds", "9_of_hearts"},
+            {"ace_of_clubs", "queen_of_diamonds", "8_of_clubs"},
+            {"king_of_clubs", "king_of_diamonds", "9_of_clubs"},
+        };
+        for (const auto& trick : tricks) {
+            for (const auto& card : trick) {
+                const auto turn = PlayerId{table->whoseTurnId()};
+                REQUIRE(turn != dealer);
+                REQUIRE(table->player(turn).hand.contains(card));
+                test.send(byId(turn), makePlayCard(turn, card));
+            }
+        }
+
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        const auto& last = finished.back().last_deal_score_sheet();
+        const auto& dealerSheet = last.at(dealer);
+        REQUIRE(dealerSheet.dump().values_size() == 1);
+        CHECK(dealerSheet.dump().values(0) == 0);
+        REQUIRE(dealerSheet.pool().values_size() == 1);
+        CHECK(dealerSheet.pool().values(0) == 0);
+        REQUIRE(dealerSheet.whists().contains(fh));
+        REQUIRE(dealerSheet.whists().at(fh).values_size() == 1);
+        CHECK(dealerSheet.whists().at(fh).values(0) == 2);
+        CHECK(last.at(p1).whists().at(fh).values(0) == 12);
+        CHECK(last.at(p2).whists().at(fh).values(0) == 2);
+
+        const auto& lastMmr = finished.back().last_deal_mmr();
+        REQUIRE(lastMmr.size() == 4);
+        CHECK(lastMmr.at(fh) == -31);
+        CHECK(lastMmr.at(p1) == 17);
+        CHECK(lastMmr.at(p2) == 7);
+        CHECK(lastMmr.at(dealer) == 7);
+        CHECK(lastMmr.at(fh) + lastMmr.at(p1) + lastMmr.at(p2) + lastMmr.at(dealer) == 0);
+
+        test.run(test.server.shared.flush());
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        REQUIRE(game->deals_size() == 1);
+        const auto& dealerPersisted = game->deals(0).scores().at(dealer);
+        CHECK(dealerPersisted.dump() == 0);
+        CHECK(dealerPersisted.pool() == 0);
+        CHECK(dealerPersisted.whists() == 2);
+        CHECK(dealerPersisted.mmr() == 7);
+    }
 }
 
 TEST_CASE("closed play rejects offers", "[lobby]")

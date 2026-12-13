@@ -4709,6 +4709,13 @@ auto Server::shutdown() -> task<>
     result.at(w2.id).dump = w2Score.dump;
     result.at(w2.id).whists = w2Score.whists;
 
+    if (dealerId
+        and declarer.contractLevel != ContractLevel::Miser
+        and declarer.contractLevel != ContractLevel::Ten
+        and not declarer.isDownThreeTricks) {
+        addWhists(result.at(*dealerId), declarer.id, declarerFailedTricks * contractPrice);
+    }
+
     assert(
         allPoolsSatisfy(currentPool | rv::values, [](const std::int32_t pool) { return pool <= ScoreTarget; })
         and "pool score must not exceed score target");

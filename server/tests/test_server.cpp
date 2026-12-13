@@ -186,7 +186,7 @@ TEST_CASE("calculateDealScore")
     static constexpr auto w2 = "2-whister ";
     static constexpr auto dl = "3-dealer  ";
 
-    SECTION("four players: dealer gets 0 on made/failed/down3/miser, and receives American aid when pool is open")
+    SECTION("four players: dealer gets consolation on failed 6-9 contracts, 0 otherwise, and American aid when pool is open")
     {
         // Made contract: dealer gets 0
         const auto made = calculateDealScore(
@@ -197,15 +197,45 @@ TEST_CASE("calculateDealScore")
         REQUIRE(made.at(dl) == DealScoreEntry{});
         REQUIRE(made.at(de).pool == 2);
 
-        // Failed contract: consolation only to 2 active defenders, dealer gets 0
+        // Made contract where a whister fails: dealer gets 0
+        const auto whisterFailed = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Six, .tricksTaken = 7},
+            {{.id = w1, .choice = Whist, .tricksTaken = 3}, {.id = w2, .choice = Pass, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(whisterFailed.at(dl) == DealScoreEntry{});
+
+        // Failed 6-contract down 1: all other players (including dealer) get consolation
         const auto failed = calculateDealScore(
             {},
             {.id = de, .contractLevel = Six, .tricksTaken = 5},
             {{.id = w1, .choice = Whist, .tricksTaken = 3}, {.id = w2, .choice = Whist, .tricksTaken = 2}},
             std::string{dl});
-        REQUIRE(failed.at(dl) == DealScoreEntry{});
+        REQUIRE(failed.at(dl).dump == 0);
+        REQUIRE(failed.at(dl).pool == 0);
+        REQUIRE(failed.at(dl).whists.at(de) == 2);
         REQUIRE(failed.at(w1).whists.at(de) == 8);
         REQUIRE(failed.at(w2).whists.at(de) == 6);
+
+        // Failed 8-contract down 2 with one whister and one passer: passer and dealer each get 2 * 6 = 12
+        const auto failedEight = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Eight, .tricksTaken = 6},
+            {{.id = w1, .choice = Whist, .tricksTaken = 4}, {.id = w2, .choice = Pass, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(failedEight.at(dl).dump == 0);
+        REQUIRE(failedEight.at(dl).pool == 0);
+        REQUIRE(failedEight.at(dl).whists.at(de) == 12);
+        REQUIRE(failedEight.at(w2).whists.at(de) == 12);
+        REQUIRE(failedEight.at(w1).whists.at(de) == 36);
+
+        // Failed 10-contract: no consolation to active defenders or dealer
+        const auto failedTen = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Ten, .tricksTaken = 9},
+            {{.id = w1, .choice = Whist, .tricksTaken = 1}, {.id = w2, .choice = Pass, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(failedTen.at(dl) == DealScoreEntry{});
 
         // Down three: dealer gets 0
         const auto down3 = calculateDealScore(
