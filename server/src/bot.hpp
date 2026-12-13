@@ -88,12 +88,15 @@ struct Tuning {
     // The tricks more than the solver foresees that a declarer takes when both defenders whist and so play closed, in a
     // defender's forecast of its answer (0: none, as on `main`; fractions are an average of the two whole numbers next
     // to it)
-    double closedDefenceGap = 0.0;
+    double closedDefenceGap = 0.25;
+    // How a lone whister chooses to play openly (`OpenWhistForecast::chooseOpen`; 0 as on `main`)
+    double openWhistRule = 0.0;
+    double openWhistRule89 = 3.0;
     // A declarer's forecast of a contract of six to nine: the tricks more than the solver it takes when both defenders
     // whist, and when one does (they play closed, mostly); and whether the second defender half-whists a six or a seven
     // the first has passed rather than pass too (1), as the bots do (0: the solver's tricks and passes, as on `main`)
-    double declarerGapTwo = 0.0;
-    double declarerGapOne = 0.0;
+    double declarerGapTwo = 0.25;
+    double declarerGapOne = 0.18;
     double declarerHalfWhist = 0.0;
     double miserExact = 1.0; // 0: a misère declarer's tricks counted only up to `MiserCap`, as the bots once did
     // The likelihood of a deal that breaks a claim of a bid or a declaration, against 1 for one that keeps to them all

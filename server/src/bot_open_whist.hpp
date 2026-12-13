@@ -128,6 +128,7 @@ namespace open_whist {
 // The declarer picked up a shown talon when nonzero, otherwise the talon stays hidden. Six paired deals and a
 // one-standard-error advantage are required; insufficient evidence conservatively chooses closed.
 struct OpenWhistForecast {
+    int level{};
     int samples{};
     int openOk{};
     int closedOk{};
@@ -135,10 +136,16 @@ struct OpenWhistForecast {
     double squares{};
     [[nodiscard]] auto chooseOpen() const -> bool
     {
-        if (samples < 6) { return false; }
+        // `Tuning::openWhistRule`: open on a one-standard-error advantage of the rollouts (0, as on `main`), on any
+        // advantage (1), unless closed has a one-standard-error advantage (2), or always (3)
+        const auto rule = level >= 8 and tuning.openWhistRule89 >= 0.0 ? tuning.openWhistRule89 : tuning.openWhistRule;
+        if (rule == 3.0) { return true; }
+        if (samples < 6) { return rule == 2.0; }
         const auto mean = sum / samples;
-        const auto variance = std::max(0.0, (squares - sum * sum / samples) / (samples - 1));
-        return mean > std::sqrt(variance / samples);
+        const auto error = std::sqrt(std::max(0.0, (squares - sum * sum / samples) / (samples - 1)) / samples);
+        if (rule == 1.0) { return mean > 0.0; }
+        if (rule == 2.0) { return mean > -error; }
+        return mean > error;
     }
 };
 
@@ -183,7 +190,7 @@ struct OpenWhistForecast {
     auto whist = std::array<Whist, Seats>{};
     whist[static_cast<std::size_t>(seat)] = Whist::Whist;
     whist[static_cast<std::size_t>(Seats - seat - declarer)] = partnerWhist;
-    auto result = OpenWhistForecast{};
+    auto result = OpenWhistForecast{.level = contract.level};
     // Bound even a test's unlimited deadline. Check the actual deadline regardless of Budget::minSamples.
     const auto limit = std::min(budget.maxSamples, 64);
     while (result.samples < limit and std::chrono::steady_clock::now() < budget.deadline) {

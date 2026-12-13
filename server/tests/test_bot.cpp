@@ -212,6 +212,17 @@ TEST_CASE("the bots value a deal as the game settles it", "[bot]")
 
 TEST_CASE("the bot forecasts both compulsory whists at six spades", "[bot]")
 {
+    // the settlement itself, without the tricks a defence that can't see every hand gives away (`Tuning::*Gap`)
+    struct NoGaps {
+        Tuning saved = tuning;
+        NoGaps()
+        { tuning.declarerGapTwo = tuning.declarerGapOne = tuning.closedDefenceGap = 0.0; }
+        NoGaps(const NoGaps&) = delete;
+        auto operator=(const NoGaps&) -> NoGaps& = delete;
+        ~NoGaps()
+        { tuning = saved; }
+    };
+    const auto noGaps = NoGaps{};
     const auto stalingrad = parseContract(PREF_SIX PREF_SPADE);
     auto layout = Layout{};
     // Split the five low cards of each suit between two weak defenders.
@@ -1465,6 +1476,17 @@ TEST_CASE("a first defender's pass keeps the legal answers that follow it", "[bo
 
 TEST_CASE("a double whist is settled by the tricks of each defender", "[bot]")
 {
+    // the settlement itself, without the tricks a defence that can't see every hand gives away (`Tuning::*Gap`)
+    struct NoGaps {
+        Tuning saved = tuning;
+        NoGaps()
+        { tuning.declarerGapTwo = tuning.declarerGapOne = tuning.closedDefenceGap = 0.0; }
+        NoGaps(const NoGaps&) = delete;
+        auto operator=(const NoGaps&) -> NoGaps& = delete;
+        ~NoGaps()
+        { tuning = saved; }
+    };
+    const auto noGaps = NoGaps{};
     const auto six = Contract{.level = 6, .trump = 1};
     const auto both = std::array<Whist, Seats>{Whist::Pass, Whist::Whist, Whist::Whist};
     const auto alone = std::array<Whist, Seats>{Whist::Pass, Whist::Whist, Whist::Pass};

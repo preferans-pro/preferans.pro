@@ -177,7 +177,7 @@ struct Dealt {
 // nine, the next seat a misère, whose ordinary misère the nine has outbid), "miserwt-nine" (forehand a misère, which
 // it names without the talon, the next seat a nine) and "misere" (forehand a misère, which it names: the others outbid
 // it or catch it) and "eight" (forehand the cards for about a nine, who names eight spades: the defenders' whists of
-// an eight or nine). Other scenarios take any deal.
+// an eight or nine), "nine" (the cards for about a ten, who names nine spades). Other scenarios take any deal.
 [[nodiscard]] auto scenarioDeal(std::mt19937_64& rng, const std::string_view scenario, const int forehand) -> Dealt
 {
     const auto first = static_cast<std::size_t>(forehand);
@@ -188,6 +188,8 @@ struct Dealt {
             if (bestStrength(deal.hands[first]) >= 7.0 and looksLikeMiser(deal.hands[next])) { return deal; }
         } else if (scenario == "eight") {
             if (bestStrength(deal.hands[first]) >= 7.0) { return deal; }
+        } else if (scenario == "nine") {
+            if (bestStrength(deal.hands[first]) >= 8.0) { return deal; }
         } else if (scenario == "misere") {
             if (looksLikeMiser(deal.hands[first])) { return deal; }
         } else if (scenario == "miserwt-nine") {
@@ -330,10 +332,12 @@ struct ArenaStart {
     if (start.scenario == "nine-miser"
         or start.scenario == "miserwt-nine"
         or start.scenario == "misere"
-        or start.scenario == "eight") {
+        or start.scenario == "eight"
+        or start.scenario == "nine") {
         const auto bid = start.scenario == "nine-miser" ? std::string{PREF_NINE PREF_SPADE}
             : start.scenario == "misere"                ? std::string{PREF_MISER}
             : start.scenario == "eight"                 ? std::string{PREF_EIGHT PREF_SPADE}
+            : start.scenario == "nine"                  ? std::string{PREF_NINE PREF_SPADE}
                                                         : std::string{PREF_MISER_WT};
         state.bids[static_cast<std::size_t>(forehand)] = bid;
         topRank = bidRank(bid);
@@ -1169,6 +1173,8 @@ namespace {
         {"legacyWhistRules", &Tuning::legacyWhistRules},
         {"rationalPartner", &Tuning::rationalPartner},
         {"closedDefenceGap", &Tuning::closedDefenceGap},
+        {"openWhistRule", &Tuning::openWhistRule},
+        {"openWhistRule89", &Tuning::openWhistRule89},
         {"declarerGapTwo", &Tuning::declarerGapTwo},
         {"declarerGapOne", &Tuning::declarerGapOne},
         {"declarerHalfWhist", &Tuning::declarerHalfWhist},
@@ -1453,7 +1459,8 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
          or start.scenario == "nine-miser"
          or start.scenario == "miserwt-nine"
          or start.scenario == "misere"
-         or start.scenario == "eight"));
+         or start.scenario == "eight"
+         or start.scenario == "nine"));
     REQUIRE((start.passRound >= 0 and start.passRound <= 3));
     REQUIRE((start.scenario == "opening" or start.passRound == 0));
     const auto rotations = std::clamp(fromEnvironment("PREF_ARENA_ROTATIONS", 1), 1, Seats);
