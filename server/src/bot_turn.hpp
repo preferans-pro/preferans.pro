@@ -118,6 +118,7 @@ inline constexpr auto MiserSamples = 64;
         = values(contractOutcome(misere, seat, {}, std::array<int, Seats>{}))[static_cast<std::size_t>(seat)];
     // the most the average can still be, with `value` for the deal at hand and every deal after it made
     auto sum = 0.0;
+    auto squares = 0.0;
     auto samples = 0;
     const auto hopeless = [&](const double value) {
         return (sum + value + made * (budget.maxSamples - samples - 1)) / budget.maxSamples < threshold;
@@ -155,7 +156,13 @@ inline constexpr auto MiserSamples = 64;
         const auto value = declaringValue(misere, seat, *layout, *tricks);
         if (hopeless(value)) { return std::nullopt; }
         sum += value;
+        squares += value * value;
         ++samples;
+        if (const auto z = tuning.miserEarlyStop; z > 0.0 and samples >= 8) {
+            const auto mean = sum / samples;
+            const auto variance = std::max(0.0, squares / samples - mean * mean) / (samples - 1);
+            if (mean + z * std::sqrt(variance) < threshold) { return std::nullopt; }
+        }
     }
     if (samples < 4) { return std::nullopt; }
     return sum / samples;

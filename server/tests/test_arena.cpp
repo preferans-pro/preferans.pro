@@ -1120,6 +1120,7 @@ namespace {
         {"whistStrength7", &Tuning::whistStrength7},
         {"whistStrength89", &Tuning::whistStrength89},
         {"rationalWhist", &Tuning::rationalWhist},
+        {"miserEarlyStop", &Tuning::miserEarlyStop},
         {"rationalPartner", &Tuning::rationalPartner},
         {"miserExact", &Tuning::miserExact},
         {"talonAuction", &Tuning::talonAuction},
