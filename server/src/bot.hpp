@@ -79,6 +79,8 @@ struct Tuning {
     // least (0: it runs to its end or to the certain shortfall). On 300 deals in the arena no decision changed, and a
     // bid with a misère to weigh took a fifth less time.
     double miserEarlyStop = 3.0;
+    // 1: the bot reckons the shortfall of the whisters by the rules before 11df82e (`legacyWhistRules`), for the arena
+    double legacyWhistRules = 0.0;
     // How the first defender guesses the answer of the second in each sampled deal: by the strength of the second's
     // hand (0, as on `main`); the second whists when whisting pays them there, knowing the first's answer (1); or
     // either way (2: when their strength says so, or when it pays)

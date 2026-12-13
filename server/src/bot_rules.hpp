@@ -146,6 +146,10 @@ struct Contract {
 [[nodiscard]] constexpr auto oneWhisterNeeds(const int level, const bool isSecondWhister) noexcept -> int
 { return level == 6 ? 2 : level == 7 ? 1 : (level == 8 or level == 9) ? (isSecondWhister ? 1 : 0) : 0; }
 
+// For the arena: the bot's own reckoning of a contract as before the rules of the shortfall changed (both whisters
+// liable for a whole shortfall each, the first one too on an eight or nine), while the game is scored by the new ones
+inline thread_local auto legacyWhistRules = false;
+
 // What a deal is worth to each seat, in whists: every point of the pool and of the dump, and every whist, as the
 // final settlement of the game counts them (`calculateFinalResult`), so the three values add up to zero. The pool of
 // a player who has filled theirs goes to the others there, which is ignored here.
@@ -203,7 +207,10 @@ enum class Whist { Pass, Whist, HalfWhist };
         if (whist[w] == Whist::Whist) {
             const auto effective = anyPass ? together : tricks[w];
             result.whists[w][d] += effective * p;
-            if (combinedDeficit > 0) {
+            if (combinedDeficit > 0 and legacyWhistRules) {
+                const auto need = bothWhist ? oneWhisterNeeds(contract.level, true) : twoWhistersNeed(contract.level);
+                result.dump[w] += std::max(0, need - effective) * p;
+            } else if (combinedDeficit > 0) {
                 const auto need = bothWhist ? oneWhisterNeeds(contract.level, i == 1) : twoWhistersNeed(contract.level);
                 result.dump[w] += std::min(std::max(0, need - effective), combinedDeficit) * p;
             }
