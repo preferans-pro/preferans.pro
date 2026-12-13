@@ -93,6 +93,52 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     return contract;
 }
 
+// Preserve the displayed pass probability when the experimental auction continuation is disabled.
+[[nodiscard]] inline auto legacyPassIsGood(
+    const std::string_view bid,
+    const Layout& layout,
+    const int declarer,
+    const int seat,
+    SolverPosition position,
+    Solver& solver) -> bool
+{
+    const auto bidder = static_cast<std::size_t>(declarer);
+    const auto me = static_cast<std::size_t>(seat);
+    const auto other = Seats - me - bidder;
+    auto contract = parseContract(bid);
+    if (bid == PREF_NINE_WT) {
+        contract = opponentNineWtContract(position.hands[bidder]);
+    } else if (bid != PREF_MISER_WT and (contract.level >= 6 or contract.level == Miser)) {
+        const auto twelve = layout[bidder] | layout[Rest];
+        const auto discard = discardCandidates(twelve, contract.trump, contract.level == Miser, 1).front();
+        position.hands[bidder] = twelve & ~discard;
+    }
+    if (contract.level < 6 and contract.level != Miser) { return false; }
+    const auto target = 1U << static_cast<unsigned>(declarer);
+    solver.reset(
+        {.trump = contract.trump, .target = target, .maximizers = contract.level == Miser ? 7U & ~target : target});
+    const auto declarerTricks = contract.level == Miser ? miserTricks(solver, position) : solver.solve(position);
+    const auto sa = strength(layout[me], contract.trump);
+    const auto sb = strength(layout[other], contract.trump);
+    auto whist = std::array<Whist, Seats>{};
+    auto taken = std::array<int, Seats>{};
+    if (contract.level == 6 and contract.trump == suitIndex(PREF_SPADES)) {
+        whist[me] = whist[other] = Whist::Whist;
+    } else if (contract.level >= 6 and contract.level <= 9) {
+        whist[me] = wouldWhist(sa, contract.level) ? Whist::Whist : Whist::Pass;
+        whist[other] = wouldWhist(sb, contract.level) ? Whist::Whist : Whist::Pass;
+    }
+    if (contract.level >= 6 and contract.level <= 9 and whist[me] == Whist::Pass and whist[other] == Whist::Pass) {
+        taken[bidder] = contract.level;
+    } else {
+        taken[bidder] = declarerTricks;
+        const auto defence = Tricks - declarerTricks;
+        taken[me] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
+        taken[other] = defence - taken[me];
+    }
+    return values(contractOutcome(contract, declarer, whist, taken))[me] >= 0.0;
+}
+
 [[nodiscard]] inline auto evaluateBiddingOdds(const Turn& turn) -> DecisionOdds
 {
     using namespace std::chrono_literals;
@@ -103,25 +149,24 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
 
     auto highest = turn.minBid == PREF_SEVEN ? bidRank(PREF_SIX) : -1;
     auto opponentHighest = -1;
+    auto highestBidder = -1;
     auto othersPassed = true;
     auto someoneBid = false;
-    auto highestBidder = -1;
-    auto highestRank = -1;
     for (auto s = 0uz; s < Seats; ++s) {
         const auto r = bidRank(turn.bids[s]);
         highest = std::max(highest, r);
         if (s != mySeat) {
+            if (r >= 0 and (r > opponentHighest or (r == opponentHighest and static_cast<int>(s) == turn.forehand))) {
+                highestBidder = static_cast<int>(s);
+            }
             opponentHighest = std::max(opponentHighest, r);
             if (turn.bids[s] != PREF_PASS) { othersPassed = false; }
         }
-        if (not turn.bids[s].empty() and turn.bids[s] != PREF_PASS) {
-            someoneBid = true;
-            if (s != mySeat and (r > highestRank or (r == highestRank and static_cast<int>(s) == turn.forehand))) {
-                highestRank = r;
-                highestBidder = static_cast<int>(s);
-            }
-        }
+        if (not turn.bids[s].empty() and turn.bids[s] != PREF_PASS) { someoneBid = true; }
     }
+    // when we pass, the opponent who won the auction declares: the same model as the bot's (`contestedPass`)
+    const auto contested = tuning.contestedPass != 0.0 ? contestedPass(turn.bids, turn.seat, turn.forehand)
+                                                       : std::optional<ContestedPass>{};
     const auto& ownBid = turn.bids[mySeat];
     const auto floor = bidding::auctionFloor(turn.minBid, ownBid, opponentHighest, turn.seat == turn.forehand);
     const auto canBid
@@ -143,7 +188,9 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
 
     const auto claims = bidClaims(turn.bids, turn.seat);
 
-    const auto budget = makeBudget(turn, 1000ms);
+    // The trial of the talon (`Tuning::talonAuction`) values the plain bids after this loop, with the rest of the time
+    const auto isTrial = tuning.talonAuction != 0.0 and not legalPlain.empty();
+    const auto budget = makeBudget(turn, isTrial ? 400ms : 1000ms);
 
     auto knowledge = Knowledge{};
     knowledge.claims = claims;
@@ -168,14 +215,8 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     auto earlyNineMakes = 0;
     auto passValueSum = 0.0;
     auto passOkCount = 0;
+    auto contestedStats = PassStats{};
     auto samples = 0;
-
-    const auto highestContract
-        = highestBidder >= 0 ? parseContract(turn.bids[static_cast<std::size_t>(highestBidder)]) : Contract{};
-    const auto highestIsNineWt
-        = highestBidder >= 0 and turn.bids[static_cast<std::size_t>(highestBidder)] == PREF_NINE_WT;
-    const auto highestIsWithout = highestBidder >= 0
-        and (highestIsNineWt or turn.bids[static_cast<std::size_t>(highestBidder)] == PREF_MISER_WT);
 
     while (not budget.isOver(samples)) {
         const auto layout = sample(knowledge, rng);
@@ -242,76 +283,29 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
             const auto talon = (*layout)[Rest];
             const auto first = rng() % 2 == 0 ? lowest(talon) : bot::highest(talon);
             const auto second = lowest(talon & ~bit(first));
-            auto rules = SolverRules{
-                .trump = NoSuit,
-                .target = me,
-                .maximizers = 7U & ~me,
-                .allPass = true,
-                .forehand = turn.forehand,
-                .talonSuits = {suitOf(first), suitOf(second)}};
-            auto position = start;
-            position.lead = suitOf(first);
-            solver.reset(rules);
-            const auto t = solver.solve(position, 5);
-            auto tricks = std::array<int, Seats>{};
-            tricks[mySeat] = t;
-            tricks[(mySeat + 1) % Seats] = (Tricks - t + 1) / 2;
-            tricks[(mySeat + 2) % Seats] = (Tricks - t) / 2;
-            const auto val = values(allPassOutcome(std::max(1, round), tricks))[mySeat];
+            const auto val = forecastAllPass(solver, *layout, first, second, turn.forehand, round, turn.seat);
             passValueSum += val;
             if (val >= 0.0) { ++passOkCount; }
-        } else if (
-            highestBidder >= 0
-            and highestBidder != turn.seat
-            and (highestContract.level >= 6 or highestContract.level == Miser or highestIsNineWt)) {
-            const auto bidder = static_cast<std::size_t>(highestBidder);
-            auto contract = highestContract;
-            auto position = start;
-            const auto bidderMask = 1U << static_cast<unsigned>(highestBidder);
-            if (highestIsNineWt) {
-                contract = opponentNineWtContract(position.hands[bidder]);
-            } else if (not highestIsWithout) {
-                const auto bidderTwelve = (*layout)[bidder] | (*layout)[Rest];
-                const auto discard
-                    = discardCandidates(bidderTwelve, contract.trump, contract.level == Miser, 1).front();
-                position.hands[bidder] = bidderTwelve & ~discard;
+        } else if (contested) {
+            if (const auto val = contestedPassValue(*contested, *layout, turn.seat, turn.forehand, solver)) {
+                contestedStats.add(*val);
             }
-            solver.reset(
-                {.trump = contract.trump,
-                 .target = bidderMask,
-                 .maximizers = contract.level == Miser ? 7U & ~bidderMask : bidderMask});
-            const auto bidderTricks = contract.level == Miser ? miserTricks(solver, position) : solver.solve(position);
-            auto evalLayout = *layout;
-            evalLayout[bidder] = position.hands[bidder];
-            auto whist = std::array<Whist, Seats>{};
-            auto taken = std::array<int, Seats>{};
-            const auto other = Seats - mySeat - bidder;
-            const auto sa = strength(evalLayout[mySeat], contract.trump);
-            const auto sb = strength(evalLayout[other], contract.trump);
-            if (contract.level == 6 and contract.trump == suitIndex(PREF_SPADES)) {
-                whist[mySeat] = whist[other] = Whist::Whist;
-            } else if (contract.level >= 6 and contract.level <= 9) {
-                whist[mySeat] = wouldWhist(sa, contract.level) ? Whist::Whist : Whist::Pass;
-                whist[other] = wouldWhist(sb, contract.level) ? Whist::Whist : Whist::Pass;
-            }
-            if (contract.level >= 6
-                and contract.level <= 9
-                and whist[mySeat] == Whist::Pass
-                and whist[other] == Whist::Pass) {
-                taken[bidder] = contract.level;
-            } else {
-                taken[bidder] = bidderTricks;
-                const auto defence = Tricks - bidderTricks;
-                taken[mySeat] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
-                taken[other] = defence - taken[mySeat];
-            }
-            const auto defVal = values(contractOutcome(contract, highestBidder, whist, taken))[mySeat];
-            if (defVal >= 0.0) { ++passOkCount; }
+        } else if (highestBidder >= 0) {
+            passOkCount += legacyPassIsGood(
+                turn.bids[static_cast<std::size_t>(highestBidder)], *layout, highestBidder, turn.seat, start, solver);
         }
         ++samples;
     }
 
     if (samples == 0) { return odds; }
+
+    // the plain bids as the bot values them under the trial: the same helper, every legal step on the same talons
+    auto auction = std::optional<TalonEstimate>{};
+    if (isTrial) {
+        auto ranks = std::vector<int>{};
+        for (const auto bid : legalPlain) { ranks.push_back(bidRank(bid)); }
+        auction = planAuction(turn, ranks, makeBudget(turn, 1000ms));
+    }
 
     auto nineWtValue = -std::numeric_limits<double>::infinity();
     auto nineWtMakes = earlyNineMakes;
@@ -328,12 +322,16 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     }
 
     auto expectedValues = std::vector<double>{};
-    for (const auto bid : legalPlain) {
+    for (auto i = 0uz; i < legalPlain.size(); ++i) {
+        const auto bid = legalPlain[i];
         const auto c = parseContract(bid);
         const auto t = static_cast<std::size_t>(std::ranges::find(Trumps, c.trump) - Trumps.begin());
         const auto l = static_cast<std::size_t>(c.level - 6);
         addOption(odds, bid, roundPercent(plainMakes[l][t], samples), false);
-        expectedValues.push_back(samples > 0 ? plainValues[l][t] / static_cast<double>(samples) : 0.0);
+        expectedValues.push_back(
+            auction           ? auction->steps[i]
+                : samples > 0 ? plainValues[l][t] / static_cast<double>(samples)
+                              : 0.0);
     }
     if (canMiser) {
         addOption(odds, PREF_MISER, roundPercent(miserMakes, samples), false);
@@ -354,9 +352,15 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     }
 
     const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
-    const auto passVal
-        = someoneBid ? 0.0 : (samples > 0 ? allPassChance * passValueSum / static_cast<double>(samples) : 0.0);
-    addOption(odds, PREF_PASS, roundPercent(passOkCount, samples), false);
+    // a contested pass is worth its mean in the deals (as the bot's); an auction that ends on our own bid, nothing
+    const auto passVal = contested ? contestedStats.value()
+        : someoneBid               ? 0.0
+                                   : allPassChance * passValueSum / static_cast<double>(samples);
+    addOption(
+        odds,
+        PREF_PASS,
+        contested ? roundPercent(contestedStats.ok, contestedStats.samples) : roundPercent(passOkCount, samples),
+        false);
     expectedValues.push_back(passVal);
 
     constexpr auto eps = 1e-6;
@@ -533,6 +537,38 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
         return odds;
     }
 
+    // The trial of the talon (`Tuning::talonDeclare`): the options and the recommendation are those of the declaration
+    // the bot makes (`planDeclaration`), the contracts valued on the deals of their best discard
+    if (tuning.talonDeclare != 0.0 and not ownBid.starts_with(PREF_MIS)) {
+        if (const auto group = planDeclaration(turn, allowed, makeBudget(turn, 1000ms))) {
+            const auto won = parseContract(ownBid);
+            const auto downThree = threeDownValue(won, turn.seat);
+            const auto& action = group->actions.front();
+            auto expectedValues = std::vector<double>{};
+            for (auto i = 0uz; i < allowed.size(); ++i) {
+                addOption(odds, bidNameOf(allowed[i]), roundPercent(group->contracts[i].makes, group->deals), false);
+                expectedValues.push_back(group->contracts[i].value);
+            }
+            if (won.level >= 6) {
+                addOption(odds, PREF_PASS, 0, false);
+                expectedValues.push_back(downThree);
+            }
+            markBestOptions(odds, expectedValues);
+            if (std::isfinite(action.declared) and downThree <= action.declared) {
+                for (const auto& cardName : toNames(group->contracts[action.contract].discard)) {
+                    odds.add_recommended_discard(cardName);
+                }
+                odds.set_recommended_discard_contract(std::string{bidNameOf(allowed[action.contract])});
+            }
+            for (auto& option : *odds.mutable_options()) {
+                if (option.best()) {
+                    option.set_reason(option.key() == PREF_PASS ? ODDS_REASON_DOWN_THREE : ODDS_REASON_DISCARD_SCORE);
+                }
+            }
+            return odds;
+        }
+    }
+
     struct Candidate {
         Cards discard{};
         int trump{};
@@ -613,12 +649,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     }
 
     const auto won = parseContract(ownBid);
-    auto downThree = -std::numeric_limits<double>::infinity();
-    if (won.level >= 6) {
-        auto tricks = std::array<int, Seats>{};
-        tricks[mySeat] = won.level - 3;
-        downThree = values(contractOutcome(won, turn.seat, {}, tricks, true))[mySeat];
-    }
+    const auto downThree = threeDownValue(won, turn.seat);
 
     auto expectedValues = std::vector<double>{};
     for (auto i = 0uz; i < allowed.size(); ++i) {
@@ -701,17 +732,17 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
         }
     }
 
-    const auto whistVal = defenceValue(forecast, turn.contract, turn.seat, turn.declarer, Whist::Whist, partnerIfWhist);
+    // the same values as the bot's decision (`defenceChoices`), so that the option marked best is the one it takes
+    const auto value
+        = defenceChoices(forecast, turn.contract, turn.seat, turn.declarer, partnerWhist, turn.canHalfWhist);
     if (turn.canHalfWhist) {
-        const auto halfVal = halfWhistValue(forecast, turn.contract, turn.seat, turn.declarer);
         addOption(odds, PREF_WHIST, roundPercent(whistOk, total), false);
         addOption(odds, PREF_HALF_WHIST, roundPercent(altOk, total), false);
-        markBestOptions(odds, {whistVal, halfVal});
+        markBestOptions(odds, {value.whist, value.half});
     } else {
-        const auto passVal = defenceValue(forecast, turn.contract, turn.seat, turn.declarer, Whist::Pass, partnerWhist);
         addOption(odds, PREF_WHIST, roundPercent(whistOk, total), false);
         addOption(odds, PREF_PASS, roundPercent(altOk, total), false);
-        markBestOptions(odds, {whistVal, passVal});
+        markBestOptions(odds, {value.whist, value.pass});
     }
     return odds;
 }
@@ -810,8 +841,43 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
         and play.stakes.whist[static_cast<std::size_t>((play.stakes.declarer + 2) % Seats)] == Whist::Whist;
 
     auto samples = 0;
-    for (auto attempts = 0;
-         not(once and samples == 1) and not budget.isOver(samples) and attempts < budget.maxSamples * 4;
+    // The early defence (`bot_defence.hpp`, off by default) of a defender whose cards are open: the card it plays is
+    // chosen by this same search, so the odds are those of the policy and not of the sampled deals. Its measure is the
+    // one of the sampled branch below (the settlement of the seat, the chance that the seat gets what it wants).
+    auto searched = false;
+    if (const auto limits = defenceLimits(); limits and not isAllPass and not isDeclarer and not bothWhist) {
+        auto measure = DefenceMeasure{};
+        const auto d = static_cast<std::size_t>(play.stakes.declarer);
+        const auto a = (d + 1) % Seats;
+        const auto b = (d + 2) % Seats;
+        for (auto t = 0; t <= Tricks; ++t) {
+            auto fullTricks = play.taken;
+            fullTricks[d] = t;
+            fullTricks[a] += std::max(0, Tricks - t - fullTricks[a] - fullTricks[b]);
+            const auto out = contractOutcome(contract, play.stakes.declarer, play.stakes.whist, fullTricks);
+            const auto i = static_cast<std::size_t>(t);
+            measure.value[i] = values(out)[mySeat];
+            measure.good[i] = isMiser or contract.level == 10 or not isWhister ? not isDeclarerSuccess(contract, t)
+                                                                               : out.dump[mySeat] == 0.0;
+        }
+        // every card is searched at every level: the options are compared with one another
+        auto all = *limits;
+        all.topCards = 0;
+        const auto found = searchDefence(play, turn.legal, measure, budget, all);
+        if (found and found->candidates == candidates) {
+            constexpr auto Scale = 1000;
+            for (auto i = 0uz; i < candidates.size(); ++i) {
+                scores[i] = found->value[i] * Scale;
+                successes[i] = static_cast<int>(std::lround(found->good[i] * Scale));
+            }
+            samples = Scale;
+            searched = true;
+        }
+    }
+    for (auto attempts = 0; not searched
+         and not(once and samples == 1)
+         and not budget.isOver(samples)
+         and attempts < budget.maxSamples * 4;
          ++attempts) {
         const auto layout = sample(play.knowledge, rng);
         if (not layout) { continue; }
@@ -823,14 +889,23 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
         }
         solver.reset(rules);
         const auto before = play.taken[static_cast<std::size_t>(target)];
+        // an all-pass deal is played by each seat for itself, as the bot plays it (`chooseAllPassCard`)
+        const auto rolloutValues = isAllPass and tuning.allPassRollout != 0.0
+            ? allPassCardValues(play, *layout, candidates)
+            : std::vector<double>{};
         auto sampleScores = std::vector<double>(candidates.size());
         auto sampleSuccesses = std::vector<int>(candidates.size());
         auto complete = true;
         for (auto i = 0uz; i < candidates.size(); ++i) {
             auto ok = false;
             if (isAllPass) {
-                const auto tricks = before + solver.solveAfter(position, candidates[i], Tricks - before);
-                sampleScores[i] = dealValue(play.stakes, play.position.seat, play.taken, tricks);
+                sampleScores[i] = rolloutValues.empty()
+                    ? dealValue(
+                          play.stakes,
+                          play.position.seat,
+                          play.taken,
+                          before + solver.solveAfter(position, candidates[i], Tricks - before))
+                    : rolloutValues[i];
                 ok = sampleScores[i] >= 0.0;
             } else {
                 auto fullTricks = play.taken;

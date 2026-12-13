@@ -12,12 +12,16 @@ namespace open_whist {
 
 // A deliberately inexpensive policy, not double-dummy play. `visible` contains only hands the controller sees;
 // `gone` includes public cards and, for the declarer, their own discard. Unknown cards may include the discard.
+// `lacking` are the suits the tricks played have shown each seat to be without (public: a seat that didn't follow the
+// lead has no card of it, and no trump when it didn't trump); an unseen card of such a suit isn't a threat from that
+// seat. None known (the default) keeps the older estimate, which counts every unseen higher card against every seat.
 [[nodiscard]] inline auto card(
     const SolverPosition& p,
     const int declarer,
     const int trump,
     const Cards gone,
-    const std::array<Cards, Seats>& visible) -> int
+    const std::array<Cards, Seats>& visible,
+    const std::array<Cards, Seats>& lacking = {}) -> int
 {
     const auto actor = p.seat;
     const auto hand = p.hands[static_cast<std::size_t>(actor)];
@@ -48,7 +52,8 @@ namespace open_whist {
                     if (canBeat) { risk += next == declarer or actor == declarer ? 1.0 : 0.15; }
                 } else {
                     auto threats = 0;
-                    for (auto u = unseen; u != 0; u &= u - 1) {
+                    const auto absent = lacking[static_cast<std::size_t>(next)];
+                    for (auto u = unseen & ~absent; u != 0; u &= u - 1) {
                         if (beats(lowest(u), c, lead, trump)) { ++threats; }
                     }
                     risk += std::min(1.0, threats * 0.10);
@@ -85,6 +90,7 @@ namespace open_whist {
     p.seat = forehand;
     auto taken = std::array<int, Seats>{};
     auto gone = Cards{};
+    auto lacking = std::array<Cards, Seats>{}; // what the tricks played have shown, when `Tuning::openVoids`
     auto solver = SolverRules{.trump = trump};
     // play() only updates the public trick state; the solver does not choose cards.
     auto& engine = thisThreadSolver();
@@ -99,7 +105,12 @@ namespace open_whist {
             }
         }
         const auto privateGone = p.seat == declarer and declarerKnowsRest ? layout[Rest] : Cards{};
-        const auto c = card(p, declarer, trump, gone | privateGone, visible);
+        const auto c = card(p, declarer, trump, gone | privateGone, visible, lacking);
+        if (tuning.openVoids != 0.0 and p.lead >= 0 and suitOf(c) != p.lead) {
+            auto& shown = lacking[static_cast<std::size_t>(p.seat)];
+            shown |= suitCards(p.lead);
+            if (trump >= 0 and suitOf(c) != trump) { shown |= suitCards(trump); }
+        }
         const auto previousTrick = p.trick | bit(c);
         const auto last = p.played == Seats - 1;
         static_cast<void>(engine.play(p, c));

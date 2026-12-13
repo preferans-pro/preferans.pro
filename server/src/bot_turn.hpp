@@ -4,7 +4,10 @@
 #pragma once
 
 #include "bot.hpp"
+#include "bot_contested.hpp"
+#include "bot_defence.hpp"
 #include "bot_open_whist.hpp"
+#include "bot_talon.hpp"
 #include "bot_without_talon.hpp"
 #include "common/bidding.hpp"
 #include "common/proto.hpp"
@@ -120,6 +123,7 @@ inline constexpr auto MiserSamples = 64;
         return (sum + value + made * (budget.maxSamples - samples - 1)) / budget.maxSamples < threshold;
     };
     while (not budget.isOver(samples)) {
+        if (budget.stopped()) { break; }
         const auto layout = sample(knowledge, rng);
         if (not layout) { break; }
         auto mine = hand;
@@ -140,10 +144,15 @@ inline constexpr auto MiserSamples = 64;
         position.seat = forehand;
         solver.reset({.trump = NoSuit, .target = me, .maximizers = 7U & ~me});
         // the quick search first: a deal caught for the cap at least is worth that at most
-        const auto capped = solver.solve(position, MiserCap);
-        if (capped >= MiserCap and hopeless(declaringValue(misere, seat, *layout, MiserCap))) { return std::nullopt; }
-        const auto tricks = capped < MiserCap ? capped : solver.solve(position);
-        const auto value = declaringValue(misere, seat, *layout, tricks);
+        auto cannotMatch = false;
+        const auto tricks = solveWithin(solver, budget, [&] {
+            const auto capped = solver.solve(position, MiserCap);
+            cannotMatch = capped >= MiserCap and hopeless(declaringValue(misere, seat, *layout, MiserCap));
+            return capped < MiserCap or cannotMatch ? capped : solver.solve(position);
+        });
+        if (cannotMatch) { return std::nullopt; }
+        if (not tricks) { break; }
+        const auto value = declaringValue(misere, seat, *layout, *tricks);
         if (hopeless(value)) { return std::nullopt; }
         sum += value;
         ++samples;
@@ -155,6 +164,17 @@ inline constexpr auto MiserSamples = 64;
 // A contract the bots name: no "without talon" ones
 [[nodiscard]] inline auto isPlainContract(const std::string_view bid) -> bool
 { return not bid.contains(PREF_WT) and not bid.starts_with(PREF_MIS); }
+
+// The plain contracts a declarer may name after winning the bid of the rank `from`, in the order of the auction
+[[nodiscard]] inline auto plainContractsFrom(const int from) -> std::vector<Contract>
+{
+    auto result = std::vector<Contract>{};
+    for (auto r = std::max(0, from); r < static_cast<int>(std::size(BidOrder)); ++r) {
+        const auto bid = BidOrder[static_cast<std::size_t>(r)];
+        if (isPlainContract(bid)) { result.push_back(parseContract(bid)); }
+    }
+    return result;
+}
 
 // The deal as the table has it, in the seats of the table order. The server fills it in from its table, the tests from
 // theirs; only `makeTurn` reads the hands of the others.
@@ -386,6 +406,60 @@ struct Turn {
     return turn;
 }
 
+// What naming each of the plain bids of the auction is worth to the seat to bid with the talon unseen, by the helper of
+// `bot_talon.hpp`: `ranks` are the ranks of the bids, in the order of the auction, and the estimate has a value for
+// each
+// (`steps`), which is that of a bidder who wins the bid and takes the best action after the talon. The legal bids are
+// the caller's: nothing here widens them. Nothing when there are too few whole groups (the caller keeps its forecast).
+[[nodiscard]] inline auto planAuction(const Turn& turn, const std::vector<int>& ranks, const Budget& budget)
+    -> std::optional<TalonEstimate>
+{
+    if (std::empty(ranks) or count(turn.hand) != Tricks) { return std::nullopt; }
+    auto problem = TalonProblem{
+        .seat = turn.seat,
+        .forehand = turn.forehand,
+        .ladder = plainContractsFrom(ranks.front()),
+        .steps = {},
+        .claims = bidClaims(turn.bids, turn.seat)};
+    for (const auto bidRankAt : ranks) {
+        const auto bid = BidOrder[static_cast<std::size_t>(bidRankAt)];
+        if (not isPlainContract(bid)) { return std::nullopt; }
+        const auto at = std::ranges::find(problem.ladder, parseContract(bid));
+        if (at == problem.ladder.end()) { return std::nullopt; }
+        problem.steps.push_back(static_cast<std::size_t>(at - problem.ladder.begin()));
+    }
+    return estimateAuction(turn.hand, problem, auctionLimits(turn.samples), budget, turn.seed);
+}
+
+// The declaration of the declarer who has taken the talon, by the same helper: `allowed` are the contracts they may
+// name (the plain ones from the bid won up), and the group holds each one's best discard and value. The others' bids
+// weigh the hidden hands as they do in the auction (the older declaration ignores them).
+[[nodiscard]] inline auto planDeclaration(const Turn& turn, const std::vector<Contract>& allowed, const Budget& budget)
+    -> std::optional<TalonGroup>
+{
+    if (std::empty(allowed) or count(turn.hand) != Tricks + 2) { return std::nullopt; }
+    const auto problem = TalonProblem{
+        .seat = turn.seat,
+        .forehand = turn.forehand,
+        .ladder = allowed,
+        .steps = {0uz},
+        .claims = bidClaims(turn.bids, turn.seat)};
+    return estimateDeclaration(turn.hand, problem, declarationLimits(turn.samples), budget, turn.seed);
+}
+
+// The best declaration of a group, as `chooseDeclaration` answers: no discard when none was valued
+[[nodiscard]] inline auto declarationOf(const TalonGroup& group, const std::vector<Contract>& allowed) -> Declaration
+{
+    const auto& action = group.actions.front();
+    if (not std::isfinite(action.declared)) {
+        return {.discard = 0, .contract = {}, .value = -std::numeric_limits<double>::infinity()};
+    }
+    return {
+        .discard = group.contracts[action.contract].discard,
+        .contract = allowed[action.contract],
+        .value = action.declared};
+}
+
 // The bot's decision, as the message a player would send
 [[nodiscard]] inline auto decideTurn(const Turn& turn) -> Message
 {
@@ -442,17 +516,51 @@ struct Turn {
                 // Reserve the final third of the shared auction budget for the without-talon forecasts.
                 talonBudget.deadline -= std::chrono::milliseconds{333};
             }
-            const auto forecast = next >= 0
-                ? forecastBidding(turn.hand, turn.seat, turn.forehand, round, claims, talonBudget, turn.seed)
-                : Forecast{};
             // Passing leads to an all-pass deal when the others pass too: for sure when they have, about half the time
-            // when nobody has bid yet; otherwise another declares, which is about even
+            // when nobody has bid yet; otherwise an opponent declares (`contestedPass`), whose contract is scored on
+            // the deals of the forecast
             const auto someoneBid
                 = std::ranges::any_of(turn.bids, [](const auto& b) { return not b.empty() and b != PREF_PASS; });
             const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
-            const auto passValue = allPassChance * forecast.allPass / std::max(1, forecast.samples);
+            const auto contested = tuning.contestedPass != 0.0 ? contestedPass(turn.bids, turn.seat, turn.forehand)
+                                                               : std::optional<ContestedPass>{};
+            const auto isTrial = tuning.talonAuction != 0.0 and next >= 0;
+            auto forecastBudget = talonBudget;
+            if (isTrial and not turn.samples) {
+                forecastBudget.deadline = turn.asked + (talonBudget.deadline - turn.asked) * 2 / 5;
+            }
+            auto pass = PassStats{};
+            auto forecast = Forecast{};
+            if (next >= 0) {
+                const auto scorePass = [&](const Layout& layout) {
+                    const auto value
+                        = contestedPassValue(*contested, layout, turn.seat, turn.forehand, thisThreadSolver());
+                    if (value) { pass.add(*value); }
+                };
+                forecast = forecastBidding(
+                    turn.hand,
+                    turn.seat,
+                    turn.forehand,
+                    round,
+                    claims,
+                    forecastBudget,
+                    turn.seed,
+                    allPassChance > 0.0,
+                    contested ? std::function<void(const Layout&)>{scorePass} : std::function<void(const Layout&)>{});
+            } else if (contested) {
+                pass = forecastContestedPass(
+                    *contested, turn.hand, turn.seat, turn.forehand, claims, talonBudget, turn.seed);
+            }
+            const auto passValue
+                = contested ? pass.value() : allPassChance * forecast.allPass / std::max(1, forecast.samples);
+            const auto planned = isTrial ? planAuction(turn, {next}, talonBudget) : std::optional<TalonEstimate>{};
             auto best = passValue;
-            for (auto r = std::max(next, 0); next >= 0 and r < static_cast<int>(std::size(BidOrder)); ++r) {
+            if (planned and planned->steps.front() > best) {
+                best = planned->steps.front();
+                choice = BidOrder[static_cast<std::size_t>(next)];
+            }
+            for (auto r = std::max(next, 0); not planned and next >= 0 and r < static_cast<int>(std::size(BidOrder));
+                 ++r) {
                 const auto bid = BidOrder[static_cast<std::size_t>(r)];
                 if (isPlainContract(bid) and forecast.value(parseContract(bid)) > best) {
                     best = forecast.value(parseContract(bid));
@@ -542,15 +650,17 @@ struct Turn {
                 }
             }
         }
-        const auto declaration = chooseDeclaration(turn.hand, turn.seat, turn.forehand, allowed, budget, turn.seed);
+        // The trial of the talon (`Tuning::talonDeclare`): the discards are screened on a few deals and the finalists
+        // valued on more, with the claims of the bids; a misère keeps its own declaration, and so does a declaration
+        // the trial has too little time to make
+        const auto planned = tuning.talonDeclare != 0.0 and not ownBid.starts_with(PREF_MIS)
+            ? planDeclaration(turn, allowed, budget)
+            : std::optional<TalonGroup>{};
+        const auto declaration = planned
+            ? declarationOf(*planned, allowed)
+            : chooseDeclaration(turn.hand, turn.seat, turn.forehand, allowed, budget, turn.seed);
         // going down three: the declarer writes three tricks of the contract to the dump, and nobody plays
-        const auto won = parseContract(ownBid);
-        auto downThree = -std::numeric_limits<double>::infinity();
-        if (won.level >= 6) {
-            auto tricks = std::array<int, Seats>{};
-            tricks[mySeat] = won.level - 3;
-            downThree = values(contractOutcome(won, turn.seat, {}, tricks, true))[mySeat];
-        }
+        const auto downThree = threeDownValue(parseContract(ownBid), turn.seat);
         if (declaration.discard == 0 or downThree > declaration.value) {
             msg.set_bid(PREF_PASS);
             return makeMessage(msg);
@@ -596,17 +706,12 @@ struct Turn {
                                                                         : std::optional{parseWhist(partnerChoice)};
             const auto forecast = forecastDefence(
                 turn.hand, turn.seat, turn.declarer, turn.forehand, turn.contract, turn.talon, budget, turn.seed);
-            // a whist after the partner's half-whist turns it into a pass
-            const auto partnerIfWhist = partnerWhist == Whist::HalfWhist ? std::optional{Whist::Pass} : partnerWhist;
-            const auto whist
-                = defenceValue(forecast, turn.contract, turn.seat, turn.declarer, Whist::Whist, partnerIfWhist);
-            const auto pass
-                = defenceValue(forecast, turn.contract, turn.seat, turn.declarer, Whist::Pass, partnerWhist);
-            choice = whist >= pass ? Whist::Whist : Whist::Pass;
-            if (turn.canHalfWhist) {
-                const auto half = halfWhistValue(forecast, turn.contract, turn.seat, turn.declarer);
-                if (half > std::max(whist, pass)) { choice = Whist::HalfWhist; }
-            }
+            // the legal answers that follow a first defender's pass, or a half-whist, are in the values
+            // (`defenceChoices`)
+            const auto value
+                = defenceChoices(forecast, turn.contract, turn.seat, turn.declarer, partnerWhist, turn.canHalfWhist);
+            choice = value.whist >= value.pass ? Whist::Whist : Whist::Pass;
+            if (turn.canHalfWhist and value.half > std::max(value.whist, value.pass)) { choice = Whist::HalfWhist; }
         }
         msg.set_choice(choice == Whist::Whist ? PREF_WHIST : choice == Whist::HalfWhist ? PREF_HALF_WHIST : PREF_PASS);
         return makeMessage(msg);
@@ -656,7 +761,7 @@ struct Turn {
             }
         }
     }
-    msg.set_card(decode(card >= 0 ? card : chooseCard(turn.play, turn.legal, budget, turn.seed)));
+    msg.set_card(decode(card >= 0 ? card : chooseDefendingCard(turn.play, turn.legal, budget, turn.seed)));
     return makeMessage(msg);
 }
 

@@ -36,19 +36,26 @@ struct WithoutTalonForecast {
     const auto target = 1U << static_cast<unsigned>(seat);
     auto nineSums = std::array<std::array<double, 5>, 2>{};
     while (not budget.isOver(result.samples)) {
+        if (budget.stopped()) { break; }
         const auto layout = sample(knowledge, rng);
         if (not layout) { break; }
         auto position = SolverPosition{};
         for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = (*layout)[s]; }
         position.seat = forehand;
-        for (auto t = 0uz; t < Trumps.size(); ++t) {
-            solver.reset({.trump = Trumps[t], .target = target, .maximizers = target});
-            const auto tricks = solver.solve(position);
-            for (auto level = 9; level <= 10; ++level) {
-                nineSums[static_cast<std::size_t>(level - 9)][t]
-                    += declaringValue({.level = level, .trump = Trumps[t]}, seat, *layout, tricks);
+        auto accumulated = nineSums;
+        const auto completed = solveWithin(solver, budget, [&] {
+            for (auto t = 0uz; t < Trumps.size(); ++t) {
+                solver.reset({.trump = Trumps[t], .target = target, .maximizers = target});
+                const auto tricks = solver.solve(position);
+                for (auto level = 9; level <= 10; ++level) {
+                    accumulated[static_cast<std::size_t>(level - 9)][t]
+                        += declaringValue({.level = level, .trump = Trumps[t]}, seat, *layout, tricks);
+                }
             }
-        }
+            return true;
+        });
+        if (not completed) { break; }
+        nineSums = accumulated;
         ++result.samples;
     }
     if (result.samples == 0) { return result; }

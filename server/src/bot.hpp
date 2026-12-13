@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -33,6 +34,12 @@ struct Budget {
     const std::atomic<std::uint64_t>* serial{};
     std::uint64_t expected{};
 
+    [[nodiscard]] auto stopped() const -> bool
+    {
+        return (serial != nullptr and serial->load(std::memory_order_relaxed) != expected)
+            or std::chrono::steady_clock::now() >= deadline;
+    }
+
     [[nodiscard]] auto isOver(const int samples) const -> bool
     {
         if (samples >= maxSamples) { return true; }
@@ -41,11 +48,20 @@ struct Budget {
     }
 };
 
+// A worker scores a layout as a unit. Discard it if a solve is interrupted, so no candidate gets a different sample.
+template<typename Fn>
+[[nodiscard]] auto solveWithin(Solver& solver, const Budget& budget, Fn&& fn)
+{
+    return solver.runChecked(
+        std::numeric_limits<std::uint64_t>::max(), [&] { return budget.stopped(); }, std::forward<Fn>(fn));
+}
+
 // The judgement calls of the bots, which the arena measures (`test_arena.cpp`, "[.arena-tune]"). The server never
 // changes them: a thread starts with these values, and only the arena sets others, for the decisions of one engine.
 struct Tuning {
     double withoutMargin = 2.0; // the gain over the best bid with the talon that a bid without it must show
     double allPassChance = 0.5; // that a pass ends in an all-pass deal, when nobody has bid yet
+    double contestedPass = 0.0; // the weight of what a pass is worth over another's bid (`PassStats`); 0: nothing
     double bidSlack = 2.5; // a bidder of a contract has the strength of its level less this
     double declarerSlack = 1.5; // the declarer has the strength of the contract less this
     double whistShift = 0.0; // added to the strength a defender needs to whist
@@ -54,6 +70,21 @@ struct Tuning {
     // (`sample`): about 1 in 200 is let through, so that no claim is a sure thing, which a bluff or a careless bid
     // would make wrong, without polluting rare strong declarations. 0 makes the claims hard, as the rejection once did.
     double claimFloor = 0.005;
+    // The trials of the talon (`bot_talon.hpp`), off by default: the bots decide as they did when these are 0.
+    double talonAuction = 0.0; // 1: a bid is worth the best action after the talon, averaged over the talons
+    double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
+    double talonOuter = 12.0; // the talons drawn for a bid (at most `MaxTalonGroups`)
+    double talonInner = 6.0; // the hidden deals each finalist is valued on, in each talon (at most `MaxTalonInner`)
+    double talonFinalists = 4.0; // the discards valued on all of them (at most `MaxTalonFinalists`)
+    double allPassRollout = 0.0;
+    double whistSequence = 0.0;
+    double whistLine = 0.0;
+    double openVoids = 0.0;
+    double defenceLevels = 0.0;
+    double defenceLastTrick = 3.0;
+    double defenceTopCards = 3.0;
+    double defenceNodes = 1.5e6;
+    double defenceTimeShare = 0.6;
 };
 inline thread_local auto tuning = Tuning{};
 
@@ -357,12 +388,21 @@ struct Play {
     return solver;
 }
 
+// An all-pass deal is played by each seat for itself (`bot_all_pass.hpp`): the card to play and the forecast of a deal
+[[nodiscard]] inline auto chooseAllPassCard(
+    const Play& play, const std::vector<int>& candidates, const Budget& budget, std::uint64_t seed) -> int;
+[[nodiscard]] inline auto forecastAllPass(
+    Solver& solver, const Layout& layout, int first, int second, int forehand, int round, int seat) -> double;
+
 // The card to play, of the legal ones
 [[nodiscard]] inline auto chooseCard(
     const Play& play, const Cards legalCards, const Budget& budget, const std::uint64_t seed) -> int
 {
     const auto candidates = distinctCards(legalCards, ~play.gone);
     if (std::size(candidates) == 1) { return candidates.front(); }
+    if (play.stakes.contract.level == AllPass and tuning.allPassRollout != 0.0) {
+        return chooseAllPassCard(play, candidates, budget, seed);
+    }
     auto rng = std::mt19937_64{seed};
     auto& solver = thisThreadSolver();
     auto scores = std::vector<double>(std::size(candidates));
@@ -463,10 +503,11 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
 [[nodiscard]] inline auto wouldWhist(const double handStrength, const int level) -> bool
 { return handStrength >= (level == 6 ? 2.0 : level == 7 ? 1.5 : 1.0) + tuning.whistShift; }
 
-// What declaring `contract` is worth to `seat` in a sampled deal where they take `tricks` played out: the defenders
-// whist as their cards suggest, except at six spades where both must whist. They share their tricks by their strength.
-[[nodiscard]] inline auto declaringValue(
-    const Contract contract, const int seat, const Layout& layout, const int tricks) -> double
+// What the deal is worth to each seat when the declarer `seat` takes `tricks` of `contract`, played out in a sampled
+// deal: the defenders whist as their cards suggest, except at six spades where both must whist. They share their tricks
+// by their strength.
+[[nodiscard]] inline auto declaredValues(
+    const Contract contract, const int seat, const Layout& layout, const int tricks) -> std::array<double, Seats>
 {
     const auto d = static_cast<std::size_t>(seat);
     const auto a = (d + 1) % Seats;
@@ -489,8 +530,13 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
         taken[a] = static_cast<int>(std::lround(defence * (sa + 0.3) / (sa + sb + 0.6)));
         taken[b] = defence - taken[a];
     }
-    return values(contractOutcome(contract, seat, whist, taken))[d];
+    return values(contractOutcome(contract, seat, whist, taken));
 }
+
+// What declaring `contract` is worth to `seat` in a sampled deal where they take `tricks` played out
+[[nodiscard]] inline auto declaringValue(
+    const Contract contract, const int seat, const Layout& layout, const int tricks) -> double
+{ return declaredValues(contract, seat, layout, tricks)[static_cast<std::size_t>(seat)]; }
 
 // What the plain contracts are worth to a bidder, and an all-pass deal, from its ten cards, with the talon and the
 // other hands sampled and each deal played out exactly: the average values over the deals
@@ -508,6 +554,8 @@ struct Forecast {
     }
 };
 
+// `allPass` is false when passing can't end in an all-pass deal (another has bid): that deal is then not solved. The
+// pass of such an auction is scored on the same sampled deals by `perDeal` (`contestedPassValue`), one call a deal.
 [[nodiscard]] inline auto forecastBidding(
     const Cards hand,
     const int seat,
@@ -515,7 +563,9 @@ struct Forecast {
     const int passRound, // the price of an all-pass deal
     const std::vector<Claim>& claims, // of the others' bids
     const Budget& budget,
-    const std::uint64_t seed) -> Forecast
+    const std::uint64_t seed,
+    const bool allPass = true,
+    const std::function<void(const Layout&)>& perDeal = {}) -> Forecast
 {
     auto forecast = Forecast{};
     auto knowledge = Knowledge{};
@@ -528,45 +578,42 @@ struct Forecast {
     auto& solver = thisThreadSolver();
     const auto me = 1U << static_cast<unsigned>(seat);
     while (not budget.isOver(forecast.samples)) {
+        if (budget.stopped()) { break; }
         const auto layout = sample(knowledge, rng);
         if (not layout) { break; }
-        const auto twelve = hand | (*layout)[Rest];
-        auto start = SolverPosition{};
-        for (auto s = 0uz; s < Seats; ++s) { start.hands[s] = (*layout)[s]; }
-        start.seat = forehand;
-        for (auto i = 0uz; i < std::size(Trumps); ++i) {
-            const auto discard = discardCandidates(twelve, Trumps[i], false, 1).front();
-            auto position = start;
-            position.hands[static_cast<std::size_t>(seat)] = twelve & ~discard;
-            solver.reset({.trump = Trumps[i], .target = me, .maximizers = me});
-            const auto tricks = solver.solve(position);
-            for (auto level = 6; level <= 10; ++level) {
-                forecast.contracts[static_cast<std::size_t>(level - 6)][i]
-                    += declaringValue({.level = level, .trump = Trumps[i]}, seat, *layout, tricks);
+        auto accumulated = forecast;
+        const auto completed = solveWithin(solver, budget, [&] {
+            const auto twelve = hand | (*layout)[Rest];
+            auto start = SolverPosition{};
+            for (auto s = 0uz; s < Seats; ++s) { start.hands[s] = (*layout)[s]; }
+            start.seat = forehand;
+            for (auto i = 0uz; i < std::size(Trumps); ++i) {
+                const auto discard = discardCandidates(twelve, Trumps[i], false, 1).front();
+                auto position = start;
+                position.hands[static_cast<std::size_t>(seat)] = twelve & ~discard;
+                solver.reset({.trump = Trumps[i], .target = me, .maximizers = me});
+                const auto tricks = solver.solve(position);
+                for (auto level = 6; level <= 10; ++level) {
+                    accumulated.contracts[static_cast<std::size_t>(level - 6)][i]
+                        += declaringValue({.level = level, .trump = Trumps[i]}, seat, *layout, tricks);
+                }
             }
-        }
-        {
-            // the talon cards lead the first two tricks, in a random order
-            const auto talon = (*layout)[Rest];
-            const auto first = rng() % 2 == 0 ? lowest(talon) : highest(talon);
-            const auto second = lowest(talon & ~bit(first));
-            auto rules = SolverRules{
-                .trump = NoSuit,
-                .target = me,
-                .maximizers = 7U & ~me,
-                .allPass = true,
-                .forehand = forehand,
-                .talonSuits = {suitOf(first), suitOf(second)}};
-            auto position = start;
-            position.lead = suitOf(first);
-            solver.reset(rules);
-            const auto t = solver.solve(position, 5);
-            auto tricks = std::array<int, Seats>{};
-            tricks[static_cast<std::size_t>(seat)] = t;
-            tricks[(static_cast<std::size_t>(seat) + 1) % Seats] = (Tricks - t + 1) / 2;
-            tricks[(static_cast<std::size_t>(seat) + 2) % Seats] = (Tricks - t) / 2;
-            forecast.allPass += values(allPassOutcome(std::max(1, passRound), tricks))[static_cast<std::size_t>(seat)];
-        }
+            // Keep the old stream when only the all-pass solve is skipped. The contested model shares
+            // its stream with the stand-alone pass evaluator and the odds, which have no talon-order draw.
+            const auto lowFirst = (allPass or not perDeal) and rng() % 2 == 0;
+            if (allPass) {
+                // the talon cards lead the first two tricks, in a random order
+                const auto talon = (*layout)[Rest];
+                const auto first = lowFirst ? lowest(talon) : highest(talon);
+                const auto second = lowest(talon & ~bit(first));
+                accumulated.allPass += forecastAllPass(solver, *layout, first, second, forehand, passRound, seat);
+            }
+            // Last: a cancelled evaluation must not update the pass statistics on its own.
+            if (perDeal) { perDeal(*layout); }
+            return true;
+        });
+        if (not completed) { break; }
+        forecast = accumulated;
         ++forecast.samples;
     }
     return forecast;
@@ -619,18 +666,28 @@ struct Declaration {
     auto& solver = thisThreadSolver();
     const auto me = 1U << static_cast<unsigned>(seat);
     auto samples = 0;
+    auto taken = std::vector<int>(candidates.size());
     while (not std::empty(candidates) and not budget.isOver(samples)) {
+        if (budget.stopped()) { break; }
         auto layout = sample(knowledge, rng);
         if (not layout) { break; }
-        for (auto& candidate : candidates) {
-            auto position = SolverPosition{};
-            for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = (*layout)[s]; }
-            position.hands[static_cast<std::size_t>(seat)] = twelve & ~candidate.discard;
-            position.seat = forehand;
-            solver.reset({.trump = candidate.trump, .target = me, .maximizers = candidate.miser ? 7U & ~me : me});
-            const auto tricks = candidate.miser ? miserTricks(solver, position) : solver.solve(position);
+        const auto completed = solveWithin(solver, budget, [&] {
+            for (auto c = 0uz; c < candidates.size(); ++c) {
+                const auto& candidate = candidates[c];
+                auto position = SolverPosition{};
+                for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = (*layout)[s]; }
+                position.hands[static_cast<std::size_t>(seat)] = twelve & ~candidate.discard;
+                position.seat = forehand;
+                solver.reset({.trump = candidate.trump, .target = me, .maximizers = candidate.miser ? 7U & ~me : me});
+                taken[c] = candidate.miser ? miserTricks(solver, position) : solver.solve(position);
+            }
+            return true;
+        });
+        if (not completed) { break; }
+        for (auto c = 0uz; c < candidates.size(); ++c) {
+            auto& candidate = candidates[c];
             for (auto i = 0uz; i < std::size(candidate.contracts); ++i) {
-                candidate.sums[i] += declaringValue(candidate.contracts[i], seat, *layout, tricks);
+                candidate.sums[i] += declaringValue(candidate.contracts[i], seat, *layout, taken[c]);
             }
         }
         ++samples;
@@ -653,10 +710,17 @@ struct DefenceSample {
     int declarerTricks{};
     double mine{}; // the strength of the whister's hand, and of the partner's, in this deal
     double partner{};
+    // The tricks of the seats along one best line of the declarer, whose individual winners among the defenders settle
+    // a double whist (`Tuning::whistLine`); `line` tells that it is known
+    std::array<int, Seats> taken{};
+    bool line{};
 };
 struct WhistForecast {
     std::vector<DefenceSample> samples;
 };
+
+// The nodes of the search of one line of a sampled deal: more than that, the deal is settled without it
+inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
 
 [[nodiscard]] inline auto forecastDefence(
     const Cards hand,
@@ -699,12 +763,73 @@ struct WhistForecast {
         position.seat = forehand;
         solver.reset(
             {.trump = contract.trump, .target = target, .maximizers = contract.level == Miser ? 7U & ~target : target});
-        forecast.samples.push_back(
-            {.declarerTricks = contract.level == Miser ? miserTricks(solver, position) : solver.solve(position),
-             .mine = strength(hand, contract.trump),
-             .partner = strength((*layout)[partner], contract.trump)});
+        auto next = DefenceSample{
+            .declarerTricks = contract.level == Miser ? miserTricks(solver, position) : solver.solve(position),
+            .mine = strength(hand, contract.trump),
+            .partner = strength((*layout)[partner], contract.trump)};
+        // Only a whist of two settles by the tricks of each: the winners along one best line of the declarer (the
+        // search of the deal is warm), as far as it is found within its nodes and the time of the decision
+        if (tuning.whistLine != 0.0 and contract.level >= 6 and contract.level <= 9) {
+            const auto d = static_cast<std::size_t>(declarer);
+            if (next.declarerTricks == Tricks) {
+                next.taken[d] = Tricks;
+                next.line = true;
+            } else {
+                const auto cancelled = [&] {
+                    return std::chrono::steady_clock::now() >= budget.deadline
+                        or (budget.serial != nullptr
+                            and budget.serial->load(std::memory_order_relaxed) != budget.expected);
+                };
+                if (const auto line = solver.optimalLine(position, WhistLineNodes, cancelled);
+                    line and (*line)[d] == next.declarerTricks) {
+                    next.taken = *line;
+                    next.line = true;
+                }
+            }
+        }
+        forecast.samples.push_back(next);
     }
     return forecast;
+}
+
+// The second defender may half-whist, when the first has passed, at six and seven. (At six spades both whist without
+// being asked, which the server never asks the bots about: `declaringValue` has it for the declarer's forecasts.)
+[[nodiscard]] constexpr auto mayHalfWhist(const Contract contract) noexcept -> bool
+{ return contract.level == 6 or contract.level == 7; }
+
+// The tricks of the seats in a sampled deal that the defenders answered `whist` to. Nobody whists: the declarer is
+// given the contract. Otherwise the deal is played: the defenders' tricks are those of the best line of the declarer,
+// each one's own when both whist (they settle by them) and `sample.line` is known, else shared by their strengths
+// (only their sum matters when one of them passes).
+[[nodiscard]] inline auto defenceTricks(
+    const DefenceSample& sample,
+    const Contract contract,
+    const int seat,
+    const int declarer,
+    const std::array<Whist, Seats>& whist) -> std::array<int, Seats>
+{
+    const auto me = static_cast<std::size_t>(seat);
+    const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
+    const auto d = static_cast<std::size_t>(declarer);
+    auto tricks = std::array<int, Seats>{};
+    if (whist[me] != Whist::Whist and whist[partner] != Whist::Whist) {
+        tricks[d] = contract.level == Miser ? 0 : contract.level;
+        return tricks;
+    }
+    tricks[d] = sample.declarerTricks;
+    if (sample.line
+        and whist[me] == Whist::Whist
+        and whist[partner] == Whist::Whist
+        and sample.taken[d] == sample.declarerTricks) {
+        tricks[me] = sample.taken[me];
+        tricks[partner] = sample.taken[partner];
+        return tricks;
+    }
+    const auto defence = Tricks - sample.declarerTricks;
+    const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
+    tricks[me] = static_cast<int>(std::lround(defence * share));
+    tricks[partner] = defence - tricks[me];
+    return tricks;
 }
 
 // Settlement of one forecast deal, shared by the recommendation and its displayed metrics.
@@ -718,25 +843,15 @@ struct WhistForecast {
 {
     const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
     const auto me = static_cast<std::size_t>(seat);
-    const auto d = static_cast<std::size_t>(declarer);
     auto whist = std::array<Whist, Seats>{};
     whist[me] = mine;
     whist[partner] = partnerWhist.value_or(wouldWhist(sample.partner, contract.level) ? Whist::Whist : Whist::Pass);
-    auto tricks = std::array<int, Seats>{};
-    if (mine != Whist::Whist and whist[partner] != Whist::Whist) {
-        tricks[d] = contract.level == Miser ? 0 : contract.level;
-    } else {
-        tricks[d] = sample.declarerTricks;
-        const auto defence = Tricks - sample.declarerTricks;
-        const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
-        tricks[me] = static_cast<int>(std::lround(defence * share));
-        tricks[partner] = defence - tricks[me];
-    }
-    return contractOutcome(contract, declarer, whist, tricks);
+    return contractOutcome(contract, declarer, whist, defenceTricks(sample, contract, seat, declarer, whist));
 }
 
 // What whisting (or passing) is worth to the whister `seat`; the partner whists or passes as `partnerWhist`, or, when
-// they haven't decided yet, as their cards in each deal suggest. The whisters' tricks are shared by their strengths.
+// they haven't decided yet, as their cards in each deal suggest. The whisters' tricks are shared by their strengths, or
+// are each one's own where the forecast has them.
 [[nodiscard]] inline auto defenceValue(
     const WhistForecast& forecast,
     const Contract contract,
@@ -761,21 +876,14 @@ struct WhistForecast {
 {
     const auto me = static_cast<std::size_t>(seat);
     const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
-    const auto d = static_cast<std::size_t>(declarer);
     auto whist = std::array<Whist, Seats>{};
-    auto tricks = std::array<int, Seats>{};
     if (wouldWhist(sample.partner, contract.level)) {
         whist[partner] = Whist::Whist;
-        tricks[d] = sample.declarerTricks;
-        const auto defence = Tricks - sample.declarerTricks;
-        const auto share = (sample.mine + 0.3) / (sample.mine + sample.partner + 0.6);
-        tricks[me] = static_cast<int>(std::lround(defence * share));
-        tricks[partner] = defence - tricks[me];
     } else {
         whist[me] = Whist::HalfWhist;
-        tricks[d] = contract.level;
     }
-    return values(contractOutcome(contract, declarer, whist, tricks))[me];
+    return values(
+        contractOutcome(contract, declarer, whist, defenceTricks(sample, contract, seat, declarer, whist)))[me];
 }
 
 [[nodiscard]] inline auto halfWhistValue(
@@ -785,6 +893,67 @@ struct WhistForecast {
     auto sum = 0.0;
     for (const auto& sample : forecast.samples) { sum += halfWhistSampleValue(sample, contract, seat, declarer); }
     return sum / static_cast<double>(forecast.samples.size());
+}
+
+// How the partner, answering after the first defender's pass, would answer in a sampled deal, as their cards suggest (a
+// stand-in for their own forecast): they whist with the strength a defender needs; otherwise they half-whist where it
+// is open to them (the declarer pays it, and the first defender may still whist); otherwise they pass.
+[[nodiscard]] inline auto sampledAnswer(const DefenceSample& sample, const Contract contract) -> Whist
+{
+    if (wouldWhist(sample.partner, contract.level)) { return Whist::Whist; }
+    return mayHalfWhist(contract) ? Whist::HalfWhist : Whist::Pass;
+}
+
+// What the first defender's pass is worth while the partner hasn't answered, with the legal answers that follow it: the
+// partner whists, passes, or half-whists (six and seven), which asks the first defender again, once. They then whist,
+// which makes the half-whister a passer, or pass. That second answer is one choice for all the deals in which it is
+// asked, the one worth more on average (the first defender doesn't know which deal it is), as `trustValues` has it.
+[[nodiscard]] inline auto firstPassValue(
+    const WhistForecast& forecast, const Contract contract, const int seat, const int declarer) -> double
+{
+    if (std::empty(forecast.samples)) { return 0.0; }
+    const auto me = static_cast<std::size_t>(seat);
+    auto sum = 0.0;
+    auto again = 0.0; // of the deals in which the first defender is asked again: they whist alone
+    auto pass = 0.0; // and they pass
+    for (const auto& sample : forecast.samples) {
+        const auto answer = sampledAnswer(sample, contract);
+        if (answer == Whist::HalfWhist) {
+            again += values(defenceSampleOutcome(sample, contract, seat, declarer, Whist::Whist, Whist::Pass))[me];
+            pass += values(defenceSampleOutcome(sample, contract, seat, declarer, Whist::Pass, Whist::HalfWhist))[me];
+        } else {
+            sum += values(defenceSampleOutcome(sample, contract, seat, declarer, Whist::Pass, answer))[me];
+        }
+    }
+    return (sum + std::max(again, pass)) / static_cast<double>(std::size(forecast.samples));
+}
+
+// What the three answers of a whister are worth, for the decision and for the odds shown, on the same forecast.
+// `partnerWhist` is the partner's public answer (a half-whist when the first defender is asked again), none when they
+// haven't answered; `halfOpen` is whether a half-whist is open to the whister now.
+struct DefenceChoices {
+    double whist{};
+    double pass{};
+    double half = -std::numeric_limits<double>::infinity(); // only when `halfOpen`
+};
+
+[[nodiscard]] inline auto defenceChoices(
+    const WhistForecast& forecast,
+    const Contract contract,
+    const int seat,
+    const int declarer,
+    const std::optional<Whist> partnerWhist,
+    const bool halfOpen) -> DefenceChoices
+{
+    // a whist after the partner's half-whist turns it into a pass
+    const auto partnerIfWhist = partnerWhist == Whist::HalfWhist ? std::optional{Whist::Pass} : partnerWhist;
+    auto result = DefenceChoices{};
+    result.whist = defenceValue(forecast, contract, seat, declarer, Whist::Whist, partnerIfWhist);
+    result.pass = not partnerWhist and tuning.whistSequence != 0.0 and contract.level >= 6 and contract.level <= 9
+        ? firstPassValue(forecast, contract, seat, declarer)
+        : defenceValue(forecast, contract, seat, declarer, Whist::Pass, partnerWhist);
+    if (halfOpen) { result.half = halfWhistValue(forecast, contract, seat, declarer); }
+    return result;
 }
 
 // A ten or misère can also be trusted. Two trusts trigger a re-ask of the first defender, except at the tie-break.
@@ -832,3 +1001,5 @@ struct WhistForecast {
 }
 
 } // namespace pref::bot
+
+#include "bot_all_pass.hpp"

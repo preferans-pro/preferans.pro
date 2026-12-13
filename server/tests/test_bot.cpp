@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -730,6 +732,10 @@ template<typename Method>
 
 TEST_CASE("the bots bid what their cards are worth", "[bot]")
 {
+    // the choice among the bids, with a pass worth nothing (`Tuning::contestedPass`): the pass of another's bid is
+    // tested on its own
+    auto scope = TuningScope{};
+    tuning.contestedPass = 0.0;
     const auto strong = cards(
         {"ace_of_spades",
          "king_of_spades",
@@ -798,6 +804,10 @@ TEST_CASE("auction floor allows forehand to match an opponent's bid", "[bot]")
 
 TEST_CASE("bots declare without touching the talon", "[bot]")
 {
+    // the choice among the bids, with a pass worth nothing (`Tuning::contestedPass`): the pass of another's bid is
+    // tested on its own
+    auto scope = TuningScope{};
+    tuning.contestedPass = 0.0;
     const auto nineHand = suitCards(0) | bit(15) | bit(16);
     auto turn = biddingTurn(nineHand, {"", PREF_MISER_WT, PREF_PASS});
     turn.samples = 24;
@@ -836,6 +846,10 @@ TEST_CASE("bots declare without touching the talon", "[bot]")
 
 TEST_CASE("certified misère keeps its guarantee through bidding, talon and play", "[bot]")
 {
+    // the choice among the bids, with a pass worth nothing (`Tuning::contestedPass`): the pass of another's bid is
+    // tested on its own
+    auto scope = TuningScope{};
+    tuning.contestedPass = 0.0;
     // Not low-rank prefixes: each hand card is paired with a higher outside card in the same suit.
     const auto hand = bit(0) | bit(2) | bit(4) | bit(8) | bit(10) | bit(12) | bit(16) | bit(18) | bit(24) | bit(25);
     REQUIRE(guaranteedMiserLead(hand) >= 0);
@@ -918,6 +932,10 @@ TEST_CASE("certified misère keeps its guarantee through bidding, talon and play
 
 TEST_CASE("a misère that isn't certain is bid on its estimate", "[bot]")
 {
+    // the choice among the bids, with a pass worth nothing (`Tuning::contestedPass`): the pass of another's bid is
+    // tested on its own
+    auto scope = TuningScope{};
+    tuning.contestedPass = 0.0;
     // The queen of spades isn't covered (the jack may lead under it), but the misère is made in most deals: worth more
     // than the six it could bid
     const auto good = cards(
@@ -1247,6 +1265,211 @@ TEST_CASE("bot defence scores half-whist and trust", "[bot]")
     CHECK(makeTurn(state, 1).canHalfWhist);
     state.canHalfWhist = false;
     CHECK_FALSE(makeTurn(state, 1).canHalfWhist);
+}
+
+TEST_CASE("a first defender's pass keeps the legal answers that follow it", "[bot]")
+{
+    auto restore = TuningScope{};
+    tuning.whistSequence = 1.0;
+    const auto six = Contract{.level = 6, .trump = 1};
+    const auto eight = Contract{.level = 8, .trump = 1};
+    // seat 1 is the first defender, seat 0 the declarer, seat 2 the partner
+    const auto one
+        = [](const Whist first, const Whist second) { return std::array<Whist, Seats>{Whist::Pass, first, second}; };
+
+    SECTION("the answers the second defender may give")
+    {
+        CHECK(mayHalfWhist(six));
+        CHECK(mayHalfWhist({.level = 7, .trump = 2}));
+        CHECK_FALSE(mayHalfWhist(eight));
+        CHECK_FALSE(mayHalfWhist({.level = 9, .trump = NoSuit}));
+        CHECK_FALSE(mayHalfWhist({.level = 10, .trump = NoSuit}));
+        const auto weak = DefenceSample{.declarerTricks = 5, .mine = 4, .partner = 0};
+        const auto strong = DefenceSample{.declarerTricks = 5, .mine = 0, .partner = 4};
+        CHECK(sampledAnswer(strong, six) == Whist::Whist);
+        CHECK(sampledAnswer(strong, eight) == Whist::Whist);
+        CHECK(sampledAnswer(weak, six) == Whist::HalfWhist); // six and seven: the half-whist is open
+        CHECK(sampledAnswer(weak, eight) == Whist::Pass); // eight and nine: whist or pass only
+    }
+
+    SECTION("a half-whist asks the first defender again, who whists alone or passes")
+    {
+        // the partner is too weak to whist, and the declarer is one trick short
+        const auto forecast = WhistForecast{{{.declarerTricks = 5, .mine = 4, .partner = 0}}};
+        const auto alone = values(contractOutcome(six, 0, one(Whist::Whist, Whist::Pass), {5, 5, 0}))[1];
+        const auto passed = values(contractOutcome(six, 0, one(Whist::Pass, Whist::HalfWhist), {6, 0, 0}))[1];
+        REQUIRE(alone > passed);
+        CHECK(firstPassValue(forecast, six, 1, 0) == Catch::Approx(alone));
+        // the pass that ignores the half-whist (as it was) is the one that passes again
+        CHECK(defenceValue(forecast, six, 1, 0, Whist::Pass, std::nullopt) == Catch::Approx(passed));
+        CHECK(firstPassValue(forecast, six, 1, 0) > defenceValue(forecast, six, 1, 0, Whist::Pass, std::nullopt));
+        // the first defender's whist is not asked again, and the partner has no half-whist to give after it
+        const auto choices = defenceChoices(forecast, six, 1, 0, std::nullopt, false);
+        CHECK(choices.pass == Catch::Approx(alone));
+        CHECK(choices.whist == Catch::Approx(defenceValue(forecast, six, 1, 0, Whist::Whist, std::nullopt)));
+        CHECK(choices.half == -std::numeric_limits<double>::infinity());
+        {
+            auto scope = TuningScope{};
+            tuning.whistSequence = 0.0;
+            CHECK(defenceChoices(forecast, six, 1, 0, std::nullopt, false).pass == Catch::Approx(passed));
+        }
+        // a partner who has answered is answered as before
+        CHECK(
+            defenceChoices(forecast, six, 1, 0, Whist::Pass, false).pass
+            == Catch::Approx(defenceValue(forecast, six, 1, 0, Whist::Pass, Whist::Pass)));
+        // asked again after a half-whist: a whist makes the half-whister a passer
+        CHECK(
+            defenceChoices(forecast, six, 1, 0, Whist::HalfWhist, false).whist
+            == Catch::Approx(defenceValue(forecast, six, 1, 0, Whist::Whist, Whist::Pass)));
+        CHECK(
+            defenceChoices(forecast, six, 1, 0, Whist::HalfWhist, false).pass
+            == Catch::Approx(defenceValue(forecast, six, 1, 0, Whist::Pass, Whist::HalfWhist)));
+    }
+
+    SECTION("the second answer is one choice for the deals in which it is asked, not one for each")
+    {
+        // in the first deal whisting alone pays (the declarer is two short), in the second it costs
+        const auto beaten = DefenceSample{.declarerTricks = 4, .mine = 4, .partner = 0};
+        const auto made = DefenceSample{.declarerTricks = 10, .mine = 4, .partner = 0};
+        const auto forecast = WhistForecast{{beaten, made}};
+        const auto alone = [&](const DefenceSample& s) {
+            return values(defenceSampleOutcome(s, six, 1, 0, Whist::Whist, Whist::Pass))[1];
+        };
+        const auto passed = [&](const DefenceSample& s) {
+            return values(defenceSampleOutcome(s, six, 1, 0, Whist::Pass, Whist::HalfWhist))[1];
+        };
+        REQUIRE(alone(beaten) > passed(beaten));
+        REQUIRE(alone(made) < passed(made));
+        const auto together = std::max(alone(beaten) + alone(made), passed(beaten) + passed(made)) / 2.0;
+        const auto hindsight = (alone(beaten) + passed(made)) / 2.0;
+        CHECK(firstPassValue(forecast, six, 1, 0) == Catch::Approx(together));
+        CHECK(firstPassValue(forecast, six, 1, 0) < hindsight);
+    }
+
+    SECTION("without a half-whist to give, or with a partner who whists, the pass is what it was")
+    {
+        const auto weak = WhistForecast{{{.declarerTricks = 6, .mine = 2, .partner = 0}}};
+        CHECK(
+            firstPassValue(weak, eight, 1, 0)
+            == Catch::Approx(defenceValue(weak, eight, 1, 0, Whist::Pass, std::nullopt)));
+        const auto strong = WhistForecast{{{.declarerTricks = 6, .mine = 2, .partner = 4}}};
+        CHECK(
+            firstPassValue(strong, six, 1, 0)
+            == Catch::Approx(defenceValue(strong, six, 1, 0, Whist::Pass, Whist::Whist)));
+        CHECK(
+            firstPassValue(strong, six, 1, 0)
+            == Catch::Approx(defenceValue(strong, six, 1, 0, Whist::Pass, std::nullopt)));
+        CHECK(firstPassValue({}, six, 1, 0) == 0.0);
+    }
+}
+
+TEST_CASE("a double whist is settled by the tricks of each defender", "[bot]")
+{
+    const auto six = Contract{.level = 6, .trump = 1};
+    const auto both = std::array<Whist, Seats>{Whist::Pass, Whist::Whist, Whist::Whist};
+    const auto alone = std::array<Whist, Seats>{Whist::Pass, Whist::Whist, Whist::Pass};
+    const auto neither = std::array<Whist, Seats>{Whist::Pass, Whist::Pass, Whist::Pass};
+    auto sample = DefenceSample{.declarerTricks = 5, .mine = 3, .partner = 2};
+
+    SECTION("by strength, without the line")
+    {
+        CHECK(defenceTricks(sample, six, 1, 0, both) == std::array<int, Seats>{5, 3, 2});
+        CHECK(defenceSampleOutcome(sample, six, 1, 0, Whist::Whist, Whist::Whist).whists[1][0] == Catch::Approx(8.0));
+    }
+
+    SECTION("by their own tricks, with it")
+    {
+        sample.taken = {5, 5, 0};
+        sample.line = true;
+        CHECK(defenceTricks(sample, six, 1, 0, both) == std::array<int, Seats>{5, 5, 0});
+        // each one's whists are their own tricks and the declarer's shortfall, at the price of the contract (2)
+        const auto outcome = defenceSampleOutcome(sample, six, 1, 0, Whist::Whist, Whist::Whist);
+        CHECK(outcome.whists[1][0] == Catch::Approx(5 * 2.0 + 1 * 2.0));
+        CHECK(outcome.whists[2][0] == Catch::Approx(0 * 2.0 + 1 * 2.0));
+        CHECK(values(outcome)[1] > values(outcome)[2]);
+        // the same deal, from the other seat
+        CHECK(defenceTricks(sample, six, 2, 0, both) == std::array<int, Seats>{5, 5, 0});
+    }
+
+    SECTION("only a double whist reads it; one whister's total, and a deal nobody plays, are as they were")
+    {
+        auto line = sample;
+        line.taken = {5, 5, 0};
+        line.line = true;
+        CHECK(defenceTricks(line, six, 1, 0, alone) == defenceTricks(sample, six, 1, 0, alone));
+        CHECK(defenceTricks(line, six, 1, 0, neither) == std::array<int, Seats>{6, 0, 0});
+        // a line that doesn't add up to the deal's declarer tricks is not trusted
+        line.taken = {4, 6, 0};
+        CHECK(defenceTricks(line, six, 1, 0, both) == defenceTricks(sample, six, 1, 0, both));
+        // the half-whist's settlement is of the declarer's contract, not of the play
+        const auto half = std::array<Whist, Seats>{Whist::Pass, Whist::HalfWhist, Whist::Pass};
+        CHECK(defenceTricks(line, six, 1, 0, half) == std::array<int, Seats>{6, 0, 0});
+    }
+
+    SECTION("a forecast finds the winners along a best line of each deal, only when asked to")
+    {
+        const auto hand = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "jack_of_spades",
+             "10_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "ace_of_hearts",
+             "ace_of_diamonds",
+             "king_of_diamonds"});
+        const auto forecastOf
+            = [&] { return forecastDefence(hand, 1, 0, 0, six, 0, Budget{.maxSamples = 4, .minSamples = 4}, 7); };
+        const auto off = forecastOf();
+        REQUIRE(std::size(off.samples) == 4);
+        for (const auto& s : off.samples) { CHECK_FALSE(s.line); }
+        auto scope = TuningScope{};
+        tuning.whistLine = 1.0;
+        const auto on = forecastOf();
+        REQUIRE(std::size(on.samples) == 4);
+        for (auto i = 0uz; i < std::size(on.samples); ++i) {
+            const auto& s = on.samples[i];
+            CHECK(s.declarerTricks == off.samples[i].declarerTricks); // the same deals, the same exact play
+            REQUIRE(s.line);
+            CHECK(s.taken[0] == s.declarerTricks);
+            CHECK(s.taken[0] + s.taken[1] + s.taken[2] == bot::Tricks);
+        }
+    }
+}
+
+TEST_CASE("the open whist's policy may know the voids that the tricks played have shown", "[bot]")
+{
+    // the whister to lead holds the queen of spades and the ace of hearts, in a deal with no trump; the declarer is 0
+    auto p = SolverPosition{};
+    p.seat = 1;
+    p.hands[1] = bit(5) | bit(23);
+    const auto unknown = std::array<Cards, Seats>{};
+    // nothing is known of the others: the queen of spades risks the king and the ace, and the ace of hearts is safe
+    CHECK(open_whist::card(p, 0, NoSuit, 0, unknown) == 23);
+    // neither of the others has a spade left: the queen of spades is safe, and cheaper
+    const auto spades = suitCards(0);
+    CHECK(open_whist::card(p, 0, NoSuit, 0, unknown, std::array<Cards, Seats>{spades, spades, spades}) == 5);
+    // only one of them has none: the other one still may
+    CHECK(open_whist::card(p, 0, NoSuit, 0, unknown, std::array<Cards, Seats>{0, 0, spades}) == 23);
+
+    SECTION("a rollout of a whole deal plays all the tricks, with and without them")
+    {
+        // 30 cards dealt round the table, and the last two as the talon
+        auto layout = Layout{};
+        for (auto c = 0; c < 30; ++c) { layout[static_cast<std::size_t>(c % Seats)] |= bit(c); }
+        layout[Rest] = bit(30) | bit(31);
+        for (const auto setting : {0.0, 1.0}) {
+            auto scope = TuningScope{};
+            tuning.openVoids = setting;
+            for (const auto open : {false, true}) {
+                const auto taken
+                    = open_whist::rollout(layout, 0, 0, 1, open, false, std::chrono::steady_clock::time_point::max());
+                REQUIRE(taken);
+                CHECK((*taken)[0] + (*taken)[1] + (*taken)[2] == bot::Tricks);
+            }
+        }
+    }
 }
 
 TEST_CASE("a bot compares playing openly with playing closed", "[bot]")
@@ -1986,6 +2209,31 @@ TEST_CASE("a bot plays to make or catch the contract", "[bot]")
     }
 }
 
+TEST_CASE("expired auctions do not complete a partial layout", "[bot]")
+{
+    const auto hand = cards(
+        {"ace_of_hearts",
+         "king_of_hearts",
+         "queen_of_hearts",
+         "jack_of_hearts",
+         "10_of_hearts",
+         "9_of_hearts",
+         "7_of_spades",
+         "8_of_spades",
+         "7_of_clubs",
+         "7_of_diamonds"});
+    const auto expired = Budget{.deadline = std::chrono::steady_clock::time_point::min()};
+    CHECK(forecastBidding(hand, 0, 0, 1, {}, expired, 3).samples == 0);
+    CHECK(forecastWithoutTalon(hand, 0, 0, {}, expired, 3).samples == 0);
+    CHECK_FALSE(forecastMiser(hand, 0, 0, {}, true, expired, 3, 0));
+    const auto twelve = hand | cards({"8_of_clubs", "8_of_diamonds"});
+    const auto allowed = std::vector<Contract>{{.level = 6, .trump = NoSuit}};
+    const auto fallback = chooseDeclaration(twelve, 0, 0, allowed, expired, 3);
+    CHECK(fallback.contract == allowed.front());
+    CHECK(count(fallback.discard) == 2);
+    CHECK((fallback.discard & ~twelve) == 0);
+}
+
 TEST_CASE("a bot decides within its time", "[bot]")
 {
     // without a number of deals set, a decision takes its time and no more: half a second for a card, a second for
@@ -2270,6 +2518,8 @@ TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play 
              "7_of_diamonds"});
         auto fhTurn = biddingTurn(heartHand, {PREF_SIX PREF_SPADE, PREF_SIX PREF_HEART, PREF_PASS});
         fhTurn.samples = 16;
+        auto scope = TuningScope{};
+        tuning.contestedPass = 0.0;
         const auto fhOdds = evaluateDecisionOdds(fhTurn);
         const auto* matched = findOption(fhOdds, PREF_SIX PREF_HEART);
         REQUIRE(matched != nullptr);
@@ -2622,6 +2872,1428 @@ TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play 
         htpTurn.serial = &cancelled;
         htpTurn.expected = 0;
         CHECK(evaluateDecisionOdds(htpTurn).options_size() == 0);
+    }
+}
+
+namespace {
+
+[[nodiscard]] auto hearts() -> Cards
+{
+    return cards(
+        {"ace_of_hearts",
+         "king_of_hearts",
+         "queen_of_hearts",
+         "jack_of_hearts",
+         "10_of_hearts",
+         "9_of_hearts",
+         "ace_of_spades",
+         "ace_of_diamonds",
+         "8_of_diamonds",
+         "7_of_diamonds"});
+}
+
+} // namespace
+
+TEST_CASE("a pass over another's bid scores the opponent's own legal final declaration", "[bot][odds]")
+{
+    auto restore = TuningScope{};
+    tuning.contestedPass = 1.0;
+    const auto findPass = [](const DecisionOdds& odds) -> const DecisionOddsOption* {
+        for (const auto& option : odds.options()) {
+            if (option.key() == PREF_PASS) { return &option; }
+        }
+        return nullptr;
+    };
+    const auto bidsOf = [](const std::string& a, const std::string& b, const std::string& c) {
+        return std::array<std::string, Seats>{a, b, c};
+    };
+
+    SECTION("the winner of the auction and what they may name")
+    {
+        const auto seven = bot::contestedPass(bidsOf("", PREF_SEVEN PREF_HEART, ""), 0, 0);
+        REQUIRE(seven);
+        CHECK(seven->bidder == 1);
+        CHECK_FALSE(seven->withoutTalon);
+        CHECK(seven->finals.front() == Contract{.level = 7, .trump = suitIndex(PREF_HEARTS)});
+        CHECK(std::ranges::count(seven->finals, Contract{.level = 7, .trump = NoSuit}) == 1);
+        CHECK(std::ranges::count(seven->finals, Contract{.level = 10, .trump = NoSuit}) == 1);
+        CHECK(std::ranges::none_of(seven->finals, [](const Contract c) { return c.level < 7 or c.level == Miser; }));
+        // every one of them is a bid the bidder may make; none is skipped
+        auto legal = 0;
+        for (const auto bid : bidding::Order) { legal += bidding::mayName(bid, PREF_SEVEN PREF_HEART, true) ? 1 : 0; }
+        CHECK(static_cast<int>(seven->finals.size()) == legal);
+
+        // not the suit of the bid alone: a bid of six spades may be declared at any suit and level above it
+        const auto six = bot::contestedPass(bidsOf(PREF_SIX PREF_SPADE, "", PREF_PASS), 1, 0);
+        REQUIRE(six);
+        CHECK(six->bidder == 0);
+        CHECK(std::ranges::count(six->finals, Contract{.level = 6, .trump = suitIndex(PREF_HEARTS)}) == 1);
+        CHECK(six->finals.size() == 25);
+
+        for (const auto bid :
+             {std::string_view{PREF_NINE_WT}, std::string_view{PREF_MISER_WT}, std::string_view{PREF_MISER}}) {
+            const auto pass = bot::contestedPass(bidsOf("", std::string{bid}, ""), 0, 0);
+            REQUIRE(pass);
+            CHECK(pass->withoutTalon == (bid != PREF_MISER));
+            if (bid == PREF_NINE_WT) {
+                // nine or ten, in any trump, but never another special bid
+                CHECK(pass->finals.size() == 10);
+                CHECK(
+                    std::ranges::all_of(pass->finals, [](const Contract c) { return c.level == 9 or c.level == 10; }));
+            } else {
+                CHECK(pass->finals == std::vector{Contract{.level = Miser, .trump = NoSuit}});
+            }
+        }
+    }
+
+    SECTION("the highest bid wins, a tie to the forehand, and our own bid may stand")
+    {
+        const auto sixHeart = std::string{PREF_SIX PREF_HEART};
+        const auto sevenSpade = std::string{PREF_SEVEN PREF_SPADE};
+        CHECK(bot::contestedPass(bidsOf("", sixHeart, sevenSpade), 0, 0)->bidder == 2);
+        CHECK(bot::contestedPass(bidsOf(sevenSpade, sixHeart, ""), 2, 0)->bidder == 0);
+        // forehand matched the other's bid: they hold the auction
+        CHECK(bot::contestedPass(bidsOf(sixHeart, "", sixHeart), 1, 2)->bidder == 2);
+        CHECK(bot::contestedPass(bidsOf(sixHeart, "", sixHeart), 1, 0)->bidder == 0);
+        // nobody has bid, or only passed
+        CHECK_FALSE(bot::contestedPass(bidsOf("", "", ""), 0, 0));
+        CHECK_FALSE(bot::contestedPass(bidsOf("", PREF_PASS, PREF_PASS), 0, 0));
+        // our own bid is the highest: passing hands the deal to nobody else
+        CHECK_FALSE(bot::contestedPass(bidsOf(sevenSpade, sixHeart, ""), 0, 0));
+        CHECK_FALSE(bot::contestedPass(bidsOf(sixHeart, sixHeart, ""), 0, 0));
+        CHECK(bot::contestedPass(bidsOf(sixHeart, sixHeart, ""), 0, 1)->bidder == 1);
+    }
+
+    SECTION("the declaration comes from their own cards and the auction, and is legal")
+    {
+        const auto ten = hearts();
+        const auto talon = cards({"7_of_clubs", "8_of_clubs"});
+        for (const auto bid :
+             {std::string_view{PREF_SIX PREF_SPADE},
+              std::string_view{PREF_SEVEN PREF_CLUB},
+              std::string_view{PREF_EIGHT},
+              std::string_view{PREF_NINE_WT}}) {
+            const auto pass = bot::contestedPass(bidsOf("", std::string{bid}, ""), 0, 0);
+            REQUIRE(pass);
+            const auto declared = bot::modelDeclaration(*pass, ten, talon);
+            CHECK(std::ranges::count(pass->finals, declared.contract) == 1);
+            CHECK(count(declared.hand) == bot::Tricks);
+            CHECK((declared.hand & ~(ten | talon)) == 0);
+            // the long hearts: the suit that a bid of six spades or seven clubs doesn't name; eight without a trump
+            // can only be named in no trump, at its level, and a nine without the talon in hearts
+            if (bid != PREF_EIGHT) { CHECK(declared.contract.trump == suitIndex(PREF_HEARTS)); }
+            if (bid == PREF_EIGHT) { CHECK(declared.contract.level >= 8); }
+        }
+        const auto six = bot::contestedPass(bidsOf("", PREF_SIX PREF_SPADE, ""), 0, 0);
+        const auto nine = bot::contestedPass(bidsOf("", PREF_NINE_WT, ""), 0, 0);
+        REQUIRE(six);
+        REQUIRE(nine);
+        // without the talon the ten cards are played as they are
+        CHECK(bot::modelDeclaration(*nine, ten, talon).hand == ten);
+        CHECK(bot::modelDeclaration(*nine, ten, talon).contract.level == 9);
+        // it doesn't depend on anything but the cards it is given
+        CHECK(bot::modelDeclaration(*six, ten, talon).contract == bot::modelDeclaration(*six, ten, talon).contract);
+        const auto misere = bot::contestedPass(bidsOf("", PREF_MISER, ""), 0, 0);
+        REQUIRE(misere);
+        const auto declared = bot::modelDeclaration(*misere, ten, talon);
+        CHECK(declared.contract == Contract{.level = Miser, .trump = NoSuit});
+        CHECK(count(declared.hand) == bot::Tricks);
+        CHECK((declared.hand & ~(ten | talon)) == 0);
+    }
+
+    SECTION("the bot and the odds score the same pass, on the same deals")
+    {
+        using namespace std::chrono_literals;
+        for (const auto& bids :
+             {bidsOf("", PREF_SEVEN PREF_HEART, PREF_PASS),
+              bidsOf("", PREF_SIX PREF_SPADE, ""),
+              bidsOf("", PREF_NINE_WT, PREF_PASS),
+              bidsOf("", PREF_MISER_WT, ""),
+              bidsOf("", PREF_MISER, PREF_PASS)}) {
+            auto turn = biddingTurn(hearts(), bids);
+            turn.samples = 16;
+            const auto pass = bot::contestedPass(turn.bids, turn.seat, turn.forehand);
+            REQUIRE(pass);
+            const auto budget = bot::detail::makeBudget(turn, 1000ms);
+            const auto claims = bot::bidClaims(turn.bids, turn.seat);
+            const auto alone
+                = bot::forecastContestedPass(*pass, turn.hand, turn.seat, turn.forehand, claims, budget, turn.seed);
+            // a misère is bid by hands with few winners: the others' deals aren't scored
+            CHECK(alone.samples <= 16);
+            CHECK((alone.samples == 16) == (pass->finals.front().level != Miser));
+
+            // the pass scored along with the bids is scored on the same deals, and no all-pass deal is solved
+            auto paired = bot::PassStats{};
+            const auto forecast = bot::forecastBidding(
+                turn.hand, turn.seat, turn.forehand, 1, claims, budget, turn.seed, false, [&](const Layout& layout) {
+                    if (const auto value
+                        = bot::contestedPassValue(*pass, layout, turn.seat, turn.forehand, bot::thisThreadSolver())) {
+                        paired.add(*value);
+                    }
+                });
+            CHECK(forecast.samples == 16);
+            CHECK(forecast.allPass == 0.0);
+            CHECK(paired.samples == alone.samples);
+            CHECK(paired.ok == alone.ok);
+            CHECK(paired.sum == alone.sum);
+
+            // the odds count the deals that don't lose, as the same pass
+            const auto odds = evaluateDecisionOdds(turn);
+            const auto* option = findPass(odds);
+            REQUIRE(option != nullptr);
+            CHECK(option->percent() == bot::detail::roundPercent(alone.ok, alone.samples));
+        }
+    }
+
+    SECTION("a misère bid is scored only on the hands that bid one, and a pass on too few deals isn't trusted")
+    {
+        const auto misere = bot::contestedPass(bidsOf("", PREF_MISER_WT, ""), 0, 0);
+        REQUIRE(misere);
+        CHECK(
+            bot::bidsLikeThis(
+                *misere,
+                cards(
+                    {"7_of_spades",
+                     "8_of_spades",
+                     "7_of_clubs",
+                     "9_of_clubs",
+                     "7_of_hearts",
+                     "8_of_hearts",
+                     "9_of_hearts",
+                     "7_of_diamonds",
+                     "8_of_diamonds",
+                     "10_of_diamonds"})));
+        CHECK_FALSE(bot::bidsLikeThis(*misere, hearts()));
+        const auto plain = bot::contestedPass(bidsOf("", PREF_SIX PREF_SPADE, ""), 0, 0);
+        REQUIRE(plain);
+        CHECK(bot::bidsLikeThis(*plain, hearts()));
+
+        auto stats = bot::PassStats{};
+        for (auto i = 1; i < bot::MinPassSamples; ++i) {
+            stats.add(100.0);
+            CHECK(stats.mean() == 0.0);
+        }
+        stats.add(100.0);
+        CHECK(stats.mean() == 100.0);
+        CHECK(stats.ok == bot::MinPassSamples);
+    }
+
+    SECTION("the bot passes when the odds rank the pass first, and bids when they don't")
+    {
+        for (const auto& hand :
+             {hearts(),
+              cards(
+                  {"7_of_spades",
+                   "9_of_spades",
+                   "8_of_clubs",
+                   "10_of_clubs",
+                   "queen_of_clubs",
+                   "8_of_hearts",
+                   "jack_of_hearts",
+                   "9_of_diamonds",
+                   "jack_of_diamonds",
+                   "king_of_diamonds"})}) {
+            auto turn = biddingTurn(hand, {"", PREF_SIX PREF_SPADE, ""});
+            turn.samples = 16;
+            const auto odds = evaluateDecisionOdds(turn);
+            const auto* option = findPass(odds);
+            REQUIRE(option != nullptr);
+            const auto bid = as<Bidding>(decideTurn(turn)).bid();
+            CHECK((bid == PREF_PASS) == option->best());
+        }
+    }
+
+    SECTION("a hand that beats the bid defends it, and the weight of the pass tunes that")
+    {
+        const auto strong = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "jack_of_spades",
+             "10_of_spades",
+             "9_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "ace_of_hearts",
+             "ace_of_diamonds"});
+        auto turn = biddingTurn(strong, {"", PREF_SEVEN PREF_HEART, ""});
+        turn.forehand = 1;
+        turn.samples = 40;
+        const auto defended = evaluateDecisionOdds(turn);
+        const auto* pass = findPass(defended);
+        REQUIRE(pass != nullptr);
+        CHECK(pass->best());
+        CHECK(pass->reason() == ODDS_REASON_AUCTION_PASS);
+        CHECK(as<Bidding>(decideTurn(turn)).bid() == PREF_PASS);
+        {
+            // a pass worth nothing, as before it was scored: the strong hand raises
+            auto scope = TuningScope{};
+            tuning.contestedPass = 0.0;
+            const auto raised = evaluateDecisionOdds(turn);
+            REQUIRE(findPass(raised) != nullptr);
+            CHECK_FALSE(findPass(raised)->best());
+            CHECK(as<Bidding>(decideTurn(turn)).bid() == PREF_SEVEN);
+        }
+    }
+
+    SECTION("with no time or no deal, a pass is worth what it was before, and the bot still answers")
+    {
+        auto turn = biddingTurn(hearts(), {"", PREF_SEVEN PREF_HEART, ""});
+        const auto pass = bot::contestedPass(turn.bids, turn.seat, turn.forehand);
+        REQUIRE(pass);
+        const auto none = bot::forecastContestedPass(
+            *pass, turn.hand, turn.seat, turn.forehand, {}, {.maxSamples = 0, .minSamples = 0}, turn.seed);
+        CHECK(none.samples == 0);
+        CHECK(none.mean() == 0.0);
+        // late, the least samples are still scored
+        const auto late = bot::forecastContestedPass(
+            *pass,
+            turn.hand,
+            turn.seat,
+            turn.forehand,
+            {},
+            {.deadline = std::chrono::steady_clock::now() - std::chrono::seconds{1},
+             .maxSamples = 400,
+             .minSamples = 3},
+            turn.seed);
+        CHECK(late.samples == 0);
+        CHECK(std::isfinite(late.mean()));
+        // a decision no longer wanted stops at once, and falls back to a pass
+        auto cancelled = std::atomic<std::uint64_t>{1};
+        turn.samples = 16;
+        turn.serial = &cancelled;
+        turn.expected = 0;
+        CHECK(as<Bidding>(decideTurn(turn)).bid() == PREF_PASS);
+        CHECK(evaluateDecisionOdds(turn).options_size() == 0);
+        // a deadline long past: at least the least samples, a legal answer
+        turn.samples.reset();
+        turn.serial = nullptr;
+        turn.asked = std::chrono::steady_clock::now() - std::chrono::seconds{10};
+        const auto bid = as<Bidding>(decideTurn(turn)).bid();
+        CHECK((bid == PREF_PASS or bidding::mayName(bid, "", false)));
+    }
+}
+
+TEST_CASE("a bid is valued as the best action after the talon, averaged over the talons", "[bot][talon]")
+{
+    const auto minusInfinity = -std::numeric_limits<double>::infinity();
+    const auto strong = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "10_of_spades",
+         "9_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "ace_of_diamonds"});
+    const auto ladder = plainContractsFrom(bidRank(PREF_SIX PREF_SPADE));
+    REQUIRE(std::size(ladder) == 25U); // five levels in five strains
+    const auto makeProblem = [&](std::vector<std::size_t> steps) {
+        return TalonProblem{.seat = 0, .forehand = 0, .ladder = ladder, .steps = std::move(steps), .claims = {}};
+    };
+
+    SECTION("the best action is a declaration of a contract from the bid won, or going down three; a tie declares")
+    {
+        const auto declared = std::vector<double>{5.0, 8.0, minusInfinity, 7.0};
+        auto action = bestAction(declared, 0, -12.0);
+        CHECK(action.contract == 1U);
+        CHECK(action.declared == 8.0);
+        CHECK(action.value == 8.0);
+        CHECK_FALSE(action.threeDown);
+        // the contracts below the bid won aren't allowed
+        action = bestAction(declared, 2, -12.0);
+        CHECK(action.contract == 3U);
+        CHECK(action.value == 7.0);
+        // going down three only when it is worth more: a tie is declared, as the declarer does
+        CHECK_FALSE(bestAction(declared, 0, 8.0).threeDown);
+        action = bestAction(declared, 0, 8.5);
+        CHECK(action.threeDown);
+        CHECK(action.value == 8.5);
+        CHECK(action.declared == 8.0); // the best declaration is kept apart
+        // nothing valued: only going down three is left
+        action = bestAction({minusInfinity, minusInfinity}, 0, -12.0);
+        CHECK(action.threeDown);
+        CHECK(action.value == -12.0);
+        CHECK(action.declared == minusInfinity);
+    }
+
+    SECTION("the best action is taken inside the average over the talons, outside the hidden deals' average")
+    {
+        const auto group = [](const double a, const double b, const double down) {
+            auto result = TalonGroup{};
+            result.deals = 8;
+            result.contracts = {
+                TalonChoice{.value = a, .discard = 0, .makes = 0}, TalonChoice{.value = b, .discard = 0, .makes = 0}};
+            result.actions = {bestAction({a, b}, 0, down)};
+            return result;
+        };
+        // a contract is right for one talon, the other for another: either alone is worth nothing on average, and the
+        // declarer who chooses after the talon gets 10 from both
+        auto estimate = TalonEstimate{};
+        estimate.add(group(10.0, -10.0, -40.0));
+        estimate.add(group(-10.0, 10.0, -40.0));
+        estimate.finish();
+        REQUIRE(estimate.groups == 2);
+        REQUIRE(std::size(estimate.steps) == 1U);
+        CHECK(estimate.steps[0] == Catch::Approx(10.0));
+        CHECK(estimate.contracts[0] == Catch::Approx(0.0));
+        CHECK(estimate.contracts[1] == Catch::Approx(0.0));
+        CHECK(estimate.steps[0] > *std::ranges::max_element(estimate.contracts));
+    }
+
+    SECTION("going down three is chosen in the talons that go wrong, which makes a marginal bid worth more")
+    {
+        const auto six = Contract{.level = 6, .trump = suitIndex(PREF_SPADES)};
+        CHECK(threeDownValue(six, 0) == Catch::Approx(-40.0)); // three tricks of two points, to the dump
+        CHECK(threeDownValue({.level = 8, .trump = NoSuit}, 1) == Catch::Approx(-120.0));
+        CHECK(threeDownValue({.level = Miser, .trump = NoSuit}, 0) == minusInfinity);
+        const auto group = [&](const double contract) {
+            auto result = TalonGroup{};
+            result.deals = 8;
+            result.contracts = {TalonChoice{.value = contract, .discard = 0, .makes = 0}};
+            result.actions = {bestAction({contract}, 0, threeDownValue(six, 0))};
+            return result;
+        };
+        const auto bad = group(-90.0);
+        const auto good = group(6.0);
+        CHECK(bad.actions[0].threeDown);
+        CHECK(bad.actions[0].value == Catch::Approx(-40.0));
+        CHECK_FALSE(good.actions[0].threeDown);
+        auto estimate = TalonEstimate{};
+        estimate.add(bad);
+        estimate.add(good);
+        estimate.finish();
+        CHECK(estimate.steps[0] == Catch::Approx(-17.0)); // (-40 + 6) / 2
+        CHECK(estimate.contracts[0] == Catch::Approx(-42.0)); // (-90 + 6) / 2: the contract alone
+        CHECK(estimate.steps[0] > estimate.contracts[0]);
+        CHECK(estimate.steps[0] > threeDownValue(six, 0)); // and more than going down three in every talon
+    }
+
+    SECTION("the shortlist keeps the best candidate of every step first, then the next best of each in turn")
+    {
+        // two steps, four candidates: candidate 1 is the best of the first step, candidate 0 of the second
+        const auto scores = std::vector<std::vector<double>>{{1.0, 5.0, 3.0, 4.0}, {9.0, 0.0, minusInfinity, 2.0}};
+        CHECK(shortlist(scores, 2, 4) == std::vector<std::size_t>{1, 0});
+        CHECK(shortlist(scores, 3, 4) == std::vector<std::size_t>{1, 0, 3});
+        CHECK(shortlist(scores, 4, 4) == std::vector<std::size_t>{1, 0, 3, 2}); // candidate 2 has a step to go to
+        CHECK(shortlist(scores, 1, 4) == std::vector<std::size_t>{1, 0}); // the best of every step stays
+        CHECK(shortlist(scores, 4, 1) == std::vector<std::size_t>{1}); // up to the hard cap
+        CHECK(shortlist(std::vector<std::vector<double>>{}, 4, 4).empty());
+        // a tie goes to the earlier candidate, and a candidate with no contract at a step is never a finalist for it
+        const auto tied = std::vector<std::vector<double>>{{2.0, 2.0, minusInfinity}};
+        CHECK(shortlist(tied, 3, 4) == std::vector<std::size_t>{0, 1});
+    }
+
+    SECTION("the limits are clamped to the hard caps")
+    {
+        auto wanted = TalonLimits{};
+        wanted.outer = 1000;
+        wanted.screen = 1000;
+        wanted.inner = 1000;
+        wanted.finalists = 1000;
+        wanted.discards = 1000;
+        wanted.minGroups = 5000;
+        wanted.minInner = 5000;
+        wanted.solves = 1000000;
+        const auto limits = clampedLimits(wanted);
+        CHECK(limits.outer == MaxTalonGroups);
+        CHECK(limits.screen == MaxTalonScreen);
+        CHECK(limits.inner == MaxTalonInner);
+        CHECK(limits.finalists == MaxTalonFinalists);
+        CHECK(limits.discards == MaxTalonDiscards);
+        CHECK(limits.minGroups == MaxTalonGroups);
+        CHECK(limits.minInner == MaxTalonInner);
+        CHECK(limits.solves == MaxTalonSolves);
+        wanted
+            = {.outer = -1,
+               .screen = -1,
+               .inner = -1,
+               .finalists = -1,
+               .discards = -1,
+               .minGroups = -1,
+               .minInner = -1,
+               .solves = -1};
+        const auto least = clampedLimits(wanted);
+        CHECK(least.outer == 1);
+        CHECK(least.screen == 1);
+        CHECK(least.inner == 1);
+        CHECK(least.finalists == 1);
+        CHECK(least.discards == 1);
+        CHECK(least.solves == 1);
+        // the trials ask for numbers of the tuning, which are clamped too
+        const auto scope = TuningScope{};
+        tuning.talonOuter = 1e9;
+        tuning.talonInner = -5;
+        CHECK(auctionLimits({}).outer == MaxTalonGroups);
+        CHECK(auctionLimits({}).inner == 1);
+        CHECK(auctionLimits(3).outer == 3); // a test's samples bound the talons, and all must be done
+        CHECK(auctionLimits(3).minGroups == 3);
+        CHECK(declarationLimits({}).inner <= MaxTalonInner);
+        CHECK(declarationLimits(8).inner == 8);
+    }
+
+    SECTION("the steps of an auction are nested, and none trails a contract valued alone")
+    {
+        // seven steps from six spades to ten no trump, every one on the same four talons and the same hidden deals
+        const auto problem = makeProblem({0uz, 4uz, 8uz, 12uz, 16uz, 20uz, 24uz});
+        auto limits = TalonLimits{};
+        limits.outer = 4;
+        const auto estimate = estimateAuction(strong, problem, limits, Budget{}, 7);
+        REQUIRE(estimate);
+        CHECK(estimate->groups == 4);
+        CHECK(estimate->solves <= limits.solves);
+        REQUIRE(std::size(estimate->steps) == std::size(problem.steps));
+        REQUIRE(std::size(estimate->contracts) == std::size(ladder));
+        for (auto j = 1uz; j < std::size(estimate->steps); ++j) {
+            // a bid allows the contracts of the next one and more, and its three down is no worse
+            CHECK(estimate->steps[j] <= estimate->steps[j - 1] + 1e-9);
+        }
+        for (auto j = 0uz; j < std::size(estimate->steps); ++j) {
+            for (auto i = problem.steps[j]; i < std::size(ladder); ++i) {
+                CHECK(estimate->steps[j] >= estimate->contracts[i] - 1e-9); // the maximum inside, not outside
+            }
+            CHECK(estimate->steps[j] >= threeDownValue(ladder[problem.steps[j]], 0) - 1e-9);
+        }
+        // six spades with these cards is a sure thing
+        CHECK(estimate->steps[0] > 0.0);
+        // the same inputs give the same numbers
+        const auto again = estimateAuction(strong, problem, limits, Budget{}, 7);
+        REQUIRE(again);
+        CHECK(again->steps == estimate->steps);
+    }
+
+    SECTION("the work is capped, and a group that isn't whole is dropped, never mixed in")
+    {
+        // five candidates (one discard of each strain), two finalists on two deals: a group takes 5 + 2 * 2 = 9
+        // searches
+        auto limits = TalonLimits{};
+        limits.outer = 3;
+        limits.screen = 1;
+        limits.inner = 2;
+        limits.finalists = 2;
+        limits.discards = 1;
+        limits.minGroups = 1;
+        limits.minInner = 2;
+        limits.solves = 100;
+        const auto problem = makeProblem({0uz});
+        const auto whole = estimateAuction(strong, problem, limits, Budget{}, 5);
+        REQUIRE(whole);
+        CHECK(whole->groups == 3);
+        CHECK(whole->solves == 27);
+        auto one = limits;
+        one.outer = 1;
+        const auto first = estimateAuction(strong, problem, one, Budget{}, 5);
+        REQUIRE(first);
+        CHECK(first->groups == 1);
+        CHECK(first->solves == 9);
+        // room for two groups: the third doesn't start (5 more searches would pass the cap of 20)
+        limits.solves = 20;
+        const auto two = estimateAuction(strong, problem, limits, Budget{}, 5);
+        REQUIRE(two);
+        CHECK(two->groups == 2);
+        CHECK(two->solves == 18);
+        // room for the second group's screening and one of its two deals: the second group is dropped as a whole, and
+        // what is left is the first group alone, as if it had been asked for
+        limits.solves = 16;
+        const auto partial = estimateAuction(strong, problem, limits, Budget{}, 5);
+        REQUIRE(partial);
+        CHECK(partial->groups == 1);
+        CHECK(partial->solves == 16);
+        CHECK(partial->steps == first->steps);
+        CHECK(partial->contracts == first->contracts);
+        // with fewer groups than the minimum, there is no estimate at all
+        limits.minGroups = 2;
+        CHECK_FALSE(estimateAuction(strong, problem, limits, Budget{}, 5));
+    }
+
+    SECTION("cancelled work gives nothing")
+    {
+        auto serial = std::atomic<std::uint64_t>{2};
+        auto moved = Budget{};
+        moved.serial = &serial;
+        moved.expected = 1; // the turn has moved on
+        auto late = Budget{};
+        late.deadline = std::chrono::steady_clock::now();
+        const auto problem = makeProblem({0uz});
+        auto limits = TalonLimits{};
+        limits.outer = 4;
+        CHECK_FALSE(estimateAuction(strong, problem, limits, moved, 3));
+        CHECK_FALSE(estimateAuction(strong, problem, limits, late, 3));
+        CHECK(estimateAuction(strong, problem, limits, Budget{}, 3));
+        const auto twelve = strong | cards({"7_of_diamonds", "8_of_hearts"});
+        CHECK_FALSE(estimateDeclaration(twelve, problem, declarationLimits(8), moved, 3));
+        CHECK_FALSE(estimateDeclaration(twelve, problem, declarationLimits(8), late, 3));
+        CHECK(estimateDeclaration(twelve, problem, declarationLimits(8), Budget{}, 3));
+        // not a hand the helper can value
+        CHECK_FALSE(estimateAuction(twelve, problem, limits, Budget{}, 3));
+        CHECK_FALSE(estimateDeclaration(strong, problem, declarationLimits(8), Budget{}, 3));
+    }
+}
+
+TEST_CASE("the talon trials are off until asked for, and decide as the helper values", "[bot][talon]")
+{
+    CHECK(Tuning{}.talonAuction == 0.0);
+    CHECK(Tuning{}.talonDeclare == 0.0);
+    const auto findOption = [](const DecisionOdds& odds, const std::string_view key) -> const DecisionOddsOption* {
+        for (const auto& opt : odds.options()) {
+            if (opt.key() == key) { return &opt; }
+        }
+        return nullptr;
+    };
+    const auto strong = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "10_of_spades",
+         "9_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "ace_of_diamonds"});
+    const auto weak = cards(
+        {"7_of_spades",
+         "9_of_spades",
+         "8_of_clubs",
+         "10_of_clubs",
+         "queen_of_clubs",
+         "8_of_hearts",
+         "jack_of_hearts",
+         "9_of_diamonds",
+         "jack_of_diamonds",
+         "king_of_diamonds"});
+
+    SECTION("a bid is made when the bidder gains by it after the talon, with the legal bid of the auction")
+    {
+        const auto scope = TuningScope{};
+        tuning.talonAuction = 1.0;
+        CHECK(as<Bidding>(decision(biddingTurn(strong))).bid() == PREF_SIX PREF_SPADE);
+        CHECK(as<Bidding>(decision(biddingTurn(weak))).bid() == PREF_PASS);
+        // over the bid of another, the least bid that is legal
+        auto nonForehand = biddingTurn(strong, {"", PREF_SEVEN PREF_HEART, ""});
+        nonForehand.forehand = 1;
+        CHECK(as<Bidding>(decision(nonForehand)).bid() == PREF_SEVEN);
+    }
+
+    SECTION("the odds of the bids keep their options and percentages, and their best option is the bot's")
+    {
+        auto turn = biddingTurn(strong);
+        turn.samples = 4;
+        const auto before = evaluateDecisionOdds(turn);
+        const auto scope = TuningScope{};
+        tuning.talonAuction = 1.0;
+        const auto trial = evaluateDecisionOdds(turn);
+        REQUIRE(trial.options_size() == before.options_size());
+        for (auto i = 0; i < trial.options_size(); ++i) {
+            CHECK(trial.options(i).key() == before.options(i).key());
+            CHECK(trial.options(i).percent() == before.options(i).percent());
+        }
+        REQUIRE(findOption(trial, PREF_SIX PREF_SPADE) != nullptr);
+        CHECK(findOption(trial, PREF_SIX PREF_SPADE)->best());
+        CHECK(findOption(trial, PREF_SIX PREF_SPADE)->reason() == ODDS_REASON_LOWEST_BID);
+    }
+
+    SECTION("the declaration screens the discards and keeps the aces, the trumps and what makes the tricks")
+    {
+        auto state = DealState{};
+        state.ids = {"a", "b", "c"};
+        state.stage = GameStage::TALON_PICKING;
+        state.toMove = state.controller = 0;
+        state.hands[0] = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "jack_of_spades",
+             "10_of_spades",
+             "9_of_spades",
+             "8_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "ace_of_hearts",
+             "7_of_diamonds",
+             "8_of_hearts"});
+        state.bids = {PREF_SIX PREF_SPADE, PREF_PASS, PREF_PASS};
+        state.isTalonShown = true;
+        auto turn = makeTurn(state, 5);
+        turn.samples = 8;
+        const auto scope = TuningScope{};
+        tuning.talonDeclare = 1.0;
+        auto strains = std::vector<Contract>{};
+        for (const auto trump : Trumps) { strains.push_back({.level = 6, .trump = trump}); }
+        const auto group = planDeclaration(turn, strains, Budget{.maxSamples = *turn.samples});
+        REQUIRE(group);
+        CHECK(std::ranges::all_of(group->contracts, [](const TalonChoice& c) { return c.discard != 0; }));
+        const auto discard = as<DiscardTalon>(decideTurn(turn));
+        REQUIRE(discard.cards_size() == 2);
+        // an ace or a king, or a high trump, is never what is thrown away
+        const auto keep = cards(
+            {"ace_of_spades", "king_of_spades", "queen_of_spades", "ace_of_clubs", "king_of_clubs", "ace_of_hearts"});
+        CHECK((toCards(discard.cards()) & keep) == 0U);
+        CHECK(bidRank(discard.bid()) >= bidRank(PREF_EIGHT PREF_SPADE));
+        CHECK(parseContract(discard.bid()).trump == suitIndex(PREF_SPADES));
+        // the odds of the same turn recommend the same discard and contract: both are the helper's
+        const auto odds = evaluateDecisionOdds(turn);
+        REQUIRE(odds.recommended_discard_size() == 2);
+        CHECK(toCards(odds.recommended_discard()) == toCards(discard.cards()));
+        CHECK(odds.recommended_discard_contract() == discard.bid());
+        REQUIRE(findOption(odds, PREF_PASS) != nullptr);
+        CHECK_FALSE(findOption(odds, PREF_PASS)->best());
+        REQUIRE(findOption(odds, odds.recommended_discard_contract()) != nullptr);
+        CHECK(findOption(odds, odds.recommended_discard_contract())->best());
+        // down three, the legal action of the declarer who has nothing, beats going down further
+        state.hands[0] = cards(
+            {"7_of_spades",
+             "8_of_spades",
+             "7_of_clubs",
+             "8_of_clubs",
+             "9_of_clubs",
+             "7_of_hearts",
+             "8_of_hearts",
+             "9_of_hearts",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "9_of_diamonds",
+             "10_of_clubs"});
+        state.bids[0] = PREF_TEN;
+        turn = makeTurn(state, 5);
+        turn.samples = 8;
+        CHECK(as<DiscardTalon>(decideTurn(turn)).bid() == PREF_PASS);
+        const auto hopeless = evaluateDecisionOdds(turn);
+        REQUIRE(findOption(hopeless, PREF_PASS) != nullptr);
+        CHECK(findOption(hopeless, PREF_PASS)->best());
+        CHECK(findOption(hopeless, PREF_PASS)->reason() == ODDS_REASON_DOWN_THREE);
+        CHECK(hopeless.recommended_discard_size() == 0);
+    }
+
+    SECTION("a misère keeps its own declaration under the trials")
+    {
+        auto state = DealState{};
+        state.ids = {"a", "b", "c"};
+        state.stage = GameStage::TALON_PICKING;
+        state.toMove = state.controller = 0;
+        state.hands[0] = cards(
+            {"7_of_spades",
+             "8_of_spades",
+             "7_of_clubs",
+             "8_of_clubs",
+             "9_of_clubs",
+             "7_of_hearts",
+             "8_of_hearts",
+             "9_of_hearts",
+             "7_of_diamonds",
+             "8_of_diamonds",
+             "ace_of_diamonds",
+             "king_of_diamonds"});
+        state.bids = {PREF_MISER, PREF_PASS, PREF_PASS};
+        state.isTalonShown = true;
+        const auto reference = as<DiscardTalon>(decision(makeTurn(state, 5)));
+        const auto scope = TuningScope{};
+        tuning.talonAuction = 1.0;
+        tuning.talonDeclare = 1.0;
+        const auto discard = as<DiscardTalon>(decision(makeTurn(state, 5)));
+        CHECK(discard.bid() == reference.bid());
+        CHECK(toCards(discard.cards()) == toCards(reference.cards()));
+    }
+}
+
+TEST_CASE("a bot with the talon trials decides within its time, and stops when the turn is gone", "[bot][talon]")
+{
+    const auto scope = TuningScope{};
+    tuning.talonAuction = 1.0;
+    tuning.talonDeclare = 1.0;
+    const auto timed = [](Turn turn) {
+        turn.asked = std::chrono::steady_clock::now();
+        const auto started = std::chrono::steady_clock::now();
+        std::ignore = decideTurn(turn);
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    };
+    auto bidding = biddingTurn(cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "10_of_spades",
+         "9_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "ace_of_diamonds"}));
+    bidding.samples.reset();
+    CHECK(timed(bidding) < 2.0);
+
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::TALON_PICKING;
+    state.toMove = state.controller = 0;
+    state.hands[0] = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "10_of_spades",
+         "9_of_spades",
+         "8_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "7_of_diamonds",
+         "8_of_hearts"});
+    state.bids = {PREF_SIX PREF_SPADE, PREF_PASS, PREF_PASS};
+    state.isTalonShown = true;
+    auto declaring = makeTurn(state, 5);
+    declaring.samples.reset();
+    CHECK(timed(declaring) < 3.0);
+
+    // a decision whose turn is gone stops at once: the table has moved on
+    auto serial = std::atomic<std::uint64_t>{2};
+    for (auto* turn : {&bidding, &declaring}) {
+        turn->serial = &serial;
+        turn->expected = 1;
+        CHECK(timed(*turn) < 0.2);
+    }
+}
+
+TEST_CASE("an all-pass deal is led by forehand for three tricks and then by the winner", "[bot][all-pass]")
+{
+    // Forehand is seat 1. The talon cards, turned up in this order, set the suits of the first two tricks; the second
+    // one stays closed until the first trick is over.
+    auto deal = AllPassDeal{};
+    deal.forehand = 1;
+    deal.seat = 1;
+    deal.talon = {encode("9_of_hearts"), encode("8_of_clubs")};
+    deal.lead = suitOf(deal.talon[0]);
+    deal.out = bit(deal.talon[0]);
+    deal.hands
+        = {cards({"ace_of_hearts", "10_of_clubs", "9_of_spades"}),
+           cards({"7_of_hearts", "9_of_clubs", "7_of_spades"}),
+           cards({"king_of_hearts", "jack_of_clubs", "8_of_spades"})};
+    const auto play = [&](const std::string_view name) { playAllPassCard(deal, encode(name)); };
+    CHECK((deal.out & bit(deal.talon[1])) == 0);
+
+    // seat 0 wins the first trick, and forehand leads the second, in the suit of the second talon card
+    play("7_of_hearts");
+    play("king_of_hearts");
+    CHECK(deal.seat == 0);
+    play("ace_of_hearts");
+    CHECK(deal.taken == std::array{1, 0, 0});
+    CHECK(deal.trickNo == 1);
+    CHECK(deal.seat == 1);
+    CHECK(deal.lead == suitOf(deal.talon[1]));
+    CHECK((deal.out & bit(deal.talon[1])) != 0);
+    const auto firstTrick = cards({"7_of_hearts", "king_of_hearts", "ace_of_hearts"});
+    CHECK((deal.out & firstTrick) == firstTrick);
+    CHECK(deal.trick == 0);
+
+    // seat 2 wins the second, and forehand leads the third, in any suit
+    play("9_of_clubs");
+    play("jack_of_clubs");
+    play("10_of_clubs");
+    CHECK(deal.taken == std::array{1, 0, 1});
+    CHECK(deal.trickNo == 2);
+    CHECK(deal.seat == 1);
+    CHECK(deal.lead == NoSuit);
+
+    // from the fourth trick on the winner leads
+    play("7_of_spades");
+    play("8_of_spades");
+    play("9_of_spades");
+    CHECK(deal.taken == std::array{2, 0, 1});
+    CHECK(deal.trickNo == 3);
+    CHECK(deal.seat == 0);
+    CHECK(deal.lead == NoSuit);
+    CHECK(std::ranges::all_of(deal.hands, [](const Cards hand) { return hand == 0; }));
+}
+
+TEST_CASE("an all-pass loss counts the reward of a seat without a trick and its standing", "[bot][all-pass]")
+{
+    // the first trick of a seat costs it the reward of its zero, and the standing of the others changes with it
+    CHECK(allPassLoss(2, {1, 1, 1}, 0) - allPassLoss(2, {0, 1, 1}, 0) == Catch::Approx(80.0 / 3.0));
+    // a seat with tricks pays only for the tricks over the fewest anyone took
+    CHECK(allPassLoss(1, {2, 1, 1}, 0) == Catch::Approx(20.0 / 3.0));
+    CHECK(allPassLoss(1, {2, 2, 2}, 0) == Catch::Approx(0.0));
+}
+
+TEST_CASE("an all-pass seat plays from its own hand and the table, whoever holds the rest", "[bot][all-pass]")
+{
+    // Seat 0 plays last on a trick that seat 1 leads with the king of spades and seat 2 follows with the jack
+    auto deal = AllPassDeal{};
+    deal.seat = 0;
+    deal.trickNo = 5;
+    deal.taken = {0, 3, 2};
+    deal.lead = suitOf(encode("king_of_spades"));
+    deal.best = encode("king_of_spades");
+    deal.winner = 1;
+    deal.played = 2;
+    deal.trick = cards({"king_of_spades", "jack_of_spades"});
+    deal.hands = {cards({"ace_of_spades", "7_of_spades"}), cards({"queen_of_hearts"}), cards({"8_of_hearts"})};
+    const auto close = [&] { deal.out = ~(deal.hands[0] | deal.hands[1] | deal.hands[2] | deal.trick); };
+    const auto choose = [&] {
+        close();
+        return chooseAllPassPlay(allPassView(deal));
+    };
+    // with no trick yet, it doesn't take the one it can, under the king
+    CHECK(choose() == encode("7_of_spades"));
+    // without a card of the suit, it gets rid of the high card, not the low one
+    deal.hands[0] = cards({"ace_of_hearts", "7_of_diamonds"});
+    CHECK(choose() == encode("ace_of_hearts"));
+
+    // seat 0 leads and can't tell which of the others holds what: the same cards in the other hands, the other way
+    // round, make no difference
+    deal = {};
+    deal.seat = 0;
+    deal.trickNo = 5;
+    deal.taken = {1, 2, 2};
+    deal.hands
+        = {cards({"10_of_spades", "10_of_clubs"}),
+           cards({"ace_of_spades", "8_of_clubs"}),
+           cards({"king_of_spades", "jack_of_clubs"})};
+    const auto before = choose();
+    std::swap(deal.hands[1], deal.hands[2]);
+    CHECK(choose() == before);
+    CHECK(before == encode("10_of_spades"));
+}
+
+TEST_CASE("an all-pass forecast settles the tricks of every seat as they fall", "[bot][all-pass]")
+{
+    auto restore = TuningScope{};
+    tuning.allPassRollout = 1.0;
+    // Seat 0, forehand, holds the highest cards of every suit that the others have: it takes all ten tricks whatever
+    // anyone plays, and the two others stay at zero.
+    const auto layout = Layout{
+        cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "queen_of_clubs",
+             "ace_of_hearts",
+             "king_of_hearts",
+             "ace_of_diamonds",
+             "king_of_diamonds"}),
+        cards(
+            {"jack_of_spades",
+             "10_of_spades",
+             "9_of_spades",
+             "8_of_spades",
+             "7_of_spades",
+             "jack_of_clubs",
+             "10_of_clubs",
+             "9_of_clubs",
+             "8_of_clubs",
+             "7_of_clubs"}),
+        cards(
+            {"queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts",
+             "9_of_hearts",
+             "8_of_hearts",
+             "queen_of_diamonds",
+             "jack_of_diamonds",
+             "10_of_diamonds",
+             "9_of_diamonds",
+             "8_of_diamonds"}),
+        cards({"7_of_hearts", "7_of_diamonds"})};
+    const auto first = encode("7_of_hearts");
+    const auto second = encode("7_of_diamonds");
+    const auto expected = values(allPassOutcome(2, {10, 0, 0}));
+    auto& solver = thisThreadSolver();
+    const auto saved = tuning;
+    for (auto seat = 0; seat < Seats; ++seat) {
+        // no cap of five tricks, no even split of the rest: both of the others have their zero
+        CHECK(
+            forecastAllPass(solver, layout, first, second, 0, 2, seat)
+            == Catch::Approx(expected[static_cast<std::size_t>(seat)]));
+    }
+    tuning.allPassRollout = 0.0; // the paranoid forecast of before counts five tricks and shares the rest
+    CHECK(forecastAllPass(solver, layout, first, second, 0, 2, 0) != Catch::Approx(expected[0]));
+    CHECK(forecastAllPass(solver, layout, first, second, 0, 2, 1) != Catch::Approx(expected[1]));
+    tuning = saved;
+}
+
+TEST_CASE("a bot plays an all-pass ending for itself, not against a coalition", "[bot][all-pass]")
+{
+    auto restore = TuningScope{};
+    tuning.allPassRollout = 1.0;
+    // Three cards each, seat 0 to lead, the seven tricks played so far taken (2, 4, 1)
+    auto play = Play{};
+    play.stakes.contract.level = AllPass;
+    play.seat = 0;
+    play.position.seat = 0;
+    play.position.trickNo = 7;
+    play.taken = {2, 4, 1};
+    play.knowledge.sizes = {3, 3, 3};
+    play.knowledge.known
+        = {cards({"10_of_spades", "king_of_clubs", "queen_of_diamonds"}),
+           cards({"jack_of_spades", "king_of_spades", "jack_of_hearts"}),
+           cards({"9_of_spades", "queen_of_spades", "10_of_clubs"})};
+    const auto hand = play.knowledge.known[0];
+    const auto choose = [&] { return chooseCard(play, hand, Budget{}, 7); };
+    // each of the other two seats plays for its own settlement, which the 10 of spades leaves best for the bot
+    CHECK(choose() == encode("10_of_spades"));
+    // the paranoid search has the others make the bot's best card the worst for them: it leads the king of clubs
+    const auto saved = tuning;
+    tuning.allPassRollout = 0.0;
+    CHECK(choose() == encode("king_of_clubs"));
+    tuning = saved;
+}
+
+namespace {
+
+// A deal in the middle of the play with the defenders' hands open (a misère, a ten, an open whist): seats 1 and 2 hold
+// `size` cards each and lead from seat 1; the declarer (seat 0) holds `size` of the other cards, `unseen`, two more of
+// which were discarded. `high`: the unseen cards are the highest ones, which the declarer can't duck.
+struct OpenDeal {
+    Play play;
+    Cards legalCards{};
+    Cards unseen{};
+};
+
+[[nodiscard]] auto openDeal(const std::uint64_t seed, const int size, const Contract contract, const bool high = false)
+    -> OpenDeal
+{
+    auto rng = std::mt19937_64{seed};
+    auto deck = std::vector<int>(32);
+    std::iota(deck.begin(), deck.end(), 0);
+    std::ranges::shuffle(deck, rng);
+    if (high) {
+        std::ranges::stable_sort(deck, std::ranges::greater{}, [](const int card) { return rankOf(card); });
+    }
+    const auto take = [&](const int from, const int n) {
+        auto result = Cards{};
+        for (auto i = from; i < from + n; ++i) { result |= bit(deck[static_cast<std::size_t>(i)]); }
+        return result;
+    };
+    const auto unseen = take(0, size + 2);
+    const auto hand1 = take(size + 2, size);
+    const auto hand2 = take(2 * size + 2, size);
+    auto result = OpenDeal{};
+    auto& play = result.play;
+    play.stakes.contract = contract;
+    play.stakes.declarer = 0;
+    play.forehand = 1;
+    play.seat = 1;
+    play.knowledge.known[1] = hand1;
+    play.knowledge.known[2] = hand2;
+    play.knowledge.sizes = {size, size, size};
+    play.knowledge.restSize = 2;
+    play.knowledge.unknown = unseen;
+    play.position.seat = 1;
+    play.position.trickNo = bot::Tricks - size;
+    play.gone = ~(unseen | hand1 | hand2);
+    result.legalCards = hand1;
+    result.unseen = unseen;
+    return result;
+}
+
+// What the declarer's tricks are worth to the defenders: one each (a misère), or minus one each (a contract)
+[[nodiscard]] auto countMeasure(const bool defendersWantMore) -> DefenceMeasure
+{
+    auto measure = DefenceMeasure{};
+    for (auto t = 0; t <= bot::Tricks; ++t) {
+        measure.value[static_cast<std::size_t>(t)] = static_cast<double>(defendersWantMore ? t : -t);
+    }
+    return measure;
+}
+
+// The limits of a search that is finished whatever it costs, to `levels`
+[[nodiscard]] auto unboundedLimits(const int levels) -> DefenceLimits
+{
+    auto limits = DefenceLimits{};
+    limits.levels = levels;
+    limits.topCards = 0;
+    limits.nodes = 1'000'000'000;
+    limits.timeShare = 1.0;
+    limits.lastTrick = bot::Tricks;
+    return limits;
+}
+
+// What every card is worth when each layout is played out exactly, with the hidden cards known, as the sampled
+// estimate does (`chooseCard`), but over every layout: the reference the search at level 1 must give. `capped`: a
+// misère counted only to `MiserCap`, as the quick search does.
+[[nodiscard]] auto plainMeans(
+    const Play& play, const Cards legalCards, const DefenceMeasure& measure, const bool capped) -> std::vector<double>
+{
+    const auto layouts = enumerateLayouts(play.knowledge, DefenceMaxLayouts);
+    REQUIRE(layouts);
+    const auto candidates = distinctCards(legalCards, ~play.gone);
+    auto solver = Solver{};
+    solver.reset(solverRules(play.stakes, play.position.seat, play.forehand));
+    const auto before = play.taken[static_cast<std::size_t>(play.stakes.declarer)];
+    const auto isMiser = play.stakes.contract.level == Miser;
+    auto means = std::vector<double>(candidates.size());
+    for (const auto& layout : *layouts) {
+        auto position = play.position;
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = layout[s]; }
+        for (auto i = 0uz; i < candidates.size(); ++i) {
+            const auto rest = isMiser ? (capped ? solver.solveAfter(position, candidates[i], MiserCap)
+                                                : miserTricksAfter(solver, position, candidates[i]))
+                                      : solver.solveAfter(position, candidates[i], bot::Tricks - before);
+            means[i] += measure.value[static_cast<std::size_t>(before + rest)];
+        }
+    }
+    for (auto& mean : means) { mean /= static_cast<double>(layouts->size()); }
+    return means;
+}
+
+// A misère (seat 0 declares, the discard is the shown talon) played for `played` tricks with random legal cards, the
+// defenders' hands open: the table as the server would give it to a bot, or nothing when the declarer leads
+[[nodiscard]] auto playedMisere(const std::uint64_t seed, const int played) -> std::optional<DealState>
+{
+    auto rng = std::mt19937_64{seed};
+    auto deck = std::vector<int>(32);
+    std::iota(deck.begin(), deck.end(), 0);
+    std::ranges::shuffle(deck, rng);
+    auto state = DealState{};
+    state.ids = {"a", "b", "c"};
+    state.stage = GameStage::PLAYING;
+    for (auto s = 0uz; s < Seats; ++s) {
+        for (auto i = 0uz; i < 10; ++i) { state.hands[s] |= bit(deck[s * 10 + i]); }
+    }
+    state.discarded = bit(deck[30]) | bit(deck[31]);
+    state.talon = state.discarded;
+    state.isTalonShown = true;
+    state.bids = {PREF_MISER, PREF_PASS, PREF_PASS};
+    state.whisting = {"", PREF_WHIST, PREF_WHIST};
+    state.howToPlay = {"", "", ""};
+    state.forehand = 1;
+    auto leader = 1;
+    for (auto t = 0; t < played; ++t) {
+        auto trick = std::vector<DealState::Card>{};
+        auto lead = NoSuit;
+        auto best = -1;
+        auto winner = -1;
+        for (auto k = 0; k < Seats; ++k) {
+            const auto seat = (leader + k) % Seats;
+            const auto at = static_cast<std::size_t>(seat);
+            auto options = std::vector<int>{};
+            for (auto m = legal(state.hands[at], lead, NoSuit); m != 0; m &= m - 1) { options.push_back(lowest(m)); }
+            const auto card = options[rng() % options.size()];
+            if (lead < 0) { lead = suitOf(card); }
+            if (best < 0 or beats(card, best, lead, NoSuit)) {
+                best = card;
+                winner = seat;
+            }
+            state.hands[at] &= ~bit(card);
+            trick.push_back({seat, card});
+        }
+        state.history.push_back(trick);
+        ++state.tricksTaken[static_cast<std::size_t>(winner)];
+        leader = winner;
+    }
+    state.toMove = state.controller = leader;
+    if (leader == 0) { return std::nullopt; }
+    return state;
+}
+
+} // namespace
+
+TEST_CASE("the early defence lists every hidden layout of an open deal", "[bot][defence]")
+{
+    auto deal = openDeal(5, 10, {.level = Miser, .trump = NoSuit});
+    {
+        const auto& k = deal.play.knowledge;
+        const auto layouts = enumerateLayouts(k, DefenceMaxLayouts);
+        REQUIRE(layouts);
+        // twelve cards, two of them discarded
+        CHECK(layouts->size() == 66);
+        CHECK(layoutCount(k) == 66);
+        auto seen = std::set<Layout>{};
+        for (const auto& layout : *layouts) {
+            CHECK(count(layout[0]) == 10);
+            CHECK(count(layout[3]) == 2);
+            CHECK(layout[1] == k.known[1]);
+            CHECK(layout[2] == k.known[2]);
+            CHECK((layout[0] | layout[3]) == k.unknown);
+            CHECK((layout[0] & layout[3]) == 0);
+            seen.insert(layout);
+        }
+        CHECK(seen.size() == 66);
+        CHECK_FALSE(enumerateLayouts(k, 65).has_value()); // more than the search takes
+    }
+    SECTION("a suit the declarer showed to be void puts its cards in the discard")
+    {
+        const auto forced = lowest(deal.play.knowledge.unknown);
+        deal.play.knowledge.excluded[0] = bit(forced);
+        const auto layouts = enumerateLayouts(deal.play.knowledge, DefenceMaxLayouts);
+        REQUIRE(layouts);
+        CHECK(layouts->size() == 11);
+        for (const auto& layout : *layouts) { CHECK((layout[3] & bit(forced)) != 0); }
+        // more cards than the discard has room for: no layout
+        auto three = Cards{};
+        auto left = deal.play.knowledge.unknown;
+        for (auto i = 0; i < 3; ++i) {
+            three |= bit(lowest(left));
+            left &= left - 1;
+        }
+        deal.play.knowledge.excluded[0] = three;
+        CHECK_FALSE(enumerateLayouts(deal.play.knowledge, DefenceMaxLayouts).has_value());
+    }
+    SECTION("only a defence whose hidden cards are the declarer's is searched")
+    {
+        const auto eligible = [](const OpenDeal& d) { return defenceLayouts(d.play, d.legalCards, 3).has_value(); };
+        CHECK(eligible(deal));
+        auto late = deal;
+        late.play.position.trickNo = 4;
+        CHECK_FALSE(eligible(late));
+        auto allPass = deal;
+        allPass.play.stakes.contract = {.level = AllPass, .trump = NoSuit};
+        CHECK_FALSE(eligible(allPass));
+        auto declarer = deal;
+        declarer.play.seat = 0;
+        CHECK_FALSE(eligible(declarer));
+        auto closed = deal;
+        closed.play.knowledge.known[2] = 0; // the partner's hand isn't open: not a defence of one hidden hand
+        CHECK_FALSE(eligible(closed));
+        auto contract = deal;
+        contract.play.stakes.contract = {.level = 7, .trump = 2};
+        CHECK(eligible(contract));
+    }
+}
+
+TEST_CASE(
+    "the early defence at level 1 is the exact estimate over the layouts, a misère counted trick by trick",
+    "[bot][defence]")
+{
+    const auto measure = countMeasure(true);
+    auto beyondCap = 0;
+    for (auto seed = 1; seed <= 120; ++seed) {
+        const auto deal = openDeal(static_cast<std::uint64_t>(seed), 5, {.level = Miser, .trump = NoSuit}, true);
+        const auto found = searchDefence(deal.play, deal.legalCards, measure, Budget{}, unboundedLimits(1));
+        REQUIRE(found);
+        REQUIRE(found->levels == 1);
+        REQUIRE(found->candidates == distinctCards(deal.legalCards, ~deal.play.gone));
+        const auto full = plainMeans(deal.play, deal.legalCards, measure, false);
+        const auto capped = plainMeans(deal.play, deal.legalCards, measure, true);
+        for (auto i = 0uz; i < found->candidates.size(); ++i) {
+            CHECK(found->searched[i]);
+            CHECK(found->value[i] == Catch::Approx(full[i]));
+            // a catch of more than three tricks is counted in full (the capped estimate stops at three)
+            if (full[i] > capped[i] + 0.5) { ++beyondCap; }
+        }
+    }
+    CHECK(beyondCap > 0);
+}
+
+TEST_CASE("the early defence plays one policy per observable state, so it never overrates a card", "[bot][defence]")
+{
+    // With the hidden cards known the defenders can answer each layout in its own way; as one policy they can't. So a
+    // card is worth no more than the plain estimate says (the policy is one of the strategies the plain estimate
+    // maximizes over, whatever the declarer holds), and somewhere it is worth less: the layouts that look alike at
+    // the table can't be told apart by the defenders' later cards.
+    auto strict = 0;
+    auto checked = 0;
+    for (const auto misere : {true, false}) {
+        const auto contract = misere ? Contract{.level = Miser, .trump = NoSuit} : Contract{.level = 6, .trump = 0};
+        const auto measure = countMeasure(misere);
+        for (auto seed = 1; seed <= 40; ++seed) {
+            const auto deal = openDeal(static_cast<std::uint64_t>(seed), 5, contract);
+            const auto plain = searchDefence(deal.play, deal.legalCards, measure, Budget{}, unboundedLimits(1));
+            const auto policy = searchDefence(deal.play, deal.legalCards, measure, Budget{}, unboundedLimits(2));
+            REQUIRE(plain);
+            REQUIRE(policy);
+            CHECK(policy->levels == 2);
+            CHECK(policy->candidates == plain->candidates);
+            for (auto i = 0uz; i < plain->candidates.size(); ++i) {
+                CHECK(policy->searched[i]);
+                CHECK(policy->value[i] <= plain->value[i] + 1e-9);
+                strict += policy->value[i] < plain->value[i] - 1e-9 ? 1 : 0;
+                ++checked;
+            }
+        }
+    }
+    CHECK(checked > 0);
+    CHECK(strict > 0);
+}
+
+TEST_CASE("the early defence weighs the layouts by the claims, and the claims alone", "[bot][defence]")
+{
+    // a claim the declarer's cards break weighs the layout `claimFloor`, as in `sample`: with a floor of 0 only the
+    // layouts that keep to it count, so the value is their mean
+    const auto scope = TuningScope{};
+    const auto measure = countMeasure(false);
+    auto deal = openDeal(9, 5, {.level = 6, .trump = 0}, true);
+    const auto layouts = enumerateLayouts(deal.play.knowledge, DefenceMaxLayouts);
+    REQUIRE(layouts);
+    // the declarer is claimed to hold so many tricks' worth of cards in some strain; find a claim that some layouts
+    // keep and others don't (the unseen cards are the aces and kings, so the strengths differ with what is discarded)
+    auto keepers = 0;
+    for (const auto atLeast : {2.0, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0}) {
+        const auto claim = Claim{.seat = 0, .trump = 0, .atLeast = atLeast, .played = 0};
+        keepers = 0;
+        for (const auto& layout : *layouts) { keepers += keeps(claim, layout[0]) ? 1 : 0; }
+        if (keepers > 0 and keepers < static_cast<int>(layouts->size())) {
+            deal.play.knowledge.claims.push_back(claim);
+            break;
+        }
+    }
+    REQUIRE_FALSE(deal.play.knowledge.claims.empty());
+    tuning.claimFloor = 0.0;
+    const auto weighted = searchDefence(deal.play, deal.legalCards, measure, Budget{}, unboundedLimits(1));
+    REQUIRE(weighted);
+    auto solver = Solver{};
+    solver.reset(solverRules(deal.play.stakes, deal.play.position.seat, deal.play.forehand));
+    const auto candidates = distinctCards(deal.legalCards, ~deal.play.gone);
+    for (auto i = 0uz; i < candidates.size(); ++i) {
+        auto sum = 0.0;
+        for (const auto& layout : *layouts) {
+            if (not keeps(deal.play.knowledge.claims[0], layout[0])) { continue; }
+            auto position = deal.play.position;
+            for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = layout[s]; }
+            sum += measure.value[static_cast<std::size_t>(solver.solveAfter(position, candidates[i]))];
+        }
+        CHECK(weighted->value[i] == Catch::Approx(sum / keepers));
+    }
+}
+
+TEST_CASE("the early defence chooses from what the seat sees, never from the hidden cards", "[bot][defence]")
+{
+    const auto scope = TuningScope{};
+    tuning.defenceLevels = 2;
+    auto decided = std::uint64_t{};
+    auto tried = 0;
+    for (auto seed = 1; seed <= 40 and tried < 6; ++seed) {
+        const auto state = playedMisere(static_cast<std::uint64_t>(seed), 3);
+        if (not state) { continue; }
+        // The same table but for a card of the declarer's hand and a card of their discard exchanged: nothing the seat
+        // sees is different, so what it chooses can't be either
+        auto swapped = *state;
+        const auto inHand = lowest(state->hands[0]);
+        const auto discarded = lowest(state->discarded);
+        swapped.hands[0] = (swapped.hands[0] & ~bit(inHand)) | bit(discarded);
+        swapped.discarded = (swapped.discarded & ~bit(discarded)) | bit(inHand);
+        const auto turn = makeTurn(*state, 3);
+        const auto other = makeTurn(swapped, 3);
+        const auto& k = turn.play.knowledge;
+        const auto& o = other.play.knowledge;
+        CHECK(k.known == o.known);
+        CHECK(k.sizes == o.sizes);
+        CHECK(k.restSize == o.restSize);
+        CHECK(k.unknown == o.unknown);
+        CHECK(k.excluded == o.excluded);
+        const auto limits = unboundedLimits(2);
+        const auto measure = defenceMeasure(turn.play);
+        const auto a = searchDefence(turn.play, turn.legal, measure, Budget{}, limits);
+        const auto b = searchDefence(other.play, other.legal, measure, Budget{}, limits);
+        CHECK(a.has_value() == b.has_value());
+        if (a and b) {
+            CHECK(a->candidates == b->candidates);
+            CHECK(a->value == b->value);
+            CHECK(a->best() == b->best());
+        }
+        const auto decidedBefore = defenceStats.found;
+        const auto card = as<PlayCard>(decision(turn)).card();
+        decided += defenceStats.found - decidedBefore;
+        CHECK(card == as<PlayCard>(decision(other)).card());
+        CHECK((turn.legal & bit(encode(card))) != 0);
+        ++tried;
+    }
+    REQUIRE(tried > 0);
+    CHECK(decided > 0); // the search applied to the bots' cards, and finished
+}
+
+TEST_CASE("the early defence gives way to the sampled estimate when it can't finish", "[bot][defence]")
+{
+    const auto scope = TuningScope{};
+    tuning.defenceLevels = 2;
+    tuning.defenceLastTrick = 10;
+    const auto deal = openDeal(3, 6, {.level = Miser, .trump = NoSuit});
+    const auto measure = defenceMeasure(deal.play);
+    auto limits = unboundedLimits(2);
+    REQUIRE(searchDefence(deal.play, deal.legalCards, measure, Budget{}, limits).has_value());
+    // a node limit too small for level 1
+    auto starved = limits;
+    starved.nodes = 1;
+    CHECK_FALSE(searchDefence(deal.play, deal.legalCards, measure, Budget{}, starved).has_value());
+    // a decision whose turn is gone
+    auto serial = std::atomic<std::uint64_t>{2};
+    auto stale = Budget{};
+    stale.serial = &serial;
+    stale.expected = 1;
+    CHECK_FALSE(searchDefence(deal.play, deal.legalCards, measure, stale, limits).has_value());
+    // no time left
+    auto late = Budget{};
+    late.deadline = std::chrono::steady_clock::now() - std::chrono::seconds{1};
+    CHECK_FALSE(searchDefence(deal.play, deal.legalCards, measure, late, limits).has_value());
+    // so the card comes from the samples, and is a legal one
+    const auto fellBack = defenceStats.fellBack;
+    tuning.defenceNodes = 1;
+    auto samples = Budget{};
+    samples.maxSamples = 6;
+    samples.minSamples = 6;
+    const auto card = chooseDefendingCard(deal.play, deal.legalCards, samples, 4);
+    CHECK((deal.legalCards & bit(card)) != 0);
+    CHECK(defenceStats.fellBack == fellBack + 1);
+    // and with the early defence off, nothing is searched at all
+    tuning.defenceLevels = 0;
+    const auto asked = defenceStats.asked;
+    CHECK((deal.legalCards & bit(chooseDefendingCard(deal.play, deal.legalCards, samples, 4))) != 0);
+    CHECK(defenceStats.asked == asked);
+}
+
+TEST_CASE("the odds of an open defence come from the search that plays the card", "[bot][odds][defence]")
+{
+    const auto scope = TuningScope{};
+    tuning.defenceLevels = 2;
+    auto tried = 0;
+    for (auto seed = 1; seed <= 40 and tried < 3; ++seed) {
+        const auto state = playedMisere(static_cast<std::uint64_t>(seed), 3);
+        if (not state) { continue; }
+        auto turn = makeTurn(*state, 3);
+        turn.samples = 40;
+        const auto before = defenceStats.found;
+        const auto odds = evaluateDecisionOdds(turn);
+        if (defenceStats.found == before) { continue; } // too few layouts left to search in this deal
+        CHECK(odds.options_size() == count(turn.legal));
+        CHECK(std::ranges::any_of(odds.options(), [](const auto& option) { return option.best(); }));
+        ++tried;
+    }
+    CHECK(tried > 0);
+}
+
+// What the search changes and what it costs, for choosing its limits: PREF_DEFENCE_DEALS deals of each size, at each
+// level, in an optimized build. Prints the time, the solver nodes, the levels finished, and how many cards the policy
+// changes against the plain estimate.
+TEST_CASE("the early defence: what it changes and what it costs", "[.defence-bench]")
+{
+    const auto* text = std::getenv("PREF_DEFENCE_DEALS");
+    const auto deals = text == nullptr ? 20 : std::max(1, std::atoi(text));
+    for (const auto misere : {true, false}) {
+        const auto contract = misere ? Contract{.level = Miser, .trump = NoSuit} : Contract{.level = 6, .trump = 0};
+        const auto measure = countMeasure(misere);
+        for (const auto size : {6, 8, 10}) {
+            for (const auto levels : {1, 2, 3}) {
+                auto limits = unboundedLimits(levels);
+                limits.topCards = 3;
+                limits.nodes = 50'000'000;
+                auto finished = 0;
+                auto changed = 0;
+                auto nodes = std::uint64_t{};
+                const auto started = std::chrono::steady_clock::now();
+                for (auto seed = 1; seed <= deals; ++seed) {
+                    const auto deal = openDeal(static_cast<std::uint64_t>(seed), size, contract);
+                    const auto plain = searchDefence(deal.play, deal.legalCards, measure, Budget{}, unboundedLimits(1));
+                    const auto policy = searchDefence(deal.play, deal.legalCards, measure, Budget{}, limits);
+                    if (not plain or not policy) { continue; }
+                    finished += policy->levels == levels ? 1 : 0;
+                    changed += policy->best() != plain->best() ? 1 : 0;
+                    nodes += policy->nodes;
+                }
+                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                fmt::print(
+                    "defence-bench: {} {} cards, level {}: {} of {} finished, {} cards changed, {} nodes, {:.2f} s\n",
+                    misere ? "misère" : "six spades",
+                    size,
+                    levels,
+                    finished,
+                    deals,
+                    changed,
+                    nodes,
+                    seconds);
+            }
+        }
     }
 }
 

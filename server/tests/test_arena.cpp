@@ -527,23 +527,33 @@ struct Estimate {
     const std::string_view which,
     const std::optional<int> cardSamples,
     const std::optional<int> decisionSamples,
-    const std::uint64_t seedShift) -> Engine
+    const std::uint64_t seedShift,
+    const std::optional<Tuning> policy = std::nullopt) -> Engine
 {
     const auto isFrozen = which == "frozen";
     REQUIRE((isFrozen or which == "candidate"));
     if (isFrozen and not frozen::Available) {
         FAIL("the frozen control isn't built: configure with -DPREF_ARENA_FROZEN_REV=<commit> (frozen_bot.cmake)");
     }
-    return [isFrozen, cardSamples, decisionSamples, seedShift](const DealState& state, const std::uint64_t seed) {
-        const auto samples = state.stage == GameStage::PLAYING ? cardSamples : decisionSamples;
+    REQUIRE_FALSE((isFrozen and policy.has_value()));
+    return
+        [isFrozen, cardSamples, decisionSamples, seedShift, policy](const DealState& state, const std::uint64_t seed) {
+            const auto samples = state.stage == GameStage::PLAYING ? cardSamples : decisionSamples;
 #ifdef PREF_ARENA_FROZEN
-        if (isFrozen) { return frozen::decide(state, seed + seedShift, samples); }
+            if (isFrozen) { return frozen::decide(state, seed + seedShift, samples); }
 #endif
-        static_cast<void>(isFrozen);
-        auto turn = makeTurn(state, seed + seedShift);
-        turn.samples = samples;
-        return decideTurn(turn);
-    };
+            static_cast<void>(isFrozen);
+            struct Restore {
+                Tuning saved;
+                ~Restore()
+                { tuning = saved; }
+            };
+            const auto restore = Restore{tuning};
+            tuning = policy.value_or(Tuning{});
+            auto turn = makeTurn(state, seed + seedShift);
+            turn.samples = samples;
+            return decideTurn(turn);
+        };
 }
 
 [[nodiscard]] auto illegalIn(const std::array<int, Seats>& values) -> int
@@ -729,23 +739,40 @@ namespace {
 [[nodiscard]] auto parseTuning(const std::string_view text) -> Tuning
 {
     auto values = Tuning{};
-    const auto fields = std::array<std::pair<std::string_view, double Tuning::*>, 7>{{
+    const std::pair<std::string_view, double Tuning::*> fields[]{
         {"withoutMargin", &Tuning::withoutMargin},
         {"allPassChance", &Tuning::allPassChance},
+        {"contestedPass", &Tuning::contestedPass},
         {"bidSlack", &Tuning::bidSlack},
         {"declarerSlack", &Tuning::declarerSlack},
         {"claimFloor", &Tuning::claimFloor},
         {"whistShift", &Tuning::whistShift},
         {"miserExact", &Tuning::miserExact},
-    }};
+        {"talonAuction", &Tuning::talonAuction},
+        {"talonDeclare", &Tuning::talonDeclare},
+        {"talonOuter", &Tuning::talonOuter},
+        {"talonInner", &Tuning::talonInner},
+        {"talonFinalists", &Tuning::talonFinalists},
+        {"allPassRollout", &Tuning::allPassRollout},
+        {"whistSequence", &Tuning::whistSequence},
+        {"whistLine", &Tuning::whistLine},
+        {"openVoids", &Tuning::openVoids},
+        {"defenceLevels", &Tuning::defenceLevels},
+        {"defenceLastTrick", &Tuning::defenceLastTrick},
+        {"defenceTopCards", &Tuning::defenceTopCards},
+        {"defenceNodes", &Tuning::defenceNodes},
+        {"defenceTimeShare", &Tuning::defenceTimeShare},
+    };
     for (const auto part : text | std::views::split(',')) {
         const auto item = std::string_view{part.begin(), part.end()};
         const auto eq = item.find('=');
         if (eq == std::string_view::npos) { continue; }
         const auto name = item.substr(0, eq);
         const auto field = std::ranges::find(fields, name, &std::pair<std::string_view, double Tuning::*>::first);
-        REQUIRE(field != fields.end());
-        values.*(field->second) = std::stod(std::string{item.substr(eq + 1)});
+        REQUIRE(field != std::end(fields));
+        const auto value = std::stod(std::string{item.substr(eq + 1)});
+        REQUIRE(std::isfinite(value));
+        values.*(field->second) = value;
     }
     return values;
 }
@@ -778,6 +805,7 @@ TEST_CASE("the arena: a variant of the bot against the bot", "[.arena-tune]")
     auto changed = 0;
     auto illegalVariant = 0;
     auto illegalBase = 0;
+    const auto defenceBefore = defenceStats;
     const auto started = std::chrono::steady_clock::now();
     for (auto n = 0; n < deals; ++n) {
         const auto deal = dealCards(rng);
@@ -815,6 +843,19 @@ TEST_CASE("the arena: a variant of the bot against the bot", "[.arena-tune]")
         illegalVariant,
         illegalBase,
         seconds);
+    // the early defence (`defenceLevels`), when the variant has it on: how often it applied and how deep it got
+    fmt::print(
+        "  early defence: {} searches, {} finished, {} fell back to sampling, by level {}/{}/{}/{}, {} layouts, "
+        "{} solver nodes\n",
+        defenceStats.asked - defenceBefore.asked,
+        defenceStats.found - defenceBefore.found,
+        defenceStats.fellBack - defenceBefore.fellBack,
+        defenceStats.byLevel[1] - defenceBefore.byLevel[1],
+        defenceStats.byLevel[2] - defenceBefore.byLevel[2],
+        defenceStats.byLevel[3] - defenceBefore.byLevel[3],
+        defenceStats.byLevel[4] - defenceBefore.byLevel[4],
+        defenceStats.layouts - defenceBefore.layouts,
+        defenceStats.nodes - defenceBefore.nodes);
     CHECK(illegalVariant == 0);
     CHECK(illegalBase == 0);
 }
@@ -965,7 +1006,8 @@ auto printArm(const std::string_view name, ArmStats& stats) -> void
 // PREF_ARENA_SAMPLES and PREF_ARENA_DECISION_SAMPLES the sampled deals for a card and for the other decisions (the card
 // number by default), PREF_ARENA_{A,B}_SAMPLES and PREF_ARENA_{A,B}_DECISION_SAMPLES those of one arm (the common
 // numbers by default: an arm's decision number never follows its card number), PREF_ARENA_ROTATIONS (1 or 3) the
-// forehands each deal is played with, PREF_ARENA_SEED the deals.
+// forehands each deal is played with, PREF_ARENA_SEED the deals. PREF_ARENA_{A,B}_TUNE overrides the candidate
+// policy for that arm (e.g. B: allPassRollout=1); a frozen arm cannot be tuned.
 TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
 {
     const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
@@ -991,8 +1033,14 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
             "an A/A comparison needs equal budgets in both arms: remove PREF_ARENA_{A,B}_SAMPLES and "
             "PREF_ARENA_{A,B}_DECISION_SAMPLES that differ");
     }
-    const auto armA = armEngine(nameA, cardsA, othersA, 0);
-    const auto armB = armEngine(nameB, cardsB, othersB, shift);
+    const auto tuneA = textFromEnvironment("PREF_ARENA_A_TUNE", "");
+    const auto tuneB = textFromEnvironment("PREF_ARENA_B_TUNE", isAA ? tuneA : "");
+    if (isAA) { REQUIRE(tuneA == tuneB); }
+    const auto policy = [](const std::string_view text) {
+        return text.empty() ? std::optional<Tuning>{} : std::optional{parseTuning(text)};
+    };
+    const auto armA = armEngine(nameA, cardsA, othersA, 0, policy(tuneA));
+    const auto armB = armEngine(nameB, cardsB, othersB, shift, policy(tuneB));
     const auto describe = [](const std::optional<int> cards, const std::optional<int> others) {
         return cards ? fmt::format("{}/{} samples", *cards, others.value_or(0)) : std::string{"server time"};
     };
@@ -1067,6 +1115,7 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
         deals,
         rotations,
         total);
+    fmt::print("  tuning A: {}; tuning B: {}\n", tuneA.empty() ? "default" : tuneA, tuneB.empty() ? "default" : tuneB);
     fmt::print(
         "  B - A: {:+.3f} whists a deal (standard error {:.3f}, by deal); {} of {} games with another contract; "
         "B seed shift {}; {:.0f} s\n",
