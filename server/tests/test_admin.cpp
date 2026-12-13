@@ -1041,6 +1041,10 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         // nobody looks for a match, nobody asks whether the others are ready
         test.findMatch(elena);
         REQUIRE(received<PartyState>(elena).back().error() == UnderMaintenance);
+        REQUIRE(received<PartyState>(elena).back().maintenance() == "back at noon");
+        test.send(elena, makeFrom<StartPractice>(elena.id));
+        REQUIRE(received<PartyState>(elena).back().error() == UnderMaintenance);
+        REQUIRE(received<PartyState>(elena).back().maintenance() == "back at noon");
         REQUIRE(test.tableOf("elena")->kind == PartyKind::PARTY);
         // the game on goes on
         REQUIRE(table->phase() == TablePhase::Game);
@@ -1062,15 +1066,24 @@ TEST_CASE("the announcements and the maintenance of the admin API")
     SECTION("a ready check during the maintenance is told that no game starts")
     {
         const auto players = test.party({"boris", "clara", "dmitri"});
-        REQUIRE(maintenance(true, "") == AdminError::ADMIN_OK);
+        REQUIRE(maintenance(true, "back at noon") == AdminError::ADMIN_OK);
         // the shared state refuses the game once everyone is ready: a check of its own would be a step the answers of
         // the others could get between
         test.readyCheck(players);
         for (const auto* client : players) {
-            REQUIRE(received<PartyState>(*client).back().error() == UnderMaintenance);
+            const auto state = received<PartyState>(*client).back();
+            REQUIRE(state.error() == UnderMaintenance);
+            REQUIRE(state.maintenance() == "back at noon");
             const auto checks = received<ReadyCheck>(*client);
             REQUIRE(checks.back().state() == ReadyCheckState::DECLINED);
             REQUIRE(checks.back().player_id() == client->id);
+        }
+        REQUIRE(maintenance(true, "") == AdminError::ADMIN_OK);
+        test.readyCheck(players);
+        for (const auto* client : players) {
+            const auto state = received<PartyState>(*client).back();
+            REQUIRE(state.error() == UnderMaintenance);
+            REQUIRE(std::empty(state.maintenance()));
         }
         const auto table = test.tableOf("boris");
         REQUIRE(table->phase() == TablePhase::Seated);

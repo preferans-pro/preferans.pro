@@ -249,11 +249,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 // The player stays where they are
-[[nodiscard]] inline auto makePartyError(const TableId tableId, std::string error) -> std::string
+[[nodiscard]] inline auto makePartyError(const TableId tableId, std::string error, std::string maintenance = {})
+    -> std::string
 {
     PREF_DD(tableId, error);
     auto result = PartyState{};
     result.set_error(std::move(error));
+    if (not std::empty(maintenance)) { result.set_maintenance(std::move(maintenance)); }
     return makeMessage(result).SerializeAsString();
 }
 

@@ -353,8 +353,15 @@
     .login .brand { margin-bottom: 18px; }
     .login .error { color: var(--red); min-height: 20px; font-size: 13px; margin-bottom: 6px; }
     .login .note { color: var(--muted); font-size: 12px; margin-top: 12px; line-height: 1.5; }
-    .preview { border: 1px dashed var(--table-border); border-radius: 10px; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 40px; }
+    .preview { border: 1px dashed var(--table-border); border-radius: 10px; padding: 10px; overflow-wrap: anywhere; min-height: 40px; }
     .preview .title { font-weight: 700; color: var(--soft); letter-spacing: 0.06em; margin-bottom: 6px; font-size: 12px; }
+    #announce-preview > div + div { margin-top: 5px; }
+    .preview .md-title, .preview .md-note { text-align: center; }
+    .preview .md-title { font-size: 1.25em; font-weight: 700; }
+    .preview .md-heading { color: var(--yellow); font-weight: 700; }
+    .preview .md-note { color: var(--muted); }
+    .preview .md-item { display: list-item; list-style: disc; margin-left: 1.2em; }
+    .preview .md-link { color: var(--accent); text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -1416,6 +1423,8 @@ PAGES.seasons = {
   },
 };
 
+const MESSAGE_MARKDOWN_HINT = "Markdown: on a new line, use # title, ## heading, > note, or - bullet. Paste https:// links as-is.";
+
 PAGES.server = {
   title: "Server",
   needs: ["api/database"],
@@ -1427,7 +1436,7 @@ PAGES.server = {
     const t = (label, value, hint = "", cls = "") => `<div class="tile ${cls}"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
     const maintenance = live ? `<div class="section"><h2>Maintenance ${live.maintenance.on ? '<span class="badge away">on</span>' : '<span class="badge plain">off</span>'}</h2>
         <p class="soft" style="margin-top:0">While it is on, only the players who sit at a table and the administrators get in, nobody looks for a match and no game starts. The games that are on go on.</p>
-        <div class="field"><label for="maintenance-message">The message for the players who aren't let in</label><input id="maintenance-message" type="text" maxlength="500" value="${esc(live.maintenance.message)}" placeholder="Back in ten minutes"></div>
+        <div class="field"><label for="maintenance-message">The message for the players who aren't let in</label><textarea id="maintenance-message" maxlength="500" placeholder="Back in ten minutes">\n${esc(live.maintenance.message)}</textarea><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
         <div class="row">${live.maintenance.on
           ? `<button class="btn good" data-act="maintenance-off">Turn it off</button><button class="btn" data-act="maintenance-on">Update the message</button>`
           : `<button class="btn warn" data-act="maintenance-on">Turn it on</button>`}
@@ -1437,9 +1446,9 @@ PAGES.server = {
     const a = live?.announcement;
     const announce = live ? `<div class="section"><h2>Announcement ${a ? '<span class="badge game">shown</span>' : ""}</h2>
         ${a ? `<div class="banner info"><span class="text">“${esc(a.text)}” — ${fmtDuration(a.until - dataNow())} left</span><span class="spacer"></span><button class="btn small" data-act="announce-clear">Take it away</button></div>` : ""}
-        <div class="field"><label for="announce-text">To everyone online, and to whoever logs in while it lasts</label><textarea id="announce-text" maxlength="1000" placeholder="The server restarts at 22:00 for an update."></textarea></div>
+        <div class="field"><label for="announce-text">To everyone online, and to whoever logs in while it lasts</label><textarea id="announce-text" maxlength="1000" placeholder="The server restarts at 22:00 for an update."></textarea><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
         <div class="row"><label class="soft">For <input id="announce-minutes" class="inline" type="number" min="1" max="10080" value="60" style="width:80px"> minutes</label><span class="spacer"></span><button class="btn primary" data-act="announce">Announce</button></div>
-        <div class="preview" style="margin-top:10px"><div class="title">ANNOUNCEMENT</div><span id="announce-preview" class="muted">What the players see</span></div></div>` : "";
+        <div class="preview" style="margin-top:10px"><div class="title">ANNOUNCEMENT</div><div id="announce-preview" class="muted">What the players see</div></div></div>` : "";
     const status = live ? `<div class="section"><h2>Status <span class="badge online">running</span></h2>
         <div class="tiles">${t("Uptime", fmtDuration(live.uptime_sec), `since ${fmtDateTime(live.started)}`, "good")}${t("Memory", fmtBytes(live.process.rss_bytes))}
         ${t("CPU", fmtDuration((live.process.cpu_user_ms + live.process.cpu_system_ms) / 1000))}${t("Threads", live.process.threads, `${live.process.game_threads} game threads`)}
@@ -1585,6 +1594,26 @@ function renderSearch() {
   results.innerHTML = found.length ? found.map((p, i) => `<a href="#/players/${encodeURIComponent(p.id)}" class="${i === searchSelection ? "sel" : ""}">${avatar(p.id, p.name, p.avatar)} ${esc(p.name)} <span class="muted" style="font-size:11px">${shortId(p.id)}</span></a>`).join("") : '<div class="empty">No player</div>';
   results.hidden = false;
 }
+
+// Match the game's Terms markup, with inert links in the preview.
+function announcementPreview(text) {
+  const prefixes = [["## ", "heading"], ["# ", "title"], ["> ", "note"], ["- ", "item"]];
+  return text.split("\n").map((line) => {
+    line = line.replace(/\r$/, "");
+    const [prefix, kind] = prefixes.find(([marker]) => line.startsWith(marker)) || ["", "text"];
+    const body = line.slice(prefix.length);
+    if (!body.trim()) return "";
+    let html = "";
+    let from = 0;
+    for (const match of body.matchAll(/https:\/\/[^ ]*/g)) {
+      const url = match[0].replace(/[.,;:!?)]+$/, "");
+      html += `${esc(body.slice(from, match.index))}<span class="md-link">${esc(url)}</span>`;
+      from = match.index + url.length;
+    }
+    return `<div class="md-${kind}">${html}${esc(body.slice(from))}</div>`;
+  }).join("");
+}
+
 document.addEventListener("input", (event) => {
   if (event.target.id === "search") { searchSelection = 0; renderSearch(); }
   if (event.target.id === "players-query") {
@@ -1597,8 +1626,9 @@ document.addEventListener("input", (event) => {
   }
   if (event.target.id === "announce-text") {
     const preview = $("#announce-preview");
-    preview.textContent = event.target.value || "What the players see";
-    preview.className = event.target.value ? "" : "muted";
+    const html = announcementPreview(event.target.value.trim());
+    preview.innerHTML = html || "What the players see";
+    preview.className = html ? "" : "muted";
   }
 });
 document.addEventListener("keydown", (event) => {
@@ -1663,7 +1693,7 @@ const CLICKS = {
     if (values) await act("kick", { player_id: el.dataset.id, reason: values.reason }, `${el.dataset.name} kicked`);
   },
   async message(el, warning = false) {
-    const values = await dialog({ title: `${warning ? "Warn" : "Message"} ${el.dataset.name}`, what: warning ? "Shown to the player as a WARNING, and kept in the history of their account." : "Shown to the player at once, in a window FROM THE ADMINISTRATORS.", fields: [{ name: "text", label: "Text", type: "textarea", max: 1000, check: (v) => (v.trim() ? null : "Write something") }], ok: "Send" });
+    const values = await dialog({ title: `${warning ? "Warn" : "Message"} ${el.dataset.name}`, what: warning ? "Shown to the player as a WARNING, and kept in the history of their account." : "Shown to the player at once, in a window FROM THE ADMINISTRATORS.", fields: [{ name: "text", label: "Text", type: "textarea", max: 1000, help: MESSAGE_MARKDOWN_HINT, check: (v) => (v.trim() ? null : "Write something") }], ok: "Send" });
     if (values) await act("notify", { player_id: el.dataset.id, text: values.text.trim(), is_warning: warning }, "Sent");
   },
   warn(el) { return CLICKS.message(el, true); },

@@ -72,6 +72,7 @@ inline constexpr auto TermsIcon = "\uf15c"; // file-lines
 inline constexpr auto ConfirmIcon = "\uf00c"; // check
 inline constexpr auto AnnouncementIcon = "\uf0a1"; // bullhorn
 inline constexpr auto WarningIcon = "\uf071"; // triangle-exclamation
+inline constexpr auto MaintenanceIcon = "\uf7d9"; // screwdriver-wrench
 // The marks of the friends' buttons, glyphs of the fonts of the text (see `TextCodepoints`)
 inline constexpr auto CheckMark = "✓"; // accept a friend request
 inline constexpr auto CrossMark = "✗"; // decline, withdraw a request, remove a friend
@@ -333,15 +334,16 @@ enum class GameLang : std::size_t {
                               "Не удалось удалить аккаунт.")                                                           \
     PREF_X(AccountDeleted, "Your account has been deleted.", "Ваш акаунт видалено.", "Ваш аккаунт удалён.")            \
     PREF_X(AccountSuspended, "Your account is suspended.", "Ваш акаунт призупинено.", "Ваш аккаунт приостановлен.")     \
-    PREF_X(ServerMaintenance, "The server is under maintenance. Try again later.",                                     \
-                              "На сервері тривають технічні роботи. Спробуйте пізніше.",                               \
-                              "На сервере идут технические работы. Попробуйте позже.")                                 \
+    PREF_X(ServerMaintenance, "The server is under maintenance.\nTry again later.",                                    \
+                              "На сервері тривають технічні роботи.\nСпробуйте пізніше.",                              \
+                              "На сервере идут технические работы.\nПопробуйте позже.")                                \
     PREF_X(NoGamesDuringMaintenance, "No new games now: the server is under maintenance.",                             \
                                      "Нових ігор зараз немає: на сервері тривають технічні роботи.",                   \
                                      "Новых игр сейчас нет: на сервере идут технические работы.")                      \
     PREF_X(AnnouncementTitle, "ANNOUNCEMENT", "ОГОЛОШЕННЯ", "ОБЪЯВЛЕНИЕ")                                               \
     PREF_X(AdminMessageTitle, "FROM THE ADMINISTRATORS", "ВІД АДМІНІСТРАТОРІВ", "ОТ АДМИНИСТРАТОРОВ")                   \
     PREF_X(AdminWarningTitle, "WARNING", "ПОПЕРЕДЖЕННЯ", "ПРЕДУПРЕЖДЕНИЕ")                                             \
+    PREF_X(MaintenanceTitle, "MAINTENANCE", "ТЕХНІЧНІ РОБОТИ", "ТЕХНИЧЕСКИЕ РАБОТЫ")                                   \
     PREF_X(SuspendedUntil, "Until", "До", "До")                                                                          \
     PREF_X(SuspendedForGood, "For good.", "Назавжди.", "Навсегда.")                                                     \
     PREF_X(BanReason, "Reason:", "Причина:", "Причина:")                                                                \

@@ -1301,9 +1301,37 @@ struct KeyInputs {
     std::function<bool(std::string_view, std::string_view, char32_t)> copyRule;
 };
 
-// The window of the terms of use (`drawTermsWindow`), as the player reads them: at the sign-up, and at a login of a
-// user who hasn't accepted them yet
-struct TermsWindow {
+// The terms of use and messages from the administrators share a small subset of Markdown. Keep the layout in
+// virtual coordinates, not the fonts or their textures, which can change on a resize.
+struct MarkdownSpan {
+    std::string text;
+    float x{}; // from the start of the line
+    float width{};
+    std::string url; // empty for ordinary text
+};
+
+struct MarkdownLine {
+    enum class Kind : std::uint8_t {
+        Title,
+        Note,
+        Heading,
+        Text,
+        Item,
+    };
+
+    std::vector<MarkdownSpan> spans;
+    Kind kind = Kind::Text;
+    r::Vector2 pos; // indent and distance from the top of the text
+    float width{}; // including the indent
+    bool isItemStart{}; // only the first line of a list item has a bullet
+};
+
+struct MarkdownLayout {
+    std::vector<MarkdownLine> lines;
+    float height{};
+};
+
+struct MarkdownView {
     enum class Drag : std::uint8_t {
         None,
         Text, // the text itself, as on a touch screen
@@ -1311,7 +1339,7 @@ struct TermsWindow {
     };
 
     float scroll{}; // how far the text is scrolled down from its top
-    bool isRead{}; // scrolled to the end once: they can be accepted
+    bool isRead{}; // scrolled to the end once: the terms can be accepted
     Drag drag = Drag::None;
     float grabY{}; // where the text or the thumb is held: the mouse moves it from there
     r::Vector2 pressPos; // where the text was pressed: released close to it, that is a click (on a link maybe)
@@ -1322,7 +1350,7 @@ struct TermsWindow {
 // password or with the token, is asked for again on a new connection (`acceptTermsOnLogin`).
 struct LoginTerms {
     bool isVisible{};
-    TermsWindow window;
+    MarkdownView window;
 };
 
 // The window where a new player signs up, in place of the login one
@@ -1351,7 +1379,7 @@ struct SignUp {
     GameText error = GameText::None; // what the server didn't accept
     // The terms of use come first: the player reads them to the end and accepts them, which shows the fields, or
     // declines them, which stops the sign-up
-    TermsWindow terms;
+    MarkdownView terms;
     bool areTermsAccepted{};
 };
 
@@ -2322,24 +2350,25 @@ struct Sound {
 // and why a ban lasts, the reason of a kick, the message of the maintenance), which the hint there has no room for.
 struct AnnouncementWindow {
     std::int64_t id{};
-    std::string text; // empty: none is shown
+    MarkdownLayout message;
+    MarkdownView view;
     AnnouncementKind kind = AnnouncementKind::ANNOUNCEMENT_ALL;
+    GameText title = GameText::None; // overrides the title of `kind`, e.g. MAINTENANCE
     double visibleUntil{}; // of the clock of the window; 0: until the player closes it
     bool isLoginNotice{}; // shown at the login window, without a session, until the player logs in
     r::Rectangle rect; // where it is, see `drawAnnouncementWindow`
 
+    auto setText(std::string_view text) -> void;
+
     [[nodiscard]] auto isVisible() const -> bool
-    { return not std::empty(text); }
+    { return not message.lines.empty(); }
 
     // an announcement is shown during a session, a notice of the login without one
     [[nodiscard]] auto isShownNow(const bool isLoggedIn) const -> bool
     { return isVisible() and isLoggedIn != isLoginNotice; }
 
     auto clear() -> void
-    {
-        text.clear();
-        isLoginNotice = false;
-    }
+    { *this = {}; }
 };
 
 struct TooltipRequest {
@@ -4779,14 +4808,28 @@ auto failLogin(const GameText error, std::string detail = {}) -> void
     ctx().credentialToRemember.reset();
     ctx().isLoginPending = false;
     ctx().loginError = error;
-    // what the administrators have written: the hint has one line for it, the window all of it
+    auto& window = ctx().announcementWindow;
+    if (window.isLoginNotice) { window.clear(); }
+    if (error == GameText::ServerMaintenance) {
+        ctx().loginErrorDetail.clear();
+        if (not std::empty(detail)) {
+            window.clear();
+            window.setText(detail);
+            window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
+            window.title = GameText::MaintenanceTitle;
+            window.isLoginNotice = true;
+            if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
+        }
+        return;
+    }
+    // Start the administrator's text on its own line so its first Markdown marker is recognized.
     if (not std::empty(detail)) {
-        auto& window = ctx().announcementWindow;
-        window.id = 0;
-        window.text = fmt::format("{} {}", ctx().localizeText(error), detail);
+        window.clear();
+        window.setText(fmt::format("{}\n{}", ctx().localizeText(error), detail));
         window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
         window.visibleUntil = 0.0;
         window.isLoginNotice = true;
+        if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
     }
     ctx().loginErrorDetail = std::move(detail);
 }
@@ -5382,6 +5425,7 @@ auto finishLogin(auto& response) -> void
     ctx().friendsPanel.clear();
     ctx().findFriendsWindow.hide();
     ctx().partyPopUp = {};
+    if (ctx().announcementWindow.isLoginNotice) { ctx().announcementWindow.clear(); }
     repeatPingPong();
     ctx().isLoggedIn = true;
     // who the friends are, also for a player who comes back to a game: the players at the table who aren't friends
@@ -5472,8 +5516,9 @@ auto handleAnnouncement(const Message& msg) -> void
     if (isForEveryone and loadFromLocalStorage(DismissedAnnouncementKey) == std::to_string(announcement->id())) {
         return;
     }
+    window.clear();
     window.id = announcement->id();
-    window.text = std::string{announcement->text()};
+    window.setText(announcement->text());
     window.kind = announcement->kind();
     window.isLoginNotice = false; // in a session
     window.visibleUntil
@@ -6055,6 +6100,18 @@ auto showPartyNotice(PartyNoticeText text, const GameText title = GameText::PART
 auto showFriendsNotice(PartyNoticeText text) -> void
 { showPartyNotice(std::move(text), GameText::FRIENDS); }
 
+auto showMaintenanceNotice(const std::string_view message) -> void
+{
+    auto& window = ctx().announcementWindow;
+    window.clear();
+    const auto notice = ctx().localizeText(GameText::NoGamesDuringMaintenance);
+    window.setText(std::empty(message) ? notice : fmt::format("{}\n{}", notice, message));
+    window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
+    window.title = GameText::MaintenanceTitle;
+    window.isLoginNotice = false;
+    if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
+}
+
 // What the server says when a player can't be invited or a table can't be changed, in the language of the player
 [[nodiscard]] auto localizePartyError(const std::string_view error) -> std::string
 {
@@ -6373,10 +6430,13 @@ auto handlePartyState(const Message& msg) -> void
     const auto action = std::exchange(ctx().lobbyAction, Context::LobbyAction::None);
     if (const auto& error = state->error(); not std::empty(error)) {
         PREF_DW(error);
+        if (error == "server is under maintenance") {
+            showMaintenanceNotice(state->maintenance());
+            return;
+        }
         if (action == Context::LobbyAction::AddBot) {
-            const auto text = error == "party is full" or error == "server is under maintenance"
-                ? localizePartyError(error)
-                : ctx().localizeText(GameText::AddBotFailed);
+            const auto text
+                = error == "party is full" ? localizePartyError(error) : ctx().localizeText(GameText::AddBotFailed);
             showPartyNotice(text);
             return;
         }
@@ -8210,6 +8270,8 @@ auto drawScrollRail(const r::Rectangle& track, const r::Rectangle& thumb, const 
 
 enum class CloseButton { Enabled, Hidden, Disabled };
 
+[[nodiscard]] auto titleWidth(const std::string& title) -> float;
+
 auto drawChrome(
     WindowId id,
     const r::Rectangle& box,
@@ -9101,6 +9163,140 @@ inline constexpr auto LoginWindowHeight = roundedWindowUi::HeaderH
     + layout::ControlH;
 inline constexpr auto LoginWindowWidth = layout::DialogW;
 
+// A run of a line of text in one color
+struct ColoredRun {
+    std::string text;
+    r::Color color;
+};
+using ColoredLine = std::vector<ColoredRun>;
+
+auto appendColoredRun(ColoredLine& line, const std::string_view text, const r::Color color) -> void
+{
+    if (text.empty()) { return; }
+    if (not line.empty() and line.back().color == color) {
+        line.back().text += text;
+    } else {
+        line.push_back({std::string{text}, color});
+    }
+}
+
+[[nodiscard]] auto coloredLineWidth(const r::Font& font, const float fontSize, const ColoredLine& line) -> float
+{
+    auto width = 0.f;
+    for (const auto& run : line) { width += font.MeasureText(run.text, fontSize, FontSpacing).x; }
+    // The spacing between the runs is the same as between the letters of one text.
+    return line.empty() ? 0.f : width + FontSpacing * static_cast<float>(line.size() - 1);
+}
+
+// Wrap at spaces when possible, but split a long word (e.g. a name) at UTF-8 character boundaries when needed.
+// Measure the whole line regardless of color; its pieces take their colors from the original runs.
+[[nodiscard]] auto wrapColoredText(
+    const r::Font& font, const float fontSize, const ColoredLine& runs, const float width) -> std::vector<ColoredLine>
+{
+    auto text = std::string{};
+    for (const auto& run : runs) { text += run.text; }
+    const auto measure = [&](const std::size_t first, const std::size_t last) {
+        return font.MeasureText(text.substr(first, last - first), fontSize, FontSpacing).x;
+    };
+    auto lines = std::vector<ColoredLine>{};
+    for (auto first = text.find_first_not_of(' '); first != std::string::npos;
+         first = text.find_first_not_of(' ', first)) {
+        auto last = first;
+        auto space = std::string::npos;
+        const auto paragraphEnd = text.find('\n', first);
+        const auto limit = paragraphEnd == std::string::npos ? text.size() : paragraphEnd;
+        if (measure(first, limit) <= width) {
+            last = limit;
+        } else {
+            while (last < limit) {
+                if (text[last] == ' ' and last > first and text[last - 1] != ' ') { space = last; }
+                const auto next = nextCharacter(text, last);
+                if (last > first and measure(first, next) > width) {
+                    if (space != std::string::npos) { last = space; }
+                    break;
+                }
+                last = next;
+            }
+        }
+        const auto nextLine = last == paragraphEnd ? last + 1 : last;
+        while (last > first and text[last - 1] == ' ') { --last; }
+        auto& line = lines.emplace_back();
+        auto runStart = 0uz;
+        for (const auto& run : runs) {
+            const auto runEnd = runStart + run.text.size();
+            const auto from = std::max(first, runStart);
+            const auto to = std::min(last, runEnd);
+            if (from < to) {
+                appendColoredRun(line, std::string_view{run.text}.substr(from - runStart, to - from), run.color);
+            }
+            if (runEnd >= last) { break; }
+            runStart = runEnd;
+        }
+        first = nextLine;
+    }
+    return lines;
+}
+
+// `format` with `name` for its "{}", in `color` but for the name, which is in `nameColor`, wherever the lines break.
+// Then the runs of `tail`, if any, in their colors, never broken.
+[[nodiscard]] auto wrapWithName(
+    const r::Font& font,
+    const float fontSize,
+    const std::string_view format,
+    const std::string_view name,
+    const r::Color color,
+    const r::Color nameColor,
+    const float width,
+    const ColoredLine& tail = {}) -> std::vector<ColoredLine>
+{
+    const auto namePos = format.find("{}");
+    auto runs = ColoredLine{};
+    if (namePos == std::string_view::npos) {
+        runs.push_back({std::string{format}, color});
+    } else {
+        runs.push_back({std::string{format.substr(0, namePos)}, color});
+        runs.push_back({std::string{name}, nameColor});
+        runs.push_back({std::string{format.substr(namePos + 2)}, color});
+    }
+    auto lines = wrapColoredText(font, fontSize, runs, width);
+    if (not tail.empty()) {
+        if (not lines.empty() and not lines.back().empty()) {
+            auto candidate = lines.back();
+            appendColoredRun(candidate, " ", color);
+            for (const auto& run : tail) { appendColoredRun(candidate, run.text, run.color); }
+            if (coloredLineWidth(font, fontSize, candidate) <= width) {
+                lines.back() = std::move(candidate);
+                return lines;
+            }
+        }
+        lines.push_back(tail);
+    }
+    return lines;
+}
+
+// The lines of `part` centered in `box`, from `y` on, each run in its color; returns where they end
+auto drawCenteredLines(
+    const r::Font& font,
+    const float fontSize,
+    const std::vector<ColoredLine>& part,
+    const r::Rectangle& box,
+    float y,
+    const float lineH,
+    const float alpha = 1.f) -> float
+{
+    for (const auto& line : part) {
+        const auto lineW = coloredLineWidth(font, fontSize, line);
+        auto x = box.x + (box.width - lineW) * 0.5f;
+        for (const auto& [text, runColor] : line) {
+            font.DrawText(
+                text, {x, y}, fontSize, FontSpacing, alpha == 1.f ? runColor : r::Color{Fade(runColor, alpha)});
+            x += font.MeasureText(text, fontSize, FontSpacing).x + FontSpacing;
+        }
+        y += lineH;
+    }
+    return y;
+}
+
 // What is under the fields of a login or a sign-up: an error (why it didn't work out, what is wrong with what is
 // typed) or, when there is none, what the player does next
 struct LoginHint {
@@ -9108,8 +9304,8 @@ struct LoginHint {
     bool isError{};
 };
 
-// Under it, dimmer, the way to the other window (`other`), unless it is `None`. A line of what the server told
-// (`detail`) goes under the text, shortened to the width.
+// Under it, dimmer, the way to the other window (`other`), unless it is `None`. Echo a short detail here too;
+// longer messages belong in the popup, not across the controls of the login form.
 auto drawLoginHint(
     const r::Rectangle& area,
     const LoginHint hint,
@@ -9117,39 +9313,38 @@ auto drawLoginHint(
     const std::string& detail = {}) -> void
 {
     static constexpr auto lineGap = layout::LineGap;
+    const auto& font = ctx().fontS;
     const auto fontSize = ctx().fontSizeS();
-    const auto drawLine = [&](const GameText line, const float y, const r::Color color) {
-        const auto text = ctx().localizeText(line);
-        const auto width = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
-        ctx().fontS.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, color);
-    };
-    const auto hasDetail = hint.text != GameText::None and not std::empty(detail);
+    const auto lineH = font.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto step = lineH + lineGap;
+    const auto canWrap = area.height >= lineH * 2.f + lineGap;
+    const auto hintColor = hint.isError ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto hintLines = std::invoke([&] -> std::vector<ColoredLine> {
+        if (hint.text == GameText::None) { return {}; }
+        auto text = ctx().localizeText(hint.text);
+        if (canWrap) { return wrapColoredText(font, fontSize, {{std::move(text), hintColor}}, area.width); }
+        return {{{std::move(text), hintColor}}};
+    });
+    const auto hasDetail = std::size(hintLines) == 1
+        and not detail.empty()
+        and detail.find_first_of("\r\n") == std::string::npos
+        and font.MeasureText(detail, fontSize, FontSpacing).x <= area.width;
     // a detail takes the place of the other line: the area has two
-    const auto hasOther = other != GameText::None and not hasDetail;
-    const auto lines = (hint.text != GameText::None ? 1.f : 0.f) + (hasOther ? 1.f : 0.f) + (hasDetail ? 1.f : 0.f);
-    const auto lineH = ctx().fontS.MeasureText("Ag", fontSize, FontSpacing).y;
+    const auto hasOther = other != GameText::None and not hasDetail and std::size(hintLines) <= 1;
+    const auto lines = static_cast<float>(std::size(hintLines) + (hasOther ? 1uz : 0uz) + (hasDetail ? 1uz : 0uz));
     auto y = area.y + (area.height - lineH * lines - lineGap * std::max(lines - 1.f, 0.f)) * 0.5f;
-    if (hint.text != GameText::None) {
-        const auto color = hint.isError ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
-        drawLine(hint.text, y, color);
-        y += lineH + lineGap;
+    if (not hintLines.empty()) {
+        y = drawCenteredLines(font, fontSize, hintLines, area, y, step);
         if (hasDetail) {
-            // as much of it as fits, by whole characters
-            auto text = detail;
-            static constexpr auto ellipsis = std::string_view{"…"};
-            while (std::size(text) > 1 and ctx().fontS.MeasureText(text, fontSize, FontSpacing).x > area.width) {
-                if (text.ends_with(ellipsis)) { text.resize(std::size(text) - std::size(ellipsis)); }
-                auto end = std::size(text) - 1;
-                while (end > 0 and (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) { --end; }
-                text.resize(end);
-                text += ellipsis;
-            }
-            const auto width = ctx().fontS.MeasureText(text, fontSize, FontSpacing).x;
-            ctx().fontS.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, color);
-            y += lineH + lineGap;
+            const auto width = font.MeasureText(detail, fontSize, FontSpacing).x;
+            font.DrawText(detail, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, hintColor);
         }
     }
-    if (hasOther) { drawLine(other, y, mutedTextColor(TEXTBOX)); }
+    if (hasOther) {
+        const auto text = ctx().localizeText(other);
+        const auto width = font.MeasureText(text, fontSize, FontSpacing).x;
+        font.DrawText(text, {area.x + (area.width - width) * 0.5f, y}, fontSize, FontSpacing, mutedTextColor(TEXTBOX));
+    }
 }
 
 // A text field (`TextField`, typed in with `editTextField` while it is active): a password is shown as stars unless the
@@ -9306,8 +9501,8 @@ auto drawLoginScreen() -> void
         loginInputBox.x, loginInputBox.y + fieldH + layout::Gap, loginInputBox.width - eyeGap - fieldH, fieldH};
     static const auto eye
         = r::Rectangle{passwordInputBox.x + passwordInputBox.width + eyeGap, passwordInputBox.y, fieldH, fieldH};
-    static const auto hintArea
-        = r::Rectangle{textInputBox.x, passwordInputBox.y + fieldH, textInputBox.width, layout::HintH + pad};
+    static const auto hintArea = r::Rectangle{
+        textInputBox.x + pad * 0.5f, passwordInputBox.y + fieldH, textInputBox.width - pad, layout::HintH + pad};
     static const auto enterButton = r::Rectangle{
         textInputBox.x + pad,
         textInputBox.y + textInputBox.height - buttonH - pad,
@@ -9484,144 +9679,94 @@ auto drawLoginScreen() -> void
 inline constexpr auto TermsWindowW = VirtualW / 2.f;
 inline constexpr auto TermsTextInsetX = 40.f; // from the left edge of the frame
 inline constexpr auto TermsTextInsetY = 28.f; // above the text, and under it when it is scrolled to the end
-inline constexpr auto TermsBarInset = 8.f; // between the scroll bar and the frame
-inline constexpr auto TermsBarGap = 16.f; // between the text and the scroll bar
-inline constexpr auto TermsTextW = TermsWindowW
-    - layout::Pad * 2.f
-    - TermsTextInsetX
-    - (TermsBarGap + static_cast<float>(ScrollBarWidth) + TermsBarInset);
-
-// A part of a line of the terms of use: a link (a word that starts with `https://`), or the text around the links
-struct TermsSpan {
-    std::string text;
-    float x{}; // from the start of the line
-    float width{}; // of a link
-    std::string url; // of a link
-};
-
-// A line of the terms of use as it is drawn: the blocks of `termsOfUse` are wrapped to `TermsTextW`
-struct TermsLine {
-    enum class Kind : std::uint8_t {
-        Title,
-        Note,
-        Heading,
-        Text,
-        Item,
-    };
-
-    std::vector<TermsSpan> spans;
-    Kind kind = Kind::Text;
-    r::Vector2 pos; // of its top left corner, from the top left corner of the text
-    bool isItemStart{}; // the first line of an item of a list, which has the bullet
-};
-
-// The terms of use in a language, laid out: all the lines, and how high they are together
-struct TermsLayout {
-    std::vector<TermsLine> lines;
-    float height{};
-};
+inline constexpr auto TextBarInset = 8.f; // between the scroll bar and the frame
+inline constexpr auto TextBarGap = 16.f; // between the text and the scroll bar
+inline constexpr auto TextBarSpace = TextBarGap + static_cast<float>(ScrollBarWidth) + TextBarInset;
+inline constexpr auto TermsTextW = TermsWindowW - layout::Pad * 2.f - TermsTextInsetX - TextBarSpace;
 
 // How the lines of a kind of block are drawn: the font, its size and the height of a line
-struct TermsStyle {
+struct MarkdownStyle {
     const r::Font& font;
     float fontSize{};
     float lineH{};
 };
 
-[[nodiscard]] auto termsStyle(const TermsLine::Kind kind) -> TermsStyle
+[[nodiscard]] auto markdownStyle(const MarkdownLine::Kind kind) -> MarkdownStyle
 {
     // the text is in the font of its size; the title and the headings are larger, of the larger font made smaller
     const auto textSize = ctx().fontSizeS();
     switch (kind) {
-    case TermsLine::Kind::Title: return {ctx().fontM, textSize * 1.6f, textSize * 2.1f};
-    case TermsLine::Kind::Heading: return {ctx().fontM, textSize * 1.25f, textSize * 1.7f};
-    case TermsLine::Kind::Note:
-    case TermsLine::Kind::Text:
-    case TermsLine::Kind::Item: break;
+    case MarkdownLine::Kind::Title: return {ctx().fontM, textSize * 1.6f, textSize * 2.1f};
+    case MarkdownLine::Kind::Heading: return {ctx().fontM, textSize * 1.25f, textSize * 1.7f};
+    case MarkdownLine::Kind::Note:
+    case MarkdownLine::Kind::Text:
+    case MarkdownLine::Kind::Item: break;
     }
     return {ctx().fontS, textSize, textSize * 1.45f};
 }
 
-[[nodiscard]] auto termsColor(const TermsLine::Kind kind) -> r::Color
+[[nodiscard]] auto markdownColor(const MarkdownLine::Kind kind) -> r::Color
 {
     switch (kind) {
-    case TermsLine::Kind::Heading: return yellowColor();
-    case TermsLine::Kind::Note: return mutedTextColor(TEXTBOX);
-    case TermsLine::Kind::Title:
-    case TermsLine::Kind::Text:
-    case TermsLine::Kind::Item: break;
+    case MarkdownLine::Kind::Heading: return yellowColor();
+    case MarkdownLine::Kind::Note: return mutedTextColor(TEXTBOX);
+    case MarkdownLine::Kind::Title:
+    case MarkdownLine::Kind::Text:
+    case MarkdownLine::Kind::Item: break;
     }
     return getGuiColor(LABEL, TEXT_COLOR_NORMAL);
 }
 
-// The words of a text in lines no wider than `width`, as the font draws them; a word that is wider than that alone is
-// broken between its characters
-[[nodiscard]] auto wrapText(const r::Font& font, const float fontSize, const std::string_view text, const float width)
-    -> std::vector<std::string>
+// Wrap at spaces, or between UTF-8 characters for an oversized word. Identify HTTPS links before wrapping so
+// every fragment of a long link opens the full address, without any punctuation that ends the sentence.
+[[nodiscard]] auto wrapMarkdownBlock(
+    const r::Font& font, const float fontSize, const std::string_view text, const float width)
+    -> std::vector<MarkdownLine>
 {
     const auto measure = [&](const std::string& part) { return font.MeasureText(part, fontSize, FontSpacing).x; };
-    // what a space adds between two words: its own width, and the spacing on both sides of it
     const auto spaceW = measure(" ") + FontSpacing * 2.f;
-    auto lines = std::vector<std::string>{};
-    auto line = std::string{};
-    auto lineW = 0.f;
-    for (auto&& part : text | rv::split(' ')) {
-        auto word = part | ToString;
-        while (measure(word) > width) {
-            // as many of its characters as fit, on a line of their own (one at least)
-            auto end = 0uz;
-            for (auto next = 0uz; next < std::size(word);) {
-                auto size = 0;
-                GetCodepointNext(word.c_str() + next, &size);
-                next += static_cast<std::size_t>(std::max(size, 1));
-                if (end != 0 and measure(word.substr(0, next)) > width) { break; }
-                end = next;
-            }
-            if (not std::empty(line)) { lines.push_back(std::exchange(line, {})); }
-            lines.push_back(word.substr(0, end));
-            word.erase(0, end);
-        }
-        if (std::empty(word)) { continue; }
-        const auto wordW = measure(word);
-        if (not std::empty(line) and lineW + spaceW + wordW > width) { lines.push_back(std::exchange(line, {})); }
-        if (std::empty(line)) {
-            line = std::move(word);
-            lineW = wordW;
-        } else {
-            line.append(" ").append(word);
-            lineW += spaceW + wordW;
-        }
-    }
-    if (not std::empty(line)) { lines.push_back(std::move(line)); }
-    return lines;
-}
-
-// A line of the terms in the parts that are drawn one after another: the links in it (the words that start with
-// `https://`, without the punctuation that may end a sentence after them) and the text around them
-[[nodiscard]] auto termsSpans(const r::Font& font, const float fontSize, const std::string& line)
-    -> std::vector<TermsSpan>
-{
-    static constexpr auto scheme = "https://"sv;
-    const auto measure = [&](const std::string& part) { return font.MeasureText(part, fontSize, FontSpacing).x; };
-    // a part is drawn after the text before it and the spacing that follows that text
-    const auto span = [&](const std::size_t begin, const std::size_t end, const bool isLink) {
-        auto text = line.substr(begin, end - begin);
-        const auto x = begin == 0 ? 0.f : measure(line.substr(0, begin)) + FontSpacing;
-        const auto width = isLink ? measure(text) : 0.f;
-        auto url = isLink ? text : std::string{};
-        return TermsSpan{std::move(text), x, width, std::move(url)};
+    auto lines = std::vector<MarkdownLine>{};
+    auto line = MarkdownLine{};
+    const auto finishLine = [&] {
+        if (not line.spans.empty()) { lines.push_back(std::exchange(line, {})); }
     };
-    auto spans = std::vector<TermsSpan>{};
-    auto done = 0uz;
-    for (auto begin = line.find(scheme); begin != std::string::npos; begin = line.find(scheme, done)) {
-        auto end = std::min(line.find(' ', begin), std::size(line));
-        while (end > begin + std::size(scheme) and ".,;:!?)"sv.contains(line[end - 1])) { --end; }
-        if (begin > done) { spans.push_back(span(done, begin, false)); }
-        spans.push_back(span(begin, end, true));
-        done = end;
+    for (auto&& part : text | rv::split(' ')) {
+        const auto word = part | ToString;
+        if (word.empty()) { continue; }
+        const auto wordW = measure(word);
+        if (line.width + spaceW + wordW > width) { finishLine(); }
+        const auto link = word.find("https://"sv);
+        auto linkEnd = word.size();
+        while (linkEnd > link and ".,;:!?)"sv.contains(word[linkEnd - 1])) { --linkEnd; }
+        const auto url = link == std::string::npos ? std::string{} : word.substr(link, linkEnd - link);
+        for (auto first = 0uz; first < word.size();) {
+            auto end = word.size();
+            if (wordW > width) {
+                end = nextCharacter(word, first);
+                while (end < word.size()) {
+                    const auto next = nextCharacter(word, end);
+                    if (measure(word.substr(first, next - first)) > width) { break; }
+                    end = next;
+                }
+            }
+            // A word can contain three spans: punctuation before a link, the link itself and punctuation after it.
+            auto x = line.spans.empty() ? 0.f : line.width + spaceW;
+            for (auto begin = first; begin < end;) {
+                const auto isLink = begin >= link and begin < linkEnd;
+                const auto stop = std::min(end, begin < link ? link : isLink ? linkEnd : end);
+                auto piece = word.substr(begin, stop - begin);
+                const auto w = begin == 0 and stop == word.size() ? wordW : measure(piece);
+                line.spans.push_back({std::move(piece), x, w, isLink ? url : std::string{}});
+                line.width = x + w;
+                x = line.width + FontSpacing;
+                begin = stop;
+            }
+            first = end;
+            if (first < word.size()) { finishLine(); }
+        }
     }
-    if (done < std::size(line)) { spans.push_back(span(done, std::size(line), false)); }
-    return spans;
+    finishLine();
+    return lines;
 }
 
 // A page of the web, in a new tab of the browser (as the statistics are opened), which can't reach back to the game
@@ -9635,9 +9780,9 @@ auto openUrl(const std::string& url) -> void
     // clang-format on
 }
 
-[[nodiscard]] auto layOutTerms(const std::string_view text) -> TermsLayout
+[[nodiscard]] auto layOutMarkdown(const std::string_view text, const float width) -> MarkdownLayout
 {
-    using Kind = TermsLine::Kind;
+    using Kind = MarkdownLine::Kind;
     static constexpr auto prefixes = std::array{
         std::pair{"## "sv, Kind::Heading},
         std::pair{"# "sv, Kind::Title},
@@ -9652,8 +9797,8 @@ auto openUrl(const std::string& url) -> void
         if (previous == Kind::Item and kind == Kind::Item) { return 0.3f; }
         return 0.55f;
     };
-    const auto textLineH = termsStyle(Kind::Text).lineH;
-    auto layout = TermsLayout{};
+    const auto textLineH = markdownStyle(Kind::Text).lineH;
+    auto layout = MarkdownLayout{};
     auto previous = std::optional<Kind>{};
     for (auto&& part : text | rv::split('\n')) {
         auto block = part | ToString;
@@ -9665,16 +9810,17 @@ auto openUrl(const std::string& url) -> void
             kind = it->second;
             block.erase(0, std::size(it->first));
         }
-        if (previous) { layout.height += gap(*previous, kind) * textLineH; }
-        const auto [font, fontSize, lineH] = termsStyle(kind);
-        // the bullet is in the indent of an item; the title and the notes are in the middle
+        const auto [font, fontSize, lineH] = markdownStyle(kind);
         const auto indent = kind == Kind::Item ? fontSize * 1.5f : 0.f;
-        const auto isCentered = kind == Kind::Title or kind == Kind::Note;
-        auto lines = wrapText(font, fontSize, block, TermsTextW - indent);
+        auto lines = wrapMarkdownBlock(font, fontSize, block, width - indent);
+        if (lines.empty()) { continue; }
+        if (previous) { layout.height += gap(*previous, kind) * textLineH; }
         for (auto&& [i, line] : lines | rv::enumerate) {
-            const auto x = isCentered ? (TermsTextW - font.MeasureText(line, fontSize, FontSpacing).x) * 0.5f : indent;
-            layout.lines.push_back(
-                {termsSpans(font, fontSize, line), kind, {x, layout.height}, kind == Kind::Item and i == 0});
+            line.kind = kind;
+            line.pos = r::Vector2{indent, layout.height};
+            line.width += indent;
+            line.isItemStart = kind == Kind::Item and i == 0;
+            layout.lines.push_back(std::move(line));
             layout.height += lineH;
         }
         previous = kind;
@@ -9683,134 +9829,109 @@ auto openUrl(const std::string& url) -> void
 }
 
 // The terms in the language of the player, laid out once for every language
-[[nodiscard]] auto termsLayout() -> const TermsLayout&
+[[nodiscard]] auto termsLayout() -> const MarkdownLayout&
 {
-    static auto layouts = std::array<std::optional<TermsLayout>, std::to_underlying(GameLang::Count)>{};
+    static auto layouts = std::array<std::optional<MarkdownLayout>, std::to_underlying(GameLang::Count)>{};
     auto& layout = layouts[std::to_underlying(ctx().lang)];
-    if (not layout) { layout = layOutTerms(termsOfUse(ctx().lang)); }
+    if (not layout) { layout = layOutMarkdown(termsOfUse(ctx().lang), TermsTextW); }
     return *layout;
 }
 
-// What the player has done in the window of the terms of use, in this frame
-enum class TermsAnswer : std::uint8_t {
-    None,
-    Accepted,
-    Declined,
-};
-
-// The terms of use, in a window of their own, titled `title`: at the sign-up, before the fields, and at a login of a
-// user who hasn't accepted them yet (the window `id`). The player reads them to the end and accepts them (the button or
-// Enter), or declines them (the button, the cross of the window or Escape, which the window stack handles: see the
-// `close` of the window in `windowTable`). The text is scrolled with the wheel, the keys (the arrows, Page Up, Page
-// Down, Home, End), the scroll bar, or by dragging the text itself, as on a touch screen; a click on a link in it opens
-// the link in a new tab.
-[[nodiscard]] auto drawTermsWindow(const WindowId id, const float reservedTop, TermsWindow& terms, const GameText title)
-    -> TermsAnswer
+// Scroll with the wheel, the keys, the bar or by dragging the text itself. A click on a link opens it in a new
+// tab. Return whether a drag was in progress so releasing it over a button doesn't press that button.
+[[nodiscard]] auto drawMarkdown(
+    const WindowId id,
+    const r::Rectangle& window,
+    const r::Rectangle& frame,
+    const r::Vector2 inset,
+    const MarkdownLayout& layout,
+    MarkdownView& view,
+    const bool isWarning = false) -> bool
 {
-    using Drag = TermsWindow::Drag;
-    static constexpr auto pad = layout::Pad;
-    static constexpr auto buttonH = layout::ControlH;
-    static constexpr auto buttonW = layout::ButtonW;
-    static constexpr auto headerH = roundedWindowUi::HeaderH;
+    using Drag = MarkdownView::Drag;
+    using Kind = MarkdownLine::Kind;
     static constexpr auto barW = static_cast<float>(ScrollBarWidth);
-    const auto windowY = reservedTop + BorderMargin * 0.75f;
-    const auto window
-        = r::Rectangle{(VirtualW - TermsWindowW) * 0.5f, windowY, TermsWindowW, VirtualH - BorderMargin - windowY};
-    // the frame of the text, and the buttons under it
-    const auto frame = r::Rectangle{
-        window.x + pad,
-        window.y + headerH + pad,
-        window.width - pad * 2.f,
-        window.height - headerH - pad * 3.f - buttonH};
-    const auto& layout = termsLayout();
-    const auto textLineH = termsStyle(TermsLine::Kind::Text).lineH;
-    const auto maxScroll = std::max(0.f, layout.height + TermsTextInsetY * 2.f - frame.height);
+    const auto textLineH = markdownStyle(Kind::Text).lineH;
+    const auto maxScroll = std::max(0.f, layout.height + inset.y * 2.f - frame.height);
     const auto track = r::Rectangle{
-        frame.x + frame.width - TermsBarInset - barW,
-        frame.y + TermsBarInset,
-        barW,
-        frame.height - TermsBarInset * 2.f};
+        frame.x + frame.width - TextBarInset - barW, frame.y + TextBarInset, barW, frame.height - TextBarInset * 2.f};
     // the thumb is as long as the part of the text that is seen, as long as two widths of the bar at least
-    const auto thumbH = std::clamp(track.height * frame.height / (frame.height + maxScroll), barW * 2.f, track.height);
+    const auto thumbH
+        = std::min(track.height, std::max(track.height * frame.height / (frame.height + maxScroll), barW * 2.f));
     const auto thumbAt = [&](const float scroll) {
         return r::Rectangle{
             track.x, track.y + (maxScroll > 0.f ? (track.height - thumbH) * scroll / maxScroll : 0.f), barW, thumbH};
     };
     // the bar is grabbed a little beside it as well, up to the frame
     const auto barArea = r::Rectangle{
-        track.x - TermsBarGap * 0.5f, frame.y, frame.x + frame.width - track.x + TermsBarGap * 0.5f, frame.height};
+        track.x - TextBarGap * 0.5f, frame.y, frame.x + frame.width - track.x + TextBarGap * 0.5f, frame.height};
 
     // The scroll, before anything is drawn: what is shown is where it is in this frame. A window over this one (the
     // settings) takes the mouse, and one that takes the keys, the keys.
     const auto mousePos = r::Mouse::GetPosition();
     const auto isMouseFree = ownsMouse(id);
     const auto isKeyboard = hasKeyboard(id);
-    const auto wasDragged = terms.drag != Drag::None;
+    const auto wasDragged = view.drag != Drag::None;
     if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON) and isMouseFree) {
-        if (const auto thumb = thumbAt(terms.scroll); maxScroll > 0.f and mousePos.CheckCollision(barArea)) {
-            terms.drag = Drag::Thumb;
+        if (const auto thumb = thumbAt(view.scroll); maxScroll > 0.f and mousePos.CheckCollision(barArea)) {
+            view.drag = Drag::Thumb;
             // the thumb is held where it is grabbed; clicked elsewhere on the bar, its middle comes to the mouse
             const auto isOnThumb = mousePos.y >= thumb.y and mousePos.y <= thumb.y + thumb.height;
-            terms.grabY = isOnThumb ? mousePos.y - thumb.y : thumbH * 0.5f;
+            view.grabY = isOnThumb ? mousePos.y - thumb.y : thumbH * 0.5f;
         } else if (mousePos.CheckCollision(frame)) {
-            terms.drag = Drag::Text;
-            terms.grabY = mousePos.y + terms.scroll;
-            terms.pressPos = mousePos;
+            view.drag = Drag::Text;
+            view.grabY = mousePos.y + view.scroll;
+            view.pressPos = mousePos;
         }
     }
     // the text pressed and released at about the same place: a click, not a drag, which opens a link under the mouse
     static constexpr auto clickSlop = 12.f;
-    const auto isTextClicked = terms.drag == Drag::Text
+    const auto isTextClicked = view.drag == Drag::Text
         and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)
-        and mousePos.Distance(terms.pressPos) <= clickSlop;
-    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { terms.drag = Drag::None; }
-    switch (terms.drag) {
+        and mousePos.Distance(view.pressPos) <= clickSlop;
+    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { view.drag = Drag::None; }
+    switch (view.drag) {
     case Drag::None: break;
-    case Drag::Text: terms.scroll = terms.grabY - mousePos.y; break;
+    case Drag::Text: view.scroll = view.grabY - mousePos.y; break;
     case Drag::Thumb:
         if (track.height > thumbH) {
-            terms.scroll = (mousePos.y - terms.grabY - track.y) / (track.height - thumbH) * maxScroll;
+            view.scroll = (mousePos.y - view.grabY - track.y) / (track.height - thumbH) * maxScroll;
         }
         break;
     }
     if (const auto wheel = r::Mouse::GetWheelMove(); wheel != 0.f and isMouseFree and mousePos.CheckCollision(window)) {
-        terms.scroll -= wheel * textLineH * 3.f;
+        view.scroll -= wheel * textLineH * 3.f;
     }
     // a page down leaves the last line of the previous one in sight
-    const auto pageH = frame.height - TermsTextInsetY * 2.f - textLineH;
+    const auto pageH = frame.height - inset.y * 2.f - textLineH;
     const auto isKeyPressed = [&](const KeyboardKey key) {
         return isKeyboard and (r::Keyboard::IsKeyPressed(key) or IsKeyPressedRepeat(key));
     };
-    if (isKeyPressed(KEY_DOWN)) { terms.scroll += textLineH; }
-    if (isKeyPressed(KEY_UP)) { terms.scroll -= textLineH; }
-    if (isKeyPressed(KEY_PAGE_DOWN)) { terms.scroll += pageH; }
-    if (isKeyPressed(KEY_PAGE_UP)) { terms.scroll -= pageH; }
-    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_HOME)) { terms.scroll = 0.f; }
-    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_END)) { terms.scroll = maxScroll; }
-    terms.scroll = std::clamp(terms.scroll, 0.f, maxScroll);
-    // they can be accepted once they have been seen to the end
-    terms.isRead = terms.isRead or terms.scroll >= maxScroll - 1.f;
+    if (isKeyPressed(KEY_DOWN)) { view.scroll += textLineH; }
+    if (isKeyPressed(KEY_UP)) { view.scroll -= textLineH; }
+    if (isKeyPressed(KEY_PAGE_DOWN)) { view.scroll += pageH; }
+    if (isKeyPressed(KEY_PAGE_UP)) { view.scroll -= pageH; }
+    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_HOME)) { view.scroll = 0.f; }
+    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_END)) { view.scroll = maxScroll; }
+    view.scroll = std::clamp(view.scroll, 0.f, maxScroll);
+    view.isRead = view.isRead or view.scroll >= maxScroll - 1.f;
 
-    const auto isClosed = roundedWindowUi::drawChrome(id, window, title, TermsIcon);
-    if (isClosed) { return TermsAnswer::Declined; }
-    addWindowRect(id, window);
     // the text, cut at the frame, which fades at an edge where there is more of it
-    const auto textX = frame.x + TermsTextInsetX;
-    const auto textY = frame.y + TermsTextInsetY - terms.scroll;
-    beginClip(
-        static_cast<int>(frame.x),
-        static_cast<int>(frame.y),
-        static_cast<int>(frame.width),
-        static_cast<int>(frame.height));
+    const auto textW = frame.width - inset.x - (maxScroll > 0.f ? TextBarSpace : 0.f);
+    const auto textY = frame.y + std::max(inset.y, (frame.height - layout.height) * 0.5f) - view.scroll;
+    beginClip(frame.x, frame.y, frame.width, frame.height);
     for (const auto& line : layout.lines) {
-        const auto [font, fontSize, lineH] = termsStyle(line.kind);
+        const auto [font, fontSize, lineH] = markdownStyle(line.kind);
         const auto top = textY + line.pos.y;
         if (top + lineH < frame.y or top > frame.y + frame.height) { continue; }
+        const auto centered = layout.lines.size() == 1 or line.kind == Kind::Title or line.kind == Kind::Note;
+        const auto textX = frame.x + inset.x + (centered ? (textW - line.width) * 0.5f : 0.f);
+        const auto ink = isWarning ? redColor() : markdownColor(line.kind);
         const auto glyphsTop = top + (lineH - fontSize) * 0.5f;
         for (const auto& span : line.spans) {
             const auto pos = r::Vector2{textX + line.pos.x + span.x, glyphsTop};
             if (std::empty(span.url)) {
-                font.DrawText(span.text, pos, fontSize, FontSpacing, termsColor(line.kind));
+                font.DrawText(span.text, pos, fontSize, FontSpacing, ink);
                 continue;
             }
             // a link is underlined and lighter under the mouse; a click on it opens it in a new tab
@@ -9818,10 +9939,10 @@ enum class TermsAnswer : std::uint8_t {
             const auto isUnderMouse
                 = isMouseFree and mousePos.CheckCollision(frame) and mousePos.CheckCollision(linkRect);
             const auto color
-                = getGuiColor(isUnderMouse and terms.drag == Drag::None ? TEXT_COLOR_FOCUSED : BORDER_COLOR_FOCUSED);
+                = getGuiColor(isUnderMouse and view.drag == Drag::None ? TEXT_COLOR_FOCUSED : BORDER_COLOR_FOCUSED);
             font.DrawText(span.text, pos, fontSize, FontSpacing, color);
             const auto underlineY = glyphsTop + fontSize * 0.92f;
-            DrawLineEx({pos.x, underlineY}, {pos.x + span.width, underlineY}, 1.5f, color);
+            DrawRectangleV({pos.x, underlineY}, {span.width, 1.5f}, color);
             if (withClickSound(isTextClicked and isUnderMouse, UiSound::Open)) { openUrl(span.url); }
         }
         if (line.isItemStart) { // in the middle of the indent, at the height of the middle of a small letter
@@ -9833,21 +9954,44 @@ enum class TermsAnswer : std::uint8_t {
     const auto fadeX = static_cast<int>(frame.x + 1.f);
     const auto fadeW = static_cast<int>(barArea.x - frame.x - 1.f);
     const auto fadeH = static_cast<int>(textLineH);
-    if (terms.scroll > 0.f) {
+    if (view.scroll > 0.f) {
         DrawRectangleGradientV(fadeX, static_cast<int>(frame.y + 1.f), fadeW, fadeH, background, Fade(background, 0.f));
     }
-    if (terms.scroll < maxScroll) {
+    if (view.scroll < maxScroll) {
         const auto fadeY = static_cast<int>(frame.y + frame.height - 1.f) - fadeH;
         DrawRectangleGradientV(fadeX, fadeY, fadeW, fadeH, Fade(background, 0.f), background);
     }
     EndScissorMode();
-    strokeInsetRoundedRectangle(frame, 12.f, 1.f, getGuiColor(LINE_COLOR));
     if (maxScroll > 0.f) {
-        const auto state = terms.drag == Drag::Thumb           ? STATE_PRESSED
+        const auto state = view.drag == Drag::Thumb            ? STATE_PRESSED
             : isMouseFree and mousePos.CheckCollision(barArea) ? STATE_FOCUSED
                                                                : STATE_NORMAL;
-        roundedWindowUi::drawScrollRail(track, thumbAt(terms.scroll), state);
+        roundedWindowUi::drawScrollRail(track, thumbAt(view.scroll), state);
     }
+    return wasDragged;
+}
+
+enum class TermsAnswer : std::uint8_t {
+    None,
+    Accepted,
+    Declined,
+};
+
+// At sign-up or the first login, the player must read to the end before accepting the terms.
+[[nodiscard]] auto drawTermsWindow(
+    const WindowId id, const float reservedTop, MarkdownView& terms, const GameText title) -> TermsAnswer
+{
+    static constexpr auto pad = layout::Pad;
+    static constexpr auto buttonH = layout::ControlH;
+    static constexpr auto buttonW = layout::ButtonW;
+    const auto windowY = reservedTop + BorderMargin * 0.75f;
+    const auto window
+        = r::Rectangle{(VirtualW - TermsWindowW) * 0.5f, windowY, TermsWindowW, VirtualH - BorderMargin - windowY};
+    if (roundedWindowUi::drawChrome(id, window, title, TermsIcon)) { return TermsAnswer::Declined; }
+    addWindowRect(id, window);
+    const auto frame = roundedWindowUi::messageArea(window);
+    const auto wasDragged = drawMarkdown(id, window, frame, {TermsTextInsetX, TermsTextInsetY}, termsLayout(), terms);
+    strokeInsetRoundedRectangle(frame, 12.f, 1.f, getGuiColor(LINE_COLOR));
 
     // the buttons at the right, and what to do next in the middle of the room to their left
     const auto buttonY = window.y + window.height - pad - buttonH;
@@ -9867,7 +10011,7 @@ enum class TermsAnswer : std::uint8_t {
     });
     if (withClickSound(isDeclineClicked, UiSound::Cancel)) { return TermsAnswer::Declined; }
     const auto isEnterPressed
-        = isKeyboard and (r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER));
+        = hasKeyboard(id) and (r::Keyboard::IsKeyPressed(KEY_ENTER) or r::Keyboard::IsKeyPressed(KEY_KP_ENTER));
     if (terms.isRead and withClickSound(isAcceptClicked or isEnterPressed, UiSound::Confirm)) {
         return TermsAnswer::Accepted;
     }
@@ -9984,7 +10128,7 @@ auto drawSignUpScreen(const float reservedTop) -> void
 
     const auto confirmationRect = fieldRect(Field::Confirmation);
     drawLoginHint(
-        {window.x, confirmationRect.y + confirmationRect.height, window.width, hintH + pad},
+        {window.x + pad * 0.5f, confirmationRect.y + confirmationRect.height, window.width - pad, hintH + pad},
         signUpHint(signUp, name),
         isWaitShown(signUp.isPending) ? GameText::None : GameText::HaveAccountLogIn);
 
@@ -10066,148 +10210,13 @@ auto drawLoginTerms(const float reservedTop) -> void
     return {sheet.x, sheet.y, sheetS, sheetS};
 }
 
-// A run of a line of text in one color
-struct ColoredRun {
-    std::string text;
-    r::Color color;
-};
-using ColoredLine = std::vector<ColoredRun>;
-
-auto appendColoredRun(ColoredLine& line, const std::string_view text, const r::Color color) -> void
-{
-    if (text.empty()) { return; }
-    if (not line.empty() and line.back().color == color) {
-        line.back().text += text;
-    } else {
-        line.push_back({std::string{text}, color});
-    }
-}
-
-[[nodiscard]] auto coloredLineWidth(const r::Font& font, const float fontSize, const ColoredLine& line) -> float
-{
-    auto width = 0.f;
-    for (const auto& run : line) { width += font.MeasureText(run.text, fontSize, FontSpacing).x; }
-    // The spacing between the runs is the same as between the letters of one text.
-    return line.empty() ? 0.f : width + FontSpacing * static_cast<float>(line.size() - 1);
-}
-
-// Wrap at spaces when possible, but split a long word (e.g. a name) at UTF-8 character boundaries when needed.
-// Measure the whole line regardless of color; its pieces take their colors from the original runs.
-[[nodiscard]] auto wrapColoredText(
-    const r::Font& font, const float fontSize, const ColoredLine& runs, const float width) -> std::vector<ColoredLine>
-{
-    auto text = std::string{};
-    for (const auto& run : runs) { text += run.text; }
-    const auto measure = [&](const std::size_t first, const std::size_t last) {
-        return font.MeasureText(text.substr(first, last - first), fontSize, FontSpacing).x;
-    };
-    auto lines = std::vector<ColoredLine>{};
-    for (auto first = text.find_first_not_of(' '); first != std::string::npos;
-         first = text.find_first_not_of(' ', first)) {
-        auto last = first;
-        auto space = std::string::npos;
-        const auto paragraphEnd = text.find('\n', first);
-        const auto limit = paragraphEnd == std::string::npos ? text.size() : paragraphEnd;
-        if (measure(first, limit) <= width) {
-            last = limit;
-        } else {
-            while (last < limit) {
-                if (text[last] == ' ' and last > first and text[last - 1] != ' ') { space = last; }
-                const auto next = nextCharacter(text, last);
-                if (last > first and measure(first, next) > width) {
-                    if (space != std::string::npos) { last = space; }
-                    break;
-                }
-                last = next;
-            }
-        }
-        const auto nextLine = last == paragraphEnd ? last + 1 : last;
-        while (last > first and text[last - 1] == ' ') { --last; }
-        auto& line = lines.emplace_back();
-        auto runStart = 0uz;
-        for (const auto& run : runs) {
-            const auto runEnd = runStart + run.text.size();
-            const auto from = std::max(first, runStart);
-            const auto to = std::min(last, runEnd);
-            if (from < to) {
-                appendColoredRun(line, std::string_view{run.text}.substr(from - runStart, to - from), run.color);
-            }
-            if (runEnd >= last) { break; }
-            runStart = runEnd;
-        }
-        first = nextLine;
-    }
-    return lines;
-}
-
-// `format` with `name` for its "{}", in `color` but for the name, which is in `nameColor`, wherever the lines break.
-// Then the runs of `tail`, if any, in their colors, never broken.
-[[nodiscard]] auto wrapWithName(
-    const r::Font& font,
-    const float fontSize,
-    const std::string_view format,
-    const std::string_view name,
-    const r::Color color,
-    const r::Color nameColor,
-    const float width,
-    const ColoredLine& tail = {}) -> std::vector<ColoredLine>
-{
-    const auto namePos = format.find("{}");
-    auto runs = ColoredLine{};
-    if (namePos == std::string_view::npos) {
-        runs.push_back({std::string{format}, color});
-    } else {
-        runs.push_back({std::string{format.substr(0, namePos)}, color});
-        runs.push_back({std::string{name}, nameColor});
-        runs.push_back({std::string{format.substr(namePos + 2)}, color});
-    }
-    auto lines = wrapColoredText(font, fontSize, runs, width);
-    if (not tail.empty()) {
-        if (not lines.empty() and not lines.back().empty()) {
-            auto candidate = lines.back();
-            appendColoredRun(candidate, " ", color);
-            for (const auto& run : tail) { appendColoredRun(candidate, run.text, run.color); }
-            if (coloredLineWidth(font, fontSize, candidate) <= width) {
-                lines.back() = std::move(candidate);
-                return lines;
-            }
-        }
-        lines.push_back(tail);
-    }
-    return lines;
-}
-
-// The lines of `part` centered in `box`, from `y` on, each run in its color; returns where they end
-auto drawCenteredLines(
-    const r::Font& font,
-    const float fontSize,
-    const std::vector<ColoredLine>& part,
-    const r::Rectangle& box,
-    float y,
-    const float lineH,
-    const float alpha = 1.f) -> float
-{
-    for (const auto& line : part) {
-        const auto lineW = coloredLineWidth(font, fontSize, line);
-        auto x = box.x + (box.width - lineW) * 0.5f;
-        for (const auto& [text, runColor] : line) {
-            font.DrawText(
-                text, {x, y}, fontSize, FontSpacing, alpha == 1.f ? runColor : r::Color{Fade(runColor, alpha)});
-            x += font.MeasureText(text, fontSize, FontSpacing).x + FontSpacing;
-        }
-        y += lineH;
-    }
-    return y;
-}
-
-// Named messages share the Game Over text style. Keep the dialog's ordinary size unless the wrapped body needs more
-// room; the actual bounds, including any extra height, are the ones used for hit testing.
-[[nodiscard]] auto drawPlayerMessageBox(
+// Plain notices and those naming a player use the same centered lines. Grow the box only when the wrapped text
+// needs more room, and use the resulting bounds for hit testing.
+[[nodiscard]] auto drawNoticeMessageBox(
     const WindowId id,
     r::Rectangle box,
     const GameText title,
-    const GameText format,
-    const PlayerNameView name,
+    const PartyNoticeText& message,
     const std::string& buttons,
     const char* icon) -> int
 {
@@ -10216,8 +10225,14 @@ auto drawCenteredLines(
     const auto lineH = roundedWindowUi::messageLineHeight();
     const auto color = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
     const auto area = roundedWindowUi::messageArea(box);
-    const auto lines
-        = wrapWithName(font, size, ctx().localizeText(format), name, color, yellowColor(), area.width - 8.f);
+    const auto width = area.width - 8.f;
+    const auto lines = std::invoke([&] {
+        if (const auto* plain = std::get_if<std::string>(&message)) {
+            return wrapColoredText(font, size, {{*plain, color}}, width);
+        }
+        const auto& named = std::get<PlayerNoticeText>(message);
+        return wrapWithName(font, size, ctx().localizeText(named.format), named.name, color, yellowColor(), width);
+    });
     const auto textH = lineH * static_cast<float>(lines.size());
     box.height += std::max(0.f, textH - area.height);
     const auto clicked
@@ -10376,6 +10391,7 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     ctx().deleteAccountWindow.hide();
     ctx().findFriendsWindow.hide();
     ctx().profileWindow.hide();
+    ctx().announcementWindow.clear();
     emscripten_websocket_close(ctx().ws, 1000, reason);
 }
 
@@ -11016,8 +11032,14 @@ auto drawGameOverWindow() -> void
     if (isOk) { window.isVisible = false; }
 }
 
-// The announcement, or the message, of the administrators: its text in lines, OK under it. It is shown during a game
-// too, over the table.
+// Lay out the message once, including when a new message replaces one still on screen.
+auto AnnouncementWindow::setText(const std::string_view text) -> void
+{
+    message = layOutMarkdown(text, layout::WideW - 2.f * layout::Pad);
+    view = {};
+}
+
+// The announcement, or the message, of the administrators. Keep OK in sight even when the text needs scrolling.
 auto drawAnnouncementWindow() -> void
 {
     auto& window = ctx().announcementWindow;
@@ -11036,53 +11058,49 @@ auto drawAnnouncementWindow() -> void
     }
     static constexpr auto pad = layout::Pad;
     static constexpr auto rowH = layout::ControlH;
-    static constexpr auto width = layout::WideW;
-    const auto fontSize = ctx().fontSizeS();
-    const auto lineH = roundedWindowUi::messageLineHeight();
-    const auto textW = width - pad * 2.f;
-    auto lines = std::vector<std::string>{};
-    for (auto&& part : window.text | rv::split('\n')) {
-        auto paragraph = part | ToString;
-        if (not paragraph.empty() and paragraph.back() == '\r') { paragraph.pop_back(); }
-        auto wrapped = wrapText(ctx().fontS, fontSize, paragraph, textW);
-        if (wrapped.empty()) { wrapped.emplace_back(); }
-        std::ranges::move(wrapped, std::back_inserter(lines));
-    }
-    const auto height
-        = roundedWindowUi::HeaderH + pad * 2.f + layout::Gap + lineH * static_cast<float>(std::size(lines)) + rowH;
-    // a notice of the login stays above the login window, over the title if it has to
+    const auto isWarning = window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING;
+    const auto title = ctx().localizeText(
+        window.title != GameText::None                              ? window.title
+            : isWarning                                             ? GameText::AdminWarningTitle
+            : window.kind == AnnouncementKind::ANNOUNCEMENT_MESSAGE ? GameText::AdminMessageTitle
+                                                                    : GameText::AnnouncementTitle);
+    const auto icon = window.title == GameText::MaintenanceTitle ? MaintenanceIcon
+        : isWarning                                              ? WarningIcon
+                                                                 : AnnouncementIcon;
+    // Leave the login form clear. In a session a tall message can use the space between both toolbars.
     static constexpr auto loginTop = (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY;
-    window.rect = window.isLoginNotice
-        ? r::Rectangle{(VirtualW - width) * 0.5f, std::max(layout::Margin, loginTop - height - layout::Gap), width, height}
-        : r::Rectangle{dialogPos(width, height), r::Vector2{width, height}};
-    const auto title = std::invoke([&] {
-        if (window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING) { return GameText::AdminWarningTitle; }
-        if (window.kind == AnnouncementKind::ANNOUNCEMENT_MESSAGE) { return GameText::AdminMessageTitle; }
-        return GameText::AnnouncementTitle;
-    });
-    if (roundedWindowUi::drawChrome(
-            WindowId::Announcement,
-            window.rect,
-            title,
-            window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING ? WarningIcon : AnnouncementIcon)) {
+    const auto maxH = window.isLoginNotice ? loginTop - layout::Gap - layout::Margin : layout::BottomY - layout::TopY;
+    const auto& message = window.message;
+    const auto fullH = roundedWindowUi::HeaderH + 3.f * pad + std::max(rowH, std::ceil(message.height)) + rowH;
+    const auto height = std::min(fullH, maxH);
+    // Fit a single line and its localized title. For longer messages add room for a scroll bar only if needed.
+    const auto scrolls = fullH > maxH;
+    const auto width = message.lines.size() == 1
+        ? std::max({layout::DialogW, roundedWindowUi::titleWidth(title), message.lines.front().width + pad * 2.f})
+        : layout::WideW + (scrolls ? TextBarSpace : 0.f);
+    const auto y = window.isLoginNotice ? loginTop - layout::Gap - height
+                                        : std::min(dialogPos(width, height).y, layout::BottomY - height);
+    window.rect = r::Rectangle{(VirtualW - width) * 0.5f, y, width, height};
+    if (roundedWindowUi::drawChrome(WindowId::Announcement, window.rect, title, icon)) {
         dismissAnnouncement();
         return;
     }
-    auto y = window.rect.y + roundedWindowUi::HeaderH + pad;
-    const auto color
-        = window.kind == AnnouncementKind::ANNOUNCEMENT_WARNING ? redColor() : getGuiColor(LABEL, TEXT_COLOR_NORMAL);
-    for (const auto& line : lines) {
-        ctx().fontS.DrawText(line, {window.rect.x + pad, y}, fontSize, FontSpacing, color);
-        y += lineH;
-    }
-    y += layout::Gap;
+    const auto wasDragged = drawMarkdown(
+        WindowId::Announcement,
+        window.rect,
+        roundedWindowUi::messageArea(window.rect),
+        {0.f, scrolls ? pad : 0.f},
+        message,
+        window.view,
+        isWarning);
     static constexpr auto buttonW = layout::ButtonW;
-    const auto okButton = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y, buttonW, rowH};
+    const auto okButton
+        = r::Rectangle{window.rect.x + (width - buttonW) * 0.5f, y + height - pad - rowH, buttonW, rowH};
     const auto isOk = withGuiFont(ctx().fontS, [&] {
         const auto okText = ctx().localizeText(GameText::Ok);
         return drawRoundedButton(okButton, okText.c_str(), UiSound::Confirm);
     });
-    if (isOk) { dismissAnnouncement(); }
+    if (isOk and not wasDragged) { dismissAnnouncement(); }
 }
 
 auto drawTalonDiscardPopUp() -> void
@@ -12704,12 +12722,11 @@ auto drawRemoveFriendConfirmation() -> void
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::RemoveButton), ctx().localizeText(GameText::CancelButton));
     const auto clicked = withGuiFont(ctx().fontS, [&] {
-        return drawPlayerMessageBox(
+        return drawNoticeMessageBox(
             WindowId::RemoveFriend,
             removeFriendRect(),
             GameText::RemoveFriendTitle,
-            GameText::ConfirmRemoveFriend,
-            target->name,
+            PlayerNoticeText{GameText::ConfirmRemoveFriend, target->name},
             buttons,
             RemoveFriendIcon);
     });
@@ -12942,8 +12959,8 @@ auto drawFindFriendsWindow() -> void
     return isPartyNoticeShown() ? popUp.notice.itemId : 0;
 }
 
-auto drawPartyPopUpMessage(const auto& message, const std::string& buttons, const GameText titleText = GameText::PARTY)
-    -> int
+auto drawPartyPopUpMessage(
+    const PartyNoticeText& message, const std::string& buttons, const GameText titleText = GameText::PARTY) -> int
 {
     auto rect = ctx().isGameStarted ? tableMessageBoxRect() : lobbyPopUpRect();
     if (titleText == GameText::PARTY) {
@@ -12954,15 +12971,7 @@ auto drawPartyPopUpMessage(const auto& message, const std::string& buttons, cons
     }
     const auto icon = titleText == GameText::AbandonGameTitle ? AbandonGameIcon : HandshakeIcon;
     return withGuiFont(ctx().fontS, [&] {
-        if constexpr (std::same_as<decltype(message), const PlayerNoticeText&>) {
-            return drawPlayerMessageBox(
-                WindowId::PartyPopUp, rect, titleText, message.format, message.name, buttons, icon);
-        } else {
-            const auto clicked
-                = roundedWindowUi::drawMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
-            if (clicked == PREF_NO_CLICK) { addWindowRect(WindowId::PartyPopUp, rect); }
-            return clicked;
-        }
+        return drawNoticeMessageBox(WindowId::PartyPopUp, rect, titleText, message, buttons, icon);
     });
 }
 
@@ -13015,8 +13024,7 @@ auto drawPartyPopUp() -> void
     }
     if (not isPartyNoticeShown()) { return; }
     const auto buttons = ctx().localizeText(GameText::Ok);
-    const auto clicked
-        = std::visit([&](const auto& text) { return drawPartyPopUpMessage(text, buttons, notice.title); }, notice.text);
+    const auto clicked = drawPartyPopUpMessage(notice.text, buttons, notice.title);
     if (clicked == PREF_NO_CLICK) {
         popUp.drawnItem = notice.itemId;
     } else {
@@ -15610,6 +15618,7 @@ inline constexpr auto ToolbarIconCodepoints = codepoints(
     ConfirmIcon,
     AnnouncementIcon,
     WarningIcon,
+    MaintenanceIcon,
     HourglassIcon,
     HourglassEndIcon);
 inline constexpr auto ArrowIconCodepoints = std::array{LeftArrowIcon, RightArrowIcon, DownArrowIcon};
@@ -16719,6 +16728,13 @@ constexpr auto TitleOffset = Pad + BadgeSize + 16.f;
 constexpr auto TitleEndGap = 12.f;
 constexpr auto TitleScale = 0.75f;
 constexpr auto TitleSpacing = 2.f;
+
+// Width of a window with the badge, the unscaled title and the close button.
+[[nodiscard]] auto titleWidth(const std::string& title) -> float
+{
+    const auto textW = ctx().fontM.MeasureText(title, ctx().fontSizeM() * TitleScale, TitleSpacing).x;
+    return TitleOffset + textW + TitleEndGap + CloseSize + Pad;
+}
 
 [[nodiscard]] auto controlPaint(const int control, const GuiState state) -> ControlPaint
 {

@@ -1507,6 +1507,9 @@ auto updateStageGame(Table& table) -> void
 auto refuseGame(Table& table, const std::optional<Player::Id> only, const std::string_view reason) -> task<>
 {
     PREF_DI(table.id, reason);
+    const auto maintenance
+        = reason == UnderMaintenance ? (co_await table.shared.maintenanceState()).message : std::string{};
+    if (table.isClosed) { co_return; }
     const auto roundId = std::exchange(table.readyRoundId, 0);
     for (auto& [playerId, player] : table.players) {
         if (only and playerId != *only) { continue; }
@@ -1514,7 +1517,7 @@ auto refuseGame(Table& table, const std::optional<Player::Id> only, const std::s
         // as if they had declined: the client shows the button to ask again
         std::ignore
             = trySendToOne(player.conn.ch, makeReadyCheck(table.id, playerId, ReadyCheckState::DECLINED, roundId));
-        std::ignore = trySendToOne(player.conn.ch, makePartyError(table.id, std::string{reason}));
+        std::ignore = trySendToOne(player.conn.ch, makePartyError(table.id, std::string{reason}, maintenance));
     }
     co_return;
 }
@@ -1779,7 +1782,9 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
     auto moved = co_await stdx::starts_on(sch, leaveTable(std::move(table), session, std::move(target)));
     if (not moved) {
         PREF_I("{}, {}, error: {}", PREF_V(session.tableId), PREF_V(session.playerId), moved.error());
-        co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error())));
+        auto maintenance
+            = moved.error() == UnderMaintenance ? (co_await server.shared.maintenanceState()).message : std::string{};
+        co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error()), std::move(maintenance)));
         co_return;
     }
     // the player as the store has them: an administrator may have renamed them since the connection logged in

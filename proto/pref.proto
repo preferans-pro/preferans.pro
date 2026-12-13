@@ -283,6 +283,7 @@ message PartyState {
   PartyKind kind = 2;
   string error = 3;
   bool decision_odds_enabled = 4;
+  string maintenance = 5; // with the error `server is under maintenance`: the message of the administrators, if any
 }
 
 enum FriendStatus {
