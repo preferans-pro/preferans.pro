@@ -50,7 +50,10 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
             *(str(ROOT / "proto" / proto) for proto in protos),
             str(protobuf_src / "google" / "protobuf" / "cpp_features.proto"),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if result.returncode != 0:
+            hint = "" if protobuf_src.is_dir() else " (run: git submodule update --init --recursive)"
+            raise RuntimeError(f"protoc failed{hint}: {result.stderr.strip()}")
         if str(gen_dir) not in sys.path:
             sys.path.insert(0, str(gen_dir))
         import google.protobuf  # type: ignore
