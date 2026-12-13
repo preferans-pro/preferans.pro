@@ -7,6 +7,7 @@
 #include "bot_reference.hpp"
 #include "bot_turn.hpp"
 #include "common/common.hpp"
+#include "frozen_bot.hpp"
 #include "server.hpp"
 
 #include <catch2/catch_all.hpp>
@@ -21,9 +22,11 @@
 #include <functional>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pref {
@@ -31,12 +34,17 @@ namespace {
 
 using namespace bot;
 
+// What an answer holds when it is a `Method` of the player `expectedId`, as the server takes it: the envelope names the
+// method, the payload parses, and the player is the one whose turn it is (a bot that plays a passive hand's card
+// answers for the hand's owner, whose id the message carries). Anything else is a refused answer: an empty `Method` and
+// false.
 template<typename Method>
-[[nodiscard]] auto as(const Message& msg) -> Method
+[[nodiscard]] auto read(const Message& msg, const std::string_view expectedId) -> std::pair<Method, bool>
 {
+    if (msg.method() != methodName<Method>()) { return {Method{}, false}; }
     auto result = makeMethod<Method>(msg);
-    REQUIRE(result);
-    return *result;
+    if (not result or result->player_id() != expectedId) { return {Method{}, false}; }
+    return {*result, true};
 }
 
 } // namespace
@@ -121,21 +129,77 @@ using Engine = std::function<Message(const DealState&, std::uint64_t)>;
     };
 }
 
+// A deal as it is dealt: the hands, and the two talon cards in the order they lie. The order matters: an all-pass deal
+// leads the first talon card in the first trick and the second in the next (`Table::talon.cards`, as the server does),
+// so every path of the arena keeps it, never the cards of the talon as a set.
+struct Dealt {
+    std::array<Cards, Seats> hands{};
+    std::array<int, 2> talon{};
+
+    [[nodiscard]] auto talonCards() const -> Cards
+    { return bit(talon[0]) | bit(talon[1]); }
+};
+
+[[nodiscard]] auto dealCards(std::mt19937_64& rng) -> Dealt
+{
+    auto deck = std::vector<int>(32);
+    std::iota(deck.begin(), deck.end(), 0);
+    std::ranges::shuffle(deck, rng);
+    auto deal = Dealt{};
+    for (auto i = 0uz; i < 30; ++i) { deal.hands[i / 10] |= bit(deck[i]); }
+    deal.talon = {deck[30], deck[31]};
+    return deal;
+}
+
+// The kinds of decision, which the arena counts apart
+enum class Kind : std::size_t { Bid, Discard, Whist, How, Card };
+inline constexpr auto Kinds = 5uz;
+inline constexpr auto KindNames = std::array<std::string_view, Kinds>{"bid", "discard", "whist", "how", "card"};
+
+[[nodiscard]] auto kindOf(const GameStage stage) -> Kind
+{
+    if (stage == GameStage::BIDDING) { return Kind::Bid; }
+    if (stage == GameStage::TALON_PICKING or stage == GameStage::WITHOUT_TALON) { return Kind::Discard; }
+    if (stage == GameStage::WHISTING) { return Kind::Whist; }
+    if (stage == GameStage::HOW_TO_PLAY) { return Kind::How; }
+    return Kind::Card;
+}
+
+// How long the server lets a bot think: half a second for a card, a second for the other decisions (`decideTurn`)
+[[nodiscard]] constexpr auto limitMs(const Kind kind) -> double
+{ return kind == Kind::Card ? 500.0 : 1000.0; }
+
+// The latest a decision may end by any deadline it can have. A bid may be given a second more (a misère that isn't
+// certain: `decideTurn` extends its deadline when it estimates one), which the arena can't see from outside, so a bid
+// that took longer than the nominal limit but within this one isn't called an overrun of its deadline.
+[[nodiscard]] constexpr auto latestMs(const Kind kind) -> double
+{ return kind == Kind::Bid ? limitMs(kind) + 1000.0 : limitMs(kind); }
+
+// One decision of a deal, in the order they were taken
+struct Decision {
+    int controller{}; // the seat whose engine decided
+    Kind kind{};
+    std::string action; // what was played: the engine's answer, or what the rules made of it when they refused it
+    bool illegal{};
+    double ms{}; // the time the engine took
+};
+
 struct DealResult {
     std::array<double, Seats> values{};
-    std::array<int, Seats> illegal{}; // decisions the rules refused, replaced
+    std::array<int, Seats> illegal{}; // decisions the rules refused, replaced; by the seat of the engine
     std::string contract; // what was played
+    std::vector<Decision> decisions;
+    std::vector<int> talonLead; // the talon cards of an all-pass deal in the order they were led
 };
 
 // One deal, from its cards to its score, by the rules of the server (`calculateDealScore`, `calculateFinalResult`)
 [[nodiscard]] auto playDeal(
-    const std::array<Engine, Seats>& engines,
-    const std::array<Cards, Seats>& dealt,
-    const Cards talon,
-    const int forehand,
-    const std::uint64_t seed) -> DealResult
+    const std::array<Engine, Seats>& engines, const Dealt& deal, const int forehand, const std::uint64_t seed)
+    -> DealResult
 {
     auto result = DealResult{};
+    const auto dealt = deal.hands;
+    const auto talon = deal.talonCards();
     auto state = DealState{};
     state.ids = {"s0", "s1", "s2"};
     state.hands = dealt;
@@ -144,12 +208,22 @@ struct DealResult {
     state.minBid = PREF_SIX;
     state.howToPlay = {"", "", ""};
     auto step = std::uint64_t{};
+    auto lastMs = 0.0;
     const auto ask = [&](const int seat, const int controller, const GameStage stage) {
         state.stage = stage;
         state.toMove = seat;
         state.controller = controller;
-        return engines[static_cast<std::size_t>(controller)](state, seed * 1000 + ++step);
+        const auto started = std::chrono::steady_clock::now();
+        auto message = engines[static_cast<std::size_t>(controller)](state, seed * 1000 + ++step);
+        lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        return message;
     };
+    // what was played of the answer just asked for
+    const auto note = [&](const int controller, const GameStage stage, std::string action, const bool illegal) {
+        if (illegal) { ++result.illegal[static_cast<std::size_t>(controller)]; }
+        result.decisions.push_back({controller, kindOf(stage), std::move(action), illegal, lastMs});
+    };
+    const auto idOf = [&](const int seat) -> const std::string& { return state.ids[static_cast<std::size_t>(seat)]; };
     const auto ids = state.ids;
     auto sheet = ScoreSheet{};
     const auto settle = [&] {
@@ -173,7 +247,8 @@ struct DealResult {
         if (active == 0 or (active == 1 and topRank >= 0)) { break; }
         if (passed[static_cast<std::size_t>(seat)]) { continue; }
         ++asked;
-        auto bid = std::string{as<Bidding>(ask(seat, seat, GameStage::BIDDING)).bid()};
+        const auto [reply, replied] = read<Bidding>(ask(seat, seat, GameStage::BIDDING), idOf(seat));
+        auto bid = std::string{reply.bid()};
         const auto& own = state.bids[static_cast<std::size_t>(seat)];
         auto opponentHighest = -1;
         for (auto s = 0uz; s < Seats; ++s) {
@@ -182,11 +257,10 @@ struct DealResult {
             }
         }
         const auto floor = bidding::auctionFloor(state.minBid, own, opponentHighest, seat == forehand);
-        const auto valid = bid == PREF_PASS or (bidRank(bid) > floor and bidding::mayName(bid, own, false));
-        if (not valid) {
-            ++result.illegal[static_cast<std::size_t>(seat)];
-            bid = PREF_PASS;
-        }
+        const auto valid
+            = replied and (bid == PREF_PASS or (bidRank(bid) > floor and bidding::mayName(bid, own, false)));
+        if (not valid) { bid = PREF_PASS; }
+        note(seat, GameStage::BIDDING, bid, not valid);
         state.bids[static_cast<std::size_t>(seat)] = bid;
         if (bid == PREF_PASS) {
             passed[static_cast<std::size_t>(seat)] = true;
@@ -205,11 +279,12 @@ struct DealResult {
             state.hands[d] |= talon;
             state.isTalonShown = true;
         }
-        const auto discard
-            = as<DiscardTalon>(ask(declarer, declarer, without ? GameStage::WITHOUT_TALON : GameStage::TALON_PICKING));
+        const auto discardStage = without ? GameStage::WITHOUT_TALON : GameStage::TALON_PICKING;
+        const auto [discard, discardRead] = read<DiscardTalon>(ask(declarer, declarer, discardStage), idOf(declarer));
         auto discarded = toCards(discard.cards());
         if (discard.bid() == PREF_PASS and not without and won != PREF_MISER) {
             // down three: the contract is given up
+            note(declarer, discardStage, "down three", false);
             const auto level = parseContract(won).level;
             auto whisters = std::vector<Whister>{};
             for (auto s = 0uz; s < Seats; ++s) {
@@ -222,14 +297,16 @@ struct DealResult {
             return result;
         }
         auto final = std::string{discard.bid()};
-        if (discard.cards_size() != (without ? 0 : 2)
+        const auto badDiscard = not discardRead
+            or discard.cards_size() != (without ? 0 : 2)
             or count(discarded) != (without ? 0 : 2)
             or (discarded & ~state.hands[d]) != 0
-            or not bidding::mayName(final, won, true)) {
-            ++result.illegal[d];
+            or not bidding::mayName(final, won, true);
+        if (badDiscard) {
             discarded = without ? 0 : talon;
             final = won == PREF_NINE_WT ? PREF_NINE PREF_SPADE : won;
         }
+        note(declarer, discardStage, fmt::format("{} {:08x}", final, discarded), badDiscard);
         state.hands[d] &= ~discarded;
         state.discarded = discarded;
         state.bids[d] = final;
@@ -248,37 +325,40 @@ struct DealResult {
                     and (contract.level == 6 or contract.level == 7)
                     and state.whisting[static_cast<std::size_t>(first)] == PREF_PASS;
                 state.canHalfWhist = canHalf;
-                const auto decision = as<Whisting>(ask(w, w, GameStage::WHISTING));
+                const auto [decision, decisionRead] = read<Whisting>(ask(w, w, GameStage::WHISTING), idOf(w));
                 const auto choice = decision.choice();
-                if (choice != PREF_WHIST and choice != PREF_PASS and not(canHalf and choice == PREF_HALF_WHIST)) {
-                    ++result.illegal[static_cast<std::size_t>(w)];
-                    state.whisting[static_cast<std::size_t>(w)] = PREF_PASS;
-                } else {
-                    state.whisting[static_cast<std::size_t>(w)] = choice;
-                }
+                const auto badWhist = not decisionRead
+                    or (choice != PREF_WHIST and choice != PREF_PASS and not(canHalf and choice == PREF_HALF_WHIST));
+                state.whisting[static_cast<std::size_t>(w)] = badWhist ? std::string{PREF_PASS} : std::string{choice};
+                note(w, GameStage::WHISTING, state.whisting[static_cast<std::size_t>(w)], badWhist);
             }
             state.canHalfWhist = false;
             auto& firstChoice = state.whisting[static_cast<std::size_t>(first)];
             auto& secondChoice = state.whisting[static_cast<std::size_t>(second)];
             if (secondChoice == PREF_HALF_WHIST) {
-                const auto response = as<Whisting>(ask(first, first, GameStage::WHISTING));
+                const auto [response, responseRead]
+                    = read<Whisting>(ask(first, first, GameStage::WHISTING), idOf(first));
+                const auto badResponse
+                    = not responseRead or (response.choice() != PREF_WHIST and response.choice() != PREF_PASS);
                 if (response.choice() == PREF_WHIST) {
                     firstChoice = PREF_WHIST;
                     secondChoice = PREF_PASS;
-                } else if (response.choice() != PREF_PASS) {
-                    ++result.illegal[static_cast<std::size_t>(first)];
                 }
+                note(first, GameStage::WHISTING, response.choice() == PREF_WHIST ? PREF_WHIST : PREF_PASS, badResponse);
             } else if (
                 (contract.level == Miser or contract.level == 10)
                 and firstChoice == PREF_PASS
                 and secondChoice == PREF_PASS) {
                 state.trustCheck = true;
                 firstChoice.clear();
-                const auto response = as<Whisting>(ask(first, first, GameStage::WHISTING));
+                const auto [response, responseRead]
+                    = read<Whisting>(ask(first, first, GameStage::WHISTING), idOf(first));
                 firstChoice = response.choice() == PREF_WHIST ? PREF_WHIST : PREF_PASS;
-                if (response.choice() != PREF_WHIST and response.choice() != PREF_PASS) {
-                    ++result.illegal[static_cast<std::size_t>(first)];
-                }
+                note(
+                    first,
+                    GameStage::WHISTING,
+                    firstChoice,
+                    not responseRead or (response.choice() != PREF_WHIST and response.choice() != PREF_PASS));
                 state.trustCheck = false;
             }
         }
@@ -302,9 +382,15 @@ struct DealResult {
         // one whister decides whether to play openly (a ten is always open)
         if (whists(first) != whists(second) and contract.level != Miser) {
             const auto whister = whists(first) ? first : second;
-            const auto choice = contract.level == 10
-                ? std::string{PREF_OPENLY}
-                : std::string{as<HowToPlay>(ask(whister, whister, GameStage::HOW_TO_PLAY)).choice()};
+            auto choice = std::string{PREF_OPENLY};
+            if (contract.level != 10) {
+                const auto [reply, replied]
+                    = read<HowToPlay>(ask(whister, whister, GameStage::HOW_TO_PLAY), idOf(whister));
+                choice = std::string{reply.choice()};
+                const auto badChoice = not replied or (choice != PREF_OPENLY and choice != "Closed");
+                if (badChoice) { choice = "Closed"; }
+                note(whister, GameStage::HOW_TO_PLAY, choice, badChoice);
+            }
             state.howToPlay[static_cast<std::size_t>(whister)] = choice;
         }
     } else {
@@ -321,8 +407,8 @@ struct DealResult {
         state.trick.clear();
         state.talonCard = -1;
         if (state.isAllPass and trickNo < 2) {
-            const auto order = std::array{lowest(talon), highest(talon)};
-            state.talonCard = order[static_cast<std::size_t>(trickNo)];
+            state.talonCard = deal.talon[static_cast<std::size_t>(trickNo)]; // in the order dealt
+            result.talonLead.push_back(state.talonCard);
             leader = forehand;
         } else if (state.isAllPass and trickNo == 2) {
             leader = forehand;
@@ -344,11 +430,11 @@ struct DealResult {
                 controller = 3 - seat - declarer; // the active whister plays the passive one's cards
             }
             const auto allowed = legal(state.hands[static_cast<std::size_t>(seat)], lead(), contract.trump);
-            auto card = encode(as<PlayCard>(ask(seat, controller, GameStage::PLAYING)).card());
-            if (card < 0 or (allowed & bit(card)) == 0) {
-                ++result.illegal[static_cast<std::size_t>(controller)];
-                card = lowest(allowed);
-            }
+            const auto [played, playedRead] = read<PlayCard>(ask(seat, controller, GameStage::PLAYING), idOf(seat));
+            auto card = encode(played.card());
+            const auto badCard = not playedRead or card < 0 or (allowed & bit(card)) == 0;
+            if (badCard) { card = lowest(allowed); }
+            note(controller, GameStage::PLAYING, std::to_string(card), badCard);
             state.hands[static_cast<std::size_t>(seat)] &= ~bit(card);
             const auto l = lead() < 0 ? suitOf(card) : lead();
             if (best < 0 or beats(card, best, l, contract.trump)) {
@@ -403,6 +489,76 @@ struct DealResult {
     return value == nullptr ? fallback : std::atoi(value);
 }
 
+[[nodiscard]] auto textFromEnvironment(const char* name, const std::string_view fallback) -> std::string
+{
+    const auto* value = std::getenv(name);
+    return value == nullptr ? std::string{fallback} : std::string{value};
+}
+
+// A number that may be left out (the server's time instead of a number of deals)
+[[nodiscard]] auto optionalFromEnvironment(const char* name, const std::optional<int> fallback) -> std::optional<int>
+{
+    const auto* value = std::getenv(name);
+    return value == nullptr ? fallback : std::optional{std::atoi(value)};
+}
+
+// A mean and its standard error, of values that are independent (one for each deal)
+struct Estimate {
+    double mean{};
+    double error{};
+};
+
+[[nodiscard]] auto estimate(const std::vector<double>& values) -> Estimate
+{
+    if (values.empty()) { return {}; }
+    const auto n = static_cast<double>(values.size());
+    const auto mean = std::accumulate(values.begin(), values.end(), 0.0) / n;
+    auto variance = 0.0;
+    for (const auto v : values) { variance += (v - mean) * (v - mean); }
+    variance /= std::max(1.0, n - 1);
+    return {mean, std::sqrt(variance / n)};
+}
+
+// An engine of the arena: the bot of the tree (the candidate) or the frozen control (`frozen_bot.hpp`), with
+// `cardSamples` sampled deals for a card and `decisionSamples` for the other decisions, or with the time of the server
+// when they are empty; `seedShift` moves its random numbers (an A/A comparison with other numbers measures the noise of
+// the sampling).
+[[nodiscard]] auto armEngine(
+    const std::string_view which,
+    const std::optional<int> cardSamples,
+    const std::optional<int> decisionSamples,
+    const std::uint64_t seedShift) -> Engine
+{
+    const auto isFrozen = which == "frozen";
+    REQUIRE((isFrozen or which == "candidate"));
+    if (isFrozen and not frozen::Available) {
+        FAIL("the frozen control isn't built: configure with -DPREF_ARENA_FROZEN_REV=<commit> (frozen_bot.cmake)");
+    }
+    return [isFrozen, cardSamples, decisionSamples, seedShift](const DealState& state, const std::uint64_t seed) {
+        const auto samples = state.stage == GameStage::PLAYING ? cardSamples : decisionSamples;
+#ifdef PREF_ARENA_FROZEN
+        if (isFrozen) { return frozen::decide(state, seed + seedShift, samples); }
+#endif
+        static_cast<void>(isFrozen);
+        auto turn = makeTurn(state, seed + seedShift);
+        turn.samples = samples;
+        return decideTurn(turn);
+    };
+}
+
+[[nodiscard]] auto illegalIn(const std::array<int, Seats>& values) -> int
+{ return values[0] + values[1] + values[2]; }
+
+// Which control it is (the commit and the hash of its snapshot), for the report
+[[nodiscard]] auto frozenIdentity() -> std::string
+{
+#ifdef PREF_ARENA_FROZEN
+    return frozen::identity();
+#else
+    return "no frozen control built";
+#endif
+}
+
 } // namespace
 
 TEST_CASE("the arena plays a deal by the rules", "[bot]")
@@ -410,19 +566,128 @@ TEST_CASE("the arena plays a deal by the rules", "[bot]")
     // a quick game of the arena itself: its deals end, and they are zero-sum
     auto rng = std::mt19937_64{1};
     for (auto n = 0; n < 4; ++n) {
-        auto deck = std::vector<int>(32);
-        std::iota(deck.begin(), deck.end(), 0);
-        std::ranges::shuffle(deck, rng);
-        auto hands = std::array<Cards, Seats>{};
-        for (auto i = 0uz; i < 30; ++i) { hands[i / 10] |= bit(deck[i]); }
-        const auto talon = bit(deck[30]) | bit(deck[31]);
+        const auto deal = dealCards(rng);
         const auto strong = botEngine(6);
         const auto reference = referenceEngine();
-        const auto result = playDeal({strong, reference, strong}, hands, talon, n % 3, static_cast<std::uint64_t>(n));
+        const auto result = playDeal({strong, reference, strong}, deal, n % 3, static_cast<std::uint64_t>(n));
         INFO(result.contract);
         CHECK(result.illegal == std::array<int, Seats>{});
         CHECK(std::abs(result.values[0] + result.values[1] + result.values[2]) <= 3);
     }
+}
+
+// An engine that passes and plays the lowest legal card, with a fault in how it answers: the envelope names another
+// method, or the message names another player
+enum class Fault { None, Method, Player };
+
+[[nodiscard]] auto passiveEngine(const Fault fault) -> Engine
+{
+    return [fault](const DealState& state, const std::uint64_t) {
+        const auto& id = state.ids[static_cast<std::size_t>(state.toMove)];
+        const auto name = fault == Fault::Player ? std::string{"somebody else"} : id;
+        auto message = Message{};
+        if (state.stage == GameStage::BIDDING) {
+            auto msg = Bidding{};
+            msg.set_player_id(name);
+            msg.set_bid(PREF_PASS);
+            message = makeMessage(msg);
+        } else {
+            const auto lead = state.talonCard >= 0 ? suitOf(state.talonCard)
+                : state.trick.empty()              ? NoSuit
+                                                   : suitOf(state.trick.front().card);
+            auto msg = PlayCard{};
+            msg.set_player_id(name);
+            msg.set_card(decode(lowest(legal(state.hands[static_cast<std::size_t>(state.toMove)], lead, NoSuit))));
+            message = makeMessage(msg);
+        }
+        if (fault == Fault::Method) { message.set_method("Whisting"); }
+        return message;
+    };
+}
+
+TEST_CASE("the arena refuses an answer of another method or for another player", "[bot]")
+{
+    auto rng = std::mt19937_64{5};
+    const auto deal = dealCards(rng);
+    // three bids and thirty cards, each one refused (and replaced by a pass and the lowest legal card)
+    for (const auto fault : {Fault::Method, Fault::Player}) {
+        const auto engine = passiveEngine(fault);
+        const auto result = playDeal({engine, engine, engine}, deal, 0, 1);
+        CHECK(illegalIn(result.illegal) == 33);
+    }
+    const auto engine = passiveEngine(Fault::None);
+    CHECK(illegalIn(playDeal({engine, engine, engine}, deal, 0, 1).illegal) == 0);
+}
+
+TEST_CASE("the arena leads the talon of an all-pass deal in the order dealt", "[bot]")
+{
+    const auto passive = passiveEngine(Fault::None);
+    // the dealt order against the one by rank, both ways
+    for (const auto& talon : {std::array{0, 31}, std::array{31, 0}, std::array{12, 3}}) {
+        auto deal = Dealt{};
+        deal.talon = talon;
+        auto rest = ~deal.talonCards();
+        for (auto& hand : deal.hands) {
+            for (auto i = 0; i < bot::Tricks; ++i) {
+                hand |= bit(lowest(rest));
+                rest &= rest - 1;
+            }
+        }
+        const auto result = playDeal({passive, passive, passive}, deal, 1, 1);
+        CHECK(result.contract == "all-pass");
+        CHECK(result.talonLead == std::vector<int>{talon[0], talon[1]});
+        CHECK(result.illegal == std::array<int, Seats>{});
+    }
+}
+
+TEST_CASE("the frozen control plays legal deals", "[bot]")
+{
+    if (not frozen::Available) { return; } // built without PREF_ARENA_FROZEN_REV
+    auto rng = std::mt19937_64{3};
+    const auto control = armEngine("frozen", 4, 4, 0);
+    for (auto n = 0; n < 2; ++n) {
+        const auto result = playDeal({control, control, control}, dealCards(rng), n, static_cast<std::uint64_t>(n));
+        INFO(result.contract);
+        CHECK(result.illegal == std::array<int, Seats>{});
+        CHECK(std::abs(result.values[0] + result.values[1] + result.values[2]) <= 3);
+    }
+}
+
+// The frozen control is the bot of the pinned commit: while the tree's bot is that same code, the two decide alike in
+// every state, so a deal played by three of one and by three of the other has the same decisions. A check of the
+// control itself (and of the arena's use of it), not a test of a change: it fails once the bot has changed.
+//   PREF_ARENA_DEALS=6 PREF_ARENA_SAMPLES=6 ./build-bench-server/bin/test_server "[.arena-frozen-identity]"
+TEST_CASE("the arena: the frozen control against an unchanged bot", "[.arena-frozen-identity]")
+{
+    REQUIRE(frozen::Available);
+    const auto deals = fromEnvironment("PREF_ARENA_DEALS", 6);
+    const auto samples = fromEnvironment("PREF_ARENA_SAMPLES", 6);
+    const auto control = armEngine("frozen", samples, samples, 0);
+    const auto candidate = armEngine("candidate", samples, samples, 0);
+    auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
+    auto different = 0;
+    auto illegal = 0;
+    auto decisions = 0uz;
+    for (auto n = 0; n < deals; ++n) {
+        const auto deal = dealCards(rng);
+        const auto a = playDeal({control, control, control}, deal, n % Seats, static_cast<std::uint64_t>(n));
+        const auto b = playDeal({candidate, candidate, candidate}, deal, n % Seats, static_cast<std::uint64_t>(n));
+        decisions += a.decisions.size();
+        illegal += illegalIn(a.illegal) + illegalIn(b.illegal);
+        const auto same = std::ranges::equal(a.decisions, b.decisions, [](const Decision& x, const Decision& y) {
+            return x.controller == y.controller and x.kind == y.kind and x.action == y.action;
+        });
+        different += same and a.values == b.values ? 0 : 1;
+    }
+    fmt::print(
+        "arena-frozen-identity: {} ({} deals, {} decisions), {} deals with other decisions, {} illegal\n",
+        frozenIdentity(),
+        deals,
+        decisions,
+        different,
+        illegal);
+    CHECK(different == 0);
+    CHECK(illegal == 0);
 }
 
 // The bots among themselves: what they bid and declare, how often all three pass
@@ -435,15 +700,10 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
     auto contracts = std::map<std::string, int>{};
     auto illegal = 0;
     for (auto n = 0; n < deals; ++n) {
-        auto deck = std::vector<int>(32);
-        std::iota(deck.begin(), deck.end(), 0);
-        std::ranges::shuffle(deck, rng);
-        auto hands = std::array<Cards, Seats>{};
-        for (auto i = 0uz; i < 30; ++i) { hands[i / 10] |= bit(deck[i]); }
-        const auto result = playDeal(
-            {strong, strong, strong}, hands, bit(deck[30]) | bit(deck[31]), n % Seats, static_cast<std::uint64_t>(n));
+        const auto result
+            = playDeal({strong, strong, strong}, dealCards(rng), n % Seats, static_cast<std::uint64_t>(n));
         ++contracts[result.contract];
-        illegal += result.illegal[0] + result.illegal[1] + result.illegal[2];
+        illegal += illegalIn(result.illegal);
     }
     for (const auto& [contract, times] : contracts) { fmt::print("  {}: {}\n", contract, times); }
     CHECK(illegal == 0);
@@ -498,54 +758,49 @@ namespace {
         ./build-bench-server/bin/test_server "[.arena-tune]"
 */
 // PREF_ARENA_SAMPLES is the variant's deals for a card, PREF_ARENA_DECISION_SAMPLES for the other decisions (as many
-// by default); PREF_ARENA_BASE_SAMPLES and PREF_ARENA_BASE_DECISION_SAMPLES are those of the bot it is measured against
-// (the variant's by default).
+// by default); PREF_ARENA_BASE_SAMPLES and PREF_ARENA_BASE_DECISION_SAMPLES are those of the bot it is measured
+// against. The bot it is measured against thinks as the variant does unless told otherwise, each number for itself: its
+// deals for a card are the variant's, and its deals for the other decisions are the variant's too (never its own card
+// ones).
 TEST_CASE("the arena: a variant of the bot against the bot", "[.arena-tune]")
 {
     const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
     const auto samples = fromEnvironment("PREF_ARENA_SAMPLES", 24);
     const auto decisionSamples = fromEnvironment("PREF_ARENA_DECISION_SAMPLES", samples);
     const auto baseSamples = fromEnvironment("PREF_ARENA_BASE_SAMPLES", samples);
-    const auto baseDecisionSamples = fromEnvironment("PREF_ARENA_BASE_DECISION_SAMPLES", baseSamples);
+    const auto baseDecisionSamples = fromEnvironment("PREF_ARENA_BASE_DECISION_SAMPLES", decisionSamples);
     const auto* text = std::getenv("PREF_TUNE");
     const auto variant = tunedEngine(samples, decisionSamples, parseTuning(text == nullptr ? "" : text));
     const auto base = tunedEngine(baseSamples, baseDecisionSamples, Tuning{});
     auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
     auto gains = std::vector<double>{};
     auto changed = 0;
-    auto illegal = 0;
+    auto illegalVariant = 0;
+    auto illegalBase = 0;
     const auto started = std::chrono::steady_clock::now();
     for (auto n = 0; n < deals; ++n) {
-        auto deck = std::vector<int>(32);
-        std::iota(deck.begin(), deck.end(), 0);
-        std::ranges::shuffle(deck, rng);
-        auto hands = std::array<Cards, Seats>{};
-        for (auto i = 0uz; i < 30; ++i) { hands[i / 10] |= bit(deck[i]); }
-        const auto talon = bit(deck[30]) | bit(deck[31]);
+        const auto deal = dealCards(rng);
         const auto forehand = n % Seats;
         const auto seed = static_cast<std::uint64_t>(n);
-        const auto reference = playDeal({base, base, base}, hands, talon, forehand, seed);
+        const auto reference = playDeal({base, base, base}, deal, forehand, seed);
+        illegalBase += illegalIn(reference.illegal);
         auto gain = 0.0;
         for (auto s = 0uz; s < Seats; ++s) {
             auto engines = std::array<Engine, Seats>{base, base, base};
             engines[s] = variant;
-            const auto result = playDeal(engines, hands, talon, forehand, seed);
+            const auto result = playDeal(engines, deal, forehand, seed);
             gain += result.values[s] - reference.values[s];
             changed += result.contract != reference.contract ? 1 : 0;
-            illegal += result.illegal[s];
+            illegalVariant += result.illegal[s];
+            illegalBase += illegalIn(result.illegal) - result.illegal[s];
         }
         gains.push_back(gain / Seats);
     }
-    const auto mean = std::accumulate(gains.begin(), gains.end(), 0.0) / static_cast<double>(std::size(gains));
-    auto variance = 0.0;
-    for (const auto g : gains) { variance += (g - mean) * (g - mean); }
-    variance /= static_cast<double>(std::max<std::size_t>(1, std::size(gains) - 1));
-    const auto error = std::sqrt(variance / static_cast<double>(std::size(gains)));
+    const auto [mean, error] = estimate(gains);
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     fmt::print(
         "arena-tune: [{}] {}/{} samples vs {}/{}: {:+.3f} whists a deal (standard error {:.3f}), {} deals, {} of {} "
-        "seat "
-        "games with another contract, {} illegal, {:.0f} s\n",
+        "seat games with another contract, illegal: {} of the variant, {} of the base, {:.0f} s\n",
         text == nullptr ? "" : text,
         samples,
         decisionSamples,
@@ -556,9 +811,11 @@ TEST_CASE("the arena: a variant of the bot against the bot", "[.arena-tune]")
         deals,
         changed,
         deals * Seats,
-        illegal,
+        illegalVariant,
+        illegalBase,
         seconds);
-    CHECK(illegal == 0);
+    CHECK(illegalVariant == 0);
+    CHECK(illegalBase == 0);
 }
 
 TEST_CASE("the arena: the bots against the reference bot", "[.arena]")
@@ -568,47 +825,301 @@ TEST_CASE("the arena: the bots against the reference bot", "[.arena]")
     const auto strong = botEngine(samples);
     const auto reference = referenceEngine();
     auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
-    auto gains = std::vector<double>{};
+    auto gains = std::vector<double>{}; // one per deal: its three seats averaged, so the error is of the deals
     auto illegal = 0;
+    auto illegalReference = 0;
     auto contracts = std::map<std::string, int>{};
     const auto started = std::chrono::steady_clock::now();
     for (auto n = 0; n < deals; ++n) {
-        auto deck = std::vector<int>(32);
-        std::iota(deck.begin(), deck.end(), 0);
-        std::ranges::shuffle(deck, rng);
-        auto hands = std::array<Cards, Seats>{};
-        for (auto i = 0uz; i < 30; ++i) { hands[i / 10] |= bit(deck[i]); }
-        const auto talon = bit(deck[30]) | bit(deck[31]);
+        const auto deal = dealCards(rng);
         const auto forehand = n % Seats;
         const auto seed = static_cast<std::uint64_t>(n);
-        const auto base = playDeal({reference, reference, reference}, hands, talon, forehand, seed);
+        const auto base = playDeal({reference, reference, reference}, deal, forehand, seed);
+        illegalReference += illegalIn(base.illegal);
+        auto gain = 0.0;
         for (auto s = 0uz; s < Seats; ++s) {
             auto engines = std::array<Engine, Seats>{reference, reference, reference};
             engines[s] = strong;
-            const auto result = playDeal(engines, hands, talon, forehand, seed);
-            gains.push_back(result.values[s] - base.values[s]);
+            const auto result = playDeal(engines, deal, forehand, seed);
+            gain += result.values[s] - base.values[s];
             illegal += result.illegal[s];
+            illegalReference += illegalIn(result.illegal) - result.illegal[s];
             ++contracts[result.contract.substr(0, result.contract.find(' '))];
         }
+        gains.push_back(gain / Seats);
     }
-    const auto mean = std::accumulate(gains.begin(), gains.end(), 0.0) / static_cast<double>(std::size(gains));
-    auto variance = 0.0;
-    for (const auto g : gains) { variance += (g - mean) * (g - mean); }
-    variance /= static_cast<double>(std::size(gains) - 1);
-    const auto error = std::sqrt(variance / static_cast<double>(std::size(gains)));
+    const auto [mean, error] = estimate(gains);
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     fmt::print(
         "arena: {} deals x 3 seats, {} samples: the bot gains {:+.2f} whists a deal over the reference (standard error "
-        "{:.2f}), "
-        "{} illegal decisions, {:.0f} s\n",
+        "{:.2f}, by deal), {} illegal decisions of the bot, {} of the reference, {:.0f} s\n",
         deals,
         samples,
         mean,
         error,
         illegal,
+        illegalReference,
         seconds);
     for (const auto& [contract, times] : contracts) { fmt::print("  {}: {}\n", contract, times); }
     CHECK(illegal == 0);
+    CHECK(illegalReference == 0);
+}
+
+namespace {
+
+// The comparison of two bots on the same deals ("A", the control, and "B", the one measured): for each deal, forehand
+// and seat, B plays that seat and A the other two, against the game that A plays in all three; what B gains is what the
+// seat scores more. The unit of the error is the deal (its seats and rotations are averaged first).
+//
+// The first decision at which the game with B differs from the all-A game is taken in a state both games share, so it
+// is B's own change (or, if the seat that decided is another one, the A engine deciding differently in the same state:
+// noise of the time or of the sampling, which a repeatable run, with a fixed number of sampled deals, must not show).
+// Every B decision after that comes in a state that is not shared any more, and says nothing of the change: they are
+// counted apart ("later"), as is what each kind of first change is worth.
+constexpr auto Groups = 1 + 2 * Kinds; // unchanged, B changed at a kind of decision, another seat changed at one
+
+[[nodiscard]] auto groupName(const std::size_t group) -> std::string
+{
+    if (group == 0) { return "same game"; }
+    if (group <= Kinds) { return fmt::format("B changed {}", KindNames[group - 1]); }
+    return fmt::format("other seat {}", KindNames[group - 1 - Kinds]);
+}
+
+// The first decision at which two games differ (the index in both), if they do
+[[nodiscard]] auto firstDivergence(const DealResult& reference, const DealResult& game) -> std::optional<std::size_t>
+{
+    const auto common = std::min(reference.decisions.size(), game.decisions.size());
+    for (auto i = 0uz; i < common; ++i) {
+        const auto& a = reference.decisions[i];
+        const auto& b = game.decisions[i];
+        if (a.controller != b.controller or a.kind != b.kind or a.action != b.action) { return i; }
+    }
+    return reference.decisions.size() == game.decisions.size() ? std::nullopt : std::optional{common};
+}
+
+// What an arm did over all the games it played in (the prefixes the games share included)
+struct ArmStats {
+    std::array<std::vector<double>, Kinds> ms;
+    std::array<int, Kinds> illegal{};
+};
+
+auto account(const DealResult& game, const int bSeat, ArmStats& a, ArmStats& b) -> void
+{
+    for (const auto& decision : game.decisions) {
+        auto& arm = decision.controller == bSeat ? b : a;
+        const auto kind = static_cast<std::size_t>(decision.kind);
+        arm.ms[kind].push_back(decision.ms);
+        arm.illegal[kind] += decision.illegal ? 1 : 0;
+    }
+}
+
+[[nodiscard]] auto percentile(const std::vector<double>& sorted, const double p) -> double
+{
+    if (sorted.empty()) { return 0.0; }
+    const auto rank = static_cast<std::size_t>(std::ceil(p * static_cast<double>(sorted.size())));
+    return sorted[std::clamp<std::size_t>(rank, 1, sorted.size()) - 1];
+}
+
+auto printArm(const std::string_view name, ArmStats& stats) -> void
+{
+    for (auto k = 0uz; k < Kinds; ++k) {
+        auto& ms = stats.ms[k];
+        std::ranges::sort(ms);
+        const auto limit = limitMs(static_cast<Kind>(k));
+        const auto latest = latestMs(static_cast<Kind>(k));
+        const auto nominal = std::ranges::count_if(ms, [limit](const double v) { return v > limit; });
+        const auto actual = std::ranges::count_if(ms, [latest](const double v) { return v > latest; });
+        fmt::print(
+            "    {} {:<7} {:>6} decisions, {:>3} illegal; ms p50 {:>8.1f} p90 {:>8.1f} p99 {:>8.1f} max {:>8.1f}; "
+            "past {:.0f} ms (nominal): {}, past {:.0f} ms (latest possible deadline): {}\n",
+            name,
+            KindNames[k],
+            ms.size(),
+            stats.illegal[k],
+            percentile(ms, 0.5),
+            percentile(ms, 0.9),
+            percentile(ms, 0.99),
+            ms.empty() ? 0.0 : ms.back(),
+            limit,
+            nominal,
+            latest,
+            actual);
+    }
+}
+
+} // namespace
+
+// B against A on the same deals. By default the frozen bot of the pinned commit (A) against the tree's bot (B), with a
+// fixed number of sampled deals for each decision, which makes every game repeatable (the same numbers on every run
+// and on any machine speed):
+/*
+    cmake -S server -B build-bench-server -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPREF_ARENA_FROZEN_REV=aa70b16
+    PREF_ARENA_DEALS=100 PREF_ARENA_SAMPLES=24 ./build-bench-server/bin/test_server "[.arena-compare]"
+*/
+// PREF_ARENA_MODE=wall gives each bot the time of the server instead (500 ms for a card, 1 s for the others, so a game
+// takes minutes; run one process at a time on an idle machine, or the latencies mean little). PREF_ARENA_A and
+// PREF_ARENA_B name the bots ("frozen" or "candidate"), PREF_ARENA_AA=1 makes B the same as A, with the same budgets
+// and seeds (an A/A comparison, the null: nothing differs in fixed work, only the time does in wall mode; unequal
+// budgets are refused; PREF_ARENA_B_SEED_SHIFT=<n> moves B's seeds, which shows how much the deals sampled matter),
+// PREF_ARENA_SAMPLES and PREF_ARENA_DECISION_SAMPLES the sampled deals for a card and for the other decisions (the card
+// number by default), PREF_ARENA_{A,B}_SAMPLES and PREF_ARENA_{A,B}_DECISION_SAMPLES those of one arm (the common
+// numbers by default: an arm's decision number never follows its card number), PREF_ARENA_ROTATIONS (1 or 3) the
+// forehands each deal is played with, PREF_ARENA_SEED the deals.
+TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
+{
+    const auto deals = fromEnvironment("PREF_ARENA_DEALS", 60);
+    const auto rotations = std::clamp(fromEnvironment("PREF_ARENA_ROTATIONS", 1), 1, Seats);
+    const auto mode = textFromEnvironment("PREF_ARENA_MODE", "fixed");
+    REQUIRE((mode == "fixed" or mode == "wall"));
+    const auto isWall = mode == "wall";
+    const auto samples = isWall ? std::optional<int>{} : std::optional{fromEnvironment("PREF_ARENA_SAMPLES", 24)};
+    const auto decisionSamples
+        = isWall ? std::optional<int>{} : optionalFromEnvironment("PREF_ARENA_DECISION_SAMPLES", samples);
+    const auto isAA = fromEnvironment("PREF_ARENA_AA", 0) != 0;
+    const auto nameA = textFromEnvironment("PREF_ARENA_A", "frozen");
+    const auto nameB = isAA ? nameA : textFromEnvironment("PREF_ARENA_B", "candidate");
+    // the same seeds in both arms, in an A/A too: its null is the noise of the time (wall mode) or none (fixed work); a
+    // shift of B's seeds is asked for, and measures how much the deals sampled matter
+    const auto shift = static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_B_SEED_SHIFT", 0));
+    const auto cardsA = isWall ? samples : optionalFromEnvironment("PREF_ARENA_A_SAMPLES", samples);
+    const auto othersA = isWall ? samples : optionalFromEnvironment("PREF_ARENA_A_DECISION_SAMPLES", decisionSamples);
+    const auto cardsB = isWall ? samples : optionalFromEnvironment("PREF_ARENA_B_SAMPLES", samples);
+    const auto othersB = isWall ? samples : optionalFromEnvironment("PREF_ARENA_B_DECISION_SAMPLES", decisionSamples);
+    if (isAA and (cardsA != cardsB or othersA != othersB)) {
+        FAIL(
+            "an A/A comparison needs equal budgets in both arms: remove PREF_ARENA_{A,B}_SAMPLES and "
+            "PREF_ARENA_{A,B}_DECISION_SAMPLES that differ");
+    }
+    const auto armA = armEngine(nameA, cardsA, othersA, 0);
+    const auto armB = armEngine(nameB, cardsB, othersB, shift);
+    const auto describe = [](const std::optional<int> cards, const std::optional<int> others) {
+        return cards ? fmt::format("{}/{} samples", *cards, others.value_or(0)) : std::string{"server time"};
+    };
+
+    auto rng = std::mt19937_64{static_cast<std::uint64_t>(fromEnvironment("PREF_ARENA_SEED", 1))};
+    auto statsA = ArmStats{};
+    auto statsB = ArmStats{};
+    auto perDeal = std::vector<std::array<double, Groups>>(static_cast<std::size_t>(deals));
+    auto games = std::array<int, Groups>{};
+    auto opportunities = std::array<int, Kinds>{}; // B's decisions in states the two games share
+    auto changed = std::array<int, Kinds>{}; // of them, the ones that differ
+    auto later = std::array<int, Kinds>{}; // B's decisions after the games differed
+    auto anotherContract = 0;
+    auto total = 0;
+    const auto weight = 1.0 / (Seats * rotations);
+    const auto started = std::chrono::steady_clock::now();
+    for (auto n = 0; n < deals; ++n) {
+        const auto deal = dealCards(rng);
+        for (auto r = 0; r < rotations; ++r) {
+            const auto forehand = (n + r) % Seats;
+            const auto seed = static_cast<std::uint64_t>(n * rotations + r);
+            const auto reference = playDeal({armA, armA, armA}, deal, forehand, seed);
+            account(reference, -1, statsA, statsB);
+            for (auto s = 0uz; s < Seats; ++s) {
+                auto engines = std::array<Engine, Seats>{armA, armA, armA};
+                engines[s] = armB;
+                const auto game = playDeal(engines, deal, forehand, seed);
+                account(game, static_cast<int>(s), statsA, statsB);
+                const auto divergence = firstDivergence(reference, game);
+                auto group = 0uz;
+                auto end = game.decisions.size();
+                if (divergence) {
+                    const auto at = std::min(*divergence, game.decisions.size() - 1);
+                    const auto kind = static_cast<std::size_t>(game.decisions[at].kind);
+                    const auto isB = game.decisions[at].controller == static_cast<int>(s);
+                    group = (isB ? 1 : 1 + Kinds) + kind;
+                    end = at + 1;
+                    changed[kind] += isB ? 1 : 0;
+                    // B's decisions after the first difference, whoever made it, are in states the games don't share
+                    for (auto i = at + 1; i < game.decisions.size(); ++i) {
+                        later[static_cast<std::size_t>(game.decisions[i].kind)]
+                            += game.decisions[i].controller == static_cast<int>(s) ? 1 : 0;
+                    }
+                }
+                for (auto i = 0uz; i < end; ++i) {
+                    opportunities[static_cast<std::size_t>(game.decisions[i].kind)]
+                        += game.decisions[i].controller == static_cast<int>(s) ? 1 : 0;
+                }
+                ++games[group];
+                ++total;
+                anotherContract += game.contract != reference.contract ? 1 : 0;
+                perDeal[static_cast<std::size_t>(n)][group] += (game.values[s] - reference.values[s]) * weight;
+            }
+        }
+    }
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+
+    auto effects = std::vector<double>{};
+    for (const auto& groups : perDeal) { effects.push_back(std::accumulate(groups.begin(), groups.end(), 0.0)); }
+    const auto [mean, error] = estimate(effects);
+    fmt::print(
+        "arena-compare{}: B {} ({}) minus A {} ({}), {} mode, {}; {} deals x {} forehands x 3 seats = {} paired "
+        "games\n",
+        isAA ? " (A/A)" : "",
+        nameB,
+        describe(cardsB, othersB),
+        nameA,
+        describe(cardsA, othersA),
+        mode,
+        frozenIdentity(),
+        deals,
+        rotations,
+        total);
+    fmt::print(
+        "  B - A: {:+.3f} whists a deal (standard error {:.3f}, by deal); {} of {} games with another contract; "
+        "B seed shift {}; {:.0f} s\n",
+        mean,
+        error,
+        anotherContract,
+        total,
+        shift,
+        seconds);
+    fmt::print("  by the first decision at which a game differs from the all-A game (effects add up to the above):\n");
+    for (auto g = 0uz; g < Groups; ++g) {
+        if (games[g] == 0) { continue; }
+        auto part = std::vector<double>{};
+        for (const auto& groups : perDeal) { part.push_back(groups[g]); }
+        const auto [partMean, partError] = estimate(part);
+        fmt::print(
+            "    {:<18} {:>5} games ({:>5.1f}%): {:+.3f} (standard error {:.3f})\n",
+            groupName(g),
+            games[g],
+            100.0 * games[g] / std::max(1, total),
+            partMean,
+            partError);
+    }
+    fmt::print(
+        "  B's decisions in states both games share, and how many of them changed (the first change of a game);\n");
+    fmt::print("  'later': B's decisions in states already different, which no change is measured on\n");
+    for (auto k = 0uz; k < Kinds; ++k) {
+        fmt::print(
+            "    {:<8} {:>7} shared, {:>5} changed ({:>5.2f}%), {:>7} later\n",
+            KindNames[k],
+            opportunities[k],
+            changed[k],
+            100.0 * changed[k] / std::max(1, opportunities[k]),
+            later[k]);
+    }
+    fmt::print(
+        "  decisions of every game played, shared prefixes included; time of each decision (a bid may have had a "
+        "second more for a misère: not told apart, so only a bid past limit + 1 s counts as past its deadline):\n");
+    printArm("A", statsA);
+    printArm("B", statsB);
+
+    const auto illegalA = std::accumulate(statsA.illegal.begin(), statsA.illegal.end(), 0);
+    const auto illegalB = std::accumulate(statsB.illegal.begin(), statsB.illegal.end(), 0);
+    CHECK(illegalA == 0);
+    CHECK(illegalB == 0);
+    if (not isWall) {
+        // repeatable bots: in a state both games share, the A seats decide as they did in the all-A game, and a game
+        // that never differs has the score it had
+        auto otherSeats = 0;
+        for (auto g = 1 + Kinds; g < Groups; ++g) { otherSeats += games[g]; }
+        CHECK(otherSeats == 0);
+        auto unchanged = 0.0;
+        for (const auto& groups : perDeal) { unchanged += std::abs(groups[0]); }
+        CHECK(unchanged == 0.0);
+    }
 }
 
 } // namespace pref

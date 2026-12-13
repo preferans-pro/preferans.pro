@@ -9,7 +9,10 @@ if(NOT CLANG_FORMAT_PROGRAM)
 endif()
 
 set(FIND_SOURCES
-    "find ${PROJECT_SOURCE_DIR}/.. -type f \\( -iname \\*.cpp -o -iname \\*.hpp -o -iname \\*.h \\) -not -path '*build*' -not -path '*deps*' -not -path '*proto*' -not -path '*/.[!.]*'"
+    "find . -type f \\( -iname \\*.cpp -o -iname \\*.hpp -o -iname \\*.h \\) -not -path '*build*' -not -path '*deps*' -not -path '*proto*' -not -path '*/.[!.]*' -print0"
 )
 
-add_custom_target(clang-format VERBATIM COMMAND bash -c "${FIND_SOURCES} | xargs -n 1 ${CLANG_FORMAT_PROGRAM} -i")
+add_custom_target(clang-format
+    VERBATIM
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/.."
+    COMMAND bash -c "${FIND_SOURCES} | xargs -0 -r \"${CLANG_FORMAT_PROGRAM}\" -i")

@@ -2,6 +2,7 @@
 *.pb.h
 *_pb2.py
 .cache/
+.slim/deepwork/
 .pytest_cache/
 __pycache__/
 _generated/
