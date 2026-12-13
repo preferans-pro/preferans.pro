@@ -380,8 +380,7 @@ of the game.
   queued in `ctx().keyInputs`; raylib's `IsKeyPressed` loses keys between frames) and stops at a key of the form (Tab,
   Shift+Tab, Up, Down, Enter: `TextEdit::formKey`). `drawInputField` draws a field; a form without a focused field
   takes its keys with `takeFormKey()`. A field reads keys only when its window has the keyboard (`hasKeyboard(id)`);
-  while one has the focus, the main loop runs on `requestAnimationFrame`. The phrase typed at the table still uses
-  raygui's `GuiTextBox`.
+  while one has the focus, the main loop runs on `requestAnimationFrame`.
 - Windows: each one is a `WindowId` with one entry in `windowTable` (`client.cpp`: `isOpen`, `draw`, and optionally
   `rect`, `close` for Escape, `takesKeys`, `drag` by the title bar); a `static_assert` checks that every window has one.
   A window that opens goes on top. The mouse goes to the topmost open window under it, or to the scene when there is

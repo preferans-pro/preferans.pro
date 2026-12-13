@@ -1063,6 +1063,7 @@ namespace phrases_layout {
 struct PhrasesMenu {
     static constexpr auto windowBoxW = layout::DialogW;
     static constexpr auto ListViewW = windowBoxW - (layout::Pad + layout::PanelPad) * 2.f;
+    static constexpr auto MaxMessageLength = 31uz; // bytes of UTF-8
     static constexpr auto SendCooldownInSec = 10;
     bool isVisible{};
     bool isSendButtonActive = true;
@@ -8155,6 +8156,22 @@ auto surface(const r::Rectangle& box, float radius, Color fill, Color border = B
     const r::Rectangle& row, GameText text, bool& isOn, GameText onNote = GameText::None, bool isEnabled = true)
     -> bool;
 
+auto label(
+    const r::Rectangle& box,
+    const std::string& text,
+    const Color color,
+    const bool centered = false,
+    const r::Font& font = ctx().fontS,
+    const float fontScale = 1.f,
+    const float spacing = FontSpacing) -> void
+{
+    const auto size = fontSize(font) * fontScale;
+    const auto width = font.MeasureText(text, size, spacing).x;
+    const auto fit = std::min(1.f, box.width / std::max(1.f, width));
+    const auto x = centered ? box.x + (box.width - width * fit) * 0.5f : box.x;
+    font.DrawText(text, {x, box.y + (box.height - size * fit) * 0.5f}, size * fit, spacing * fit, color);
+}
+
 auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
 {
     // Keep the title straddling the top edge, like GuiGroupBox, and keep all the content offsets unchanged.
@@ -8895,10 +8912,14 @@ auto endKeyInputFrame() -> void
     };
 }
 
-// The name at the login: any character, as long as a name can be (users made with pref-cli aren't held to the rules)
-[[nodiscard]] auto isLoginNameCharacter(
-    const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) -> bool
-{ return ch >= U' ' and ch != 0x7F and std::size(text) + utf8Size(ch) <= MaxPlayerNameLength; }
+// A message or a login name (users made with pref-cli aren't held to the sign-up rules): any printable character
+// that fits in `maxSize` bytes of UTF-8.
+[[nodiscard]] auto textCharacters(const std::size_t maxSize)
+{
+    return [maxSize](const std::string_view text, [[maybe_unused]] const std::size_t at, const char32_t ch) {
+        return ch >= U' ' and ch != 0x7F and std::size(text) + utf8Size(ch) <= maxSize;
+    };
+}
 
 // The name at the sign-up: a letter first, a letter or a digit after it, a separator between two of them (or at the
 // end, being typed), as long as a name can be (`isValidPlayerName`)
@@ -9129,7 +9150,9 @@ auto drawInputField(
         field.typedAt = now;
     }
     if (std::empty(text)) {
-        font.DrawText(ctx().localizeText(placeholder), pos, fontSize, FontSpacing, fieldHintColor(ink, under));
+        // Fit even the longer hints (the search for a phrase) beside the cursor.
+        roundedWindowUi::label(
+            {pos.x + cursorW, rect.y, room, rect.height}, ctx().localizeText(placeholder), fieldHintColor(ink, under));
     } else {
         const auto visible = shown.substr(offset(first), offset(last) - offset(first));
         font.DrawText(visible, pos, fontSize, FontSpacing, ink);
@@ -9259,7 +9282,7 @@ auto drawLoginScreen() -> void
         if (not isKeyboard) { return std::nullopt; }
         if (not isEditing or ctx().isLoginPending) { return takeFormKey(); }
         if (activeField == LoginInputField::login) {
-            return editTextField(loginField, false, isLoginNameCharacter).formKey;
+            return editTextField(loginField, false, textCharacters(MaxPlayerNameLength)).formKey;
         }
         return editTextField(passwordField, true, passwordCharacters(MaxPasswordLength)).formKey;
     });
@@ -16772,92 +16795,8 @@ auto drawList(const r::Rectangle& box, const std::string& text, int& first, int&
     }
 }
 
-auto drawTextBox(
-    const r::Rectangle& box,
-    char* text,
-    const int size,
-    const bool isEditing,
-    const Color background,
-    const std::string& hint) -> void
-{
-    auto state = static_cast<GuiState>(GuiGetState());
-    if (state != STATE_DISABLED
-        and GuiGetStyle(TEXTBOX, TEXT_READONLY) == 0
-        and not GuiIsLocked()
-        and not guiControlExclusiveMode
-        and GuiGetStyle(DEFAULT, TEXT_WRAP_MODE) == TEXT_WRAP_NONE) {
-        if (isEditing) {
-            state = STATE_PRESSED;
-        } else if (CheckCollisionPointRec(guiMousePosition(), box)) {
-            state = STATE_FOCUSED;
-        }
-    }
-    const auto paint = controlPaint(TEXTBOX, state);
-    // Raygui only paints a fill in these two states; otherwise the panel shows through.
-    const auto fill = state == STATE_PRESSED or state == STATE_DISABLED ? paint.fill : BLANK;
-    const auto under = ColorAlphaBlend(background, fill, WHITE);
-    const auto ink = fieldTextColor(paint.text, under);
-    withGuiStyle(TEXTBOX, TEXT + state * 3, ColorToInt(ink), [&] { GuiTextBox(box, text, size, isEditing); });
-
-    const auto textBounds = GetTextBounds(TEXTBOX, box);
-    // Check after the editor has handled typing, so the hint never overlaps newly entered text.
-    if (text[0] == '\0' and not std::empty(hint)) {
-        const auto font = GuiGetFont();
-        const auto caretGap = 6.f;
-        const auto natural = getGuiTextSize();
-        const auto width = MeasureTextEx(font, hint.c_str(), natural, FontSpacing).x;
-        const auto hintSize = natural * std::min(1.f, (textBounds.width - caretGap) / width);
-        const auto height = MeasureTextEx(font, hint.c_str(), hintSize, FontSpacing).y;
-        DrawTextEx(
-            font,
-            hint.c_str(),
-            {textBounds.x + caretGap, textBounds.y + (textBounds.height - height) * 0.5f},
-            hintSize,
-            FontSpacing * hintSize / natural,
-            fieldHintColor(ink, under));
-    }
-
-    // Only repaint corners outside the text and caret insets. Raygui keeps its own editing and cursor drawing.
-    const auto left = textBounds.x - box.x;
-    const auto right = box.x + box.width - (textBounds.x + textBounds.width);
-    const auto radius
-        = static_cast<int>(std::min({9.f, left - 1.f, right - 1.f, (box.height - getGuiTextSize()) * 0.5f}));
-    const auto width = getStyle(TEXTBOX, BORDER_WIDTH);
-    if (radius < 2 or static_cast<float>(radius) <= width) { return; }
-    const auto x = static_cast<int>(box.x);
-    const auto y = static_cast<int>(box.y);
-    const auto w = static_cast<int>(box.width);
-    const auto h = static_cast<int>(box.height);
-    const auto raster
-        = r::Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
-    for (const auto cornerX : {x, x + w - radius}) {
-        for (const auto cornerY : {y, y + h - radius}) {
-            beginClip(cornerX, cornerY, radius, radius);
-            raster.Draw(background);
-            surface(raster, static_cast<float>(radius), fill, paint.border, width);
-            EndScissorMode();
-        }
-    }
-}
-
 auto panelSurface(const r::Rectangle& box, const Palette& palette) -> void
 { surface(box, 15.f, palette.background, palette.line); }
-
-auto label(
-    const r::Rectangle& box,
-    const std::string& text,
-    const Color color,
-    const bool centered = false,
-    const r::Font& font = ctx().fontS,
-    const float fontScale = 1.f,
-    const float spacing = FontSpacing) -> void
-{
-    const auto size = fontSize(font) * fontScale;
-    const auto width = font.MeasureText(text, size, spacing).x;
-    const auto fit = std::min(1.f, box.width / std::max(1.f, width));
-    const auto x = centered ? box.x + (box.width - width * fit) * 0.5f : box.x;
-    font.DrawText(text, {x, box.y + (box.height - size * fit) * 0.5f}, size * fit, spacing * fit, color);
-}
 
 [[nodiscard]] auto drawPanel(const r::Rectangle& box, const GameText heading, const Palette& palette) -> r::Rectangle
 {
@@ -17412,21 +17351,19 @@ auto drawPhrasesMenu() -> void
     static constexpr auto inset = Pad + PanelPad;
     const auto inputPos = r::Vector2{menu.windowBoxPos.x + inset, menu.windowBoxPos.y + HeaderH + inset};
     const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + inputH + Gap};
-    static auto input = std::string(32, '\0');
-    const auto typed = std::string_view{input.c_str()};
-    const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
-    const auto phrases = fuzzySearch(origPhrases, typed);
-    const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
-    static auto scrollIndex = -1;
+    static auto input = TextField{};
+    static auto scrollIndex = 0;
     static auto activeIndex = -1;
-    // A change of what is typed filters the list again, so the phrase selected before is no longer what it was: it is
-    // dropped, and SEND sends the typed text until a phrase is selected in the new list.
-    static auto lastTyped = std::string{};
-    if (typed != lastTyped) {
-        lastTyped = typed;
+    // Filter on this frame's edits. A selection in the old list no longer names the same phrase.
+    const auto hasKeys = hasKeyboard(WindowId::Phrases);
+    const auto edit = hasKeys ? editTextField(input, false, textCharacters(PhrasesMenu::MaxMessageLength)) : TextEdit{};
+    if (edit.isChanged) {
         activeIndex = -1;
+        scrollIndex = 0;
     }
-    const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
+    const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
+    const auto phrases = fuzzySearch(origPhrases, input.text);
+    const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
     const auto phrasesToShow = std::min(PhrasesMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
     const auto phrasesListViewH = phrases_layout::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
     // SEND under the panel, as wide as the window's content, as PROFILE in the settings
@@ -17443,27 +17380,12 @@ auto drawPhrasesMenu() -> void
         return;
     }
 
-    // Frame the editor and list together; raygui still owns editing, selection and scrolling.
+    // Frame the editor and list together.
     const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
     panelSurface(r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, panelH} + PanelPad, palette);
+    drawInputField(
+        {inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH}, input, false, hasKeys, GameText::PhrasesFieldHint);
     withGuiFont(ctx().fontS, [&] {
-        // what SEND sends: the selected phrase, or else what is typed, as a message of the player's own
-        const auto sendLabel = std::invoke([&] {
-            if (hasPhrase) { return GameText::SendPhrase; }
-            if (not std::empty(typed)) { return GameText::SendMessage; }
-            return GameText::Send;
-        });
-        const auto sendText
-            = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
-        // typed in while the window is the one on top that takes the keys
-        const auto inputBox = r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH};
-        drawTextBox(
-            inputBox,
-            std::data(input),
-            static_cast<int>(input.size()),
-            hasKeyboard(WindowId::Phrases),
-            palette.background,
-            ctx().localizeText(GameText::PhrasesFieldHint));
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             const auto previous = activeIndex;
             drawList(
@@ -17472,24 +17394,29 @@ auto drawPhrasesMenu() -> void
                 scrollIndex,
                 activeIndex);
             if (activeIndex != previous and not joinedPhrases.empty()) { playSound(UiSound::Select); }
-            withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
-                const auto sent = drawRoundedButtonInput(sendButton, sendText.c_str());
-                if (sent) {
-                    auto text
-                        = hasPhrase ? std::string{phrases[static_cast<std::size_t>(activeIndex)]} : std::string{typed};
-                    if (not std::empty(text) and sendSpeechBubble(text)) {
-                        playSound(UiSound::Send);
-                        menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
-                        std::ranges::fill(input, '\0');
-                        lastTyped.clear();
-                        activeIndex = -1;
-                        scrollIndex = 0;
-                        menu.isSendButtonActive = false;
-                        speechBubbleCooldown();
-                    }
-                }
-            });
         });
+        // what SEND sends: the selected phrase, or else what is typed, as a message of the player's own
+        const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
+        const auto sendLabel = std::invoke([&] {
+            if (hasPhrase) { return GameText::SendPhrase; }
+            if (not std::empty(input.text)) { return GameText::SendMessage; }
+            return GameText::Send;
+        });
+        const auto sendText
+            = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
+        const auto clicked = withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
+            return drawRoundedButtonInput(sendButton, sendText.c_str());
+        });
+        if (not menu.isSendButtonActive or (not clicked and edit.formKey != KeyInput::Kind::Enter)) { return; }
+        auto text = hasPhrase ? phrases[static_cast<std::size_t>(activeIndex)] : input.text;
+        if (std::empty(text) or not sendSpeechBubble(text)) { return; }
+        playSound(UiSound::Send);
+        menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
+        input.wipe();
+        activeIndex = -1;
+        scrollIndex = 0;
+        menu.isSendButtonActive = false;
+        speechBubbleCooldown();
     });
 }
 
@@ -20144,7 +20071,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              ctx().phrasesMenu.isVisible = false;
              return true;
          },
-     .takesKeys = true, // the text of a phrase is typed
+     .takesKeys = true, // search the phrases or type a message
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().phrasesMenu); }},
     {.id = WindowId::Settings,
      .isOpen = [] { return ctx().settingsMenu.isVisible; },
