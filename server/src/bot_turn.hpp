@@ -460,6 +460,26 @@ struct Turn {
         .value = action.declared};
 }
 
+// A fallback for a plain bid when no conditional talon estimate completed. The eventual declaration is chosen
+// from averages over all sampled layouts, never by maximizing on the hidden layout of an individual deal.
+// Going down three is available without knowing the talon or any of the hands.
+[[nodiscard]] inline auto fallbackPlainBidValue(const Forecast& forecast, const int rank, const int seat) -> double
+{
+    if (rank < 0
+        or rank >= static_cast<int>(std::size(BidOrder))
+        or not isPlainContract(BidOrder[static_cast<std::size_t>(rank)])) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    auto value = tuning.downThreeFloor != 0.0
+        ? threeDownValue(parseContract(BidOrder[static_cast<std::size_t>(rank)]), seat)
+        : -std::numeric_limits<double>::infinity();
+    for (auto r = rank; r < static_cast<int>(std::size(BidOrder)); ++r) {
+        const auto bid = BidOrder[static_cast<std::size_t>(r)];
+        if (isPlainContract(bid)) { value = std::max(value, forecast.value(parseContract(bid))); }
+    }
+    return value;
+}
+
 // The bot's decision, as the message a player would send
 [[nodiscard]] inline auto decideTurn(const Turn& turn) -> Message
 {
@@ -522,6 +542,7 @@ struct Turn {
             const auto someoneBid
                 = std::ranges::any_of(turn.bids, [](const auto& b) { return not b.empty() and b != PREF_PASS; });
             const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
+            const auto opening = tuning.openingPass != 0.0 and not someoneBid and not othersPassed;
             const auto contested = tuning.contestedPass != 0.0 ? contestedPass(turn.bids, turn.seat, turn.forehand)
                                                                : std::optional<ContestedPass>{};
             const auto isTrial = tuning.talonAuction != 0.0 and next >= 0;
@@ -530,6 +551,7 @@ struct Turn {
                 forecastBudget.deadline = turn.asked + (talonBudget.deadline - turn.asked) * 2 / 5;
             }
             auto pass = PassStats{};
+            auto openingStats = PassStats{};
             auto forecast = Forecast{};
             if (next >= 0) {
                 const auto scorePass = [&](const Layout& layout) {
@@ -546,24 +568,34 @@ struct Turn {
                     forecastBudget,
                     turn.seed,
                     allPassChance > 0.0,
-                    contested ? std::function<void(const Layout&)>{scorePass} : std::function<void(const Layout&)>{});
+                    contested ? std::function<void(const Layout&)>{scorePass} : std::function<void(const Layout&)>{},
+                    opening ? std::function<double(const Layout&, double)>{[&](const Layout& layout, double allPass) {
+                        return openingPassValue(
+                            turn.bids, turn.minBid, layout, turn.seat, turn.forehand, allPass, thisThreadSolver());
+                    }}
+                            : std::function<double(const Layout&, double)>{},
+                    opening ? std::function<void(double)>{[&](double value) { openingStats.add(value); }}
+                            : std::function<void(double)>{});
             } else if (contested) {
                 pass = forecastContestedPass(
                     *contested, turn.hand, turn.seat, turn.forehand, claims, talonBudget, turn.seed);
             }
-            const auto passValue
-                = contested ? pass.value() : allPassChance * forecast.allPass / std::max(1, forecast.samples);
+            const auto allPassValue = forecast.allPass / std::max(1, forecast.samples);
+            const auto passValue = contested                         ? pass.value()
+                : someoneBid                                         ? 0.0
+                : opening and openingStats.samples >= MinPassSamples ? openingStats.mean()
+                : opening ? openingFallback(turn.bids, turn.seat, allPassValue)
+                          : allPassChance * allPassValue;
             const auto planned = isTrial ? planAuction(turn, {next}, talonBudget) : std::optional<TalonEstimate>{};
             auto best = passValue;
             if (planned and planned->steps.front() > best) {
                 best = planned->steps.front();
                 choice = BidOrder[static_cast<std::size_t>(next)];
             }
-            for (auto r = std::max(next, 0); not planned and next >= 0 and r < static_cast<int>(std::size(BidOrder));
-                 ++r) {
-                const auto bid = BidOrder[static_cast<std::size_t>(r)];
-                if (isPlainContract(bid) and forecast.value(parseContract(bid)) > best) {
-                    best = forecast.value(parseContract(bid));
+            if (not planned and next >= 0) {
+                const auto value = fallbackPlainBidValue(forecast, next, turn.seat);
+                if (value > best) {
+                    best = value;
                     choice = BidOrder[static_cast<std::size_t>(next)];
                 }
             }

@@ -62,14 +62,25 @@ struct Tuning {
     double withoutMargin = 2.0; // the gain over the best bid with the talon that a bid without it must show
     double allPassChance = 0.5; // that a pass ends in an all-pass deal, when nobody has bid yet
     double contestedPass = 0.0; // the weight of what a pass is worth over another's bid (`PassStats`); 0: nothing
+    double openingPass = 0.0; // 1: model unanswered opponents in an opening pass; 0: fixed allPassChance
     double bidSlack = 2.5; // a bidder of a contract has the strength of its level less this
-    double declarerSlack = 1.5; // the declarer has the strength of the contract less this
+    double declarerSlack = 0.5; // the declarer has the strength of the contract less this (1.5 before the arena)
     double whistShift = 0.0; // added to the strength a defender needs to whist
     double miserExact = 1.0; // 0: a misère declarer's tricks counted only up to `MiserCap`, as the bots once did
     // The likelihood of a deal that breaks a claim of a bid or a declaration, against 1 for one that keeps to them all
     // (`sample`): about 1 in 200 is let through, so that no claim is a sure thing, which a bluff or a careless bid
     // would make wrong, without polluting rare strong declarations. 0 makes the claims hard, as the rejection once did.
     double claimFloor = 0.005;
+    // The changes of the layouts and the auction, each switchable so that the arena can measure it against `main` (0:
+    // the bots as before them, unless said otherwise). `uniformLayouts`: exact uniform layouts and `claimFloor` (0: the
+    // shuffled dealing and the hard rejection of 300 tries). `anyStrainClaims`: a bid tells strength in its suit (0)
+    // or in the best strain (1). `allPassForecast`: an all-pass deal in the forecast of a bid is valued by the solver capped at five
+    // tricks with the rest shared (0), by the rollout of three independent players (1), or by the solver uncapped (2);
+    // 1 by default. `downThreeFloor`: a plain bid is worth at least going down three (1 by default).
+    double uniformLayouts = 0.0;
+    double anyStrainClaims = 0.0;
+    double allPassForecast = 1.0;
+    double downThreeFloor = 1.0;
     // The trials of the talon (`bot_talon.hpp`), off by default: the bots decide as they did when these are 0.
     double talonAuction = 0.0; // 1: a bid is worth the best action after the talon, averaged over the talons
     double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
@@ -78,7 +89,7 @@ struct Tuning {
     double talonFinalists = 4.0; // the discards valued on all of them (at most `MaxTalonFinalists`)
     double allPassRollout = 0.0;
     double whistSequence = 0.0;
-    double whistLine = 0.0;
+    double whistLine = 0.0; // 1: extract one optimal defensive line from the warm search for two-whister settlement
     double openVoids = 0.0;
     double defenceLevels = 0.0;
     double defenceLastTrick = 3.0;
@@ -185,7 +196,7 @@ inline constexpr auto MaxClaimDraws = 400;
                  .trump = contract.trump,
                  .atLeast = contract.level - tuning.bidSlack,
                  .played = 0,
-                 .anyStrain = true});
+                 .anyStrain = tuning.anyStrainClaims != 0.0});
         }
     }
     return claims;
@@ -237,6 +248,53 @@ struct PlanKey {
 
 } // namespace detail
 
+// The dealing of `main`: the most constrained cards first, each to a slot with room for it, by chance in proportion to
+// that room (uniform when no card is constrained)
+[[nodiscard]] inline auto legacyDealAny(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
+{
+    auto need = std::array<int, 4>{};
+    for (auto s = 0uz; s < Seats; ++s) { need[s] = k.sizes[s] - count(k.known[s]); }
+    need[Rest] = k.restSize;
+    if (need[0] + need[1] + need[2] + need[3] != count(k.unknown)) { return std::nullopt; }
+    if (std::ranges::any_of(need, [](const int n) { return n < 0; })) { return std::nullopt; }
+    auto cards = std::vector<int>{};
+    for (auto c = k.unknown; c != 0; c &= c - 1) { cards.push_back(lowest(c)); }
+    const auto options = [&](const int card) {
+        auto n = 0;
+        for (auto s = 0uz; s < 4; ++s) { n += (k.excluded[s] & bit(card)) == 0 ? 1 : 0; }
+        return n;
+    };
+    for (auto attempt = 0; attempt < 64; ++attempt) {
+        std::ranges::shuffle(cards, rng);
+        std::ranges::stable_sort(cards, {}, options);
+        auto left = need;
+        auto result = Layout{k.known[0], k.known[1], k.known[2], 0};
+        auto ok = true;
+        for (const auto card : cards) {
+            auto room = 0;
+            for (auto s = 0uz; s < 4; ++s) {
+                if ((k.excluded[s] & bit(card)) == 0) { room += left[s]; }
+            }
+            if (room == 0) {
+                ok = false;
+                break;
+            }
+            auto pick = static_cast<int>(rng() % static_cast<std::uint64_t>(room));
+            for (auto s = 0uz; s < 4; ++s) {
+                if ((k.excluded[s] & bit(card)) != 0) { continue; }
+                if (pick < left[s]) {
+                    result[s] |= bit(card);
+                    --left[s];
+                    break;
+                }
+                pick -= left[s];
+            }
+        }
+        if (ok) { return result; }
+    }
+    return std::nullopt;
+}
+
 // The number of layouts that agree with the hard facts of `k` (the claims aside)
 [[nodiscard]] inline auto layoutCount(const Knowledge& k) -> std::uint64_t
 { return detail::layoutPlan(k).layouts(); }
@@ -245,6 +303,7 @@ struct PlanKey {
 // other: the most constrained cards first, each to a slot by chance in proportion to the layouts that leaves
 [[nodiscard]] inline auto dealAny(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
 {
+    if (tuning.uniformLayouts == 0.0) { return legacyDealAny(k, rng); }
     const auto& plan = detail::layoutPlan(k);
     if (not plan.feasible()) { return std::nullopt; }
     return detail::dealPlan(plan, k, rng);
@@ -256,6 +315,27 @@ struct PlanKey {
 [[nodiscard]] inline auto sample(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
 {
     ++samplingStats.calls;
+    if (tuning.uniformLayouts == 0.0) {
+        // `main`: a few hundred tries for a deal that keeps to the claims, else the last one
+        auto layout = legacyDealAny(k, rng);
+        if (not layout) {
+            ++samplingStats.infeasible;
+            return layout;
+        }
+        ++samplingStats.draws;
+        for (auto attempt = 0; not std::empty(k.claims) and attempt < 300; ++attempt) {
+            const auto all = std::ranges::all_of(
+                k.claims, [&](const Claim& c) { return keeps(c, (*layout)[static_cast<std::size_t>(c.seat)]); });
+            if (all) { break; }
+            auto next = legacyDealAny(k, rng);
+            if (not next) { break; }
+            ++samplingStats.draws;
+            layout = next;
+            if (attempt == 299) { ++samplingStats.exhausted; }
+        }
+        ++samplingStats.kept;
+        return layout;
+    }
     const auto& plan = detail::layoutPlan(k);
     if (not plan.feasible()) {
         ++samplingStats.infeasible;
@@ -546,8 +626,8 @@ inline constexpr auto Trumps = std::array{0, 1, 2, 3, NoSuit};
     const Contract contract, const int seat, const Layout& layout, const int tricks) -> double
 { return declaredValues(contract, seat, layout, tricks)[static_cast<std::size_t>(seat)]; }
 
-// What the plain contracts are worth to a bidder, and an all-pass deal, from its ten cards, with the talon and the
-// other hands sampled and each deal played out exactly: the average values over the deals
+// What the plain contracts and an all-pass deal are worth to a bidder, with the talon and the other hands sampled.
+// Contracts use the solver; all-pass uses a cheap individual-play rollout. Both are estimates over sampled deals.
 struct Forecast {
     std::array<std::array<double, 5>, 5> contracts{}; // [level - 6][the index of the trump in `Trumps`]
     double allPass{};
@@ -573,7 +653,9 @@ struct Forecast {
     const Budget& budget,
     const std::uint64_t seed,
     const bool allPass = true,
-    const std::function<void(const Layout&)>& perDeal = {}) -> Forecast
+    const std::function<void(const Layout&)>& perDeal = {},
+    const std::function<double(const Layout&, double)>& opening = {},
+    const std::function<void(double)>& commitOpening = {}) -> Forecast
 {
     auto forecast = Forecast{};
     auto knowledge = Knowledge{};
@@ -590,6 +672,7 @@ struct Forecast {
         const auto layout = sample(knowledge, rng);
         if (not layout) { break; }
         auto accumulated = forecast;
+        auto openingValue = std::optional<double>{};
         const auto completed = solveWithin(solver, budget, [&] {
             const auto twelve = hand | (*layout)[Rest];
             auto start = SolverPosition{};
@@ -614,13 +697,16 @@ struct Forecast {
                 const auto talon = (*layout)[Rest];
                 const auto first = lowFirst ? lowest(talon) : highest(talon);
                 const auto second = lowest(talon & ~bit(first));
-                accumulated.allPass += forecastAllPass(solver, *layout, first, second, forehand, passRound, seat);
+                const auto value = forecastAllPass(solver, *layout, first, second, forehand, passRound, seat);
+                accumulated.allPass += value;
+                if (opening) { openingValue = opening(*layout, value); }
             }
             // Last: a cancelled evaluation must not update the pass statistics on its own.
             if (perDeal) { perDeal(*layout); }
             return true;
         });
         if (not completed) { break; }
+        if (openingValue and commitOpening) { commitOpening(*openingValue); }
         forecast = accumulated;
         ++forecast.samples;
     }

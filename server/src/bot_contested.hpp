@@ -144,6 +144,58 @@ inline constexpr auto RaiseMargin = 1.5;
     return declaredValues(contract, pass.bidder, layout, tricks)[static_cast<std::size_t>(seat)];
 }
 
+// Guarded opening approximation: opponents who have not answered are visited in auction order. The first whose
+// ten-card strength meets the public minimum is assumed to bid that minimum; later raises and misères are not modeled.
+// No opponent's answer or declaration is chosen using a defender's hand. This is a heuristic, not an auction proof.
+template<typename WillBid>
+[[nodiscard]] inline auto openingBidder(const std::array<std::string, Seats>& bids, const int seat, WillBid willBid)
+    -> int
+{
+    for (auto n = 1; n < Seats; ++n) {
+        const auto other = (seat + n) % Seats;
+        if (bids[static_cast<std::size_t>(other)].empty() and willBid(other)) { return other; }
+    }
+    return -1;
+}
+
+[[nodiscard]] inline auto openingPassValue(
+    const std::array<std::string, Seats>& bids,
+    const std::string_view minBid,
+    const Layout& layout,
+    const int seat,
+    const int forehand,
+    const double allPass,
+    Solver& solver) -> double
+{
+    const auto bid
+        = minBid == PREF_SEVEN ? std::string_view{PREF_SEVEN PREF_SPADE} : std::string_view{PREF_SIX PREF_SPADE};
+    const auto level = parseContract(bid).level;
+    const auto bidder = openingBidder(bids, seat, [&](const int other) {
+        return std::ranges::any_of(Trumps, [&](const int trump) {
+            return strength(layout[static_cast<std::size_t>(other)], trump) >= level - tuning.bidSlack;
+        });
+    });
+    if (bidder < 0) { return allPass; }
+    auto virtualBids = bids;
+    virtualBids[static_cast<std::size_t>(seat)] = PREF_PASS;
+    virtualBids[static_cast<std::size_t>(bidder)] = bid;
+    const auto pass = contestedPass(virtualBids, seat, forehand);
+    if (not pass) { return allPass; }
+    return contestedPassValue(*pass, layout, seat, forehand, solver).value_or(0.0);
+}
+
+// Before enough complete paired continuations, leave the defending branch neutral and discount the all-pass branch
+// once per unanswered opponent. This fallback is deliberately crude and does not claim a calibrated probability.
+[[nodiscard]] inline auto openingFallback(
+    const std::array<std::string, Seats>& bids, const int seat, const double allPass) -> double
+{
+    auto value = allPass;
+    for (auto s = 0; s < Seats; ++s) {
+        if (s != seat and bids[static_cast<std::size_t>(s)].empty()) { value *= tuning.allPassChance; }
+    }
+    return value;
+}
+
 // The fewest deals a pass is trusted on: of a misère bid few hands qualify (`bidsLikeThis`)
 inline constexpr auto MinPassSamples = 4;
 

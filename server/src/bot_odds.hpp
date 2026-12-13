@@ -216,6 +216,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     auto passValueSum = 0.0;
     auto passOkCount = 0;
     auto contestedStats = PassStats{};
+    auto openingStats = PassStats{};
     auto samples = 0;
 
     while (not budget.isOver(samples)) {
@@ -286,6 +287,12 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
             const auto val = forecastAllPass(solver, *layout, first, second, turn.forehand, round, turn.seat);
             passValueSum += val;
             if (val >= 0.0) { ++passOkCount; }
+            if (tuning.openingPass != 0.0 and not othersPassed) {
+                const auto continued = solveWithin(solver, budget, [&] {
+                    return openingPassValue(turn.bids, turn.minBid, *layout, turn.seat, turn.forehand, val, solver);
+                });
+                if (continued) { openingStats.add(*continued); }
+            }
         } else if (contested) {
             if (const auto val = contestedPassValue(*contested, *layout, turn.seat, turn.forehand, solver)) {
                 contestedStats.add(*val);
@@ -322,6 +329,9 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     }
 
     auto expectedValues = std::vector<double>{};
+    auto plainForecast = Forecast{};
+    plainForecast.contracts = plainValues;
+    plainForecast.samples = samples;
     for (auto i = 0uz; i < legalPlain.size(); ++i) {
         const auto bid = legalPlain[i];
         const auto c = parseContract(bid);
@@ -329,9 +339,9 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
         const auto l = static_cast<std::size_t>(c.level - 6);
         addOption(odds, bid, roundPercent(plainMakes[l][t], samples), false);
         expectedValues.push_back(
-            auction           ? auction->steps[i]
-                : samples > 0 ? plainValues[l][t] / static_cast<double>(samples)
-                              : 0.0);
+            auction                            ? auction->steps[i]
+                : tuning.downThreeFloor != 0.0 ? fallbackPlainBidValue(plainForecast, bidRank(bid), turn.seat)
+                                               : plainValues[l][t] / static_cast<double>(samples));
     }
     if (canMiser) {
         addOption(odds, PREF_MISER, roundPercent(miserMakes, samples), false);
@@ -352,10 +362,14 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     }
 
     const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
+    const auto opening = tuning.openingPass != 0.0 and not someoneBid and not othersPassed;
+    const auto allPassValue = passValueSum / static_cast<double>(samples);
     // a contested pass is worth its mean in the deals (as the bot's); an auction that ends on our own bid, nothing
-    const auto passVal = contested ? contestedStats.value()
-        : someoneBid               ? 0.0
-                                   : allPassChance * passValueSum / static_cast<double>(samples);
+    const auto passVal = contested                           ? contestedStats.value()
+        : someoneBid                                         ? 0.0
+        : opening and openingStats.samples >= MinPassSamples ? openingStats.mean()
+        : opening                                            ? openingFallback(turn.bids, turn.seat, allPassValue)
+                                                             : allPassChance * allPassValue;
     addOption(
         odds,
         PREF_PASS,

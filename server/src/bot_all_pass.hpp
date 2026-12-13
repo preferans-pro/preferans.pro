@@ -303,9 +303,11 @@ inline constexpr auto AllPassExactCards = 4;
     return candidates[static_cast<std::size_t>(std::ranges::max_element(scores) - scores.begin())];
 }
 
-// What an all-pass deal is worth to `seat`, on a sampled `layout` whose talon cards turn up as `first` and `second`,
-// with `forehand` to lead: the three hands' tricks played out (`Tuning::allPassRollout`; before it, the solver with the
-// others against `seat`, its tricks counted to five and the rest shared evenly) and settled together.
+// What an all-pass deal is worth to `seat` in the forecast of a bid, on a sampled `layout` whose talon cards turn up as
+// `first` and `second`, with `forehand` to lead (`Tuning::allPassForecast`): the solver with the others against `seat`,
+// its tricks counted to five and the rest shared evenly (0, as on `main`); the cheap rollout of three independent
+// players settling every seat's tricks (1); the same solver uncapped, the rest shared evenly (2). The live card play
+// (`allPassRollout`) is separate.
 [[nodiscard]] inline auto forecastAllPass(
     Solver& solver,
     const Layout& layout,
@@ -316,8 +318,7 @@ inline constexpr auto AllPassExactCards = 4;
     const int seat) -> double
 {
     const auto stake = std::max(1, round);
-    auto tricks = std::array<int, Seats>{};
-    if (tuning.allPassRollout != 0.0) {
+    if (tuning.allPassForecast == 1.0) {
         auto deal = AllPassDeal{};
         for (auto s = 0uz; s < Seats; ++s) { deal.hands[s] = layout[s]; }
         deal.seat = forehand;
@@ -327,6 +328,7 @@ inline constexpr auto AllPassExactCards = 4;
         deal.out = bit(first);
         deal.talon = {first, second};
         tricks = rolloutAllPass(deal);
+    auto tricks = std::array<int, Seats>{};
     } else {
         const auto me = 1U << static_cast<unsigned>(seat);
         auto rules = SolverRules{
@@ -341,7 +343,7 @@ inline constexpr auto AllPassExactCards = 4;
         position.seat = forehand;
         position.lead = suitOf(first);
         solver.reset(rules);
-        const auto t = solver.solve(position, 5);
+        const auto t = solver.solve(position, tuning.allPassForecast == 2.0 ? Tricks : 5);
         const auto mine = static_cast<std::size_t>(seat);
         tricks[mine] = t;
         tricks[(mine + 1) % Seats] = (Tricks - t + 1) / 2;

@@ -335,6 +335,9 @@ struct TuningScope {
 
 TEST_CASE("the bots deal the unseen cards exactly uniformly over what is possible", "[bot]")
 {
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.uniformLayouts = 1.0;
     SECTION("an asymmetric tiny deal has the layouts counted by hand, each as likely")
     {
         // five cards: seat 1 takes two and has no clubs, seat 2 takes two, the rest takes one and has no spade
@@ -473,6 +476,10 @@ TEST_CASE("the bots deal the unseen cards exactly uniformly over what is possibl
 
 TEST_CASE("the claims of the bots weigh the layouts, and are observable", "[bot]")
 {
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.uniformLayouts = 1.0;
+    tuning.anyStrainClaims = 1.0;
     // six cards, seat 1 takes three: it has the ace of spades in 10 of the 20 layouts, and only then the strength of 1
     auto k = Knowledge{};
     k.sizes = {0, 3, 3};
@@ -1419,15 +1426,16 @@ TEST_CASE("a double whist is settled by the tricks of each defender", "[bot]")
              "ace_of_hearts",
              "ace_of_diamonds",
              "king_of_diamonds"});
+        CHECK(Tuning{}.whistLine == 0.0);
         const auto forecastOf
             = [&] { return forecastDefence(hand, 1, 0, 0, six, 0, Budget{.maxSamples = 4, .minSamples = 4}, 7); };
         const auto off = forecastOf();
-        REQUIRE(std::size(off.samples) == 4);
-        for (const auto& s : off.samples) { CHECK_FALSE(s.line); }
         auto scope = TuningScope{};
         tuning.whistLine = 1.0;
         const auto on = forecastOf();
         REQUIRE(std::size(on.samples) == 4);
+        REQUIRE(std::size(off.samples) == 4);
+        for (const auto& s : off.samples) { CHECK_FALSE(s.line); }
         for (auto i = 0uz; i < std::size(on.samples); ++i) {
             const auto& s = on.samples[i];
             CHECK(s.declarerTricks == off.samples[i].declarerTricks); // the same deals, the same exact play
@@ -2913,6 +2921,10 @@ namespace {
 
 TEST_CASE("a pass over another's bid scores the opponent's own legal final declaration", "[bot][odds]")
 {
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.uniformLayouts = 1.0;
+    tuning.anyStrainClaims = 1.0;
     auto restore = TuningScope{};
     tuning.contestedPass = 1.0;
     const auto findPass = [](const DecisionOdds& odds) -> const DecisionOddsOption* {
@@ -3449,6 +3461,121 @@ TEST_CASE("a bid is valued as the best action after the talon, averaged over the
     }
 }
 
+TEST_CASE("an opening pass visits unanswered seats in order", "[bot][auction]")
+{
+    const auto saysYes = [](int) { return true; };
+    const auto saysNo = [](int) { return false; };
+    // The player on lead has two unanswered opponents, the second player has one, and the last has none.
+    CHECK(openingBidder({"", "", ""}, 0, saysYes) == 1);
+    CHECK(openingBidder({PREF_PASS, "", ""}, 1, saysYes) == 2);
+    CHECK(openingBidder({PREF_PASS, PREF_PASS, ""}, 2, saysYes) == -1);
+    CHECK(openingBidder({"", "", ""}, 0, [](int s) { return s == 2; }) == 2);
+    CHECK(openingBidder({"", "", ""}, 0, saysNo) == -1);
+    const auto scope = TuningScope{};
+    tuning.allPassChance = 0.5;
+    CHECK(openingFallback({"", "", ""}, 0, -80.0) == Catch::Approx(-20.0));
+    CHECK(openingFallback({PREF_PASS, "", ""}, 1, -80.0) == Catch::Approx(-40.0));
+    CHECK(openingFallback({PREF_PASS, PREF_PASS, ""}, 2, -80.0) == Catch::Approx(-80.0));
+
+    // Verify openingPass = 1.0 runs cleanly in decideTurn on an unresolved opening and defaults to off.
+    CHECK(Tuning{}.openingPass == 0.0);
+    auto turn = Turn{};
+    turn.stage = GameStage::BIDDING;
+    turn.ids = {"p0", "p1", "p2"};
+    turn.seat = 0;
+    turn.forehand = 0;
+    turn.bids = {"", "", ""};
+    turn.passRound = 0;
+    turn.minBid = PREF_SIX;
+    turn.samples = 4;
+    turn.seed = 7;
+    turn.hand = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "7_of_spades",
+         "8_of_clubs",
+         "9_of_clubs",
+         "7_of_hearts",
+         "8_of_hearts",
+         "7_of_diamonds",
+         "8_of_diamonds",
+         "9_of_diamonds"});
+    tuning.openingPass = 1.0;
+    const auto msg = decideTurn(turn);
+    REQUIRE(msg.method() == "Bidding");
+    auto bidding = Bidding{};
+    REQUIRE(bidding.ParseFromString(msg.payload()));
+    CHECK((bidding.bid() == PREF_PASS or bidding.bid() == PREF_SIX PREF_SPADE));
+}
+
+TEST_CASE("an auction fallback includes the legal down-three action", "[bot][talon]")
+{
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.downThreeFloor = 1.0;
+    auto forecast = Forecast{};
+    forecast.samples = 1;
+    for (auto& level : forecast.contracts) { level.fill(-100.0); }
+    const auto six = bidRank(PREF_SIX PREF_SPADE);
+    const auto seven = bidRank(PREF_SEVEN);
+    const auto sixDown = threeDownValue(parseContract(PREF_SIX PREF_SPADE), 0);
+    const auto sevenDown = threeDownValue(parseContract(PREF_SEVEN), 0);
+    CHECK(fallbackPlainBidValue(forecast, six, 0) == Catch::Approx(sixDown));
+    CHECK(fallbackPlainBidValue(forecast, seven, 0) == Catch::Approx(sevenDown));
+    CHECK(fallbackPlainBidValue(forecast, six, 0) > sixDown - 1.0); // bid rather than a worse all-pass
+    CHECK(fallbackPlainBidValue(forecast, six, 0) < sixDown + 1.0); // pass rather than a better all-pass
+
+    // A losing declaration can still be better than conceding three; maximize only after averaging each contract.
+    forecast.contracts[0][0] = sixDown + 1.0;
+    CHECK(fallbackPlainBidValue(forecast, six, 0) >= sixDown + 1.0);
+    forecast.samples = 0;
+    CHECK(fallbackPlainBidValue(forecast, six, 0) == Catch::Approx(sixDown));
+    CHECK_FALSE(std::isfinite(fallbackPlainBidValue(forecast, -1, 0)));
+}
+
+TEST_CASE("default bidding uses the down-three floor against a worse all-pass", "[bot][talon][all-pass]")
+{
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.downThreeFloor = 1.0;
+    tuning.allPassForecast = 1.0;
+    auto restore = TuningScope{};
+    auto turn = Turn{};
+    turn.stage = GameStage::BIDDING;
+    turn.ids = {"p0", "p1", "p2"};
+    turn.seat = 2;
+    turn.forehand = 0;
+    turn.bids = {PREF_PASS, PREF_PASS, ""};
+    turn.passRound = 2;
+    turn.minBid = PREF_SEVEN;
+    turn.samples = 6;
+    turn.seed = 1;
+    turn.hand = cards(
+        {"king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "king_of_clubs",
+         "queen_of_clubs",
+         "jack_of_clubs",
+         "king_of_hearts",
+         "queen_of_hearts",
+         "king_of_diamonds",
+         "queen_of_diamonds"});
+    auto budget = Budget{};
+    budget.maxSamples = *turn.samples;
+    budget.minSamples = *turn.samples;
+    const auto claims = bidClaims(turn.bids, turn.seat);
+    const auto forecast = forecastBidding(turn.hand, turn.seat, turn.forehand, 3, claims, budget, turn.seed, true);
+    REQUIRE(forecast.samples == 6);
+    const auto downThree = threeDownValue(parseContract(PREF_SEVEN PREF_SPADE), turn.seat);
+    CHECK(forecast.allPass / forecast.samples < downThree);
+    const auto msg = decideTurn(turn);
+    REQUIRE(msg.method() == "Bidding");
+    auto bidding = Bidding{};
+    REQUIRE(bidding.ParseFromString(msg.payload()));
+    CHECK(bidding.bid() == PREF_SEVEN PREF_SPADE);
+}
+
 TEST_CASE("the talon trials are off until asked for, and decide as the helper values", "[bot][talon]")
 {
     CHECK(Tuning{}.talonAuction == 0.0);
@@ -3774,6 +3901,9 @@ TEST_CASE("an all-pass seat plays from its own hand and the table, whoever holds
 
 TEST_CASE("an all-pass forecast settles the tricks of every seat as they fall", "[bot][all-pass]")
 {
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.allPassForecast = 1.0;
     auto restore = TuningScope{};
     tuning.allPassRollout = 1.0;
     // Seat 0, forehand, holds the highest cards of every suit that the others have: it takes all ten tricks whatever
@@ -3815,19 +3945,132 @@ TEST_CASE("an all-pass forecast settles the tricks of every seat as they fall", 
         cards({"7_of_hearts", "7_of_diamonds"})};
     const auto first = encode("7_of_hearts");
     const auto second = encode("7_of_diamonds");
-    const auto expected = values(allPassOutcome(2, {10, 0, 0}));
     auto& solver = thisThreadSolver();
-    const auto saved = tuning;
-    for (auto seat = 0; seat < Seats; ++seat) {
-        // no cap of five tricks, no even split of the rest: both of the others have their zero
-        CHECK(
-            forecastAllPass(solver, layout, first, second, 0, 2, seat)
-            == Catch::Approx(expected[static_cast<std::size_t>(seat)]));
+    for (const auto enabled : {0.0, 1.0}) {
+        tuning.allPassRollout = enabled;
+        for (auto round = 1; round <= 3; ++round) {
+            const auto expected = values(allPassOutcome(round, {10, 0, 0}));
+            for (auto seat = 0; seat < Seats; ++seat) {
+                CHECK(
+                    forecastAllPass(solver, layout, first, second, 0, round, seat)
+                    == Catch::Approx(expected[static_cast<std::size_t>(seat)]));
+            }
+        }
     }
-    tuning.allPassRollout = 0.0; // the paranoid forecast of before counts five tricks and shares the rest
-    CHECK(forecastAllPass(solver, layout, first, second, 0, 2, 0) != Catch::Approx(expected[0]));
-    CHECK(forecastAllPass(solver, layout, first, second, 0, 2, 1) != Catch::Approx(expected[1]));
-    tuning = saved;
+}
+
+TEST_CASE("an all-pass forecast settles six-to-nine trick allocations without capping", "[bot][all-pass]")
+{
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.allPassForecast = 1.0;
+    auto restore = TuningScope{};
+    // Seat 0 holds 8 top cards across spades, clubs and hearts, plus two low diamonds.
+    // Seat 1 holds the ace and king of diamonds, plus low cards. Seat 2 holds the remaining middle cards.
+    const auto layout = Layout{
+        cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "ace_of_hearts",
+             "king_of_hearts",
+             "ace_of_diamonds",
+             "7_of_hearts",
+             "7_of_diamonds"}),
+        cards(
+            {"king_of_diamonds",
+             "queen_of_diamonds",
+             "7_of_spades",
+             "8_of_spades",
+             "7_of_clubs",
+             "8_of_clubs",
+             "8_of_hearts",
+             "9_of_hearts",
+             "8_of_diamonds",
+             "9_of_diamonds"}),
+        cards(
+            {"jack_of_spades",
+             "10_of_spades",
+             "9_of_spades",
+             "queen_of_clubs",
+             "jack_of_clubs",
+             "10_of_clubs",
+             "9_of_clubs",
+             "queen_of_hearts",
+             "jack_of_hearts",
+             "10_of_hearts"}),
+        cards({"jack_of_diamonds", "10_of_diamonds"})};
+    const auto first = encode("jack_of_diamonds");
+    const auto second = encode("10_of_diamonds");
+    auto deal = AllPassDeal{};
+    for (auto s = 0uz; s < Seats; ++s) { deal.hands[s] = layout[s]; }
+    deal.seat = 0;
+    deal.forehand = 0;
+    deal.round = 1;
+    deal.lead = suitOf(first);
+    deal.out = bit(first);
+    deal.talon = {first, second};
+    const auto tricks = rolloutAllPass(deal);
+    REQUIRE(tricks[0] >= 6);
+    REQUIRE(tricks[0] <= 9);
+    REQUIRE(tricks[0] + tricks[1] + tricks[2] == bot::Tricks);
+
+    auto& solver = thisThreadSolver();
+    for (const auto enabled : {0.0, 1.0}) {
+        tuning.allPassRollout = enabled;
+        for (auto round = 1; round <= 3; ++round) {
+            const auto expected = values(allPassOutcome(round, tricks));
+            for (auto seat = 0; seat < Seats; ++seat) {
+                CHECK(
+                    forecastAllPass(solver, layout, first, second, 0, round, seat)
+                    == Catch::Approx(expected[static_cast<std::size_t>(seat)]));
+            }
+        }
+    }
+}
+
+TEST_CASE("an uncapped all-pass loss flips bidding from pass to seven spades", "[bot][all-pass]")
+{
+    // a change measured against `main`: on for this test
+    auto features = TuningScope{};
+    tuning.allPassForecast = 1.0;
+    auto restore = TuningScope{};
+    auto turn = Turn{};
+    turn.stage = GameStage::BIDDING;
+    turn.ids = {"p0", "p1", "p2"};
+    turn.seat = 2;
+    turn.forehand = 0;
+    turn.bids = {PREF_PASS, PREF_PASS, ""};
+    turn.passRound = 2;
+    turn.minBid = PREF_SEVEN;
+    turn.samples = 4;
+    turn.seed = 1;
+    turn.hand = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "king_of_hearts",
+         "ace_of_diamonds",
+         "king_of_diamonds",
+         "queen_of_spades",
+         "queen_of_clubs"});
+    auto budget = Budget{};
+    budget.maxSamples = *turn.samples;
+    budget.minSamples = *turn.samples;
+    const auto claims = bidClaims(turn.bids, turn.seat);
+    const auto forecast = forecastBidding(turn.hand, turn.seat, turn.forehand, 3, claims, budget, turn.seed, true);
+    REQUIRE(forecast.samples == 4);
+    // The old five-trick cap had a worst possible round-3 loss of -50 whists.
+    CHECK(forecast.allPass / forecast.samples < -50.0);
+    const auto msg = decideTurn(turn);
+    REQUIRE(msg.method() == "Bidding");
+    auto bidding = Bidding{};
+    REQUIRE(bidding.ParseFromString(msg.payload()));
+    CHECK(bidding.bid() == PREF_SEVEN PREF_SPADE);
 }
 
 TEST_CASE("a bot plays an all-pass ending for itself, not against a coalition", "[bot][all-pass]")
