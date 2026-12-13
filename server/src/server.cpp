@@ -276,14 +276,14 @@ auto setNextDealTurn(Table& table) -> void
     std::unreachable();
 }
 
-[[nodiscard]] constexpr auto oneWhisterReqTricks(const ContractLevel level) noexcept -> int
+[[nodiscard]] constexpr auto oneWhisterReqTricks(const ContractLevel level, const bool isSecondWhister) noexcept -> int
 {
     using enum ContractLevel;
     switch (level) {
     case Six: return 2;
-    case Seven:
+    case Seven: return 1;
     case Eight: [[fallthrough]];
-    case Nine: return 1;
+    case Nine: return isSecondWhister ? 1 : 0;
     case Ten: [[fallthrough]];
     case Miser: return 0;
     };
@@ -1292,12 +1292,13 @@ auto updateScoreSheetForDeal(Table& table, const bool isDownThreeTricks) -> Scor
             .tricksTaken = declarerPlayer.tricksTaken,
             .isDownThreeTricks = isDownThreeTricks,
         };
+        const auto firstWhisterId = std::string{nextActivePlayerInTableOrder(table, declarerId)};
+        const auto secondWhisterId = std::string{nextActivePlayerInTableOrder(table, firstWhisterId)};
         auto whisters = std::vector<Whister>{};
-        for (const auto& passerPlayer : getTwoPassers(table)) {
+        for (const auto& id : {firstWhisterId, secondWhisterId}) {
+            const auto& passerPlayer = table.player(id);
             whisters.emplace_back(
-                passerPlayer.get().id,
-                makeWhistingChoice(passerPlayer.get().whistingChoice),
-                passerPlayer.get().tricksTaken);
+                passerPlayer.id, makeWhistingChoice(passerPlayer.whistingChoice), passerPlayer.tricksTaken);
         }
         for (const auto& [id, entry] : calculateDealScore(table.scoreSheet, declarer, whisters, dealerId(table))) {
             table.scoreSheet[id].dump.push_back(entry.dump);
@@ -4684,7 +4685,10 @@ auto Server::shutdown() -> task<>
         return declarerScore;
     };
 
-    const auto makeWhisterScore = [&](const Whister& w) {
+    const auto bothWhist = rng::all_of(whisters, equalTo(WhistingChoice::Whist), &Whister::choice);
+    const auto combinedDeficit = deficit(twoWhistersReqTricks, whistersTakenTricks);
+
+    const auto makeWhisterScore = [&](const Whister& w, const bool isSecondWhister) {
         auto whisterScore = DealScoreEntry{};
         if (declarer.contractLevel == ContractLevel::Miser
             or declarer.contractLevel == ContractLevel::Ten
@@ -4696,11 +4700,11 @@ auto Server::shutdown() -> task<>
                 ? whistersTakenTricks
                 : w.tricksTaken;
             addWhists(whisterScore, declarer.id, effectiveTricksTaken * contractPrice);
-            if (deficit(twoWhistersReqTricks, whistersTakenTricks) > 0) {
-                const auto reqTricks = rng::all_of(whisters, equalTo(WhistingChoice::Whist), &Whister::choice)
-                    ? oneWhisterReqTricks(declarer.contractLevel)
-                    : twoWhistersReqTricks;
-                whisterScore.dump += deficit(reqTricks, effectiveTricksTaken) * contractPrice;
+            if (combinedDeficit > 0) {
+                const auto reqTricks
+                    = bothWhist ? oneWhisterReqTricks(declarer.contractLevel, isSecondWhister) : twoWhistersReqTricks;
+                whisterScore.dump
+                    += std::min(deficit(reqTricks, effectiveTricksTaken), combinedDeficit) * contractPrice;
             }
         } else if (w.choice == WhistingChoice::HalfWhist) {
             addWhists(
@@ -4717,11 +4721,11 @@ auto Server::shutdown() -> task<>
     result.at(declarer.id).dump = declarerScore.dump;
     result.at(declarer.id).whists = declarerScore.whists;
 
-    const auto w1Score = makeWhisterScore(w1);
+    const auto w1Score = makeWhisterScore(w1, false);
     result.at(w1.id).dump = w1Score.dump;
     result.at(w1.id).whists = w1Score.whists;
 
-    const auto w2Score = makeWhisterScore(w2);
+    const auto w2Score = makeWhisterScore(w2, true);
     result.at(w2.id).dump = w2Score.dump;
     result.at(w2.id).whists = w2Score.whists;
 

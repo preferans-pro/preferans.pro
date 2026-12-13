@@ -619,7 +619,9 @@ struct Beat {
     std::string_view trump,
     CardNameView talonCard = {},
     const std::optional<Player::Id>& dealerId = std::nullopt) -> Player::Id;
-// `scoreSheet` is the score of the game before the deal
+// `scoreSheet` is the score of the game before the deal. `whisters` must be in clockwise whisting order after
+// `declarer`
+// (`whisters[0]` first, `whisters[1]` second).
 [[nodiscard]] auto calculateDealScore(
     const ScoreSheet& scoreSheet,
     const Declarer& declarer,

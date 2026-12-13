@@ -12591,6 +12591,298 @@ TEST_CASE("four-player gameplay: sitting on the talon")
     }
 }
 
+TEST_CASE("both-whist penalty rules in live deals", "[lobby]")
+{
+    auto test = TestServer{};
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-both-whist-rules-{}", ::getpid());
+    fs::create_directories(dir);
+    auto cleanup = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+    test.server.shared.store.path = dir / "game.db";
+    test.server.shared.saveDelay = 0ms;
+    REQUIRE(storeGameData(test.server.shared.store.path, data));
+
+    auto& anna = test.auth("anna");
+    auto& boris = test.auth("boris");
+    auto& clara = test.auth("clara");
+    test.join(anna, boris);
+    test.join(anna, clara);
+    const auto table = test.tableOf("anna");
+    test.readyCheck({&anna, &boris, &clara});
+
+    auto byId = [&](const PlayerId& id) -> Client& {
+        for (auto* c : {&anna, &boris, &clara}) {
+            if (c->id == id) { return *c; }
+        }
+        FAIL("unknown player id " << id);
+        return anna;
+    };
+
+    const auto order = table->tableOrder;
+    REQUIRE(order.size() == 3);
+
+    SECTION("six-trick both-whist 7-3-0 charges 2 dump to zero-trick defender")
+    {
+        const auto fh = table->forehandId;
+        const auto fhIdx = static_cast<std::size_t>(rng::find(order, fh) - order.begin());
+        const auto& p1 = order[(fhIdx + 1) % 3];
+        const auto& p2 = order[(fhIdx + 2) % 3];
+
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            table->player(fh).hand
+                = {"ace_of_spades",
+                   "king_of_spades",
+                   "queen_of_spades",
+                   "jack_of_spades",
+                   "10_of_spades",
+                   "ace_of_hearts",
+                   "king_of_hearts",
+                   "7_of_diamonds",
+                   "8_of_diamonds",
+                   "9_of_diamonds"};
+            table->player(p1).hand
+                = {"9_of_spades",
+                   "8_of_spades",
+                   "7_of_spades",
+                   "queen_of_hearts",
+                   "jack_of_hearts",
+                   "ace_of_diamonds",
+                   "king_of_diamonds",
+                   "queen_of_diamonds",
+                   "ace_of_clubs",
+                   "king_of_clubs"};
+            table->player(p2).hand
+                = {"10_of_hearts",
+                   "9_of_hearts",
+                   "8_of_hearts",
+                   "7_of_hearts",
+                   "jack_of_diamonds",
+                   "10_of_diamonds",
+                   "queen_of_clubs",
+                   "jack_of_clubs",
+                   "10_of_clubs",
+                   "9_of_clubs"};
+            table->talon.cards = {"8_of_clubs", "7_of_clubs"};
+            co_return;
+        }()));
+
+        test.send(byId(fh), makeBidding(fh, PREF_SIX PREF_SPADE));
+        test.send(byId(p1), makeBidding(p1, PREF_PASS));
+        test.send(byId(p2), makeBidding(p2, PREF_PASS));
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.add_cards("8_of_clubs");
+        discard.add_cards("7_of_clubs");
+        discard.set_bid(PREF_SIX PREF_SPADE);
+        test.send(byId(fh), discard);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        const auto tricks = std::vector<std::array<CardName, 3>>{
+            {"ace_of_spades", "7_of_spades", "9_of_clubs"},
+            {"king_of_spades", "8_of_spades", "10_of_clubs"},
+            {"queen_of_spades", "9_of_spades", "jack_of_clubs"},
+            {"jack_of_spades", "king_of_clubs", "queen_of_clubs"},
+            {"10_of_spades", "ace_of_clubs", "7_of_hearts"},
+            {"ace_of_hearts", "jack_of_hearts", "8_of_hearts"},
+            {"king_of_hearts", "queen_of_hearts", "9_of_hearts"},
+            {"7_of_diamonds", "ace_of_diamonds", "10_of_diamonds"},
+            {"king_of_diamonds", "jack_of_diamonds", "8_of_diamonds"},
+            {"queen_of_diamonds", "10_of_hearts", "9_of_diamonds"},
+        };
+        for (const auto& trick : tricks) {
+            for (const auto& card : trick) {
+                const auto turn = PlayerId{table->whoseTurnId()};
+                REQUIRE(table->player(turn).hand.contains(card));
+                test.send(byId(turn), makePlayCard(turn, card));
+            }
+        }
+
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        const auto& last = finished.back().last_deal_score_sheet();
+        CHECK(last.at(fh).pool().values(0) == 2);
+        CHECK(last.at(fh).dump().values(0) == 0);
+        CHECK(last.at(p1).dump().values(0) == 0);
+        CHECK(last.at(p1).whists().at(fh).values(0) == 6);
+        CHECK(last.at(p2).dump().values(0) == 2);
+        CHECK_FALSE(last.at(p2).whists().contains(fh));
+
+        const auto& lastMmr = finished.back().last_deal_mmr();
+        CHECK(lastMmr.at(fh) == 15);
+        CHECK(lastMmr.at(p1) == 6);
+        CHECK(lastMmr.at(p2) == -21);
+
+        test.run(test.server.shared.flush());
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        REQUIRE(game->deals_size() == 1);
+        const auto& scores = game->deals(0).scores();
+        CHECK(scores.at(fh).pool() == 2);
+        CHECK(scores.at(fh).mmr() == 15);
+        CHECK(scores.at(p1).dump() == 0);
+        CHECK(scores.at(p1).whists() == 6);
+        CHECK(scores.at(p1).mmr() == 6);
+        CHECK(scores.at(p2).dump() == 2);
+        CHECK(scores.at(p2).mmr() == -21);
+    }
+
+    SECTION("eight-trick both-whist 10-0-0 penalizes only second whister in clockwise order")
+    {
+        // Pick declarer so the clockwise first whister has a lexicographically larger ID than the second whister,
+        // proving `updateScoreSheetForDeal` passes clockwise whister order rather than `std::map` key order.
+        auto declIdx = 0uz;
+        while (declIdx < 3 and order[(declIdx + 1) % 3] <= order[(declIdx + 2) % 3]) { ++declIdx; }
+        REQUIRE(declIdx < 3);
+
+        const auto& decl = order[declIdx];
+        const auto& firstWhister = order[(declIdx + 1) % 3];
+        const auto& secondWhister = order[(declIdx + 2) % 3];
+        REQUIRE(firstWhister > secondWhister);
+
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            table->player(decl).hand
+                = {"ace_of_spades",
+                   "king_of_spades",
+                   "queen_of_spades",
+                   "jack_of_spades",
+                   "10_of_spades",
+                   "9_of_spades",
+                   "8_of_spades",
+                   "7_of_spades",
+                   "ace_of_hearts",
+                   "ace_of_diamonds"};
+            table->player(firstWhister).hand
+                = {"king_of_hearts",
+                   "queen_of_hearts",
+                   "jack_of_hearts",
+                   "10_of_hearts",
+                   "9_of_hearts",
+                   "8_of_hearts",
+                   "king_of_diamonds",
+                   "queen_of_diamonds",
+                   "jack_of_diamonds",
+                   "10_of_diamonds"};
+            table->player(secondWhister).hand
+                = {"7_of_hearts",
+                   "9_of_diamonds",
+                   "8_of_diamonds",
+                   "ace_of_clubs",
+                   "king_of_clubs",
+                   "queen_of_clubs",
+                   "jack_of_clubs",
+                   "10_of_clubs",
+                   "9_of_clubs",
+                   "8_of_clubs"};
+            table->talon.cards = {"7_of_diamonds", "7_of_clubs"};
+            co_return;
+        }()));
+
+        for (auto step = 0; step < 3; ++step) {
+            const auto turn = PlayerId{table->whoseTurnId()};
+            test.send(
+                byId(turn),
+                makeBidding(turn, turn == decl ? std::string{PREF_EIGHT PREF_SPADE} : std::string{PREF_PASS}));
+        }
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        auto discard = makeFrom<DiscardTalon>(decl);
+        discard.add_cards("7_of_diamonds");
+        discard.add_cards("7_of_clubs");
+        discard.set_bid(PREF_EIGHT PREF_SPADE);
+        test.send(byId(decl), discard);
+
+        REQUIRE(table->stage == GameStage::WHISTING);
+        REQUIRE(table->whoseTurnId() == firstWhister);
+        auto w1 = makeFrom<Whisting>(firstWhister);
+        w1.set_choice(PREF_WHIST);
+        test.send(byId(firstWhister), w1);
+        REQUIRE(table->whoseTurnId() == secondWhister);
+        auto w2 = makeFrom<Whisting>(secondWhister);
+        w2.set_choice(PREF_WHIST);
+        test.send(byId(secondWhister), w2);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        const auto cardForTrick = [&](const PlayerId& id, const int trickIdx) -> CardName {
+            static const auto declCards = std::array<CardName, 10>{
+                "ace_of_hearts",
+                "ace_of_spades",
+                "king_of_spades",
+                "queen_of_spades",
+                "jack_of_spades",
+                "10_of_spades",
+                "9_of_spades",
+                "8_of_spades",
+                "7_of_spades",
+                "ace_of_diamonds"};
+            static const auto w1Cards = std::array<CardName, 10>{
+                "8_of_hearts",
+                "king_of_hearts",
+                "queen_of_hearts",
+                "jack_of_hearts",
+                "10_of_hearts",
+                "9_of_hearts",
+                "king_of_diamonds",
+                "queen_of_diamonds",
+                "jack_of_diamonds",
+                "10_of_diamonds"};
+            static const auto w2Cards = std::array<CardName, 10>{
+                "7_of_hearts",
+                "9_of_diamonds",
+                "8_of_diamonds",
+                "ace_of_clubs",
+                "king_of_clubs",
+                "queen_of_clubs",
+                "jack_of_clubs",
+                "10_of_clubs",
+                "9_of_clubs",
+                "8_of_clubs"};
+            const auto i = static_cast<std::size_t>(trickIdx);
+            if (id == decl) { return declCards[i]; }
+            if (id == firstWhister) { return w1Cards[i]; }
+            REQUIRE(id == secondWhister);
+            return w2Cards[i];
+        };
+
+        for (auto trickIdx = 0; trickIdx < 10; ++trickIdx) {
+            for (auto playIdx = 0; playIdx < 3; ++playIdx) {
+                const auto turn = PlayerId{table->whoseTurnId()};
+                const auto card = cardForTrick(turn, trickIdx);
+                REQUIRE(table->player(turn).hand.contains(card));
+                test.send(byId(turn), makePlayCard(turn, card));
+            }
+        }
+
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE_FALSE(finished.empty());
+        const auto& last = finished.back().last_deal_score_sheet();
+        CHECK(last.at(decl).pool().values(0) == 6);
+        CHECK(last.at(decl).dump().values(0) == 0);
+        CHECK(last.at(firstWhister).dump().values(0) == 0);
+        CHECK(last.at(secondWhister).dump().values(0) == 6);
+
+        const auto& lastMmr = finished.back().last_deal_mmr();
+        CHECK(lastMmr.at(decl) == 60);
+        CHECK(lastMmr.at(firstWhister) == 0);
+        CHECK(lastMmr.at(secondWhister) == -60);
+
+        test.run(test.server.shared.flush());
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        REQUIRE(game->deals_size() == 1);
+        const auto& scores = game->deals(0).scores();
+        CHECK(scores.at(decl).pool() == 6);
+        CHECK(scores.at(firstWhister).dump() == 0);
+        CHECK(scores.at(firstWhister).mmr() == 0);
+        CHECK(scores.at(secondWhister).dump() == 6);
+        CHECK(scores.at(secondWhister).mmr() == -60);
+    }
+}
+
 TEST_CASE("closed play rejects offers", "[lobby]")
 {
     auto test = TestServer{};

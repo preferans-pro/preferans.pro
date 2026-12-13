@@ -829,12 +829,23 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     const auto isMiser = contract.level == Miser;
     const auto isDeclarer = not isAllPass and play.seat == play.stakes.declarer;
     const auto isWhister = not isAllPass and not isDeclarer and play.stakes.whist[mySeat] == Whist::Whist;
+    const auto bothWhist = not isAllPass
+        and not isMiser
+        and contract.level != 10
+        and play.stakes.whist[static_cast<std::size_t>((play.stakes.declarer + 1) % Seats)] == Whist::Whist
+        and play.stakes.whist[static_cast<std::size_t>((play.stakes.declarer + 2) % Seats)] == Whist::Whist;
+    const auto hasWhistObligation = isWhister
+        and not isMiser
+        and contract.level != 10
+        and not(bothWhist
+                and (contract.level == 8 or contract.level == 9)
+                and mySeat == static_cast<std::size_t>((play.stakes.declarer + 1) % Seats));
 
     if (isAllPass) {
         odds.set_measure(ODDS_NON_NEGATIVE_ALL_PASS);
     } else if (isDeclarer) {
         odds.set_measure(isMiser ? ODDS_TAKE_ZERO_TRICKS : ODDS_MAKE_CONTRACT);
-    } else if (isMiser or contract.level == 10 or not isWhister) {
+    } else if (not hasWhistObligation) {
         odds.set_measure(ODDS_SET_DECLARER);
     } else {
         odds.set_measure(ODDS_MEET_WHIST_OBLIGATION);
@@ -853,11 +864,6 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     });
     const auto once = known and not(isAllPass and play.position.trickNo == 0);
     const auto target = isAllPass ? play.position.seat : play.stakes.declarer;
-    const auto bothWhist = not isAllPass
-        and not isMiser
-        and contract.level != 10
-        and play.stakes.whist[static_cast<std::size_t>((play.stakes.declarer + 1) % Seats)] == Whist::Whist
-        and play.stakes.whist[static_cast<std::size_t>((play.stakes.declarer + 2) % Seats)] == Whist::Whist;
 
     auto samples = 0;
     // The early defence (`bot_defence.hpp`, off by default) of a defender whose cards are open: the card it plays is
@@ -876,8 +882,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
             const auto out = contractOutcome(contract, play.stakes.declarer, play.stakes.whist, fullTricks);
             const auto i = static_cast<std::size_t>(t);
             measure.value[i] = values(out)[mySeat];
-            measure.good[i] = isMiser or contract.level == 10 or not isWhister ? not isDeclarerSuccess(contract, t)
-                                                                               : out.dump[mySeat] == 0.0;
+            measure.good[i] = not hasWhistObligation ? not isDeclarerSuccess(contract, t) : out.dump[mySeat] == 0.0;
         }
         // every card is searched at every level: the options are compared with one another
         auto all = *limits;
@@ -959,7 +964,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
                 const auto tricks = fullTricks[static_cast<std::size_t>(play.stakes.declarer)];
                 if (isDeclarer) {
                     ok = isDeclarerSuccess(contract, tricks);
-                } else if (isMiser or contract.level == 10 or not isWhister) {
+                } else if (not hasWhistObligation) {
                     ok = not isDeclarerSuccess(contract, tricks);
                 } else {
                     ok = out.dump[mySeat] == 0.0;

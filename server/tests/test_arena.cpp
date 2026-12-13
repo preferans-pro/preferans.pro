@@ -381,8 +381,8 @@ struct ArenaStart {
             note(declarer, discardStage, "down three", false);
             const auto level = parseContract(won).level;
             auto whisters = std::vector<Whister>{};
-            for (auto s = 0uz; s < Seats; ++s) {
-                if (s != d) { whisters.push_back({ids[s], WhistingChoice::Pass, 0}); }
+            for (const auto s : {(d + 1) % Seats, (d + 2) % Seats}) {
+                whisters.push_back({ids[s], WhistingChoice::Pass, 0});
             }
             writeScore(
                 calculateDealScore(sheet, {ids[d], static_cast<ContractLevel>(level - 6), level - 3, true}, whisters));
@@ -576,13 +576,12 @@ struct ArenaStart {
         result.made = contract.level == Miser ? state.tricksTaken[static_cast<std::size_t>(declarer)] == 0
                                               : state.tricksTaken[static_cast<std::size_t>(declarer)] >= contract.level;
         auto whisters = std::vector<Whister>{};
-        for (auto s = 0; s < Seats; ++s) {
-            if (s == declarer) { continue; }
+        const auto d = static_cast<std::size_t>(declarer);
+        for (const auto s : {(d + 1) % Seats, (d + 2) % Seats}) {
             whisters.push_back(
-                {ids[static_cast<std::size_t>(s)],
-                 state.whisting[static_cast<std::size_t>(s)] == PREF_WHIST ? WhistingChoice::Whist
-                                                                           : WhistingChoice::Pass,
-                 state.tricksTaken[static_cast<std::size_t>(s)]});
+                {ids[s],
+                 state.whisting[s] == PREF_WHIST ? WhistingChoice::Whist : WhistingChoice::Pass,
+                 state.tricksTaken[s]});
         }
         writeScore(calculateDealScore(
             sheet,
@@ -1480,7 +1479,7 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
                 auto engines = std::array<Engine, Seats>{armA, armA, armA};
                 engines[s] = armB;
                 const auto game = playDeal(engines, deal, forehand, seed, start);
-                for (const auto [index, result] : {std::pair{0, &reference}, std::pair{1, &game}}) {
+                for (const auto& [index, result] : {std::pair{0, &reference}, std::pair{1, &game}}) {
                     if (result->declarer == static_cast<int>(s)) {
                         auto& counts = roleCounts[static_cast<std::size_t>(index)];
                         ++counts[0];

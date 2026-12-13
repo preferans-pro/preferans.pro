@@ -391,14 +391,14 @@ TEST_CASE("calculateDealScore")
 
     SECTION("both whisters did not fulfill what declared")
     {
-            const auto [contractLevel, declarerPool, dumpW] = GENERATE(
-                table<ContractLevel, int, int>({
-                    {  Six, 2, 2 *  2},
-                    {Seven, 4, 1 *  4},
-                    {Eight, 6, 1 *  6},
-                    { Nine, 8, 1 *  8},
-                    { Ten, 10,      0},
-            }));
+            const auto [contractLevel, declarerPool, dumpW1, dumpW2] = GENERATE(
+                table<ContractLevel, int, int, int>({
+                    {  Six,  2, 2 * 2, 2 * 2},
+                    {Seven,  4, 1 * 4, 1 * 4},
+                    {Eight,  6,     0, 1 * 6},
+                    { Nine,  8,     0, 1 * 8},
+                    {  Ten, 10,     0,     0},
+                }));
             const auto actual = calculateDealScore(
                 {},
                 {.id = de, .contractLevel = contractLevel, .tricksTaken = 10}, {
@@ -406,11 +406,73 @@ TEST_CASE("calculateDealScore")
                 {.id = w2, .choice = Whist, .tricksTaken = 0},
             });
             const auto expected = DealScore{
-                {de, {.dump = 0, .pool = declarerPool, .whists = {}}},
-                {w1, {.dump = dumpW, .pool = 0, .whists = {}}},
-                {w2, {.dump = dumpW, .pool = 0, .whists = {}}},
+                {de, {.dump = 0,      .pool = declarerPool, .whists = {}}},
+                {w1, {.dump = dumpW1, .pool = 0,            .whists = {}}},
+                {w2, {.dump = dumpW2, .pool = 0,            .whists = {}}},
             };
         REQUIRE(actual == expected);
+    }
+
+    SECTION("six-contract both-whist dump is capped at combined shortfall")
+    {
+        const auto [tricksDeclarer, tricksW1, tricksW2, dumpW1, dumpW2] = GENERATE(
+            table<int, int, int, int, int>({
+                {6, 4, 0, 0, 0},
+                {6, 3, 1, 0, 0},
+                {6, 2, 2, 0, 0},
+                {7, 3, 0, 0, 2},
+                {7, 0, 3, 2, 0},
+                {7, 2, 1, 0, 2},
+                {7, 1, 2, 2, 0},
+                {8, 2, 0, 0, 4},
+                {8, 1, 1, 2, 2},
+                {9, 1, 0, 2, 4},
+            }));
+        const auto actual = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = Six, .tricksTaken = tricksDeclarer},
+            {{.id = w1, .choice = Whist, .tricksTaken = tricksW1},
+             {.id = w2, .choice = Whist, .tricksTaken = tricksW2}});
+        auto expected = DealScore{
+            {de, {.dump = 0,      .pool = 2, .whists = {}}},
+            {w1, {.dump = dumpW1, .pool = 0, .whists = {}}},
+            {w2, {.dump = dumpW2, .pool = 0, .whists = {}}},
+        };
+        if (tricksW1 > 0) { expected.at(w1).whists.emplace(de, tricksW1 * 2); }
+        if (tricksW2 > 0) { expected.at(w2).whists.emplace(de, tricksW2 * 2); }
+        REQUIRE(actual == expected);
+    }
+
+    SECTION("lone whister on eight or nine still pays full dump when failing")
+    {
+        const auto [contractLevel, price, firstWhists] = GENERATE(
+            table<ContractLevel, int, bool>({
+                {Eight, 6, true},
+                {Eight, 6, false},
+                { Nine, 8, true},
+                { Nine, 8, false},
+            }));
+        const auto actual = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = contractLevel, .tricksTaken = 10},
+            {{.id = w1, .choice = firstWhists ? Whist : Pass, .tricksTaken = 0},
+             {.id = w2, .choice = firstWhists ? Pass : Whist, .tricksTaken = 0}});
+        REQUIRE(actual.at(w1).dump == (firstWhists ? price : 0));
+        REQUIRE(actual.at(w2).dump == (firstWhists ? 0 : price));
+    }
+
+    SECTION("four players: only second whister pays dump on eight and nine")
+    {
+        const auto [contractLevel, price] = GENERATE(table<ContractLevel, int>({{Eight, 6}, {Nine, 8}}));
+        const auto actual = calculateDealScore(
+            {},
+            {.id = de, .contractLevel = contractLevel, .tricksTaken = 10},
+            {{.id = w1, .choice = Whist, .tricksTaken = 0},
+             {.id = w2, .choice = Whist, .tricksTaken = 0}},
+            std::string{dl});
+        REQUIRE(actual.at(w1) == DealScoreEntry{});
+        REQUIRE(actual.at(w2) == DealScoreEntry{.dump = price, .pool = 0, .whists = {}});
+        REQUIRE(actual.at(dl) == DealScoreEntry{});
     }
 
     SECTION("declarer with full pool helps an opponent with the largest pool")

@@ -609,6 +609,7 @@ enum class GameLang : std::size_t {
     PREF_X(Ranked, "Ranked", "Рейтингова", "Рейтинговая")                                                              \
     PREF_X(ReadTermsToAccept, "Read to the end to accept.", "Дочитайте до кінця, щоб прийняти.", "Дочитайте до конца, чтобы принять.")\
     PREF_X(ResponsibleGreedy, "Responsible/Greedy", "Відповідальний/Жлобський", "Ответственный/Жлобский")              \
+    PREF_X(SecondResponsible, "Second responsible", "Відповідає другий", "Отвечает второй")                          \
     PREF_X(Result, "RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ")                                                                 \
     PREF_X(Russian, "Russian", "Російська", "Русский")                                                                 \
     PREF_X(RevealCards, "Reveal cards", "Відкрити карти", "Открыть карты")                                             \
@@ -775,15 +776,46 @@ enum class GameLang : std::size_t {
                          "игроков объявил пас, то пасующий записывает только\n"                                        \
                          "за безвзятие. Если вистуют двое, каждый из них\n"                                            \
                          "записывает висты и ремизы только за себя.")                                                  \
+    PREF_X(TooltipWhistOnEightNine,                                                                                    \
+           "On eight- and nine-games, if both defenders whist\n"                                                       \
+           "and fail to take the required trick, only the\n"                                                           \
+           "second whister is penalized.\n"                                                                            \
+           "\n"                                                                                                        \
+           "Example: on an eight-game where both defenders\n"                                                          \
+           "whist and the declarer takes all 10 tricks, only\n"                                                        \
+           "the second whister writes 6 to the dump. The first\n"                                                      \
+           "whister was ready to take responsibility alone\n"                                                          \
+           "(and play open), while the second whister forced\n"                                                        \
+           "closed play and took over the risk.",                                                                      \
+           "На восьмерній і дев'ятерній, якщо вістують обидва\n"                                                       \
+           "захисники й не беруть обов'язкової взятки, за\n"                                                           \
+           "недобір відповідає лише другий вістуючий.\n"                                                               \
+           "\n"                                                                                                        \
+           "Приклад: замовлено восьмерну, завістували обидва,\n"                                                       \
+           "а розігрувач узяв усі 10 взяток — штраф (6 у гору)\n"                                                      \
+           "пише тільки другий вістуючий. Перший був готовий\n"                                                        \
+           "узяти відповідальність на себе й грати у світлу,\n"                                                        \
+           "але другий своїм вістом перевів гру в темну й\n"                                                           \
+           "перебрав ризик на себе.",                                                                                  \
+           "На восьмерной и девятерной, если вистуют оба\n"                                                            \
+           "защитника и не берут обязательную взятку, за\n"                                                            \
+           "недобор отвечает только второй вистующий.\n"                                                               \
+           "\n"                                                                                                        \
+           "Пример: заказана восьмерная, завистовали оба, а\n"                                                         \
+           "разыгрывающий взял все 10 взяток — штраф (6 в\n"                                                           \
+           "гору) пишет только второй вистующий. Первый был\n"                                                         \
+           "готов взять ответственность на себя и сыграть в\n"                                                         \
+           "светлую, но второй своим вистом перевёл игру в\n"                                                          \
+           "тёмную и принял риск на себя.")                                                                            \
     PREF_X(TooltipPassHalfWhistWhist, "If the player after declarer says pass, the\n"                                  \
                                       "second whister may go half-whist: treat the\n"                                  \
                                       "contract as made and record half of required\n"                                 \
                                       "tricks without play. After half-whist is called,\n"                             \
                                       "the partner who passed may return to whist.\n"                                  \
                                       "For a first-hand passer, this right exists only\n"                              \
-                                      "on six- and seven-games, because on eight-game\n"                               \
-                                      "the required number of tricks is one. Once whist\n"                             \
-                                      "is returned, the half-whist player can no longer\n"                             \
+                                      "on six- and seven-games, because on an eight-game\n"                            \
+                                      "only one trick is required. Once whist is\n"                                    \
+                                      "returned, the half-whist player can no longer\n"                                \
                                       "whist; their only possible call is pass.",                                      \
                                       "Якщо гравець після розігрувача сказав пас,\n"                                   \
                                       "другий вістуючий може піти за піввіста - тобто\n"                               \
@@ -835,14 +867,14 @@ enum class GameLang : std::size_t {
                                "normal loss. When the declarer goes down, the\n"                                       \
                                "consolation is awarded for each trick short of the\n"                                  \
                                "contract, in the amount equal to the value of one\n"                                   \
-                               "trick. For example, if a six-trick contract goes\n"                                    \
-                               "down one, each player records the tricks actually\n"                                   \
-                               "taken and additionally one more for the\n"                                             \
-                               "undertrick. In other words, the whisters score\n"                                      \
-                               "whist points for the tricks they actually take,\n"                                     \
-                               "and consolation for the actual undertricks,\n"                                         \
-                               "without counting the penalty tricks. Consolation\n"                                    \
-                               "is recorded by all players, regardless of whether\n"                                   \
+                               "trick. For example, if a six-game goes down one,\n"                                    \
+                               "each player records the tricks actually taken\n"                                       \
+                               "and additionally one more for the undertrick.\n"                                       \
+                               "In other words, the whisters score whist points\n"                                     \
+                               "for the tricks they actually take, and\n"                                              \
+                               "consolation for the actual undertricks, without\n"                                     \
+                               "counting the penalty tricks. Consolation is\n"                                         \
+                               "recorded by all players, regardless of whether\n"                                      \
                                "they whisted or passed.",                                                              \
                                "Консоляція - це премія за підсад розігрувача:\n"                                       \
                                "додаткові штрафні очки понад звичайного програшу.\n"                                   \
@@ -895,12 +927,24 @@ enum class GameLang : std::size_t {
                               "Никто не должен страдать из-за неумения класть в\n"                                     \
                               "прикуп тузы, и умение класть в прикуп тузы не\n"                                        \
                               "должно вознаграждаться.")                                                               \
-    PREF_X(TooltipTalonOnPassing, "In passing, the talon is turned up and sets the\n"                                  \
-                                  "suit for the opening lead (card rank is ignored).",                                 \
-                                  "При розпасах прикуп відкривається і показує масть\n"                                \
-                                  "першого ходу (номінал карти не враховується).",                                     \
-                                  "На распасах прикуп открывается и показывает масть\n"                                \
-                                  "первого хода (номинал карты не учитывается).")                                      \
+    PREF_X(TooltipTalonOnPassing, "In passing, the two talon cards are turned up one\n"                                \
+                                  "at a time for the first two tricks. In a\n"                                         \
+                                  "three-player game, they only set the lead suit\n"                                   \
+                                  "(card rank is ignored). In a four-player game,\n"                                   \
+                                  "each talon card is the dealer's lead and wins the\n"                                \
+                                  "trick if it is the highest card of its suit.",                                      \
+                                  "При розпасах дві карти прикупу відкриваються по\n"                                  \
+                                  "одній на перші дві взятки. У грі втрьох вони лише\n"                                \
+                                  "задають масть ходу (номінал не враховується).\n"                                    \
+                                  "У грі вчотирьох кожна карта прикупу — це хід\n"                                     \
+                                  "здавача, і вона забирає взятку, якщо є найстаршою\n"                                \
+                                  "картою своєї масті.",                                                               \
+                                  "На распасах две карты прикупа открываются по одной\n"                              \
+                                  "на первые две взятки. В игре втроём они лишь\n"                                     \
+                                  "задают масть хода (номинал не учитывается).\n"                                      \
+                                  "В игре вчетвером каждая карта прикупа — это ход\n"                                  \
+                                  "сдающего, и она забирает взятку, если оказывается\n"                                \
+                                  "старшей картой своей масти.")                                                       \
     PREF_X(TooltipSlidingPassing, "Sliding passing means that after a passing\n"                                       \
                                   "round, the deal moves to the next player\n"                                         \
                                   "clockwise instead of staying with the\n"                                            \
@@ -933,16 +977,16 @@ enum class GameLang : std::size_t {
                                       "возрастает на одно очко. Таким образом, за взятку\n"                            \
                                       "на первой распасовке пишут в гору по одному очку,\n"                            \
                                       "на второй — по два, на третьей — по три.")                                      \
-    PREF_X(TooltipEndThePassing, "End the passing (single or otherwise) is allowed\n"                                  \
-                                 "only with a played game of seven or higher.",                                        \
+    PREF_X(TooltipEndThePassing, "Ending a passing round (single or otherwise) is\n"                                \
+                                 "allowed only with a played seven-game or higher.",                                   \
                                  "Вийти з розпасів (одинарних чи будь-яких інших)\n"                                   \
                                  "можна тільки зіграною грою не нижче семерної.",                                      \
                                  "Выход из распасовки (как одинарной, так и любой\n"                                   \
                                  "другой) допускается только сыгранной игрой не\n"                                     \
                                  "ниже семерной.")                                                                     \
-    PREF_X(TooltipGamesWithoutTalon, "Misère can be declared without talon to\n"                                       \
-                                     "outbid nine-game, and nine without talon\n"                                      \
-                                     "to outbid misère without talon.",                                                \
+    PREF_X(TooltipGamesWithoutTalon, "Misère can be declared without talon to outbid a\n"                              \
+                                     "nine-game, and a nine-game without talon to\n"                                   \
+                                     "outbid misère without talon.",                                                   \
                                      "Можна оголосити мізер без прикупу, щоб перебити\n"                               \
                                      "дев'ятерну гру, а дев'ятерну без прикупу - щоб\n"                                \
                                      "перебити мізер без прикупу.",                                                    \
@@ -956,6 +1000,7 @@ enum class GameLang : std::size_t {
     PREF_X(Ukrainian, "Ukrainian", "Українська", "Украинский")                                                         \
     PREF_X(Variant, "Variant", "Різновид", "Разновидность")                                                            \
     PREF_X(Whist, PREF_WHIST, "Віст", "Вист")                                                                          \
+    PREF_X(WhistOnEightNine, "Whist on eight and nine", "Віст на 8-й і 9-й", "Вист на 8-й и 9-й")                \
     PREF_X(WhistPassHalfWhist, "Whist, pass, half-whist", "Віст, пас, піввіста", "Вист, пас, полвиста")                \
     PREF_X(Win, "Win", "Перемога", "Победа")                                                                           \
     PREF_X(WinRate, "WIN RATE", "ПЕРЕМОГ", "ПОБЕД")                                                                    \

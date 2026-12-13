@@ -176,8 +176,9 @@ TEST_CASE("the bots value a deal as the game settles it", "[bot]")
             if (tricks[(d + 1) % 3] < 0) { continue; }
         }
         auto whisters = std::vector<Whister>{};
-        for (auto s = 0uz; s < Seats; ++s) {
-            if (static_cast<int>(s) != declarer) { whisters.push_back({ids[s], serverChoice(whist[s]), tricks[s]}); }
+        const auto d = static_cast<std::size_t>(declarer);
+        for (const auto s : {(d + 1) % Seats, (d + 2) % Seats}) {
+            whisters.push_back({ids[s], serverChoice(whist[s]), tricks[s]});
         }
         const auto expected = calculateDealScore(
             {},
@@ -4489,14 +4490,14 @@ TEST_CASE("the early defence weighs the layouts by the claims, and the claims al
     solver.reset(solverRules(deal.play.stakes, deal.play.position.seat, deal.play.forehand));
     const auto candidates = distinctCards(deal.legalCards, ~deal.play.gone);
     for (auto i = 0uz; i < candidates.size(); ++i) {
-        auto sum = 0.0;
+        auto total = 0.0;
         for (const auto& layout : *layouts) {
             if (not keeps(deal.play.knowledge.claims[0], layout[0])) { continue; }
             auto position = deal.play.position;
             for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = layout[s]; }
-            sum += measure.value[static_cast<std::size_t>(solver.solveAfter(position, candidates[i]))];
+            total += measure.value[static_cast<std::size_t>(solver.solveAfter(position, candidates[i]))];
         }
-        CHECK(weighted->value[i] == Catch::Approx(sum / keepers));
+        CHECK(weighted->value[i] == Catch::Approx(total / keepers));
     }
 }
 

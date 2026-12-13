@@ -143,8 +143,8 @@ struct Contract {
 [[nodiscard]] constexpr auto twoWhistersNeed(const int level) noexcept -> int
 { return level == 6 ? 4 : level == 7 ? 2 : level == 8 or level == 9 ? 1 : 0; }
 
-[[nodiscard]] constexpr auto oneWhisterNeeds(const int level) noexcept -> int
-{ return level == 6 ? 2 : level >= 7 and level <= 9 ? 1 : 0; }
+[[nodiscard]] constexpr auto oneWhisterNeeds(const int level, const bool isSecondWhister) noexcept -> int
+{ return level == 6 ? 2 : level == 7 ? 1 : (level == 8 or level == 9) ? (isSecondWhister ? 1 : 0) : 0; }
 
 // What a deal is worth to each seat, in whists: every point of the pool and of the dump, and every whist, as the
 // final settlement of the game counts them (`calculateFinalResult`), so the three values add up to zero. The pool of
@@ -197,13 +197,15 @@ enum class Whist { Pass, Whist, HalfWhist };
     const auto together = tricks[defenders[0]] + tricks[defenders[1]];
     const auto anyPass = whist[defenders[0]] == Whist::Pass or whist[defenders[1]] == Whist::Pass;
     const auto bothWhist = whist[defenders[0]] == Whist::Whist and whist[defenders[1]] == Whist::Whist;
-    for (const auto w : defenders) {
+    const auto combinedDeficit = std::max(0, twoWhistersNeed(contract.level) - together);
+    for (auto i = 0uz; i < defenders.size(); ++i) {
+        const auto w = defenders[i];
         if (whist[w] == Whist::Whist) {
             const auto effective = anyPass ? together : tricks[w];
             result.whists[w][d] += effective * p;
-            if (together < twoWhistersNeed(contract.level)) {
-                const auto need = bothWhist ? oneWhisterNeeds(contract.level) : twoWhistersNeed(contract.level);
-                result.dump[w] += std::max(0, need - effective) * p;
+            if (combinedDeficit > 0) {
+                const auto need = bothWhist ? oneWhisterNeeds(contract.level, i == 1) : twoWhistersNeed(contract.level);
+                result.dump[w] += std::min(std::max(0, need - effective), combinedDeficit) * p;
             }
         } else if (whist[w] == Whist::HalfWhist) {
             result.whists[w][d] += static_cast<double>(static_cast<int>(0.5 * twoWhistersNeed(contract.level) * p));

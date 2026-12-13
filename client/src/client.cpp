@@ -8645,6 +8645,7 @@ inline constexpr auto AgreementsPad = 24.f;
         agreement(GameText::Stalingrad, GameText::Yes, GameText::TooltipStalingrad),
         agreement(GameText::TenGame, GameText::Checked, GameText::TooltipTenGame),
         agreement(GameText::Whist, GameText::ResponsibleGreedy, GameText::TooltipWhist),
+        agreement(GameText::WhistOnEightNine, GameText::SecondResponsible, GameText::TooltipWhistOnEightNine),
         agreement(GameText::PassHalfWhistWhist, GameText::Yes, GameText::TooltipPassHalfWhistWhist),
         agreement(GameText::WhistPassHalfWhist, GameText::No, GameText::TooltipWhistPassHalfWhist),
         agreement(GameText::Consolation, GameText::Yes, GameText::TooltipConsolation),
