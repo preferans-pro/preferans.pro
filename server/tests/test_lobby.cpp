@@ -9423,8 +9423,11 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
     befriend(data, {"anna", "boris", "vera", "dima"});
     REQUIRE(storeGameData(path, data));
 
+    auto elapsed = std::atomic<std::int64_t>{}; // seconds
+    const auto start = std::chrono::steady_clock::now();
     auto test = TestServer{};
     auto& server = test.server;
+    server.pauseRules.now = [&] { return start + std::chrono::seconds{elapsed.load()}; };
     server.shared.store.path = path;
     server.shared.store.data = loadGameData(path);
     server.shared.saveDelay = 0ms;
@@ -9435,6 +9438,20 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
     REQUIRE(order.size() == clients.size());
     REQUIRE(table->forehandId == order[0]);
     const auto gameId = table->gameId;
+
+    // Play for 15 minutes, pause for 20, then play for another 25.
+    auto& pauser = test.clientOf(order[0]);
+    elapsed = 15 * 60;
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(pauser, pause);
+    REQUIRE(table->isPaused());
+    elapsed = 35 * 60;
+    auto resume = GamePauseRequest{};
+    resume.set_pause_id(table->pause.id);
+    test.send(pauser, resume);
+    REQUIRE_FALSE(table->isPaused());
+    elapsed = 60 * 60;
 
     // Assign a complete deck, retaining the hands and talon that will be recorded.
     const auto rig = [&](const std::vector<std::vector<CardName>>& wanted, const std::vector<CardName>& talon) {
@@ -9638,6 +9655,7 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
         const auto& result = user->get().games(0);
         REQUIRE(result.id() == gameId);
         REQUIRE(result.game_type() == GameType::RANKED_GAME);
+        REQUIRE(result.duration() == 40 * 60);
         REQUIRE(result.pool() == 10);
         const auto expectedDump = std::array{5, 2, 0, 0}[i];
         REQUIRE(result.dump() == expectedDump);

@@ -1378,7 +1378,8 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
     const auto tricks = activeIds
         | rv::transform([&](const Player::Id& id) { return std::pair{id, table.player(id).tricksTaken}; })
         | rng::to_vector;
-    table.gameDuration = pref::durationInSec(table.gameStarted);
+    table.gameDuration = static_cast<std::int32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(table.pause.playedBy(table.pauseRules.now())).count());
     PREF_I("{}, gameId: {} duration: {}", PREF_V(table.id), table.gameId, formatDuration(table.gameDuration));
     const auto lastDealScoreSheet = updateScoreSheetForDeal(table, isDownThreeTricks);
     const auto pools = table.scoreSheet
