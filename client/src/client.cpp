@@ -5144,11 +5144,14 @@ auto updateScoreboardTable() -> void;
 
 [[nodiscard]] auto currentScoreboardScope() -> UserGamesScope
 {
+    if (isPractice() or (ctx().partyKind == PartyKind::PARTY and ctx().hasBots())) {
+        return UserGamesScope::USER_GAMES_PRACTICE;
+    }
     if (not isTableShown()) {
         return ctx().hasCurrentSeasonGames == false ? UserGamesScope::USER_GAMES_ALL_SEASONS
                                                     : UserGamesScope::USER_GAMES_CURRENT_SEASON;
     }
-    return isPractice() ? UserGamesScope::USER_GAMES_PRACTICE : UserGamesScope::USER_GAMES_CURRENT_SEASON;
+    return UserGamesScope::USER_GAMES_CURRENT_SEASON;
 }
 
 auto sendUserGamesRequest() -> void
@@ -17378,18 +17381,31 @@ auto drawStatButton() -> void
         tooltip,
         UiSound::Open,
         [&] {
+            const auto season = std::invoke([] {
+                switch (currentScoreboardScope()) {
+                case UserGamesScope::USER_GAMES_PRACTICE: return "practice";
+                case UserGamesScope::USER_GAMES_ALL_SEASONS: return "all";
+                case UserGamesScope::USER_GAMES_CURRENT_SEASON:
+                case UserGamesScope_INT_MIN_SENTINEL_DO_NOT_USE_:
+                case UserGamesScope_INT_MAX_SENTINEL_DO_NOT_USE_: return "";
+                }
+                return "";
+            });
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
             EM_ASM(
                 {
                     const url = new URL(UTF8ToString($2) || "http://" + window.location.hostname + ":8081/");
                     url.searchParams.set("selectedUserId", UTF8ToString($0));
+                    const season = UTF8ToString($3);
+                    if (season) { url.searchParams.set("season", season); }
                     if ($1) { url.searchParams.set("selectLatestGame", "1"); }
                     window.open(url.href, "_blank", "noopener");
                 },
                 ctx().myPlayerId.c_str(),
-                ctx().isGameStarted and not isPractice() ? 1 : 0,
-                PREFBUFF_URL);
+                ctx().isGameStarted and not isDecisionOddsActive() ? 1 : 0,
+                PREFBUFF_URL,
+                season);
 #pragma GCC diagnostic pop
         },
         false,

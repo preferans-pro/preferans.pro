@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -511,6 +512,161 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
     # whoever has played in a season is ranked, however few their games
     assert sorted(set(by_cli.values())) == ['bronze', 'champion', 'gold', 'platinum', 'silver']
     assert by_cli[(1, names[0])] != 'unranked' and seasons[1][names[0]][1] == 9
+
+
+def test_url_season_selection(project_dir):
+    """An explicit practice link opens Practice even before any games are recorded."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'const CURRENT_SEASON = "current";',
+  'const ALL_SEASONS = "all";',
+  'const PRACTICE = "practice";',
+  'let seasonSelectSignature = "";',
+  extractFn('currentSeason'),
+  extractFn('isPracticeView'),
+  extractFn('selectedSeasonInfo'),
+  extractFn('seasonRangeParts'),
+  extractFn('hasSeveralSeasons'),
+  extractFn('normalizeSelectedSeason'),
+  extractFn('applySelectedUserIdFromUrl'),
+  extractFn('loadSeasons'),
+  extractFn('renderSeasonSelect'),
+  'return { applySelectedUserIdFromUrl, loadSeasons, renderSeasonSelect };',
+].join('\n');
+
+const factory = new Function('state', 'window', 'api', 'document', code);
+
+async function run({ url, saved = {}, hasPractice = false, seasons = [{ id: 1, current: true }] }) {
+  const replaced = [];
+  const state = {
+    selectedUserId: saved.selectedUserId ?? null,
+    selectedSeason: saved.selectedSeason ?? 'current',
+    selectedGameId: saved.selectedGameId ?? null,
+    selectedGameDisplayId: saved.selectedGameDisplayId ?? null,
+    seasons: [],
+    hasPractice,
+  };
+  const window = {
+    location: { href: `https://preferans.pro/prefbuff/${url}` },
+    history: { replaceState: (_s, _t, path) => replaced.push(path) },
+  };
+  const api = async path => (path === 'api/seasons' ? seasons : []);
+  const select = {};
+  const range = {};
+  const document = { getElementById: id => ({ 'season-select': select, 'season-range': range })[id] };
+  const { applySelectedUserIdFromUrl, loadSeasons, renderSeasonSelect } = factory(state, window, api, document);
+  const urlSelection = applySelectedUserIdFromUrl();
+  await loadSeasons();
+  await loadSeasons(); // Refresh after the URL parameters have been consumed.
+  renderSeasonSelect();
+  return { state, urlSelection, replaced, select };
+}
+
+(async () => {
+  // 1. Practice link with recorded practice games (1 season and 2 seasons) keeps practice.
+  for (const seasons of [[{ id: 1, current: true }], [{ id: 1, current: false }, { id: 2, current: true }]]) {
+    const r = await run({
+      url: '?selectedUserId=alice&season=practice&selectLatestGame=1',
+      hasPractice: true,
+      seasons,
+    });
+    assert.equal(r.state.selectedUserId, 'alice');
+    assert.equal(r.state.selectedSeason, 'practice');
+    assert.equal(r.urlSelection.selectedUserFromUrl, true);
+    assert.equal(r.urlSelection.selectLatestGame, true);
+    assert.equal(r.urlSelection.requestedSeason, 'practice');
+    assert.deepEqual(r.replaced, ['/prefbuff/']);
+  }
+
+  // 2. A lobby link keeps the empty Practice view visible, even with just one season.
+  {
+    const r = await run({ url: '?selectedUserId=alice&season=practice' });
+    assert.equal(r.state.selectedUserId, 'alice');
+    assert.equal(r.state.selectedSeason, 'practice');
+    assert.equal(r.urlSelection.selectLatestGame, false);
+    assert.equal(r.select.hidden, false);
+    assert.equal(r.select.value, 'practice');
+    assert.match(r.select.innerHTML, /<option value="practice">Practice<\/option>/);
+    assert.deepEqual(r.replaced, ['/prefbuff/']);
+
+    const savedOnly = await run({ url: '', saved: { selectedSeason: 'practice' } });
+    assert.equal(savedOnly.state.selectedSeason, 'current');
+  }
+
+  // 3. Plain user link overrides a previously saved practice season back to current.
+  {
+    const r = await run({
+      url: '?selectedUserId=alice',
+      saved: { selectedSeason: 'practice', selectedGameId: 7, selectedGameDisplayId: 7 },
+      hasPractice: true,
+      seasons: [{ id: 1, current: true }],
+    });
+    assert.equal(r.state.selectedUserId, 'alice');
+    assert.equal(r.state.selectedSeason, 'current');
+    assert.equal(r.state.selectedGameId, null);
+    assert.equal(r.urlSelection.selectedUserFromUrl, true);
+    assert.equal(r.urlSelection.selectLatestGame, false);
+    assert.equal(r.urlSelection.requestedSeason, 'current');
+    assert.deepEqual(r.replaced, ['/prefbuff/']);
+  }
+
+  // 4. Season-only practice link selects practice, preserves saved user, and strips season.
+  {
+    const r = await run({
+      url: '?season=practice',
+      saved: { selectedUserId: 'bob', selectedGameId: 3, selectedGameDisplayId: 3 },
+      hasPractice: true,
+      seasons: [{ id: 1, current: true }],
+    });
+    assert.equal(r.state.selectedUserId, 'bob');
+    assert.equal(r.state.selectedSeason, 'practice');
+    assert.equal(r.state.selectedGameId, null);
+    assert.equal(r.urlSelection.selectedUserFromUrl, false);
+    assert.equal(r.urlSelection.selectLatestGame, false);
+    assert.equal(r.urlSelection.requestedSeason, 'practice');
+    assert.deepEqual(r.replaced, ['/prefbuff/']);
+  }
+
+  // 5. All-seasons link selects all when multiple seasons exist and falls back to current with one season.
+  {
+    const rMulti = await run({
+      url: '?selectedUserId=alice&season=all',
+      seasons: [{ id: 1, current: false }, { id: 2, current: true }],
+    });
+    assert.equal(rMulti.state.selectedUserId, 'alice');
+    assert.equal(rMulti.state.selectedSeason, 'all');
+    assert.equal(rMulti.urlSelection.selectedUserFromUrl, true);
+    assert.equal(rMulti.urlSelection.selectLatestGame, false);
+    assert.equal(rMulti.urlSelection.requestedSeason, 'all');
+    assert.deepEqual(rMulti.replaced, ['/prefbuff/']);
+
+    const rSingle = await run({
+      url: '?selectedUserId=alice&season=all',
+      seasons: [{ id: 1, current: true }],
+    });
+    assert.equal(rSingle.state.selectedSeason, 'current');
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 def test_admin_players_scope_toggle(project_dir):

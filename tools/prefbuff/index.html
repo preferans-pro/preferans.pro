@@ -1035,6 +1035,7 @@
       isAdmin: false,
       hasSubscription: false,
       hasPractice: false,
+      practiceLinked: false,
       playersScope: PLAYERS_SCOPE_ALL,
       hideZeroGameUsers: false,
       playerNames: {}
@@ -1613,18 +1614,24 @@
       try {
         const url = new URL(window.location.href);
         const selectedUserId = url.searchParams.get("selectedUserId");
-        if (!selectedUserId) return { selectedUserFromUrl: false, selectLatestGame: false };
-        const selectLatestGame = url.searchParams.get("selectLatestGame") === "1";
-        state.selectedUserId = selectedUserId;
-        state.selectedSeason = CURRENT_SEASON; // the game links to what it shows: the current season
+        const seasonParam = (url.searchParams.get("season") || "").trim();
+        if (!selectedUserId && !seasonParam) {
+          return { selectedUserFromUrl: false, selectLatestGame: false, requestedSeason: null };
+        }
+        const selectLatestGame = Boolean(selectedUserId) && url.searchParams.get("selectLatestGame") === "1";
+        const requestedSeason = seasonParam ? normalizeSelectedSeason(seasonParam) : CURRENT_SEASON;
+        if (selectedUserId) state.selectedUserId = selectedUserId;
+        state.selectedSeason = requestedSeason;
+        state.practiceLinked = requestedSeason === PRACTICE;
         state.selectedGameId = null;
         state.selectedGameDisplayId = null;
         url.searchParams.delete("selectedUserId");
         url.searchParams.delete("selectLatestGame");
+        url.searchParams.delete("season");
         window.history.replaceState({}, "", url.pathname + url.search + url.hash);
-        return { selectedUserFromUrl: true, selectLatestGame };
+        return { selectedUserFromUrl: Boolean(selectedUserId), selectLatestGame, requestedSeason };
       } catch (_) {}
-      return { selectedUserFromUrl: false, selectLatestGame: false };
+      return { selectedUserFromUrl: false, selectLatestGame: false, requestedSeason: null };
     }
 
     function latestGameId(games) {
@@ -2181,17 +2188,18 @@
       const selectEl = document.getElementById("season-select");
       const rangeEl = document.getElementById("season-range");
       if (!selectEl || !rangeEl) return;
-      const visible = !state.signedOut && (hasSeveralSeasons() || state.hasPractice);
+      const showPractice = state.hasPractice || state.practiceLinked;
+      const visible = !state.signedOut && (hasSeveralSeasons() || showPractice);
       selectEl.hidden = !visible;
       // Rebuild the options only when the seasons change: a rebuild closes an open dropdown.
-      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",") + (state.hasPractice ? "+p" : "");
+      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",") + (showPractice ? "+p" : "");
       if (signature !== seasonSelectSignature) {
         seasonSelectSignature = signature;
         const newestFirst = [...state.seasons].reverse();
         selectEl.innerHTML = newestFirst.map(s =>
           `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">Season ${Number(s.id)}</option>`
         ).join("") + `<option value="${ALL_SEASONS}">All seasons</option>`
-          + (state.hasPractice ? `<option value="${PRACTICE}">Practice</option>` : "");
+          + (showPractice ? `<option value="${PRACTICE}">Practice</option>` : "");
       }
       selectEl.value = String(state.selectedSeason);
       const rangeParts = visible ? seasonRangeParts(selectedSeasonInfo()) : [];
@@ -3816,8 +3824,11 @@
       // A finished season stays selected, unless it is gone (e.g., removed with pref-cli).
       const isKnown = typeof state.selectedSeason !== "number"
         || state.seasons.some(s => s.id === state.selectedSeason && !s.current);
-      const isPractice = isPracticeView() && state.hasPractice;
-      if (!isPractice && (!isKnown || !hasSeveralSeasons())) state.selectedSeason = CURRENT_SEASON;
+      if (isPracticeView()) {
+        if (!state.hasPractice && !state.practiceLinked) state.selectedSeason = CURRENT_SEASON;
+      } else if (!isKnown || !hasSeveralSeasons()) {
+        state.selectedSeason = CURRENT_SEASON;
+      }
     }
 
     async function loadUsers() {
@@ -4036,7 +4047,9 @@
         await loadUsers();
         if (state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)) {
           await loadGames();
-          if (urlSelection.selectedUserFromUrl && urlSelection.selectLatestGame) {
+          if (urlSelection.selectedUserFromUrl
+              && urlSelection.selectLatestGame
+              && state.selectedSeason === urlSelection.requestedSeason) {
             state.selectedGameId = latestGameId(state.games);
             syncSelectedGameDisplayId();
             if (state.selectedGameId !== null) {
