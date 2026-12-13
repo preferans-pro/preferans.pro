@@ -3611,6 +3611,7 @@ TEST_CASE("practice defending bot offers on misere and waits for both humans in 
         CHECK(table->dealId == deal);
         CHECK(received<MakeOffer>(boris).back().player_id() == anna.id);
         CHECK(received<MakeOffer>(boris).back().offer() == Offer::OFFER_ACCEPTED);
+        CHECK_FALSE(received<MakeOffer>(boris).back().reconnect_snapshot());
 
         // Duplicate accept from the declarer is rejected.
         const auto annaRefusals = received<GamePauseState>(anna).size();
@@ -3625,8 +3626,10 @@ TEST_CASE("practice defending bot offers on misere and waits for both humans in 
         REQUIRE(replayed.size() >= 2);
         CHECK(replayed[replayed.size() - 2].player_id() == botId);
         CHECK(replayed[replayed.size() - 2].offer() == Offer::OFFER_REQUESTED);
+        CHECK(replayed[replayed.size() - 2].reconnect_snapshot());
         CHECK(replayed.back().player_id() == anna.id);
         CHECK(replayed.back().offer() == Offer::OFFER_ACCEPTED);
+        CHECK(replayed.back().reconnect_snapshot());
 
         // Co-defender accepts and settles the deal.
         auto borisAccept = makeFrom<MakeOffer>(borisReconnected.id);

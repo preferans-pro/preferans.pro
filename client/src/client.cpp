@@ -2199,6 +2199,8 @@ struct Sound {
         makeSound("ui_bid.wav"),
         makeSound("ui_pass.wav"),
         makeSound("ui_whist.wav")};
+    std::deque<UiSound> pendingDecisions;
+    std::optional<UiSound> playingDecision;
     std::optional<r::Sound> gameAboutToStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> gameStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> readyCheckAccepted = makeSound("ready_check_accepted.mp3");
@@ -2230,8 +2232,29 @@ struct Sound {
         discardCards = makeSound("discard_cards.mp3");
     }
 
+    // Let each choice be heard when several turns arrive together, particularly in practice.
+    auto updateDecisionSounds() -> void
+    {
+        if (pendingDecisions.empty()) { return; }
+        if (playingDecision) {
+            const auto& sound = ui[std::to_underlying(*playingDecision)];
+            if (sound and sound->IsPlaying()) { return; }
+        }
+        playingDecision = pendingDecisions.front();
+        pendingDecisions.pop_front();
+        if (auto& sound = ui[std::to_underlying(*playingDecision)]) { sound->Play(); }
+    }
+
+    auto withoutDecisionSounds() -> void
+    {
+        pendingDecisions.clear();
+        if (playingDecision) { stopSound(ui[std::to_underlying(*playingDecision)]); }
+        playingDecision.reset();
+    }
+
     auto withoutSoundEffects() -> void
     {
+        withoutDecisionSounds();
         for (auto& sound : ui) { stopSound(sound); }
         // TODO: add sounds to a container and replace with a loop
         stopSound(gameAboutToStarted);
@@ -2264,6 +2287,7 @@ struct Sound {
     // and of the ready check before it, when they leave the table
     auto withoutTableSounds() -> void
     {
+        withoutDecisionSounds();
         withoutGameStartSounds();
         stopSound(readyCheckAccepted);
         stopSound(readyCheckDeclined);
@@ -2817,6 +2841,13 @@ auto playSound(std::optional<r::Sound>& sound) -> void
 
 auto playSound(const UiSound sound) -> void
 { playSound(ctx().sound.ui[std::to_underlying(sound)]); }
+
+auto playDecisionSound(const UiSound sound) -> void
+{
+    if (not ctx().settingsMenu.soundEffects) { return; }
+    ctx().sound.pendingDecisions.push_back(sound);
+    ctx().sound.updateDecisionSounds();
+}
 
 [[nodiscard]] auto withClickSound(const bool clicked, const UiSound sound) -> bool
 {
@@ -6348,6 +6379,7 @@ auto handlePartyState(const Message& msg) -> void
         return;
     }
     ++ctx().gameEpoch; // a new table: nothing waits for the old game anymore
+    ctx().sound.withoutDecisionSounds();
     clearGamePause();
     ctx().gameInput = {};
     ctx().practiceReplay = {};
@@ -6686,6 +6718,10 @@ auto handlePlayerTurn(const Message& msg) -> void
 
 auto showSeatDecision(Player& player, const SeatDecision::Kind kind, const std::string& choice) -> std::uint64_t
 {
+    playDecisionSound(
+        choice == PREF_PASS                   ? UiSound::Pass
+            : kind == SeatDecision::Kind::Bid ? UiSound::Bid
+                                              : UiSound::Whist);
     ctx().turnActionSeen = true;
     const auto now = ctx().window.GetTime();
     auto& decisions = player.seatDecisions;
@@ -6702,8 +6738,13 @@ auto undoSeatDecision(Player& player, const std::uint64_t id) -> void
     ctx().turnActionSeen = false;
 }
 
-[[nodiscard]] auto isLiveTurnAction(const PlayerId& playerId) -> bool
-{ return isPlayerTurn(playerId) and not ctx().isRestoringDeal and not ctx().turnActionSeen; }
+[[nodiscard]] auto isRemoteTurnAction(const PlayerId& playerId) -> bool
+{
+    return playerId != ctx().myPlayerId
+        and isPlayerTurn(playerId)
+        and not ctx().isRestoringDeal
+        and not ctx().turnActionSeen;
+}
 
 auto handleBidding(const Message& msg) -> void
 {
@@ -6723,7 +6764,7 @@ auto handleBidding(const Message& msg) -> void
     auto& player = ctx().player(playerId);
     using enum GameStage;
     if ((ctx().stage == BIDDING or ctx().stage == TALON_PICKING or ctx().stage == WITHOUT_TALON)
-        and isLiveTurnAction(playerId)) {
+        and isRemoteTurnAction(playerId)) {
         showSeatDecision(player, SeatDecision::Kind::Bid, bid);
     }
     player.bid = std::move(bid);
@@ -6738,7 +6779,7 @@ auto handleWhisting(const Message& msg) -> void
     PREF_DD(playerId, choice);
     auto& player = ctx().player(playerId);
     // An empty choice or a server adjustment of the other defender isn't their decision.
-    if (not choice.empty() and ctx().stage == GameStage::WHISTING and isLiveTurnAction(playerId)) {
+    if (not choice.empty() and ctx().stage == GameStage::WHISTING and isRemoteTurnAction(playerId)) {
         showSeatDecision(player, SeatDecision::Kind::Whist, choice);
     }
     player.whistingChoice = std::move(choice);
@@ -6761,7 +6802,10 @@ auto handleHowToPlay(const Message& msg) -> void
     if (not howToPlay) { return; }
     const auto playerId = std::string{howToPlay->player_id()};
     const auto choice = howToPlay->choice();
-    if (ctx().stage == GameStage::HOW_TO_PLAY and isLiveTurnAction(playerId)) { ctx().turnActionSeen = true; }
+    if (not choice.empty() and ctx().stage == GameStage::HOW_TO_PLAY and isRemoteTurnAction(playerId)) {
+        playDecisionSound(UiSound::Select);
+        ctx().turnActionSeen = true;
+    }
     ctx().player(playerId).howToPlayChoice = choice;
     PREF_DD(playerId, choice);
 }
@@ -6793,6 +6837,17 @@ auto clearOffers() -> void
     return responder != ctx().players.end() and responder->second.isBot;
 }
 
+auto playOfferSound(const Offer offer) -> void
+{
+    if (offer == Offer::OFFER_REQUESTED) {
+        playSound(UiSound::Send);
+    } else if (offer == Offer::OFFER_ACCEPTED) {
+        playSound(UiSound::Confirm);
+    } else if (offer == Offer::OFFER_DECLINED) {
+        playSound(UiSound::Cancel);
+    }
+}
+
 auto handleMakeOffer(const Message& msg) -> void
 {
     const auto makeOffer = makeMethod<MakeOffer>(msg);
@@ -6802,6 +6857,7 @@ auto handleMakeOffer(const Message& msg) -> void
     if (isPractice() and not ctx().players.contains(playerId)) { return; }
     if (playerId == ctx().myPlayerId or offer == Offer::OFFER_DECLINED) { ctx().gameInput.offerInFlight = false; }
     if (offer == Offer::OFFER_REQUESTED and areOffersBlockedFor(ctx().player(playerId))) { return; }
+    if (playerId != ctx().myPlayerId and not makeOffer->reconnect_snapshot()) { playOfferSound(offer); }
     if (isPractice()) {
         // A held click belongs to the old controls, not to an answer that just appeared.
         if (offer != Offer::OFFER_ACCEPTED or playerId == ctx().myPlayerId) {
@@ -6945,6 +7001,7 @@ auto handleGamePauseState(const Message& msg) -> void
     if (state->pause_id() != 0) { ctx().timeControl.hold(ctx().window.GetTime()); }
     const auto resumeAfter = static_cast<double>(state->resume_after_ms()) / 1000.0;
     if (pause.id != state->pause_id()) {
+        if (pause.hasState and not pause.needsSnapshot) { playSound(switchSound(isResuming)); }
         pause.since = ctx().window.GetTime();
         pause.resumeWait = resumeAfter;
     } else {
@@ -7294,6 +7351,7 @@ auto handleSpeechBubble(const Message& msg) -> void
     if (not speechBubble or not phrasesAvailable()) { return; }
     PREF_D("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
     ctx().phrasesMenu.text.insert_or_assign(std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
+    if (speechBubble->player_id() != ctx().myPlayerId) { playSound(UiSound::Send); }
 }
 
 auto handleAudioSignal(const Message& msg) -> void
@@ -7782,6 +7840,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     teardownAudioEngine();
     ctx().lobbyAction = Context::LobbyAction::None;
     ctx().practiceReplay = {};
+    ctx().sound.withoutDecisionSounds();
     std::erase_if(ctx().friendsPanel.invited, [](const auto& entry) {
         return entry.second.kind == PartyInviteKind::JOIN_REQUEST;
     });
@@ -14162,7 +14221,7 @@ auto drawOfferButton() -> void
             });
         }
         const auto handleOffer = [&](Offer offer) {
-            playSound(offer == Offer::OFFER_ACCEPTED ? UiSound::Confirm : UiSound::Cancel);
+            playOfferSound(offer);
             const auto declineForDeal = offer == Offer::OFFER_DECLINED and canDeclineForDeal and popUp.declineForDeal;
             if (not sendMakeOffer(offer, 0, declineForDeal) or isPractice() or declineForDeal) { return; }
             saveOfferUndo();
@@ -15031,7 +15090,6 @@ auto drawBiddingMenu() -> void
                     pctColor);
             }
             if (clicked and (state != STATE_DISABLED)) {
-                playSound(bid == PREF_PASS ? UiSound::Pass : UiSound::Bid);
                 sendBid(std::string{bid}, finalBid, rank);
                 return;
             }
@@ -15205,7 +15263,6 @@ auto drawWhistingOrMiserMenu() -> void
             return std::string{choice};
         });
         if (not sendWhisting(serverChoice)) { return; }
-        playSound(serverChoice == PREF_PASS ? UiSound::Pass : UiSound::Whist);
         auto& player = ctx().myPlayer();
         const auto decisionId = showSeatDecision(player, SeatDecision::Kind::Whist, serverChoice);
         ctx().gameInput.undo.insert_or_assign(
@@ -15292,7 +15349,7 @@ auto drawHowToPlayMenu() -> void
         [&](auto buttonName) {
             const auto choice = std::string{localizeText(buttonName, GameLang::English)};
             if (not sendHowToPlay(choice)) { return; }
-            playSound(UiSound::Select);
+            playDecisionSound(UiSound::Select);
             ctx().gameInput.undo.insert_or_assign(
                 "HowToPlay", [before = ctx().howToPlay, ownChoice = ctx().myPlayer().howToPlayChoice] {
                     ctx().howToPlay = before;
@@ -16230,10 +16287,7 @@ auto drawGamePause() -> void
         const auto pressed = std::exchange(pause.pressedId, std::nullopt);
         // released where it was pressed: the notice, or the button
         const auto released = pause.isNoticePressed ? available and pointsAtNotice : clicked and pointsAtButton;
-        if (released and pressed == pause.id) {
-            playSound(switchSound(isPaused));
-            sendGamePauseRequest(pause.id);
-        }
+        if (released and pressed == pause.id) { sendGamePauseRequest(pause.id); }
     }
 }
 
@@ -20415,6 +20469,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     if (cardPackReady(requestedAtlas) or not cardPackReady(displayedAtlas)) { displayedAtlas = requestedAtlas; }
     updateMusic(ctx().sound.soundTrack);
     updatePracticeReplay();
+    ctx().sound.updateDecisionSounds();
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
     updateTimeControl();

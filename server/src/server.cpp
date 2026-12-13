@@ -695,10 +695,12 @@ auto reconnectPlayer(
     if (not stillPlaying()) { co_return; }
     if (table.practiceOffer) {
         const auto& practicePlayer = table.player(playerId);
-        sendToPracticePlayer(table, practicePlayer, makeMessage(table.practiceOffer->request).SerializeAsString());
-        for (const auto& reply : table.practiceOffer->accepted) {
-            sendToPracticePlayer(table, practicePlayer, makeMessage(reply).SerializeAsString());
-        }
+        const auto sendOfferSnapshot = [&](MakeOffer offer) {
+            offer.set_reconnect_snapshot(true);
+            sendToPracticePlayer(table, practicePlayer, makeMessage(offer).SerializeAsString());
+        };
+        sendOfferSnapshot(table.practiceOffer->request);
+        for (const auto& reply : table.practiceOffer->accepted) { sendOfferSnapshot(reply); }
         co_return;
     }
     if (table.kind == PartyKind::PRACTICE) { co_return; }
@@ -721,6 +723,7 @@ auto reconnectPlayer(
         offer.set_player_id(p.id);
         offer.set_offer(p.offer);
         offer.set_tricks(p.offer == Offer::OFFER_REQUESTED ? p.offerTricks : 0);
+        offer.set_reconnect_snapshot(true);
         // the request first: the answers refer to it
         replay.insert(
             p.offer == Offer::OFFER_REQUESTED ? replay.begin() : replay.end(), makeMessage(offer).SerializeAsString());
@@ -2536,6 +2539,7 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         PREF_D("{}, {}, offer refused: {}", PREF_V(table.id), PREF_V(playerId), why);
         notifyGamePauseToOne(table, it->second.conn.ch, playerId, "MakeOffer");
     };
+    if (makeOffer->reconnect_snapshot()) { co_return refuse("snapshot is server-only"); }
     if (table.stage != GameStage::PLAYING or table.betweenDeals or table.isGameFinishing) {
         refuse("no card play");
         co_return;

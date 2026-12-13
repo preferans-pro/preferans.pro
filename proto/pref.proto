@@ -541,6 +541,7 @@ message MakeOffer {
     Offer offer = 2;
     int32 tricks = 3;
     bool decline_for_deal = 4; // declines the current offer and blocks further offers from that side for the rest of the deal
+    bool reconnect_snapshot = 5; // a pending offer or answer already known to the table
 }
 
 message MiserCards {
