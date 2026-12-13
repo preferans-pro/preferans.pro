@@ -102,7 +102,8 @@
       box-shadow: inset -1px 0 var(--line);
       background: rgba(40, 42, 54, 0.8);
       backdrop-filter: blur(3px);
-      padding: 14px 12px;
+      /* Leave room below the last player card for the fixed scroll-to-top button (44px + 16px bottom) */
+      padding: 14px 12px 66px;
       overflow: auto;
       scrollbar-gutter: stable both-edges;
     }
@@ -579,7 +580,7 @@
     .score-even { color: var(--yellow); font-weight: 700; }
     .scroll-top-button {
       position: fixed;
-      left: 65.5px;
+      left: calc(var(--sidebar-width, 220px) / 2);
       bottom: 16px;
       transform: translateX(-50%);
       z-index: 70;
@@ -601,6 +602,9 @@
     }
     .scroll-top-button[hidden] {
       display: none;
+    }
+    .app.sidebar-hidden > .scroll-top-button {
+      left: 38px;
     }
     .compare-controls {
       display: flex;
@@ -843,7 +847,8 @@
     @media (max-width: 980px) {
       .app { grid-template-columns: minmax(0, 1fr); }
       .sidebar-resizer { display: none; }
-      .sidebar { box-shadow: none; border-bottom: 1px solid var(--line); max-height: 36vh; }
+      .sidebar { box-shadow: none; border-bottom: 1px solid var(--line); max-height: 36vh; padding-bottom: 14px; }
+      .scroll-top-button { left: 38px; }
       .summary-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 640px) {
@@ -880,9 +885,9 @@
         <div class="empty">Select a user to view games and deals.</div>
       </div>
     </main>
+    <button id="scroll-top-button" class="scroll-top-button" type="button" aria-label="Scroll to top" title="Scroll to top" hidden>⬆</button>
   </div>
   <div id="stat-tooltip" class="stat-tooltip"></div>
-  <button id="scroll-top-button" class="scroll-top-button" type="button" aria-label="Scroll to top" title="Scroll to top" hidden>⬆</button>
 
   <script>
     const CURRENT_SEASON = "current";
