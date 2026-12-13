@@ -9553,12 +9553,15 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
     REQUIRE(table->dealId == 2);
     const auto first = received<DealFinished>(*clients.front()).back();
     for (auto i = 0uz; i < order.size(); ++i) {
-        const auto expected = std::array{5, 2, 0, 0}[i];
+        const auto expected = four ? std::array{6, 3, 1, 0}[i] : std::array{5, 2, 0, 0}[i];
         REQUIRE(first.last_deal_score_sheet().at(order[i]).dump().values(0) == expected);
     }
+    if (four) { REQUIRE(first.last_deal_score_sheet().at(order[3]).pool().values(0) == 1); }
 
     // Every forehand makes a ten with eight trumps and the two top hearts.
-    // There are no whists or excess pool: each player reaches exactly ten.
+    // In a four-player game, order[3] already has 1 in the pool from deal 0, so
+    // deal 3 sends 1 point of American aid to order[0] (+10 whists) and deal 4
+    // subtracts 1 excess point from order[0]'s dump.
     for (auto deal = 0uz; deal < order.size(); ++deal) {
         REQUIRE(table->stage == GameStage::BIDDING);
         rig({{"7_of_spades",
@@ -9628,16 +9631,21 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
         const auto& deal = game.deals(i);
         REQUIRE(deal.id() == i + 1);
         REQUIRE(deal.hands_size() == 3);
-        REQUIRE(deal.tricks_size() == 3);
+        REQUIRE(deal.tricks_size() == (four and i == 0 ? 4 : 3));
         REQUIRE(deal.scores_size() == static_cast<int>(order.size()));
         REQUIRE(deal.trick_history_size() == 10);
         if (four) {
             const auto& dealer = order[(static_cast<std::size_t>(i) + 3) % 4];
             REQUIRE_FALSE(deal.hands().contains(dealer));
-            REQUIRE_FALSE(deal.tricks().contains(dealer));
+            if (i == 0) {
+                REQUIRE(deal.tricks().contains(dealer));
+                REQUIRE(deal.tricks().at(dealer) == 0);
+            } else {
+                REQUIRE_FALSE(deal.tricks().contains(dealer));
+            }
             REQUIRE(deal.scores().contains(dealer));
             const auto& dealerScore = deal.scores().at(dealer);
-            REQUIRE(dealerScore.pool() == 0);
+            REQUIRE(dealerScore.pool() == (i == 0 ? 1 : 0));
             REQUIRE(dealerScore.dump() == 0);
             REQUIRE(dealerScore.whists() == 0);
         }
@@ -9645,9 +9653,13 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
     REQUIRE(game.deals(0).tricks().at(order[0]) == 6);
     REQUIRE(game.deals(0).tricks().at(order[1]) == 3);
     REQUIRE(game.deals(0).tricks().at(order[2]) == 1);
+    if (four) { REQUIRE(game.deals(0).tricks().at(order[3]) == 0); }
     // With equal pools and no whists, dump 5 and 2 distribute 17 and 7
-    // against each opponent for three players, or 13 and 5 for four.
-    const auto expected = four ? std::vector<int>{-34, -2, 18, 18} : std::vector<int>{-27, 3, 24};
+    // against each opponent for three players; for four players, dumps [5, 3, 1, 0]
+    // plus 10 aid whists from order[3] on order[0] settle to [-38, -8, 12, 34].
+    const auto expected = four ? std::vector<int>{-38, -8, 12, 34} : std::vector<int>{-27, 3, 24};
+    const auto expectedDump = four ? std::array{5, 3, 1, 0} : std::array{5, 2, 0, 0};
+    const auto expectedWhists = four ? std::array{0, 0, 0, 10} : std::array{0, 0, 0, 0};
     for (auto i = 0uz; i < order.size(); ++i) {
         const auto user = userByPlayerId(stored, order[i]);
         REQUIRE(user.has_value());
@@ -9657,9 +9669,8 @@ TEST_CASE("ranked full game persists exact scores", "[ranked][persistence]")
         REQUIRE(result.game_type() == GameType::RANKED_GAME);
         REQUIRE(result.duration() == 40 * 60);
         REQUIRE(result.pool() == 10);
-        const auto expectedDump = std::array{5, 2, 0, 0}[i];
-        REQUIRE(result.dump() == expectedDump);
-        REQUIRE(result.whists() == 0);
+        REQUIRE(result.dump() == expectedDump[i]);
+        REQUIRE(result.whists() == expectedWhists[i]);
         REQUIRE(result.mmr() == expected[i]);
     }
     stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown()));
@@ -11627,13 +11638,399 @@ TEST_CASE("four-player gameplay: sitting on the talon")
         CHECK(result.last_deal_mmr().at(order[2]) == 0);
     }
 
-    SECTION("four-player passing round scores only 3 active players")
+    SECTION("four-player passing round talon plays for dealer and counts for amnesty")
     {
-        test.readyCheck({&anna, &boris, &vera, &dima});
-        const auto dealer = table->tableOrder[3];
-        playActiveDeal(PREF_PASS, PREF_PASS);
-        REQUIRE(table->scoreSheet.at(dealer).dump.back() == 0);
-        REQUIRE(table->scoreSheet.at(dealer).pool.back() == 0);
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-four-pass-{}", ::getpid());
+        fs::create_directories(dir);
+        auto cleanup = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        test.server.shared.store.path = dir / "game.db";
+        test.server.shared.saveDelay = 0ms;
+        REQUIRE(storeGameData(test.server.shared.store.path, data));
+
+        using Cards = std::vector<CardName>;
+        const auto runScriptedPassGame = [&](const Cards& fhHand,
+                                             const Cards& p1Hand,
+                                             const Cards& p2Hand,
+                                             const Cards& talonCards,
+                                             const std::vector<std::array<CardName, 3>>& tricks,
+                                             const std::function<void(const std::vector<PlayerId>&)>& beforeBid = {}) {
+            test.readyCheck({&anna, &boris, &vera, &dima});
+            const auto order = table->tableOrder;
+            REQUIRE(order.size() == 4);
+            const auto& fh = order[0];
+            const auto& p1 = order[1];
+            const auto& p2 = order[2];
+            const auto& dealer = order[3];
+
+            test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+                table->player(fh).hand = Hand{fhHand.begin(), fhHand.end()};
+                table->player(p1).hand = Hand{p1Hand.begin(), p1Hand.end()};
+                table->player(p2).hand = Hand{p2Hand.begin(), p2Hand.end()};
+                table->talon.cards = talonCards;
+                if (beforeBid) { beforeBid(order); }
+                co_return;
+            }()));
+
+            test.send(byId(fh), makeBidding(fh, PREF_PASS));
+            test.send(byId(p1), makeBidding(p1, PREF_PASS));
+            test.send(byId(p2), makeBidding(p2, PREF_PASS));
+            REQUIRE(table->passGame.now);
+            REQUIRE(table->stage == GameStage::PLAYING);
+
+            for (auto i = 0uz; i < tricks.size(); ++i) {
+                if (i < 3) { REQUIRE(table->whoseTurnId() == fh); }
+                for (const auto& card : tricks[i]) {
+                    const auto turn = PlayerId{table->whoseTurnId()};
+                    REQUIRE(turn != dealer);
+                    REQUIRE(table->player(turn).hand.contains(card));
+                    test.send(byId(turn), makePlayCard(turn, card));
+                }
+            }
+            return order;
+        };
+
+        const auto fetchLastDeal = [&]() {
+            test.run(test.server.shared.flush());
+            const auto game = loadGame(test.server.shared.store.path, table->gameId);
+            REQUIRE(game);
+            REQUIRE_FALSE(game->deals().empty());
+            return game->deals(game->deals_size() - 1);
+        };
+
+        const auto checkZeroSumLastDealMmr = [&]() {
+            const auto finished = received<DealFinished>(anna);
+            REQUIRE_FALSE(finished.empty());
+            const auto& lastMmr = finished.back().last_deal_mmr();
+            REQUIRE(lastMmr.size() == 4);
+            auto total = 0;
+            for (const auto& [_, mmr] : lastMmr) { total += mmr; }
+            CHECK(total == 0);
+        };
+
+        // Case 1: dealer takes 0 tricks -> amnesty = 0; dealer earns +1 pool
+        SECTION("dealer takes 0 tricks: no amnesty and dealer gets pool point")
+        {
+            const auto order = runScriptedPassGame(
+                {"ace_of_spades",
+                 "king_of_spades",
+                 "queen_of_spades",
+                 "jack_of_spades",
+                 "9_of_hearts",
+                 "8_of_hearts",
+                 "7_of_hearts",
+                 "9_of_diamonds",
+                 "8_of_diamonds",
+                 "7_of_diamonds"},
+                {"ace_of_clubs",
+                 "king_of_clubs",
+                 "queen_of_clubs",
+                 "queen_of_hearts",
+                 "jack_of_hearts",
+                 "10_of_hearts",
+                 "ace_of_diamonds",
+                 "king_of_diamonds",
+                 "queen_of_diamonds",
+                 "jack_of_diamonds"},
+                {"10_of_spades",
+                 "9_of_spades",
+                 "8_of_spades",
+                 "jack_of_clubs",
+                 "10_of_clubs",
+                 "9_of_clubs",
+                 "8_of_clubs",
+                 "ace_of_hearts",
+                 "king_of_hearts",
+                 "10_of_diamonds"},
+                {"7_of_spades", "7_of_clubs"},
+                {
+                    {"ace_of_spades", "queen_of_clubs", "10_of_spades"}, // fh (1)
+                    {"7_of_hearts", "ace_of_clubs", "jack_of_clubs"}, // p1 (1)
+                    {"king_of_spades", "10_of_hearts", "9_of_spades"}, // fh (2)
+                    {"queen_of_spades", "jack_of_hearts", "8_of_spades"}, // fh (3)
+                    {"jack_of_spades", "queen_of_hearts", "8_of_clubs"}, // fh (4)
+                    {"8_of_hearts", "king_of_clubs", "ace_of_hearts"}, // p2 (1)
+                    {"king_of_hearts", "9_of_hearts", "queen_of_diamonds"}, // p2 (2)
+                    {"10_of_clubs", "7_of_diamonds", "jack_of_diamonds"}, // p2 (3)
+                    {"10_of_diamonds", "8_of_diamonds", "king_of_diamonds"}, // p1 (2)
+                    {"ace_of_diamonds", "9_of_clubs", "9_of_diamonds"}, // p1 (3)
+                });
+            const auto& [fh, p1, p2, dealer] = std::tie(order[0], order[1], order[2], order[3]);
+            CHECK(sum(table->scoreSheet.at(fh).dump) == 4);
+            CHECK(sum(table->scoreSheet.at(fh).pool) == 0);
+            CHECK(sum(table->scoreSheet.at(p1).dump) == 3);
+            CHECK(sum(table->scoreSheet.at(p1).pool) == 0);
+            CHECK(sum(table->scoreSheet.at(p2).dump) == 3);
+            CHECK(sum(table->scoreSheet.at(p2).pool) == 0);
+            CHECK(sum(table->scoreSheet.at(dealer).dump) == 0);
+            CHECK(sum(table->scoreSheet.at(dealer).pool) == 1);
+
+            const auto deal = fetchLastDeal();
+            REQUIRE(deal.tricks().size() == 4);
+            CHECK(deal.tricks().at(fh) == 4);
+            CHECK(deal.tricks().at(p1) == 3);
+            CHECK(deal.tricks().at(p2) == 3);
+            CHECK(deal.tricks().at(dealer) == 0);
+            CHECK(deal.tricks().at(fh) + deal.tricks().at(p1) + deal.tricks().at(p2) + deal.tricks().at(dealer) == 10);
+            REQUIRE(deal.trick_history_size() == 10);
+            CHECK(deal.trick_history(0).plays(0).player_id() == dealer);
+            CHECK(deal.trick_history(0).plays(0).card() == "7_of_spades");
+            CHECK(deal.trick_history(0).winner_player_id() == fh);
+            checkZeroSumLastDealMmr();
+        }
+
+        // Case 2: dealer takes 1 trick -> amnesty = 1; dealer gets 0 dump and 0 pool
+        SECTION("dealer takes 1 trick: amnesty is 1 and trick history credits dealer")
+        {
+            const auto order = runScriptedPassGame(
+                {"7_of_spades",
+                 "king_of_spades",
+                 "queen_of_spades",
+                 "jack_of_spades",
+                 "9_of_hearts",
+                 "8_of_hearts",
+                 "7_of_hearts",
+                 "9_of_diamonds",
+                 "8_of_diamonds",
+                 "7_of_diamonds"},
+                {"ace_of_clubs",
+                 "king_of_clubs",
+                 "queen_of_clubs",
+                 "queen_of_hearts",
+                 "jack_of_hearts",
+                 "10_of_hearts",
+                 "ace_of_diamonds",
+                 "king_of_diamonds",
+                 "queen_of_diamonds",
+                 "jack_of_diamonds"},
+                {"10_of_spades",
+                 "9_of_spades",
+                 "8_of_spades",
+                 "jack_of_clubs",
+                 "10_of_clubs",
+                 "9_of_clubs",
+                 "8_of_clubs",
+                 "ace_of_hearts",
+                 "king_of_hearts",
+                 "10_of_diamonds"},
+                {"ace_of_spades", "7_of_clubs"},
+                {
+                    {"7_of_spades", "queen_of_clubs", "10_of_spades"}, // dealer (1)
+                    {"7_of_hearts", "ace_of_clubs", "jack_of_clubs"}, // p1 (1)
+                    {"king_of_spades", "10_of_hearts", "9_of_spades"}, // fh (1)
+                    {"queen_of_spades", "jack_of_hearts", "8_of_spades"}, // fh (2)
+                    {"jack_of_spades", "queen_of_hearts", "8_of_clubs"}, // fh (3)
+                    {"8_of_hearts", "king_of_clubs", "ace_of_hearts"}, // p2 (1)
+                    {"king_of_hearts", "9_of_hearts", "queen_of_diamonds"}, // p2 (2)
+                    {"10_of_clubs", "7_of_diamonds", "jack_of_diamonds"}, // p2 (3)
+                    {"10_of_diamonds", "8_of_diamonds", "king_of_diamonds"}, // p1 (2)
+                    {"ace_of_diamonds", "9_of_clubs", "9_of_diamonds"}, // p1 (3)
+                });
+            const auto& [fh, p1, p2, dealer] = std::tie(order[0], order[1], order[2], order[3]);
+            // Trick counts: fh=3, p1=3, p2=3, dealer=1 -> amnesty=1
+            CHECK(sum(table->scoreSheet.at(fh).dump) == 2);
+            CHECK(sum(table->scoreSheet.at(p1).dump) == 2);
+            CHECK(sum(table->scoreSheet.at(p2).dump) == 2);
+            CHECK(sum(table->scoreSheet.at(dealer).dump) == 0);
+            CHECK(sum(table->scoreSheet.at(dealer).pool) == 0);
+
+            const auto tf = received<TrickFinished>(byId(dealer));
+            REQUIRE_FALSE(tf.empty());
+            auto dealerTricksAfterT1 = -1;
+            for (const auto& entry : tf.front().tricks()) {
+                if (entry.player_id() == dealer) { dealerTricksAfterT1 = entry.taken(); }
+            }
+            CHECK(dealerTricksAfterT1 == 1);
+
+            const auto deal = fetchLastDeal();
+            REQUIRE(deal.tricks().size() == 4);
+            CHECK(deal.tricks().at(dealer) == 1);
+            CHECK(deal.trick_history(0).plays(0).player_id() == dealer);
+            CHECK(deal.trick_history(0).plays(0).card() == "ace_of_spades");
+            CHECK(deal.trick_history(0).winner_player_id() == dealer);
+            CHECK(deal.trick_history(1).plays(0).player_id() == dealer);
+            CHECK(deal.trick_history(1).winner_player_id() == p1);
+            checkZeroSumLastDealMmr();
+        }
+
+        // Case 3: dealer takes 2 tricks, min active = 1 -> amnesty = 1; dealer writes (2-1)*1 = 1
+        SECTION("dealer takes 2 tricks with active min 1: dealer writes 1 to dump")
+        {
+            const auto order = runScriptedPassGame(
+                {"7_of_spades",
+                 "king_of_spades",
+                 "queen_of_spades",
+                 "jack_of_spades",
+                 "9_of_hearts",
+                 "8_of_hearts",
+                 "7_of_hearts",
+                 "9_of_diamonds",
+                 "8_of_diamonds",
+                 "7_of_diamonds"},
+                {"7_of_clubs",
+                 "king_of_clubs",
+                 "queen_of_clubs",
+                 "queen_of_hearts",
+                 "jack_of_hearts",
+                 "10_of_hearts",
+                 "ace_of_diamonds",
+                 "king_of_diamonds",
+                 "queen_of_diamonds",
+                 "jack_of_diamonds"},
+                {"10_of_spades",
+                 "9_of_spades",
+                 "8_of_spades",
+                 "jack_of_clubs",
+                 "10_of_clubs",
+                 "9_of_clubs",
+                 "8_of_clubs",
+                 "ace_of_hearts",
+                 "king_of_hearts",
+                 "10_of_diamonds"},
+                {"ace_of_spades", "ace_of_clubs"},
+                {
+                    {"7_of_spades", "7_of_clubs", "10_of_spades"}, // dealer (1)
+                    {"7_of_hearts", "king_of_clubs", "jack_of_clubs"}, // dealer (2)
+                    {"king_of_spades", "10_of_hearts", "9_of_spades"}, // fh (1)
+                    {"queen_of_spades", "jack_of_hearts", "8_of_spades"}, // fh (2)
+                    {"jack_of_spades", "queen_of_hearts", "8_of_clubs"}, // fh (3)
+                    {"8_of_hearts", "queen_of_clubs", "ace_of_hearts"}, // p2 (1)
+                    {"king_of_hearts", "9_of_hearts", "queen_of_diamonds"}, // p2 (2)
+                    {"10_of_clubs", "7_of_diamonds", "jack_of_diamonds"}, // p2 (3)
+                    {"9_of_clubs", "8_of_diamonds", "king_of_diamonds"}, // p2 (4)
+                    {"10_of_diamonds", "9_of_diamonds", "ace_of_diamonds"}, // p1 (1)
+                });
+            const auto& [fh, p1, p2, dealer] = std::tie(order[0], order[1], order[2], order[3]);
+            // Trick counts: fh=3, p1=1, p2=4, dealer=2 -> amnesty=1
+            CHECK(sum(table->scoreSheet.at(fh).dump) == 2);
+            CHECK(sum(table->scoreSheet.at(p1).dump) == 0);
+            CHECK(sum(table->scoreSheet.at(p1).pool) == 0);
+            CHECK(sum(table->scoreSheet.at(p2).dump) == 3);
+            CHECK(sum(table->scoreSheet.at(dealer).dump) == 1);
+            CHECK(sum(table->scoreSheet.at(dealer).pool) == 0);
+            checkZeroSumLastDealMmr();
+        }
+
+        // Case 4: dealer takes 2 tricks, active player takes 0 -> amnesty = 0; dealer writes 2, active gets +1 pool
+        SECTION("dealer takes 2 tricks with active taking 0: amnesty is 0")
+        {
+            const auto order = runScriptedPassGame(
+                {"7_of_spades",
+                 "king_of_spades",
+                 "queen_of_spades",
+                 "jack_of_spades",
+                 "9_of_hearts",
+                 "8_of_hearts",
+                 "7_of_hearts",
+                 "9_of_diamonds",
+                 "8_of_diamonds",
+                 "7_of_diamonds"},
+                {"7_of_clubs",
+                 "king_of_clubs",
+                 "queen_of_clubs",
+                 "queen_of_hearts",
+                 "jack_of_hearts",
+                 "10_of_hearts",
+                 "10_of_diamonds",
+                 "jack_of_diamonds",
+                 "queen_of_diamonds",
+                 "king_of_diamonds"},
+                {"10_of_spades",
+                 "9_of_spades",
+                 "8_of_spades",
+                 "jack_of_clubs",
+                 "10_of_clubs",
+                 "9_of_clubs",
+                 "8_of_clubs",
+                 "ace_of_hearts",
+                 "king_of_hearts",
+                 "ace_of_diamonds"},
+                {"ace_of_spades", "ace_of_clubs"},
+                {
+                    {"7_of_spades", "7_of_clubs", "10_of_spades"}, // dealer (1)
+                    {"7_of_hearts", "king_of_clubs", "jack_of_clubs"}, // dealer (2)
+                    {"king_of_spades", "10_of_hearts", "9_of_spades"}, // fh (1)
+                    {"queen_of_spades", "jack_of_hearts", "8_of_spades"}, // fh (2)
+                    {"jack_of_spades", "queen_of_hearts", "8_of_clubs"}, // fh (3)
+                    {"8_of_hearts", "queen_of_clubs", "ace_of_hearts"}, // p2 (1)
+                    {"king_of_hearts", "9_of_hearts", "10_of_diamonds"}, // p2 (2)
+                    {"ace_of_diamonds", "9_of_diamonds", "king_of_diamonds"}, // p2 (3)
+                    {"10_of_clubs", "8_of_diamonds", "queen_of_diamonds"}, // p2 (4)
+                    {"9_of_clubs", "7_of_diamonds", "jack_of_diamonds"}, // p2 (5)
+                });
+            const auto& [fh, p1, p2, dealer] = std::tie(order[0], order[1], order[2], order[3]);
+            // Trick counts: fh=3, p1=0, p2=5, dealer=2 -> amnesty=0
+            CHECK(sum(table->scoreSheet.at(fh).dump) == 3);
+            CHECK(sum(table->scoreSheet.at(p1).dump) == 0);
+            CHECK(sum(table->scoreSheet.at(p1).pool) == 1);
+            CHECK(sum(table->scoreSheet.at(p2).dump) == 5);
+            CHECK(sum(table->scoreSheet.at(dealer).dump) == 2);
+            CHECK(sum(table->scoreSheet.at(dealer).pool) == 0);
+            checkZeroSumLastDealMmr();
+        }
+
+        // Case 5: dealer takes 0 tricks with full pool -> American aid flows to fullest open pool
+        SECTION("dealer takes 0 tricks with full pool: American aid goes to fullest open pool")
+        {
+            const auto order = runScriptedPassGame(
+                {"ace_of_spades",
+                 "king_of_spades",
+                 "queen_of_spades",
+                 "jack_of_spades",
+                 "9_of_hearts",
+                 "8_of_hearts",
+                 "7_of_hearts",
+                 "9_of_diamonds",
+                 "8_of_diamonds",
+                 "7_of_diamonds"},
+                {"ace_of_clubs",
+                 "king_of_clubs",
+                 "queen_of_clubs",
+                 "queen_of_hearts",
+                 "jack_of_hearts",
+                 "10_of_hearts",
+                 "ace_of_diamonds",
+                 "king_of_diamonds",
+                 "queen_of_diamonds",
+                 "jack_of_diamonds"},
+                {"10_of_spades",
+                 "9_of_spades",
+                 "8_of_spades",
+                 "jack_of_clubs",
+                 "10_of_clubs",
+                 "9_of_clubs",
+                 "8_of_clubs",
+                 "ace_of_hearts",
+                 "king_of_hearts",
+                 "10_of_diamonds"},
+                {"7_of_spades", "7_of_clubs"},
+                {
+                    {"ace_of_spades", "queen_of_clubs", "10_of_spades"}, // fh (1)
+                    {"7_of_hearts", "ace_of_clubs", "jack_of_clubs"}, // p1 (1)
+                    {"king_of_spades", "10_of_hearts", "9_of_spades"}, // fh (2)
+                    {"queen_of_spades", "jack_of_hearts", "8_of_spades"}, // fh (3)
+                    {"jack_of_spades", "queen_of_hearts", "8_of_clubs"}, // fh (4)
+                    {"8_of_hearts", "king_of_clubs", "ace_of_hearts"}, // p2 (1)
+                    {"king_of_hearts", "9_of_hearts", "queen_of_diamonds"}, // p2 (2)
+                    {"10_of_clubs", "7_of_diamonds", "jack_of_diamonds"}, // p2 (3)
+                    {"10_of_diamonds", "8_of_diamonds", "king_of_diamonds"}, // p1 (2)
+                    {"ace_of_diamonds", "9_of_clubs", "9_of_diamonds"}, // p1 (3)
+                },
+                [&](const std::vector<PlayerId>& o) {
+                    table->scoreSheet[o[3]].pool = {ScoreTarget};
+                    table->scoreSheet[o[0]].pool = {ScoreTarget - 2};
+                    table->scoreSheet[o[1]].pool = {ScoreTarget - 5};
+                    table->scoreSheet[o[2]].pool = {ScoreTarget - 7};
+                });
+            const auto& [fh, p1, p2, dealer] = std::tie(order[0], order[1], order[2], order[3]);
+            CHECK(table->scoreSheet.at(fh).pool.back() == 1);
+            CHECK(sum(table->scoreSheet.at(fh).pool) == ScoreTarget - 1);
+            CHECK(sum(table->scoreSheet.at(dealer).whists.at(fh)) == 10);
+            CHECK(sum(table->scoreSheet.at(dealer).dump) == 0);
+            checkZeroSumLastDealMmr();
+        }
     }
 
     SECTION("four-player open whist and dealer cannot make offer")

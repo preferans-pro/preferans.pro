@@ -1118,8 +1118,13 @@
       }).join("")}</span>`;
     }
 
-    function trickPlayLabel(playerId) {
-      return playerId ? nameByPlayerId(playerId) : "Talon";
+    function trickPlayLabel(playerId, deal) {
+      if (!playerId) return "Talon";
+      const hand = deal?.hands?.[playerId];
+      if (!(Array.isArray(hand) && hand.length > 0)) {
+        return `${nameByPlayerId(playerId)} (Talon)`;
+      }
+      return nameByPlayerId(playerId);
     }
 
     function dealTricksHtml(deal) {
@@ -1149,7 +1154,7 @@
                       const isWinner = winnerId !== "" && playerId === winnerId;
                       return `
                         <div class="trick-play ${isWinner ? "is-winner" : ""}">
-                          <div class="trick-play-label">${esc(trickPlayLabel(playerId))}</div>
+                          <div class="trick-play-label">${esc(trickPlayLabel(playerId, deal))}</div>
                           <div class="trick-play-card">${cardImageHtml(play?.card || "")}</div>
                         </div>
                       `;
@@ -2183,7 +2188,8 @@
         const isSittingOut = cards.length === 0;
         const rawDecision = deal.decisions?.[pid] ?? (pid === deal.declarer_id ? deal.contract : "");
         const decision = isSittingOut ? "Talon" : normalizeContract(rawDecision);
-        const tricks = isSittingOut ? "-" : (deal.tricks?.[pid] ?? 0);
+        const hasTricks = Object.hasOwn(deal.tricks || {}, pid);
+        const tricks = isSittingOut && !hasTricks ? "-" : (deal.tricks?.[pid] ?? 0);
         const score = deal.scores?.[pid] || {};
         const dpw = `${Number(score.dump || 0)}/${Number(score.pool || 0)}/${Number(score.whists || 0)}`;
         const mmr = Number(score.mmr || 0);

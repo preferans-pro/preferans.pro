@@ -4296,6 +4296,7 @@ auto drawAnimatedMyDiscardHand([[maybe_unused]] Player& player, const float prog
     if (playerId == seats.bottom) { return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f}; }
     if (playerId == seats.right) { return {VirtualW + CardWidth * 0.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
     if (playerId == seats.left) { return {-CardWidth * 1.2f, VirtualH * 0.5f - CardHeight * 0.5f}; }
+    if (seats.top and playerId == *seats.top) { return {VirtualW * 0.5f - CardWidth * 0.5f, -CardHeight * 1.2f}; }
     return {VirtualW * 0.5f - CardWidth * 0.5f, VirtualH + CardHeight * 0.2f};
 }
 
@@ -17270,9 +17271,18 @@ auto drawTableStatusBadge(
     const auto botRadius = height * 0.36f;
     const auto botWidth = botRadius * 1.5f;
     const auto botSpace = botWidth + layout::IconGap;
+    static constexpr auto CircledDigitHeightRatio = 1532.f / 2384.f;
+    static constexpr auto CircledDigitCenterOffset = (746.f - 709.f) / 1532.f;
     const auto avatarSide = height - avatarInset * 2.f;
+    const auto trick = dealer ? animatedTrickCounter(*dealer) : AnimatedTrickCounter{};
+    const auto hasTrick = not trick.text.empty();
+    const auto trickFontSize = static_cast<int>(std::round(avatarSide / CircledDigitHeightRatio));
+    const auto trickTextSize
+        = hasTrick ? ctx().fontL.MeasureText(trick.text, static_cast<float>(trickFontSize), FontSpacing) : r::Vector2{};
+    const auto trickSlotW = hasTrick ? avatarSide : 0.f;
     const auto leadingPad = dealer ? avatarInset : padX;
-    const auto available = gutter.width - leadingPad - padX;
+    const auto trailingPad = hasTrick ? avatarInset : padX;
+    const auto available = gutter.width - leadingPad - trailingPad;
     if (available <= 0.f or text.empty()) { return; }
 
     const auto& font = ctx().fontS;
@@ -17288,7 +17298,8 @@ auto drawTableStatusBadge(
     const auto contentExtent = std::max(extent.x, subtitleExtent.x);
     const auto botFits = showBotMark and contentExtent + botSpace <= available;
     const auto markInset = dealer ? avatarSide + layout::Gap : botFits ? botSpace : 0.f;
-    const auto textRoom = available - markInset;
+    const auto trickSpace = hasTrick ? trickSlotW + layout::Gap : 0.f;
+    const auto textRoom = available - markInset - trickSpace;
     if (textRoom <= 0.f or contentExtent <= 0.f) { return; }
 
     // Keep the countdown together and readable when the toolbar leaves a narrower gutter.
@@ -17301,7 +17312,7 @@ auto drawTableStatusBadge(
                                         : r::Vector2{};
     const auto naturalWidth = std::max(titleSize.x, secondSize.x);
     const auto scale = std::min(1.f, textRoom / naturalWidth);
-    const auto width = std::min(gutter.width, naturalWidth * scale + markInset + leadingPad + padX);
+    const auto width = std::min(gutter.width, naturalWidth * scale + markInset + trickSpace + leadingPad + trailingPad);
     const auto box = r::Rectangle{gutter.x + gutter.width - width, gutter.y, width, height};
     const auto fill = getGuiColor(TEXTBOX, BASE_COLOR_NORMAL);
     const auto [badgeFill, border, ink] = reconnecting
@@ -17330,6 +17341,20 @@ auto drawTableStatusBadge(
     if (stacked) {
         const auto secondInk = hasSubtitle ? fieldHintColor(ink, surfaceFill) : ink;
         font.DrawText(secondLine, {textX, textTop + lineStep}, secondFontSize * scale, FontSpacing * scale, secondInk);
+    }
+    if (hasTrick) {
+        const auto trickCenter = r::Vector2{
+            box.x + box.width - avatarInset - trickSlotW * 0.5f, centerY + avatarSide * CircledDigitCenterOffset};
+        const auto trickBounds = centeredGuiLabelBounds(trickCenter, trickTextSize);
+        withGuiFont(ctx().fontL, [&] {
+            withGuiStyle(DEFAULT, TEXT_SIZE, trickFontSize, [&] {
+                withGuiStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(ink), [&] {
+                    withGuiStyle(LABEL, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER, [&] {
+                        drawGuiLabelAnimatedScale(trick.text, trickBounds, trick.scaleX, trick.scaleY);
+                    });
+                });
+            });
+        });
     }
 }
 

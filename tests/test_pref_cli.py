@@ -157,13 +157,23 @@ def test_show_game_includes_sitting_dealer(cli, users):
         deal.hands[player_id].cards.append('7_of_spades')
     deal.scores[d].pool = 2
     deal.scores[d].mmr = 5
+    pass_deal = pref_pb2.Deal(id=2)
+    for player_id in (a, b, c):
+        pass_deal.hands[player_id].cards.append('8_of_spades')
+        pass_deal.tricks[player_id] = 3
+    pass_deal.tricks[d] = 1
+    pass_deal.scores[d].dump = 0
+    pass_deal.scores[d].mmr = 10
     with sqlite3.connect(cli.db) as conn:
         conn.execute('INSERT INTO games VALUES (1)')
         conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (1, 2, ?)', (pass_deal.SerializeToString(),))
 
     out = cli('show', '--game', '1').stdout
-    dealer = next(line for line in out.splitlines() if line.strip().startswith('Dave'))
-    assert [cell.strip() for cell in dealer.split('|')] == ['Dave', '', 'Sitting out', '-', '0/2/0', '+5']
+    dealer_lines = [line for line in out.splitlines() if line.strip().startswith('Dave')]
+    assert len(dealer_lines) == 2
+    assert [cell.strip() for cell in dealer_lines[0].split('|')] == ['Dave', '', 'Sitting out', '-', '0/2/0', '+5']
+    assert [cell.strip() for cell in dealer_lines[1].split('|')] == ['Dave', '', 'Sitting out', '1', '0/0/0', '+10']
     assert all(f'{name} ' in out for name in ('Alice', 'Bob', 'Carol'))
 
 

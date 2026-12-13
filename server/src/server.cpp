@@ -185,8 +185,16 @@ auto setNextDealTurn(Table& table) -> void
 
 [[nodiscard]] auto decideTrickWinner(Table& table) -> Player::Id
 {
+    const auto dealer = dealerId(table);
     auto finishedTrick = DealTrickEntry{};
     finishedTrick.plays.reserve(std::size(table.trick) + (std::empty(table.talon.current) ? 0 : 1));
+    if (dealer and not std::empty(table.talon.current)) {
+        finishedTrick.plays.push_back(
+            DealTrickCardEntry{
+                .playerId = *dealer,
+                .card = table.talon.current,
+            });
+    }
     for (const auto& playedCard : table.trick) {
         finishedTrick.plays.push_back(
             DealTrickCardEntry{
@@ -194,14 +202,14 @@ auto setNextDealTurn(Table& table) -> void
                 .card = playedCard.name,
             });
     }
-    if (not std::empty(table.talon.current)) {
+    if (not dealer and not std::empty(table.talon.current)) {
         finishedTrick.plays.push_back(
             DealTrickCardEntry{
                 .playerId = {},
                 .card = table.talon.current,
             });
     }
-    const auto winnerId = decideTrickWinner(table.trick, table.trump, table.talon.current);
+    const auto winnerId = decideTrickWinner(table.trick, table.trump, table.talon.current, dealer);
     table.talon.current.clear();
     finishedTrick.winnerPlayerId = winnerId;
     table.lastTrick = finishedTrick.plays | rv::transform(&DealTrickCardEntry::card) | rng::to_vector;
@@ -1303,9 +1311,7 @@ auto updateScoreSheetForDeal(Table& table, const bool isDownThreeTricks) -> Scor
         }
     }) | OnNone([&] { // PassGame
         const auto players = pref::players(table);
-        const auto activeIds = activePlayerIds(table);
-        const auto minTricksTaken
-            = rng::min(activeIds | rv::transform([&](const Player::Id& id) { return table.player(id).tricksTaken; }));
+        const auto minTricksTaken = rng::min(players | rv::transform(&Player::tricksTaken));
         auto currentPool = players
             | rv::transform([&](const Player& player) {
                                return std::pair{player.id, sum(table.scoreSheet[player.id].pool)};
@@ -1315,13 +1321,7 @@ auto updateScoreSheetForDeal(Table& table, const bool isDownThreeTricks) -> Scor
             table.scoreSheet[id];
             lastDealScoreSheet[id];
         }
-        if (const auto dealer = dealerId(table)) {
-            table.scoreSheet[*dealer].dump.push_back(0);
-            table.scoreSheet[*dealer].pool.push_back(0);
-            lastDealScoreSheet[*dealer].dump.push_back(0);
-            lastDealScoreSheet[*dealer].pool.push_back(0);
-        }
-        auto awardIds = activeIds;
+        auto awardIds = table.tableOrder;
         if (not isFourPlayer(table)) { rng::sort(awardIds); }
         for (const auto& id : awardIds) {
             const auto& player = table.player(id);
@@ -1375,7 +1375,8 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
                                return std::pair{player.id, choice};
                            })
         | rng::to_vector;
-    const auto tricks = activeIds
+    const auto& trickIds = isFourPlayer(table) and table.passGame.now ? table.tableOrder : activeIds;
+    const auto tricks = trickIds
         | rv::transform([&](const Player::Id& id) { return std::pair{id, table.player(id).tricksTaken}; })
         | rng::to_vector;
     table.gameDuration = static_cast<std::int32_t>(
@@ -4578,12 +4579,17 @@ auto Server::shutdown() -> task<>
 }
 
 [[nodiscard]] auto decideTrickWinner(
-    const std::vector<PlayedCard>& trick, const std::string_view trump, const CardNameView talonCard) -> Player::Id
+    const std::vector<PlayedCard>& trick,
+    const std::string_view trump,
+    const CardNameView talonCard,
+    const std::optional<Player::Id>& dealerId) -> Player::Id
 { // clang-format off
     assert(std::size(trick) == NumberOfPlayers and "all players played cards");
     const auto& firstCard = trick.front();
+    const auto hasDealerTalon = dealerId and not std::empty(talonCard);
+    const auto initial = hasDealerTalon ? PlayedCard{.playerId = *dealerId, .name = std::string{talonCard}} : firstCard;
     const auto& leadSuit = cardSuit(not std::empty(talonCard) ? talonCard : CardNameView{firstCard.name});
-    return rng::accumulate(trick, firstCard, [&](const PlayedCard& best, const PlayedCard& candidate) {
+    return rng::accumulate(trick, initial, [&](const PlayedCard& best, const PlayedCard& candidate) {
         return beats({candidate.name, best.name, leadSuit, trump}) ? candidate : best; // NOLINT(modernize-use-designated-initializers)
     }).playerId;
 } // clang-format on

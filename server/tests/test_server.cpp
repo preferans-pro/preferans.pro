@@ -135,6 +135,44 @@ TEST_CASE("server")
                                        {.playerId = "2", .name = PREF_EIGHT PREF_OF_ PREF_HEARTS},
                                        {.playerId = "3", .name = PREF_EIGHT PREF_OF_ PREF_CLUBS}}, "") == "2");
         }
+
+        SECTION("three-player all-pass talon sets suit only")
+        {
+            REQUIRE(decideTrickWinner({{.playerId = "1", .name = PREF_SEVEN PREF_OF_ PREF_SPADES},
+                                       {.playerId = "2", .name = PREF_KING  PREF_OF_ PREF_SPADES},
+                                       {.playerId = "3", .name = PREF_ACE   PREF_OF_ PREF_HEARTS}},
+                                      "",
+                                      PREF_ACE PREF_OF_ PREF_SPADES) == "2");
+        }
+
+        SECTION("four-player all-pass talon plays for dealer")
+        {
+            const auto dealer = std::optional<Player::Id>{"dealer"};
+            REQUIRE(decideTrickWinner({{.playerId = "1", .name = PREF_SEVEN PREF_OF_ PREF_SPADES},
+                                       {.playerId = "2", .name = PREF_EIGHT PREF_OF_ PREF_SPADES},
+                                       {.playerId = "3", .name = PREF_JACK  PREF_OF_ PREF_SPADES}},
+                                      "",
+                                      PREF_QUEEN PREF_OF_ PREF_SPADES,
+                                      dealer) == "dealer");
+            REQUIRE(decideTrickWinner({{.playerId = "1", .name = PREF_ACE   PREF_OF_ PREF_HEARTS},
+                                       {.playerId = "2", .name = PREF_ACE   PREF_OF_ PREF_DIAMONDS},
+                                       {.playerId = "3", .name = PREF_ACE   PREF_OF_ PREF_CLUBS}},
+                                      "",
+                                      PREF_QUEEN PREF_OF_ PREF_SPADES,
+                                      dealer) == "dealer");
+            REQUIRE(decideTrickWinner({{.playerId = "1", .name = PREF_SEVEN PREF_OF_ PREF_SPADES},
+                                       {.playerId = "2", .name = PREF_KING  PREF_OF_ PREF_SPADES},
+                                       {.playerId = "3", .name = PREF_JACK  PREF_OF_ PREF_SPADES}},
+                                      "",
+                                      PREF_QUEEN PREF_OF_ PREF_SPADES,
+                                      dealer) == "2");
+            REQUIRE(decideTrickWinner({{.playerId = "1", .name = PREF_SEVEN PREF_OF_ PREF_HEARTS},
+                                       {.playerId = "2", .name = PREF_EIGHT PREF_OF_ PREF_HEARTS},
+                                       {.playerId = "3", .name = PREF_NINE  PREF_OF_ PREF_HEARTS}},
+                                      "",
+                                      "",
+                                      dealer) == "3");
+        }
     }
 }
 

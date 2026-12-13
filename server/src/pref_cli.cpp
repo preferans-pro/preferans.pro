@@ -353,7 +353,7 @@ auto showGame(const GameData& data, const Game& game) -> void
                 cardsText = fmt::format("{}", fmt::join(cardsCells, " "));
             } else {
                 choice = "Sitting out";
-                tricksText = "-";
+                if (tricksIt == std::end(deal.tricks())) { tricksText = "-"; }
             }
             maxCardsLen = std::max(maxCardsLen, visibleLen(cardsText));
             maxChoiceLen = std::max(maxChoiceLen, std::size(choice));

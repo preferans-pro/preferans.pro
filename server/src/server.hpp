@@ -612,9 +612,13 @@ struct Beat {
 
 [[nodiscard]] auto beats(Beat beat) -> bool;
 
-// `talonCard` is the open card of the talon, it leads the trick in a pass game
+// `talonCard` is the open card of the talon, it leads the trick in a pass game.
+// When `dealerId` is provided alongside `talonCard`, the talon card plays for the dealer and can win the trick.
 [[nodiscard]] auto decideTrickWinner(
-    const std::vector<PlayedCard>& trick, std::string_view trump, CardNameView talonCard = {}) -> Player::Id;
+    const std::vector<PlayedCard>& trick,
+    std::string_view trump,
+    CardNameView talonCard = {},
+    const std::optional<Player::Id>& dealerId = std::nullopt) -> Player::Id;
 // `scoreSheet` is the score of the game before the deal
 [[nodiscard]] auto calculateDealScore(
     const ScoreSheet& scoreSheet,
