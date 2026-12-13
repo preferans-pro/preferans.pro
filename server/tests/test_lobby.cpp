@@ -13667,8 +13667,12 @@ TEST_CASE("declarer can go down three with or without discarded cards in a party
         const auto finishedBefore = received<DealFinished>(anna).size();
         test.send(test.clientOf(declarer), discard);
 
+        for (const auto* client : clients) {
+            const auto finished = received<DealFinished>(*client);
+            REQUIRE(finished.size() == finishedBefore + 1);
+            CHECK(finished.back().down_three_player_id() == declarer);
+        }
         const auto finished = received<DealFinished>(anna);
-        REQUIRE(finished.size() == finishedBefore + 1);
         const auto& last = finished.back().last_deal_score_sheet();
         REQUIRE(last.size() == 3);
         for (const auto& [id, sheet] : last) {
@@ -13697,6 +13701,35 @@ TEST_CASE("declarer can go down three with or without discarded cards in a party
 
     SECTION("with two discarded cards")
     { checkDownThree(true); }
+
+    SECTION("normal deal leaves down_three_player_id empty")
+    {
+        const auto declarer = PlayerId{table->whoseTurnId()};
+        test.bid(*table, "6♣");
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+
+        auto discard = makeFrom<DiscardTalon>(declarer);
+        discard.set_bid("6♣");
+        const auto& hand = table->player(declarer).hand;
+        discard.add_cards(*hand.begin());
+        discard.add_cards(*std::next(hand.begin()));
+        test.send(test.clientOf(declarer), discard);
+        for (auto i = 0; i < 2; ++i) {
+            REQUIRE(table->stage == GameStage::WHISTING);
+            const auto id = PlayerId{table->whoseTurnId()};
+            auto whist = makeFrom<Whisting>(id);
+            whist.set_choice(PREF_PASS);
+            test.send(test.clientOf(id), whist);
+        }
+        for (const auto* client : clients) {
+            const auto finished = received<DealFinished>(*client);
+            REQUIRE(finished.size() == 1U);
+            CHECK(finished.back().down_three_player_id().empty());
+        }
+        CHECK(table->dealId == 2);
+    }
 
     SECTION("invalid down-three requests are ignored")
     {
@@ -13789,6 +13822,7 @@ TEST_CASE("practice player can go down three after requesting discard odds", "[p
 
         const auto finished = received<DealFinished>(anna);
         REQUIRE(finished.size() == finishedBefore + 1);
+        CHECK(finished.back().down_three_player_id() == anna.id);
         const auto& last = finished.back().last_deal_score_sheet();
         REQUIRE(last.contains(anna.id));
         REQUIRE(last.at(anna.id).dump().values_size() == 1);
@@ -13821,6 +13855,144 @@ TEST_CASE("practice player can go down three after requesting discard odds", "[p
         for (auto i = oddsBefore; i < allOdds.size(); ++i) { CHECK(allOdds[i].stage() != GameStage::TALON_PICKING); }
         CHECK(table->dealId == dealBefore + 1);
         CHECK_FALSE(table->isOddsRunning);
+    }
+}
+
+TEST_CASE("deal-ending notices reach all other seated players including sitting-out dealer", "[lobby][offer]")
+{
+    auto setupFour = [](TestServer& test) {
+        auto& data = test.server.shared.store.data;
+        for (const auto* name : {"anna", "boris", "clara", "dima"}) { addUser(data, name); }
+        befriend(data, {"anna", "boris", "clara", "dima"});
+        auto clients = test.party({"anna", "boris", "clara", "dima"});
+        const auto table = test.tableOf("anna");
+        REQUIRE(table != nullptr);
+        test.readyCheck(clients);
+        const auto& order = table->tableOrder;
+        REQUIRE(order.size() == 4U);
+        return std::tuple{std::move(clients), table, order[0], order[1], order[2], order[3]};
+    };
+
+    const auto findPos = [](const Client& client, const std::size_t from, const std::string_view method) {
+        for (auto i = from; i < client.inbox.size(); ++i) {
+            if (client.inbox[i].method() == method) { return std::optional{i}; }
+        }
+        return std::optional<std::size_t>{};
+    };
+
+    SECTION("four-player party down three reaches all four seats")
+    {
+        auto test = TestServer{};
+        const auto [clients, table, fh, p1, p2, dealer] = setupFour(test);
+        test.bid(*table, "6♣");
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        REQUIRE(table->whoseTurnId() == fh);
+
+        auto discard = makeFrom<DiscardTalon>(fh);
+        discard.set_bid(PREF_PASS);
+        test.send(test.clientOf(fh), discard);
+
+        for (const auto* client : clients) {
+            const auto finished = received<DealFinished>(*client);
+            REQUIRE(finished.size() == 1U);
+            CHECK(finished.back().down_three_player_id() == fh);
+        }
+    }
+
+    SECTION("all-pass concession delivers MakeOffer before GameState and DealFinished to all other seats")
+    {
+        auto test = TestServer{};
+        const auto [clients, table, fh, p1, p2, dealer] = setupFour(test);
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        REQUIRE(table->passGame.now);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        auto inboxBefore = std::map<PlayerId, std::size_t>{};
+        for (const auto* client : clients) { inboxBefore[client->id] = client->inbox.size(); }
+
+        test.send(test.clientOf(fh), makeProposal(fh, 0));
+
+        for (const auto& id : {p1, p2, dealer}) {
+            const auto& client = test.clientOf(id);
+            const auto from = inboxBefore.at(id);
+            const auto makeOfferPos = findPos(client, from, "MakeOffer");
+            const auto gameStatePos = findPos(client, from, "GameState");
+            const auto finishedPos = findPos(client, from, "DealFinished");
+            REQUIRE(makeOfferPos);
+            REQUIRE(gameStatePos);
+            REQUIRE(finishedPos);
+            CHECK(*makeOfferPos < *gameStatePos);
+            CHECK(*gameStatePos < *finishedPos);
+
+            const auto offers = received<MakeOffer>(client);
+            REQUIRE_FALSE(offers.empty());
+            CHECK(offers.back().player_id() == fh);
+            CHECK(offers.back().offer() == Offer::OFFER_REQUESTED);
+            const auto finished = received<DealFinished>(client);
+            REQUIRE_FALSE(finished.empty());
+            CHECK(finished.back().down_three_player_id().empty());
+        }
+        CHECK(received<MakeOffer>(test.clientOf(fh)).empty());
+    }
+
+    SECTION("open-game offer acceptance delivers MakeOffer before GameState and DealFinished")
+    {
+        auto test = TestServer{};
+        const auto [clients, table, fh, p1, p2, dealer] = setupFour(test);
+        test.bid(*table, "7♠");
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        auto discard = makeFrom<DiscardTalon>(fh);
+        const auto& hand = table->player(fh).hand;
+        discard.add_cards(*hand.begin());
+        discard.add_cards(*std::next(hand.begin()));
+        discard.set_bid("7♠");
+        test.send(test.clientOf(fh), discard);
+
+        auto w1 = makeFrom<Whisting>(p1);
+        w1.set_choice(PREF_WHIST);
+        test.send(test.clientOf(p1), w1);
+        auto w2 = makeFrom<Whisting>(p2);
+        w2.set_choice(PREF_PASS);
+        test.send(test.clientOf(p2), w2);
+        auto htp = makeFrom<HowToPlay>(p1);
+        htp.set_choice(PREF_OPENLY);
+        test.send(test.clientOf(p1), htp);
+        REQUIRE(table->stage == GameStage::PLAYING);
+
+        test.send(test.clientOf(fh), makeProposal(fh, 7));
+
+        auto inboxBefore = std::map<PlayerId, std::size_t>{};
+        for (const auto* client : clients) { inboxBefore[client->id] = client->inbox.size(); }
+
+        auto accept = makeFrom<MakeOffer>(p1);
+        accept.set_offer(Offer::OFFER_ACCEPTED);
+        test.send(test.clientOf(p1), accept);
+
+        for (const auto& id : {fh, p2, dealer}) {
+            const auto& client = test.clientOf(id);
+            const auto from = inboxBefore.at(id);
+            const auto makeOfferPos = findPos(client, from, "MakeOffer");
+            const auto gameStatePos = findPos(client, from, "GameState");
+            const auto finishedPos = findPos(client, from, "DealFinished");
+            REQUIRE(makeOfferPos);
+            REQUIRE(gameStatePos);
+            REQUIRE(finishedPos);
+            CHECK(*makeOfferPos < *gameStatePos);
+            CHECK(*gameStatePos < *finishedPos);
+
+            const auto offers = received<MakeOffer>(client);
+            REQUIRE_FALSE(offers.empty());
+            CHECK(offers.back().player_id() == p1);
+            CHECK(offers.back().offer() == Offer::OFFER_ACCEPTED);
+            const auto finished = received<DealFinished>(client);
+            REQUIRE_FALSE(finished.empty());
+            CHECK(finished.back().down_three_player_id().empty());
+        }
     }
 }
 

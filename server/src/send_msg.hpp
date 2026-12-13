@@ -500,8 +500,12 @@ inline auto sendDealFinished(
     const Table& table,
     const std::map<PlayerId, std::int32_t>& lastDealMmr,
     const ScoreSheet& lastDealScoreSheet,
-    const bool isGameOver) -> task<>
-{ return sendToAll(table, makeDealFinished(table.scoreSheet, lastDealMmr, lastDealScoreSheet, isGameOver)); }
+    const bool isGameOver,
+    const PlayerIdView downThreePlayerId = {}) -> task<>
+{
+    return sendToAll(
+        table, makeDealFinished(table.scoreSheet, lastDealMmr, lastDealScoreSheet, isGameOver, downThreePlayerId));
+}
 
 inline auto sendPingPong(const Message& msg, const ChannelPtr& ch) -> task<>
 { co_await sendToOne(ch, msg.SerializeAsString()); }

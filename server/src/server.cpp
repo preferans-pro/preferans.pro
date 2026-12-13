@@ -1446,6 +1446,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
         playerDealScores,
         table.trickHistory);
     PREF_DD(table.id, isGameOver, pools);
+    const auto downThreePlayerId = isDownThreeTricks ? PlayerIdView{declarerId} : PlayerIdView{};
     if (practice) {
         // Written for Prefbuff, for the humans only: their players don't get the MMR, the games or the ladder
         auto humanGames = std::vector<std::pair<Player::Id, UserGame>>{};
@@ -1463,7 +1464,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
             co_await table.shared.recordPracticeDeal(gameId, deal, humanGames);
             if (not isGameOn()) { co_return std::nullopt; }
         }
-        co_await sendDealFinished(table, {}, lastDealScoreSheet, isGameOver);
+        co_await sendDealFinished(table, {}, lastDealScoreSheet, isGameOver, downThreePlayerId);
         if (not isGameOn()) { co_return std::nullopt; }
         table.clear();
         table.betweenDeals = true;
@@ -1476,7 +1477,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
     co_await sendLadder(table);
     if (not isGameOn()) { co_return std::nullopt; }
     table.lastDealMmr = lastDealMmr;
-    co_await sendDealFinished(table, lastDealMmr, lastDealScoreSheet, isGameOver);
+    co_await sendDealFinished(table, lastDealMmr, lastDealScoreSheet, isGameOver, downThreePlayerId);
     if (not isGameOn()) { co_return std::nullopt; }
     table.clear();
     table.betweenDeals = true;

@@ -1921,16 +1921,32 @@ struct OfferPopUp {
     double botProposalUntil{}; // practice replay: give a spectator time to read before a bot replies (ms)
 };
 
+inline constexpr auto PracticeOfferCaptionMs = 1000.0;
+inline constexpr auto DealNoticeMs = 1000.0;
+inline constexpr auto DealNoticeSeconds = DealNoticeMs / 1000.0;
+inline constexpr auto DealScoreSheetMs = 2000.0;
+
 struct OfferStatusMessage {
     GameText text = GameText::None;
     PlayerName name;
     double visibleUntil{};
+    std::optional<std::pair<int, int>> tricks;
 
     auto clear() -> void
     { *this = {}; }
-};
 
-inline constexpr auto PracticeOfferCaptionMs = 1000.0;
+    auto show(
+        const GameText newText,
+        PlayerName playerName,
+        const double now,
+        const std::optional<std::pair<int, int>> newTricks = std::nullopt) -> void
+    {
+        text = newText;
+        name = std::move(playerName);
+        visibleUntil = now + DealNoticeSeconds;
+        tricks = newTricks;
+    }
+};
 
 // The quota and the current pause belong to the game, not to a deal.
 struct GamePause {
@@ -6971,6 +6987,23 @@ auto handleMakeOffer(const Message& msg) -> void
         ctx().player(playerId).offerTricks);
     if (offer == Offer::OFFER_REQUESTED) {
         ++ctx().gameInput.offerRevision;
+        ctx().offerStatusMessage.clear();
+        if (isAllPassGame()) {
+            if (playerId != ctx().myPlayerId and not makeOffer->reconnect_snapshot()) {
+                constexpr auto totalTricksPerDeal = 10;
+                const auto remainingTricks
+                    = std::max(0, totalTricksPerDeal - sum(players() | rv::transform(&Player::tricksTaken)));
+                const auto& requester = ctx().player(playerId);
+                ctx().offerStatusMessage.show(
+                    GameText::TakeMoreTotal,
+                    requester.name,
+                    ctx().window.GetTime(),
+                    std::pair{remainingTricks, requester.tricksTaken + remainingTricks});
+            }
+            ctx().offerButton.isPossible = false;
+            ctx().offerButton.isVisible = false;
+            return;
+        }
         const auto needsMyAnswer = shouldRespondToOffer(playerId);
         ctx().offerPopUp = {.isVisible = needsMyAnswer, .requesterId = playerId};
         if (isPractice()
@@ -6985,12 +7018,12 @@ auto handleMakeOffer(const Message& msg) -> void
         if (ctx().offerPopUp.isVisible) { ctx().gamePause.suppressActionRelease = true; }
         return;
     }
-    if (offer == Offer::OFFER_ACCEPTED and isSpectatedBotReply(*makeOffer)) {
-        ctx().offerStatusMessage
-            = {.text = GameText::OfferAccepted,
-               .name = ctx().player(playerId).name,
-               .visibleUntil = ctx().window.GetTime() + 1.5};
-        ctx().practiceReplay.resumeAt = emscripten_get_now() + PracticeOfferCaptionMs;
+    if (offer == Offer::OFFER_ACCEPTED) {
+        if (playerId == ctx().myPlayerId) {
+            ctx().offerStatusMessage.clear();
+        } else if (not makeOffer->reconnect_snapshot()) {
+            ctx().offerStatusMessage.show(GameText::OfferAccepted, ctx().player(playerId).name, ctx().window.GetTime());
+        }
     }
     if (offer == Offer::OFFER_DECLINED) {
         ++ctx().gameInput.offerRevision;
@@ -7003,10 +7036,7 @@ auto handleMakeOffer(const Message& msg) -> void
             }
             ctx().gamePause.suppressActionRelease = true;
         }
-        ctx().offerStatusMessage
-            = {.text = GameText::OfferDeclined,
-               .name = ctx().player(playerId).name,
-               .visibleUntil = ctx().window.GetTime() + 1.5};
+        ctx().offerStatusMessage.show(GameText::OfferDeclined, ctx().player(playerId).name, ctx().window.GetTime());
         if (isPractice() or declineForDeal) {
             clearOffers();
         } else {
@@ -7370,8 +7400,20 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().isDealFinished = true;
     ctx().gameInput = {};
     clearDecisionOdds();
-    if (isPractice()) {
-        clearOffers();
+    clearOffers();
+    const auto now = ctx().window.GetTime();
+    const auto downThreePlayerId = PlayerId{dealFinished->down_three_player_id()};
+    if (not std::empty(downThreePlayerId)
+        and downThreePlayerId != ctx().myPlayerId
+        and ctx().players.contains(downThreePlayerId)) {
+        playSound(UiSound::Pass);
+        ctx().offerStatusMessage.show(GameText::DownThree, ctx().player(downThreePlayerId).name, now);
+    }
+    const auto isDealEndNotice = [](const GameText text) {
+        return text == GameText::DownThree or text == GameText::OfferAccepted or text == GameText::TakeMoreTotal;
+    };
+    if (ctx().offerStatusMessage.text != GameText::None
+        and (not isDealEndNotice(ctx().offerStatusMessage.text) or now >= ctx().offerStatusMessage.visibleUntil)) {
         ctx().offerStatusMessage.clear();
     }
     ctx().offerButton.beenClicked = false;
@@ -7379,7 +7421,6 @@ auto handleDealFinished(const Message& msg) -> void
     if (ctx().isGameOver) {
         ctx().sound.stopAllMusic(); // the end screen has no music
         // the end screen keeps the time of the whole game
-        const auto now = ctx().window.GetTime();
         auto clock = ctx().gameClock;
         if (clock.hasState) { clock.set(clock.seconds(now), false, now); }
         // and the bonus time that every player had left, nobody's turn running
@@ -7407,7 +7448,16 @@ auto handleDealFinished(const Message& msg) -> void
     // too; one that is played out shows it after the last trick is collected
     const auto isEndedEarly
         = ctx().isGameOver and (ctx().gameOverWindow.isVisible or not std::empty(ctx().departedPlayers));
-    if (isPractice()
+    if (isEndedEarly) { ctx().offerStatusMessage.clear(); }
+    const auto hasDealEndNotice = ctx().offerStatusMessage.text != GameText::None and not isEndedEarly;
+    if (hasDealEndNotice) {
+        ctx().offerStatusMessage.visibleUntil = now + DealNoticeSeconds;
+        ctx().scoreSheet.isVisible = false;
+        waitFor(std::chrono::milliseconds{static_cast<int>(DealNoticeMs)}, [epoch = ctx().gameEpoch] {
+            if (ctx().gameEpoch == epoch and ctx().isDealFinished) { ctx().scoreSheet.isVisible = true; }
+        });
+    } else if (
+        isPractice()
         or not std::empty(ctx().myPlayer().hand)
         or (isDealer(ctx().myPlayerId)
             and not ctx().isGameFreezed
@@ -7421,7 +7471,7 @@ auto handleDealFinished(const Message& msg) -> void
     if (ctx().isGameOver) {
         if (ctx().areAllPlayersJoined()) {
             // A player who has already left the end screen (or logged out) isn't touched by the old timer.
-            waitFor(10s, [epoch = ctx().gameEpoch] {
+            waitFor(5s, [epoch = ctx().gameEpoch] {
                 if (ctx().gameEpoch == epoch) { returnToLobby(); }
             });
         } else {
@@ -7841,7 +7891,11 @@ auto updatePracticeReplay() -> void
         dispatchMessage(msg);
         if (msg.method() == "DealFinished") {
             // If the server's next deal is already queued, don't overwrite the results before they're drawn.
-            if (not ctx().isGameOver) { replay.resumeAt = now + 1000.0; }
+            if (not ctx().isGameOver) {
+                const auto holdMs = ctx().offerStatusMessage.text != GameText::None ? DealNoticeMs + DealScoreSheetMs
+                                                                                    : DealScoreSheetMs;
+                replay.resumeAt = now + holdMs;
+            }
             return;
         }
         // A bot's acceptance uses the same replay hold so settlement can't clear the caption in this frame.
@@ -14359,7 +14413,9 @@ auto drawOfferButton() -> void
         const auto handleOffer = [&](Offer offer) {
             playOfferSound(offer);
             const auto declineForDeal = offer == Offer::OFFER_DECLINED and canDeclineForDeal and popUp.declineForDeal;
-            if (not sendMakeOffer(offer, 0, declineForDeal) or isPractice() or declineForDeal) { return; }
+            if (not sendMakeOffer(offer, 0, declineForDeal)) { return; }
+            if (offer == Offer::OFFER_ACCEPTED) { ctx().offerStatusMessage.clear(); }
+            if (isPractice() or declineForDeal) { return; }
             saveOfferUndo();
             ctx().offerPopUp.isVisible = false;
             ctx().myPlayer().offer = offer;
@@ -14724,8 +14780,9 @@ auto drawMyHand() -> void
     if (offerStatus.text != GameText::None and ctx().window.GetTime() >= offerStatus.visibleUntil) {
         offerStatus.clear();
     }
-    const auto showOfferStatus
-        = offerStatus.text != GameText::None and (not hasOffer or offerStatus.text == GameText::OfferAccepted);
+    const auto showOfferStatus = offerStatus.text != GameText::None
+        and not ctx().offerPopUp.isVisible
+        and (not hasOffer or offerStatus.text == GameText::OfferAccepted);
     const auto playerName = drawPlayerName(cardFirstLeftCenterPos, player, Negative | Horizont);
     if (isOwn and isDecisionOddsActive()) {
         const auto turnPlayer = ctx().players.find(ctx().turnPlayerId);
@@ -14774,7 +14831,14 @@ auto drawMyHand() -> void
                 font, offerTextSize, {{std::string{name}, yellowColor()}, {": " + text, color}}, box.width);
         };
         const auto offerLines = [&] {
-            if (showOfferStatus) { return wrap(offerStatus.name, ctx().localizeText(offerStatus.text)); }
+            if (showOfferStatus) {
+                const auto statusText = offerStatus.tricks ? fmt::format(
+                                                                 fmt::runtime(ctx().localizeText(offerStatus.text)),
+                                                                 offerStatus.tricks->first,
+                                                                 offerStatus.tricks->second)
+                                                           : ctx().localizeText(offerStatus.text);
+                return wrap(offerStatus.name, statusText);
+            }
             const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
             return wrap(
                 requester.name,

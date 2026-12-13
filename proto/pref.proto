@@ -649,6 +649,7 @@ message DealFinished {
   bool is_game_over = 2;
   map<string /*player_id*/, int32 /*last_deal_mmr*/> last_deal_mmr = 3;
   map<string /*player_id*/, ScoreData> last_deal_score_sheet = 4;
+  string down_three_player_id = 5;
 }
 
 // The score of the game so far and of its last deal, for a player who comes back to the table

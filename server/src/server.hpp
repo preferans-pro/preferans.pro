@@ -544,7 +544,7 @@ struct Server {
     std::atomic<std::int32_t> adminConnections{}; // of the admin API
     net::any_io_executor ex;
     net::any_io_executor passwordCheckerEx;
-    std::chrono::milliseconds dealPause = 3s;
+    std::chrono::milliseconds dealPause = 3500ms;
     // The settings of the pauses of the games, the ones of the time the table is opened at
     PauseRules pauseRules;
     // The time control of the games, the one of the time the table is opened at

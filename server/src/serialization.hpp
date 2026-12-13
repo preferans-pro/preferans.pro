@@ -597,11 +597,13 @@ auto setScores(
     const ScoreSheet& scoreSheet,
     const std::map<PlayerId, std::int32_t>& lastDealMmr,
     const ScoreSheet& lastDealScoreSheet,
-    const auto isGameOver) -> std::string
+    const auto isGameOver,
+    const PlayerIdView downThreePlayerId = {}) -> std::string
 {
     auto result = DealFinished{};
     setScores(result, scoreSheet, lastDealMmr, lastDealScoreSheet);
     result.set_is_game_over(isGameOver);
+    if (not std::empty(downThreePlayerId)) { result.set_down_three_player_id(downThreePlayerId); }
     return makeMessage(result).SerializeAsString();
 }
 
