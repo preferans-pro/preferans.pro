@@ -47,6 +47,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 {
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(players), PREF_V(playerId));
     auto result = LoginResponse{};
+    result.set_table_id(tableId);
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_id(playerId);
@@ -191,6 +192,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 {
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(playerName), PREF_V(players));
     auto result = AuthResponse{};
+    result.set_table_id(tableId);
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_name(playerName);
@@ -233,6 +235,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 {
     PREF_D("{}, kind: {}, {}", PREF_V(tableId), PartyKind_Name(kind), PREF_V(players));
     auto result = PartyState{};
+    result.set_table_id(tableId);
     result.set_kind(kind);
     result.set_decision_odds_enabled(decisionOddsEnabled);
     for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {

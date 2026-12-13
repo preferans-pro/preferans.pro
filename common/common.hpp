@@ -132,6 +132,41 @@ inline constexpr auto TermsNotAccepted = std::string_view{"terms of use not acce
 [[nodiscard]] constexpr auto isPrintableAscii(const char c) noexcept -> bool
 { return c >= ' ' and c <= '~'; }
 
+// The same limit in both alphabets, in characters rather than bytes of UTF-8.
+inline constexpr auto MaxPartyMessageLength = 256uz;
+
+[[nodiscard]] constexpr auto isPartyMessageCharacter(const char32_t ch) noexcept -> bool
+{
+    return (ch >= U' ' and ch <= U'~')
+        or (ch >= U'À' and ch <= U'ſ' and ch != U'×' and ch != U'÷')
+        or (ch >= U'\u0400' and ch <= U'\u045f')
+        or std::u32string_view{U"Ґґ«»‘’“”–—…"}.contains(ch);
+}
+
+[[nodiscard]] constexpr auto isValidPartyMessage(const std::string_view text) noexcept -> bool
+{
+    auto length = 0uz;
+    auto hasText = false;
+    for (auto i = 0uz; i < text.size();) {
+        if (++length > MaxPartyMessageLength) { return false; }
+        // All allowed characters take one to three bytes. Reject truncated and overlong encodings too.
+        auto ch = static_cast<char32_t>(static_cast<unsigned char>(text[i++]));
+        if (ch >= 0x80) {
+            if (ch < 0xC2 or ch >= 0xF0) { return false; }
+            const auto three = ch >= 0xE0;
+            ch &= three ? 0x0Fu : 0x1Fu;
+            for (auto n = three ? 2 : 1; n > 0; --n) {
+                if (i == text.size() or (text[i] & 0xC0) != 0x80) { return false; }
+                ch = (ch << 6) | (text[i++] & 0x3F);
+            }
+            if (three and ch < 0x800) { return false; }
+        }
+        if (not isPartyMessageCharacter(ch)) { return false; }
+        if (ch != U' ') { hasText = true; }
+    }
+    return hasText;
+}
+
 // Latin letters and digits, starting with a letter, with single separators between them (see `isNameSeparator`):
 // names don't differ by the spaces one can't see, nor look like one another by a run of dots or dashes
 [[nodiscard]] constexpr auto isValidPlayerName(const PlayerNameView name) noexcept -> bool
@@ -537,6 +572,7 @@ PREF_DEFINE_METHOD_NAME(AvatarRequest)
 PREF_DEFINE_METHOD_NAME(Avatars)
 PREF_DEFINE_METHOD_NAME(PlayerUpdated)
 PREF_DEFINE_METHOD_NAME(SpeechBubble)
+PREF_DEFINE_METHOD_NAME(PartyMessage)
 PREF_DEFINE_METHOD_NAME(TableOrder)
 PREF_DEFINE_METHOD_NAME(TrickFinished)
 PREF_DEFINE_METHOD_NAME(UserGames)

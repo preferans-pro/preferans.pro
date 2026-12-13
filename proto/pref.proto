@@ -62,6 +62,7 @@ message LoginResponse {
    // with the error `maintenance`: the server lets nobody in now but the players who are seated, with the message of
    // the administrators, if any
    string maintenance = 9;
+   uint64 table_id = 10;
 }
 
 message AuthRequest {
@@ -80,6 +81,7 @@ message AuthResponse {
   bool terms_required = 6; // as in LoginResponse
   BanNotice ban = 7; // as in LoginResponse: the token stays, for when the ban ends
   string maintenance = 8; // as in LoginResponse
+  uint64 table_id = 9;
 }
 
 // A new user: the name is 3 to 10 letters and single spaces between them, the password 10 to 26 letters. Answered
@@ -284,6 +286,7 @@ message PartyState {
   string error = 3;
   bool decision_odds_enabled = 4;
   string maintenance = 5; // with the error `server is under maintenance`: the message of the administrators, if any
+  uint64 table_id = 6;
 }
 
 enum FriendStatus {
@@ -667,6 +670,14 @@ message Log {
 message SpeechBubble {
   string player_id = 1;
   string text = 2;
+}
+
+// Relayed to the current party, including the sender. A message sent while changing
+// tables belongs only to the table the sender saw when they wrote it.
+message PartyMessage {
+  string player_id = 1;
+  string text = 2;
+  uint64 table_id = 3;
 }
 
 // Used to relay audio/WebRTC signaling data between players via the server.

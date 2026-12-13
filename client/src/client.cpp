@@ -86,6 +86,7 @@ constexpr auto AuthTokenStorageKey = "auth_token";
 constexpr auto MicMutedStorageKey = "mic_muted";
 constexpr auto VoiceMutedStorageKey = "voice_muted";
 constexpr auto VoiceChatStorageKey = "voice_chat";
+constexpr auto TextChatStorageKey = "text_chat";
 constexpr auto PracticeDecisionOddsStorageKey = "practice_decision_odds";
 
 [[maybe_unused]] [[nodiscard]] auto operator+(const r::Vector2& lhs, const float rhs) -> r::Vector2
@@ -940,7 +941,7 @@ inline constexpr auto PanelPad = 12.f; // from the edge of a panel in a window t
 
 // Widths of the windows
 // a form or a question (login, sign-up, confirmations), and the windows and panels of the columns at the sides
-// (settings, profile, phrases, voice volume, ladder, friends)
+// (settings, profile, chat, voice volume, ladder, friends)
 inline constexpr auto DialogW = 552.f;
 inline constexpr auto WideW = 870.f; // a window with more to tell (announcements)
 inline constexpr auto ButtonW = 280.f; // a button that isn't as wide as its window (the terms, an announcement)
@@ -952,8 +953,7 @@ inline constexpr auto LeftX = Margin;
 inline constexpr auto RightX = VirtualW - Margin;
 inline constexpr auto TopY = BorderMargin + ToolbarButtonSize + Gap;
 inline constexpr auto BottomY = VirtualH - BorderMargin - ToolbarButtonSize - Gap;
-// Half of a column between the toolbars, for one of two windows that are open at once, one under the other with `Gap`
-// at least between them (the ladder and the phrases)
+// Half of a column between the toolbars, with room for a gap between windows.
 inline constexpr auto RightHalfH = (BottomY - TopY - Gap) * 0.5f;
 
 // A window at the left or the right column, its top under the toolbar at the top
@@ -1022,6 +1022,7 @@ struct SettingsMenu {
     bool showTimeOfDay = true;
     bool music = true;
     bool soundEffects = true;
+    bool textChat = true;
     bool voiceChat = false;
     r::Vector2 grabOffset{};
     bool moving{};
@@ -1043,44 +1044,6 @@ struct ScoreSheetMenu {
     }
 };
 
-namespace phrases_layout {
-// the list of the phrases, with its border, as many as are shown
-[[nodiscard]] constexpr auto listH(const float phrases, const float border) noexcept -> float
-{ return phrases * (layout::ListRowH + layout::ListRowGap) + border * 4.f; }
-
-// the window of the phrases: the text typed, the list (in one panel), SEND under them
-[[nodiscard]] constexpr auto windowBoxH(const float listH) noexcept -> float
-{
-    using namespace layout;
-    return HeaderH + Pad + PanelPad + ControlH + Gap + listH + PanelPad + Gap + ControlH + Pad;
-}
-} // namespace phrases_layout
-
-struct PhrasesMenu {
-    static constexpr auto windowBoxW = layout::DialogW;
-    static constexpr auto ListViewW = windowBoxW - (layout::Pad + layout::PanelPad) * 2.f;
-    static constexpr auto MaxMessageLength = 31uz; // bytes of UTF-8
-    static constexpr auto SendCooldownInSec = 10;
-    bool isVisible{};
-    bool isSendButtonActive = true;
-    int cooldown = SendCooldownInSec;
-    std::map<PlayerId, std::string> text;
-    r::Vector2 grabOffset{};
-    bool moving{};
-    static constexpr auto DefaultBorder = 2.f; // `BORDER_WIDTH` of the default style
-    // As many phrases as fit in half the right column (the rest scroll): the window, above the toolbar at the bottom,
-    // and the ladder, under the toolbar at the top, are as tall at most and both fit in the column. The list shows
-    // whole rows only, so what is left of the half goes into the space between the two windows.
-    static constexpr auto VisiblePhrases = static_cast<float>(static_cast<int>(
-        (layout::RightHalfH - phrases_layout::windowBoxH(0.f) - DefaultBorder * 4.f)
-        / (layout::ListRowH + layout::ListRowGap)));
-    static constexpr auto MaxWindowBoxH
-        = phrases_layout::windowBoxH(phrases_layout::listH(VisiblePhrases, DefaultBorder));
-    // in the right column, above the toolbar at the bottom: under the settings, which are at the top of it
-    r::Vector2 windowBoxPos{layout::RightX - windowBoxW, layout::BottomY - MaxWindowBoxH};
-    r::Rectangle windowBox{};
-};
-
 struct Scoreboard {
     static constexpr auto ToolbarIndex = 3;
     using Table = std::vector<std::vector<std::string>>;
@@ -1096,8 +1059,7 @@ struct Scoreboard {
 
 struct LadderMenu {
     static constexpr auto ToolbarIndex = 2;
-    // as tall as the phrases at most, so that both fit in the right column at once
-    static constexpr auto MaxWindowBoxH = PhrasesMenu::MaxWindowBoxH;
+    static constexpr auto MaxWindowBoxH = layout::RightHalfH;
     float windowBoxW{};
     bool isVisible{};
     // The standings of everyone in the current season, asked for when the window opens and after every deal while it
@@ -1311,7 +1273,8 @@ struct TextField {
 
 // The keys pressed since the last frame, for the text field that has the focus
 struct KeyInputs {
-    static constexpr auto MaxSize = 256uz; // nobody types more in a frame: a bound when nobody takes them
+    static constexpr auto MaxPaste = MaxPartyMessageLength;
+    static constexpr auto MaxSize = MaxPaste + 2; // Ctrl+A, a full paste and Enter can arrive in one frame
 
     std::deque<KeyInput> queue;
     // a field has stopped at a key of its form (`isFormKey`) in this frame: the keys after it are for the next one,
@@ -1376,7 +1339,7 @@ struct MarkdownLayout {
     float height{};
 };
 
-struct MarkdownView {
+struct TextScroll {
     enum class Drag : std::uint8_t {
         None,
         Text, // the text itself, as on a touch screen
@@ -1384,10 +1347,110 @@ struct MarkdownView {
     };
 
     float scroll{}; // how far the text is scrolled down from its top
-    bool isRead{}; // scrolled to the end once: the terms can be accepted
     Drag drag = Drag::None;
     float grabY{}; // where the text or the thumb is held: the mouse moves it from there
     r::Vector2 pressPos; // where the text was pressed: released close to it, that is a click (on a link maybe)
+};
+
+struct MarkdownView : TextScroll {
+    bool isRead{}; // scrolled to the end once: the terms can be accepted
+};
+
+struct ChatWindow {
+    // Above the agreements in the lobby. At the table, open below the opponent's avatar, beside the left hand.
+    static constexpr auto TableX = CardBorderMargin + CardWidth + layout::Gap;
+    static constexpr auto TableY = BidOriginY - 3.f * layout::Gap;
+    static constexpr auto TableW = BidOriginX + BidCellW - TableX;
+    static constexpr auto TableH = 708.f; // leave a gap above phrases from the local seat
+    static constexpr auto MinW = 360.f;
+    static constexpr auto MinH = 300.f;
+    static constexpr auto ResizeGrip = 26.f; // bottom margin under the composer and hit size of the corner grip
+    static constexpr auto MaxTableMessageLength = 31uz; // bytes of UTF-8
+    static constexpr auto SendCooldown = 10.0; // seconds between table messages
+
+    enum class Mode { Party, Table };
+
+    struct Placement {
+        r::Vector2 windowBoxPos;
+        float windowBoxW;
+        float height;
+        bool moving{};
+        bool resizing{};
+        r::Vector2 grabOffset{};
+
+        [[nodiscard]] auto box() const -> r::Rectangle
+        { return {windowBoxPos.x, windowBoxPos.y, windowBoxW, height}; }
+    };
+    Placement lobby{layout::leftColumn(), TableW, 400.f};
+    Placement table{{TableX, TableY}, TableW, TableH};
+    [[nodiscard]] auto placement() -> Placement&;
+
+    std::uint64_t tableId{};
+    bool isVisible{};
+    Mode mode = Mode::Party;
+    // Each destination has its own draft so changing modes cannot send a draft to the wrong place.
+    TextField partyInput;
+    TextField tableInput;
+    bool sendPressed{};
+    bool unread{};
+    TextScroll view;
+    bool atBottom = true;
+
+    struct Entry {
+        PlayerId sender;
+        std::string name; // empty for our own messages
+        std::optional<std::size_t> nameColor;
+        std::string text;
+        std::vector<std::string> lines;
+        float width{};
+        float height{};
+    };
+    std::deque<Entry> history;
+    std::array<PlayerId, MaxPlayers - 1> nameColorOwners;
+    float height{};
+    float layoutWidth{};
+
+    struct TableMessage {
+        std::string text;
+        double hidesAt{}; // counted from when it is first drawn
+    };
+    std::map<PlayerId, TableMessage> tableMessages;
+    double tableSendAfter{};
+    const std::vector<std::string>* phraseSource{};
+    int phraseScroll{};
+    int selectedPhrase = -1;
+
+    auto resetPhraseSelection() -> void
+    {
+        phraseScroll = 0;
+        selectedPhrase = -1;
+    }
+
+    auto clearTableMessages() -> void
+    {
+        tableMessages.clear();
+        tableInput.wipe();
+        resetPhraseSelection();
+    }
+
+    auto hide() -> void
+    {
+        isVisible = false;
+        sendPressed = false;
+        view.drag = TextScroll::Drag::None;
+    }
+
+    auto reset() -> void
+    {
+        const auto sendAfter = tableSendAfter;
+        *this = {};
+        tableSendAfter = sendAfter;
+    }
+
+    auto refreshNameColors() -> void;
+    [[nodiscard]] auto nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>;
+    auto append(const PlayerId& sender, std::string text) -> void;
+    auto layoutFor(float boxWidth) -> void;
 };
 
 // The server has asked a user who hasn't accepted the terms of use to accept them before they are logged in, and has
@@ -2147,7 +2210,7 @@ enum class WindowId : std::uint8_t {
     Scoreboard, // the overall scoreboard
     Ladder,
     VoiceVolume,
-    Phrases,
+    Chat,
     Settings,
     Logout, // the confirmation of the logout
     DeleteAccount,
@@ -2181,7 +2244,8 @@ struct WindowStack {
     bool isLeftGestureActive{}; // includes the release frame
     bool isCardGesture{}; // its release must not activate another scene control
     std::optional<WindowId> keyboard; // the topmost open window that takes the keys (typing, Enter)
-    bool isDragging{}; // a window is moved by its title bar: nothing gets the mouse
+    bool isDragging{}; // a window is moved by its title bar or resized by its corner: nothing gets the mouse
+    bool showsResizeCursor{}; // hovering or dragging a window's bottom-right resize corner
     bool isMouseActive{}; // a button or the wheel of the mouse is used in this frame
     bool areSceneKeysFree = true; // no open window takes a key: the lobby and the table get Enter and Escape
 };
@@ -2202,7 +2266,7 @@ inline constexpr auto ClockIconSize = static_cast<int>(VirtualH / 42.f); // the 
 struct VoiceVolumeMenu {
     bool isVisible{};
     r::Rectangle box;
-    static constexpr auto windowBoxW = layout::DialogW; // as the settings, the profile and the phrases
+    static constexpr auto windowBoxW = layout::DialogW; // as the settings, the profile and chat
     bool moving{};
     r::Vector2 grabOffset{};
     r::Vector2 windowBoxPos = layout::leftColumn();
@@ -2531,6 +2595,7 @@ struct Context {
     // filled in by the browser's password manager, put into the fields of the login window
     std::optional<std::pair<PlayerName, std::string>> rememberedCredential;
     bool isLoggedIn{};
+    bool isSessionReady{}; // the current connection has authenticated; false while reconnecting
     bool isLoginInProgress{};
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
     double pendingSince{}; // when the login or the sign-up was asked for
@@ -2581,7 +2646,7 @@ struct Context {
     SettingsMenu settingsMenu;
     KeyInputs keyInputs;
     ScoreSheetMenu scoreSheet;
-    PhrasesMenu phrasesMenu;
+    ChatWindow chat;
     Scoreboard scoreboard;
     LadderMenu ladderMenu;
     MiserCardsPanel miserCardsPanel;
@@ -2895,7 +2960,6 @@ auto loadCardShineShader() -> void
 auto initAudioEngine() -> void;
 auto syncAudioPeers() -> void;
 auto teardownAudioEngine() -> void;
-bool voiceSignalingReady = false;
 [[nodiscard]] auto isTalonDiscardSelected(CardNameView name) -> bool;
 [[nodiscard]] auto sideHandGapY(int cardCount, int tricksTaken) -> float;
 auto removeCardsFromHand(Player& player, const std::vector<CardNameView>& cardNames) -> void;
@@ -2911,9 +2975,14 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
 [[nodiscard]] auto hasOtherHuman() -> bool
 {
     return rng::any_of(ctx().players | rv::values, [](const Player& player) {
-        return not player.isBot and player.id != ctx().myPlayerId;
+        return not player.isBot
+            and player.id != ctx().myPlayerId
+            and not rng::contains(ctx().departedPlayers, player.id);
     });
 }
+
+[[nodiscard]] auto partyMessagesAvailable() -> bool
+{ return ctx().isLoggedIn and ctx().settingsMenu.textChat and ctx().chat.tableId != 0 and hasOtherHuman(); }
 
 [[nodiscard]] auto isDecisionOddsActive() -> bool
 { return ctx().hasSubscription and isPractice() and not hasOtherHuman() and ctx().isDecisionOddsEnabled; }
@@ -2922,7 +2991,7 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
 { return ctx().hasSubscription and not isPractice() and ctx().settingsMenu.voiceChat; }
 
 [[nodiscard]] auto phrasesAvailable() -> bool
-{ return not isPractice() or hasOtherHuman(); }
+{ return ctx().settingsMenu.textChat and (not isPractice() or hasOtherHuman()); }
 
 [[nodiscard]] auto lobbyActionAvailable() -> bool
 { return ctx().ws != 0 and ctx().lobbyAction == Context::LobbyAction::None; }
@@ -5344,7 +5413,17 @@ auto sendGamePauseRequest(const std::uint64_t id) -> void
 { sendMessage(ctx().ws, makeMessage(makeLog(ctx().myPlayerId, text))); }
 
 auto sendSpeechBubble(const std::string& text) -> bool
-{ return sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text))); }
+{ return phrasesAvailable() and sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text))); }
+
+auto sendPartyMessage(const std::string& text) -> bool
+{
+    if (not partyMessagesAvailable()) { return false; }
+    auto message = PartyMessage{};
+    message.set_player_id(ctx().myPlayerId);
+    message.set_table_id(ctx().chat.tableId);
+    message.set_text(text);
+    return sendMessage(ctx().ws, makeMessage(message));
+}
 
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
 {
@@ -5438,6 +5517,10 @@ auto setPlayerConnection(Player& player, const auto& state) -> void
 // The players of the table: a party (with or without bots), a match, or active practice.
 auto setParty(const auto& response) -> void
 {
+    if (ctx().chat.tableId != response.table_id()) {
+        ctx().chat.reset();
+        ctx().chat.tableId = response.table_id();
+    }
     ctx().players.clear();
     ctx().tableOrder.clear();
     ctx().gameOrder.clear();
@@ -5458,6 +5541,7 @@ auto setParty(const auto& response) -> void
         }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
+    ctx().chat.refreshNameColors();
     ctx().partyKind = response.kind();
     ctx().isDecisionOddsEnabled = false;
     ctx().readyCheckPopUp.isVisible = false;
@@ -5494,12 +5578,12 @@ auto finishLogin(auto& response) -> void
     if (ctx().announcementWindow.isLoginNotice) { ctx().announcementWindow.clear(); }
     repeatPingPong();
     ctx().isLoggedIn = true;
+    ctx().isSessionReady = true;
     // who the friends are, also for a player who comes back to a game: the players at the table who aren't friends
     // get a `+`. Asking for them, the player is told whenever they change.
     sendFriendsRequest();
     ctx().friendsPanel.requestedAt = ctx().window.GetTime();
     ctx().isLoginInProgress = false;
-    voiceSignalingReady = true;
     if (voiceAvailable()) {
         initAudioEngine();
     } else {
@@ -6079,6 +6163,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     } else {
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
+    ctx().chat.refreshNameColors();
     if (not ctx().isGameStarted and ctx().partyKind == PartyKind::PARTY) {
         ctx().readyCheckPopUp.isVisible = false;
         resetReadyCheck();
@@ -6101,6 +6186,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     // The one who left a game is told so too (with what it costs them), and their next table tells them the rest
     if (playerId == ctx().myPlayerId) {
         ctx().sound.withoutTableSounds();
+        ctx().chat.reset();
         if (isPractice()) { return; }
         ctx().gameOverWindow
             = {.isVisible = true,
@@ -6137,6 +6223,11 @@ auto handlePlayerLeft(const Message& msg) -> void
     } else {
         ctx().players.erase(playerId);
         std::erase(ctx().tableOrder, playerId);
+    }
+    if (not hasOtherHuman()) {
+        auto& chat = ctx().chat;
+        if (chat.mode == ChatWindow::Mode::Party) { chat.hide(); }
+        chat.partyInput.wipe();
     }
     // ask again when enough players remain
     ctx().startGameButton.isVisible
@@ -6552,6 +6643,7 @@ auto handlePartyState(const Message& msg) -> void
         ctx().sound.stopAllMusic();
         ctx().sound.withoutGameStartSounds();
         ctx().clear();
+        ctx().chat.clearTableMessages();
         ctx().scoreSheet.clear();
         ctx().isGameStarted = false;
     }
@@ -6572,8 +6664,7 @@ auto handlePartyState(const Message& msg) -> void
         popUp = {.invitations = std::move(invitations), .notice = {}, .latestItem = popUp.latestItem};
         ctx().findFriendsWindow.hide();
         ctx().voiceVolumeMenu.isVisible = false;
-        ctx().phrasesMenu.isVisible = false;
-        ctx().phrasesMenu.text.clear();
+        ctx().chat.clearTableMessages();
         teardownAudioEngine();
     } else {
         if (wasPractice) { ctx().gameOverWindow = {}; }
@@ -6616,10 +6707,7 @@ auto handleForehand(const Message& msg) -> void
     auto playerId = std::string{forehand->player_id()};
     PREF_DD(playerId);
     ctx().forehandId = std::move(playerId);
-    if (isDealer(ctx().myPlayerId)) {
-        ctx().gamePause.pressedId.reset();
-        ctx().phrasesMenu.isVisible = false;
-    }
+    if (isDealer(ctx().myPlayerId)) { ctx().gamePause.pressedId.reset(); }
     if (ctx().stage == GameStage::UNKNOWN and isFourPlayerGame()) {
         ctx().leftCardCount = 10;
         ctx().rightCardCount = 10;
@@ -7358,6 +7446,7 @@ auto returnToLobby() -> void
     ctx().sound.stopAllMusic();
     ctx().sound.withoutTableSounds();
     ctx().clear();
+    ctx().chat.clearTableMessages();
     ctx().scoreSheet.clear();
     ctx().gameOverWindow = {};
     ctx().timeControl = {};
@@ -7524,12 +7613,39 @@ auto handleDealFinished(const Message& msg) -> void
     }
 }
 
+auto handlePartyMessage(const Message& msg) -> void
+{
+    const auto message = makeMethod<PartyMessage>(msg);
+    auto& messages = ctx().chat;
+    if (not ctx().settingsMenu.textChat
+        or not message
+        or message->table_id() != messages.tableId
+        or not isValidPartyMessage(message->text())) {
+        return;
+    }
+    const auto id = PlayerId{message->player_id()};
+    if (not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
+    const auto mine = id == ctx().myPlayerId;
+    messages.append(id, std::string{message->text()});
+    if (mine) {
+        messages.atBottom = true;
+    } else {
+        messages.unread = messages.unread
+            or not(messages.isVisible
+                   and messages.mode == ChatWindow::Mode::Party
+                   and messages.atBottom
+                   and hasKeyboard(WindowId::Chat));
+        playSound(UiSound::Send);
+    }
+}
+
 auto handleSpeechBubble(const Message& msg) -> void
 {
     const auto speechBubble = makeMethod<SpeechBubble>(msg);
     if (not speechBubble or not phrasesAvailable()) { return; }
     PREF_D("playerId: {}, text: {}", speechBubble->player_id(), speechBubble->text());
-    ctx().phrasesMenu.text.insert_or_assign(std::string{speechBubble->player_id()}, std::string{speechBubble->text()});
+    ctx().chat.tableMessages.insert_or_assign(
+        std::string{speechBubble->player_id()}, ChatWindow::TableMessage{std::string{speechBubble->text()}});
     if (speechBubble->player_id() != ctx().myPlayerId) { playSound(UiSound::Send); }
 }
 
@@ -7792,6 +7908,7 @@ auto updateWindowSize() -> void
     PREF_X(PartyInvite) \
     PREF_X(CancelPartyInvite) \
     PREF_X(PartyInviteReply) \
+    PREF_X(PartyMessage) \
     PREF_X(PartyState) \
     PREF_X(PingPong) \
     PREF_X(PlayCard) \
@@ -7888,10 +8005,11 @@ auto dispatchMessage(const Message& msg) -> void
         const auto state = makeMethod<PartyState>(msg);
         return state and state->kind() == PartyKind::PARTY and state->error().empty();
     }
-    static constexpr auto methods = std::array<std::string_view, 8>{
+    static constexpr auto methods = std::array<std::string_view, 9>{
         "CancelPartyInvite",
         "PartyInvite",
         "PartyInviteReply",
+        "PartyMessage",
         "PlayerConnectionChanged",
         "PlayerJoined",
         "PlayerLeft",
@@ -8019,7 +8137,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     PREF_I("wasClean: {}, code: {}, reason: {}", e->wasClean, getCloseReason(e->code), e->reason);
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
-    voiceSignalingReady = false;
+    ctx().isSessionReady = false;
     teardownAudioEngine();
     ctx().lobbyAction = Context::LobbyAction::None;
     ctx().practiceReplay = {};
@@ -8048,6 +8166,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         and getCloseReason(e->code) == "Policy violation"
         and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
+        ctx().chat.reset();
         ctx().logoutMessage.isVisible = false;
         teardownAudioEngine();
         clearGamePause();
@@ -8838,7 +8957,7 @@ auto listenForClipboard() -> void
             const text = event.clipboardData.getData('text/plain').slice(0, maxLength);
             if (text && Module.ccall('pref_on_paste', 'number', ['string'], [text])) { event.preventDefault(); }
         });
-    }, KeyInputs::MaxSize);
+    }, KeyInputs::MaxPaste);
 #pragma GCC diagnostic pop
     // clang-format on
 }
@@ -10230,22 +10349,24 @@ auto openUrl(const std::string& url) -> void
     return *layout;
 }
 
-// Scroll with the wheel, the keys, the bar or by dragging the text itself. A click on a link opens it in a new
-// tab. Return whether a drag was in progress so releasing it over a button doesn't press that button.
-[[nodiscard]] auto drawMarkdown(
+struct TextScrollResult {
+    bool wasDragged;
+    bool isTextClicked;
+    float barLeft;
+};
+
+// Both long notices and party messages scroll with the wheel, the keys, the bar or by dragging the text itself.
+[[nodiscard]] auto scrollText(
     const WindowId id,
     const r::Rectangle& window,
     const r::Rectangle& frame,
-    const r::Vector2 inset,
-    const MarkdownLayout& layout,
-    MarkdownView& view,
-    const bool isWarning = false) -> bool
+    TextScroll& view,
+    const float maxScroll,
+    const float textLineH,
+    const float insetY = 0.f) -> TextScrollResult
 {
-    using Drag = MarkdownView::Drag;
-    using Kind = MarkdownLine::Kind;
+    using Drag = TextScroll::Drag;
     static constexpr auto barW = static_cast<float>(ScrollBarWidth);
-    const auto textLineH = markdownStyle(Kind::Text).lineH;
-    const auto maxScroll = std::max(0.f, layout.height + inset.y * 2.f - frame.height);
     const auto track = r::Rectangle{
         frame.x + frame.width - TextBarInset - barW, frame.y + TextBarInset, barW, frame.height - TextBarInset * 2.f};
     // the thumb is as long as the part of the text that is seen, as long as two widths of the bar at least
@@ -10296,7 +10417,7 @@ auto openUrl(const std::string& url) -> void
         view.scroll -= wheel * textLineH * 3.f;
     }
     // a page down leaves the last line of the previous one in sight
-    const auto pageH = frame.height - inset.y * 2.f - textLineH;
+    const auto pageH = frame.height - insetY * 2.f - textLineH;
     const auto isKeyPressed = [&](const KeyboardKey key) {
         return isKeyboard and (r::Keyboard::IsKeyPressed(key) or IsKeyPressedRepeat(key));
     };
@@ -10304,9 +10425,39 @@ auto openUrl(const std::string& url) -> void
     if (isKeyPressed(KEY_UP)) { view.scroll -= textLineH; }
     if (isKeyPressed(KEY_PAGE_DOWN)) { view.scroll += pageH; }
     if (isKeyPressed(KEY_PAGE_UP)) { view.scroll -= pageH; }
-    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_HOME)) { view.scroll = 0.f; }
-    if (isKeyboard and r::Keyboard::IsKeyPressed(KEY_END)) { view.scroll = maxScroll; }
+    // In the composer Home and End move the cursor.
+    if (isKeyboard and id != WindowId::Chat) {
+        if (r::Keyboard::IsKeyPressed(KEY_HOME)) { view.scroll = 0.f; }
+        if (r::Keyboard::IsKeyPressed(KEY_END)) { view.scroll = maxScroll; }
+    }
     view.scroll = std::clamp(view.scroll, 0.f, maxScroll);
+    if (maxScroll > 0.f) {
+        const auto state = view.drag == Drag::Thumb            ? STATE_PRESSED
+            : isMouseFree and mousePos.CheckCollision(barArea) ? STATE_FOCUSED
+                                                               : STATE_NORMAL;
+        roundedWindowUi::drawScrollRail(track, thumbAt(view.scroll), state);
+    }
+    return {wasDragged, isTextClicked, barArea.x};
+}
+
+// A click on a link opens it in a new tab. Return whether a drag was in progress so releasing it over a button
+// doesn't press that button.
+[[nodiscard]] auto drawMarkdown(
+    const WindowId id,
+    const r::Rectangle& window,
+    const r::Rectangle& frame,
+    const r::Vector2 inset,
+    const MarkdownLayout& layout,
+    MarkdownView& view,
+    const bool isWarning = false) -> bool
+{
+    using Kind = MarkdownLine::Kind;
+    const auto textLineH = markdownStyle(Kind::Text).lineH;
+    const auto maxScroll = std::max(0.f, layout.height + inset.y * 2.f - frame.height);
+    const auto [wasDragged, isTextClicked, barLeft]
+        = scrollText(id, window, frame, view, maxScroll, textLineH, inset.y);
+    const auto mousePos = r::Mouse::GetPosition();
+    const auto isMouseFree = ownsMouse(id);
     view.isRead = view.isRead or view.scroll >= maxScroll - 1.f;
 
     // the text, cut at the frame, which fades at an edge where there is more of it
@@ -10331,8 +10482,8 @@ auto openUrl(const std::string& url) -> void
             const auto linkRect = r::Rectangle{pos.x, top, span.width, lineH};
             const auto isUnderMouse
                 = isMouseFree and mousePos.CheckCollision(frame) and mousePos.CheckCollision(linkRect);
-            const auto color
-                = getGuiColor(isUnderMouse and view.drag == Drag::None ? TEXT_COLOR_FOCUSED : BORDER_COLOR_FOCUSED);
+            const auto color = getGuiColor(
+                isUnderMouse and view.drag == TextScroll::Drag::None ? TEXT_COLOR_FOCUSED : BORDER_COLOR_FOCUSED);
             font.DrawText(span.text, pos, fontSize, FontSpacing, color);
             const auto underlineY = glyphsTop + fontSize * 0.92f;
             DrawRectangleV({pos.x, underlineY}, {span.width, 1.5f}, color);
@@ -10345,7 +10496,7 @@ auto openUrl(const std::string& url) -> void
     }
     const auto background = getGuiColor(BACKGROUND_COLOR);
     const auto fadeX = static_cast<int>(frame.x + 1.f);
-    const auto fadeW = static_cast<int>(barArea.x - frame.x - 1.f);
+    const auto fadeW = static_cast<int>(barLeft - frame.x - 1.f);
     const auto fadeH = static_cast<int>(textLineH);
     if (view.scroll > 0.f) {
         DrawRectangleGradientV(fadeX, static_cast<int>(frame.y + 1.f), fadeW, fadeH, background, Fade(background, 0.f));
@@ -10355,12 +10506,6 @@ auto openUrl(const std::string& url) -> void
         DrawRectangleGradientV(fadeX, fadeY, fadeW, fadeH, Fade(background, 0.f), background);
     }
     EndScissorMode();
-    if (maxScroll > 0.f) {
-        const auto state = view.drag == Drag::Thumb            ? STATE_PRESSED
-            : isMouseFree and mousePos.CheckCollision(barArea) ? STATE_FOCUSED
-                                                               : STATE_NORMAL;
-        roundedWindowUi::drawScrollRail(track, thumbAt(view.scroll), state);
-    }
     return wasDragged;
 }
 
@@ -10778,6 +10923,8 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     }
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
+    ctx().isSessionReady = false;
+    ctx().chat.reset();
     ++ctx().gameEpoch; // what waits for a game to start, to be played or to end isn't of the next login
     clearGamePause();
     ctx().leavesMatch = false;
@@ -15125,16 +15272,18 @@ auto drawSpeechBubble(
     const BubbleTail tail,
     const float bottomY = std::numeric_limits<float>::max()) -> void
 {
-    if (not ctx().phrasesMenu.text.contains(playerId) or std::empty(ctx().phrasesMenu.text[playerId])) { return; }
-    drawSpeechBubbleText(tip, localizePhrase(ctx().phrasesMenu.text[playerId]), tail, bottomY);
-    waitFor(
-        5s,
-        [](void* ud) {
-            auto id = static_cast<PlayerId*>(ud);
-            auto _ = gsl::finally([&] { delete id; });
-            ctx().phrasesMenu.text.erase(*id);
-        },
-        new PlayerId{playerId});
+    if (not phrasesAvailable()) { return; }
+    auto& messages = ctx().chat.tableMessages;
+    const auto it = messages.find(playerId);
+    if (it == messages.end() or it->second.text.empty()) { return; }
+    auto& message = it->second;
+    const auto now = ctx().window.GetTime();
+    if (message.hidesAt == 0.0) { message.hidesAt = now + 5.0; }
+    if (now >= message.hidesAt) {
+        messages.erase(it);
+        return;
+    }
+    drawSpeechBubbleText(tip, localizePhrase(message.text), tail, bottomY);
 }
 
 auto drawMyHand() -> void
@@ -16052,13 +16201,20 @@ template<std::size_t... Sizes>
 // raylib is one of these constants.
 inline constexpr auto TextCodepoints = concat(
     closedRange<0x20, 0x7E>(), // space..~
-    closedRange<0x0410, 0x044F>(), // А..я
+    closedRange<0x0400, 0x045F>(), // Cyrillic
     codepoints( // clang-format off
-        "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
+        "Ґ", "ґ", "è", "é", "‘", "–",
         "♠", "♣", "♦", "♥", "’", "—", "“", "”", "«", "»", "→", "−", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10)); // clang-format on
+// Only the small font draws the additional Latin letters in messages (è and é are already in all sizes).
+inline constexpr auto SmallTextCodepoints = concat(
+    TextCodepoints,
+    closedRange<0x00C0, 0x00D6>(),
+    closedRange<0x00D8, 0x00E7>(),
+    closedRange<0x00EA, 0x00F6>(),
+    closedRange<0x00F8, 0x017F>());
 // The cards of the game (`cardNameCodepoint`)
 inline constexpr auto CardCodepoints = std::array{
 #define PREF_X(PREF_CARD_NAME) PREF_CARD_NAME##_CARD,
@@ -16071,7 +16227,8 @@ inline constexpr auto ToolbarIconCodepoints = codepoints(
     SettingsIcon,
     EnterFullScreenIcon,
     ExitFullScreenIcon,
-    PhrasesIcon,
+    PartyMessagesIcon,
+    SendMessageIcon,
     ScoreboardIcon,
     LadderIcon,
     StatIcon,
@@ -16186,7 +16343,7 @@ auto malformedGlyphList() -> void
 #pragma GCC diagnostic pop
 
 [[nodiscard]] constexpr auto loadedText() -> std::vector<int>
-{ return sortedUnion({TextCodepoints, LargeTextCodepoints}); }
+{ return sortedUnion({SmallTextCodepoints, LargeTextCodepoints}); }
 
 [[nodiscard]] constexpr auto loadedIcons() -> std::vector<int>
 {
@@ -16667,7 +16824,7 @@ auto loadFonts() -> void
              .isIcons = isIcons,
              .rasters = {}});
     };
-    add(ctx().fontS, fontPath, FontSizeS, TextCodepoints, false);
+    add(ctx().fontS, fontPath, FontSizeS, SmallTextCodepoints, false);
     add(ctx().fontM, fontPath, FontSizeM, TextCodepoints, false);
     add(ctx().fontL, fontPath, FontSizeL, LargeTextCodepoints, false);
     // The icons in atlases of one row (`loadIconFont`): raylib's, sized by the area of the glyphs, can run out of room
@@ -16751,6 +16908,22 @@ auto toggleMic() -> void
 }
 
 inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
+
+// Unlike the party history, phrases and messages at the table are unavailable to a sitting-out dealer.
+[[nodiscard]] auto tableMessagesOffered() -> bool
+{ return isTableShown() and phrasesAvailable(); }
+
+[[nodiscard]] auto tableMessagesAvailable() -> bool
+{ return tableMessagesOffered() and not isDealer(ctx().myPlayerId); }
+
+[[nodiscard]] auto chatButtonVisible() -> bool
+{ return partyMessagesAvailable() or tableMessagesOffered(); }
+
+[[nodiscard]] auto isChatShown() -> bool
+{ return ctx().chat.isVisible and (partyMessagesAvailable() or tableMessagesAvailable()); }
+
+[[nodiscard]] auto communicationButtons() -> int
+{ return (voiceAvailable() ? VoiceToolbarButtons : 0) + (chatButtonVisible() ? 1 : 0); }
 
 [[nodiscard]] auto toolbarButtonRect(const int index, const bool isBottom, const bool isRight) -> r::Rectangle
 {
@@ -16865,8 +17038,7 @@ auto drawGamePause() -> void
             true);
     }
 
-    // after the subscribed voice controls, or first when they are hidden
-    const auto index = voiceAvailable() ? VoiceToolbarButtons + 1 : 1;
+    const auto index = communicationButtons() + 1;
     const auto button = toolbarButtonRect(index, false, false);
     const auto pointsAtButton = sceneOwnsMouse() and mouse.CheckCollision(button);
     if (pointsAtButton) { ctx().tooltip = tooltip; }
@@ -16959,32 +17131,83 @@ auto drawSettingsButton() -> void
 auto drawScoreboardButton() -> void
 { drawMenuButton(ctx().scoreboard, Scoreboard::ToolbarIndex, ScoreboardIcon, GameText::ToolbarScoreboard, false); }
 
-auto drawScoreSheetButton() -> void
-{ drawMenuButton(ctx().scoreSheet, 3, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
+inline constexpr auto ScoreSheetToolbarIndex = 3;
 
-auto drawPhrasesButton() -> void
+auto drawScoreSheetButton() -> void
+{ drawMenuButton(ctx().scoreSheet, ScoreSheetToolbarIndex, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
+
+auto setChatMode(const ChatWindow::Mode mode) -> void
 {
-    const auto isSittingOut = isDealer(ctx().myPlayerId);
-    withGuiState(STATE_DISABLED, isSittingOut, [&] {
-        withGuiState(STATE_PRESSED, not isSittingOut and ctx().phrasesMenu.isVisible, [&] {
-            drawToolbarButton(
-                4, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, menuSound(ctx().phrasesMenu.isVisible), [&] {
-                    ctx().phrasesMenu.isVisible = not ctx().phrasesMenu.isVisible;
-                });
-        });
+    auto& chat = ctx().chat;
+    if (chat.mode == mode) { return; }
+    auto& keys = ctx().keyInputs;
+    const auto& oldInput = chat.mode == ChatWindow::Mode::Party ? chat.partyInput : chat.tableInput;
+    // In particular, Enter queued for the old composer must not send through the new one.
+    if (keys.wasFocused == &oldInput or keys.pendingTouch.field == &oldInput) {
+        clearKeyInputQueue(keys.queue);
+        keys.pendingTouch = {};
+    }
+    chat.mode = mode;
+    chat.resetPhraseSelection();
+    chat.view.drag = TextScroll::Drag::None;
+    chat.sendPressed = false;
+}
+
+auto updateChatMode() -> void
+{
+    auto& chat = ctx().chat;
+    if (not chat.isVisible) { return; }
+    const auto party = partyMessagesAvailable();
+    const auto table = tableMessagesAvailable();
+    if (not party and not table) {
+        chat.hide();
+    } else if (chat.mode == ChatWindow::Mode::Table and not table) {
+        setChatMode(ChatWindow::Mode::Party);
+    } else if (chat.mode == ChatWindow::Mode::Party and not party) {
+        setChatMode(ChatWindow::Mode::Table);
+    }
+}
+
+auto drawChatButton() -> void
+{
+    if (not chatButtonVisible()) { return; }
+    auto& chat = ctx().chat;
+    const auto party = partyMessagesAvailable();
+    const auto enabled = party or tableMessagesAvailable();
+    const auto index = communicationButtons();
+    const auto tooltip = enabled
+        ? ctx().localizeText(GameText::ToolbarPartyMessages)
+        : fmt::format(
+              "{}\n{}", ctx().localizeText(GameText::ToolbarPartyMessages), ctx().localizeText(GameText::YouAreDealer));
+    withGuiState(enabled ? STATE_PRESSED : STATE_DISABLED, chat.isVisible or not enabled, [&] {
+        drawToolbarButton(
+            index,
+            PartyMessagesIcon,
+            tooltip,
+            menuSound(chat.isVisible),
+            [&] {
+                if (chat.isVisible) {
+                    chat.hide();
+                } else {
+                    setChatMode(party ? ChatWindow::Mode::Party : ChatWindow::Mode::Table);
+                    chat.isVisible = true;
+                    chat.atBottom = true;
+                    chat.resetPhraseSelection();
+                }
+            },
+            false,
+            false);
     });
-    if (isSittingOut
-        and sceneOwnsMouse()
-        and r::Mouse::GetPosition().CheckCollision(toolbarButtonRect(4, true, true))) {
-        ctx().tooltip = fmt::format(
-            "{}\n{}",
-            ctx().localizeText(GameText::ToolbarPhrasesAndMessages),
-            ctx().localizeText(GameText::YouAreDealer));
+    if (party and chat.unread) {
+        const auto button = toolbarButtonRect(index, false, false);
+        const auto dot = r::Vector2{button.x + button.width - 8.f, button.y + 8.f};
+        smooth::fillCircle(dot, 13.f, getGuiColor(BACKGROUND_COLOR));
+        smooth::fillCircle(dot, 10.f, greenColor());
     }
 }
 
 [[nodiscard]] auto offerToolbarIndex() -> int
-{ return phrasesAvailable() ? 5 : 4; }
+{ return ScoreSheetToolbarIndex + 1; }
 
 auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
 {
@@ -17858,19 +18081,6 @@ auto drawPracticeBadge() -> void
         notRecorded ? ctx().localizeText(GameText::PracticeNotRecorded) : std::string{});
 }
 
-auto speechBubbleCooldown() -> void
-{
-    waitFor(1s, [] {
-        --ctx().phrasesMenu.cooldown;
-        if (ctx().phrasesMenu.cooldown <= 0) {
-            ctx().phrasesMenu.cooldown = PhrasesMenu::SendCooldownInSec;
-            ctx().phrasesMenu.isSendButtonActive = true;
-            return;
-        }
-        speechBubbleCooldown();
-    });
-}
-
 [[nodiscard]] constexpr auto caseFoldCodePoint(const char32_t cp) -> char32_t
 {
     if (cp >= U'A' and cp <= U'Z') { return cp - U'A' + U'a'; }
@@ -17942,90 +18152,330 @@ auto speechBubbleCooldown() -> void
         | rng::to_vector;
 }
 
-auto drawPhrasesMenu() -> void
+auto ChatWindow::placement() -> Placement&
+{
+    const auto atTable = isTableShown();
+    auto& active = atTable ? table : lobby;
+    auto& inactive = atTable ? lobby : table;
+    inactive.moving = false;
+    inactive.resizing = false;
+    return active;
+}
+
+[[nodiscard]] constexpr auto partyMessageTextWidth(const float boxWidth) noexcept -> float
+{ return std::max(120.f, boxWidth - TextBarSpace - 2.f * layout::PanelPad - 2.f * layout::Pad); }
+
+auto layoutPartyMessageEntry(ChatWindow::Entry& entry, const float maxWidth) -> void
+{
+    const auto& font = ctx().fontS;
+    const auto size = ctx().fontSizeS();
+    entry.lines.clear();
+    entry.width = 0.f;
+    entry.height = 0.f;
+    if (not entry.name.empty()) {
+        entry.width = std::min(maxWidth, font.MeasureText(entry.name, size, FontSpacing).x);
+        entry.height = size + layout::ListRowGap;
+    }
+    for (auto& line : wrapColoredText(font, size, {{entry.text, {}}}, maxWidth)) {
+        entry.width = std::max(entry.width, coloredLineWidth(font, size, line));
+        entry.lines.push_back(std::move(line.front().text));
+    }
+    entry.width += 2.f * layout::PanelPad;
+    entry.height += 2.f * layout::IconGap + static_cast<float>(entry.lines.size()) * (size + layout::ListRowGap);
+}
+
+auto ChatWindow::refreshNameColors() -> void
+{
+    // The full party counts, including the sitting-out dealer.
+    for (const auto& [id, player] : ctx().players) {
+        if (id != ctx().myPlayerId and not player.isBot and ctx().isLivePlayer(id)) { std::ignore = nameColorFor(id); }
+    }
+}
+
+auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>
+{
+    auto owner = rng::find(nameColorOwners, sender);
+    if (owner != nameColorOwners.end()) { return static_cast<std::size_t>(owner - nameColorOwners.begin()); }
+
+    // A departure makes a slot available again without recoloring the speaker's old messages.
+    const auto canReuse = [](const PlayerId& id) { return id.empty() or not ctx().isLivePlayer(id); };
+    const auto previous = std::ranges::find(history.rbegin(), history.rend(), sender, &Entry::sender);
+    auto color = previous == history.rend() ? std::nullopt : previous->nameColor;
+    if (not color or not canReuse(nameColorOwners[*color])) {
+        owner = rng::find(nameColorOwners, PlayerId{});
+        if (owner == nameColorOwners.end()) { owner = rng::find_if(nameColorOwners, canReuse); }
+        if (owner == nameColorOwners.end()) { return std::nullopt; }
+        color = static_cast<std::size_t>(owner - nameColorOwners.begin());
+    }
+    nameColorOwners[*color] = sender;
+    // A returning speaker may need a new slot. Keep their messages consistent without changing departed senders.
+    for (auto& entry : history) {
+        if (entry.sender == sender) { entry.nameColor = color; }
+    }
+    return color;
+}
+
+// Wrap to fit the current window width and keep the sender's name as it was when the message arrived.
+auto ChatWindow::append(const PlayerId& sender, std::string text) -> void
+{
+    static constexpr auto kept = 100uz;
+    if (layoutWidth <= 0.f) { layoutWidth = placement().windowBoxW; }
+    if (history.size() == kept) {
+        const auto removed = history.front().height + layout::IconGap;
+        height -= removed;
+        view.scroll = std::max(0.f, view.scroll - removed);
+        history.pop_front();
+    }
+    auto& entry = history.emplace_back();
+    if (sender != ctx().myPlayerId) {
+        entry.nameColor = nameColorFor(sender);
+        entry.sender = sender;
+        entry.name = ctx().player(sender).name;
+    }
+    entry.text = std::move(text);
+    layoutPartyMessageEntry(entry, partyMessageTextWidth(layoutWidth));
+    height += entry.height + (history.size() > 1 ? layout::IconGap : 0.f);
+}
+
+auto ChatWindow::layoutFor(const float boxWidth) -> void
+{
+    if (std::abs(layoutWidth - boxWidth) <= 0.5f) { return; }
+    layoutWidth = boxWidth;
+    const auto maxWidth = partyMessageTextWidth(boxWidth);
+    height = 0.f;
+    for (auto& entry : history) {
+        layoutPartyMessageEntry(entry, maxWidth);
+        height += entry.height + layout::IconGap;
+    }
+    if (not history.empty()) { height -= layout::IconGap; }
+}
+
+auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const roundedWindowUi::Palette& palette) -> void
 {
     using namespace roundedWindowUi;
-    auto& menu = ctx().phrasesMenu;
-    if (not menu.isVisible) { return; }
-    static constexpr auto inputH = layout::ControlH;
-    static constexpr auto inset = Pad + PanelPad;
-    const auto inputPos = r::Vector2{menu.windowBoxPos.x + inset, menu.windowBoxPos.y + HeaderH + inset};
-    const auto phrasesListView = r::Vector2{inputPos.x, inputPos.y + inputH + Gap};
-    static auto input = TextField{};
-    static auto scrollIndex = 0;
-    static auto activeIndex = -1;
-    // Filter on this frame's edits. A selection in the old list no longer names the same phrase.
-    const auto hasKeys = hasKeyboard(WindowId::Phrases);
-    const auto edit = hasKeys ? editTextField(input, false, textCharacters(PhrasesMenu::MaxMessageLength)) : TextEdit{};
-    if (edit.isChanged) {
-        activeIndex = -1;
-        scrollIndex = 0;
+    static constexpr auto id = WindowId::Chat;
+    const auto lineH = ctx().fontSizeS() + layout::ListRowGap;
+    const auto maxScroll = std::max(0.f, messages.height - frame.height);
+    auto& view = messages.view;
+    if (messages.atBottom) { view.scroll = maxScroll; }
+    std::ignore = scrollText(id, frame, frame, view, maxScroll, lineH);
+    messages.atBottom = view.scroll >= maxScroll - 1.f;
+    if (hasKeyboard(id) and messages.atBottom) { messages.unread = false; }
+    if (messages.history.empty()) {
+        label(frame, ctx().localizeText(GameText::NoMessages), mutedTextColor(LABEL), true);
     }
-    const auto& origPhrases = menuPhrases(ctx().lang, ctx().hasSubscription);
-    const auto phrases = fuzzySearch(origPhrases, input.text);
-    const auto joinedPhrases = phrases | rv::intersperse(";") | rv::join | ToString;
-    const auto phrasesToShow = std::min(PhrasesMenu::VisiblePhrases, static_cast<float>(std::size(phrases)));
-    const auto phrasesListViewH = phrases_layout::listH(phrasesToShow, getStyle(DEFAULT, BORDER_WIDTH));
-    // SEND under the panel, as wide as the window's content, as PROFILE in the settings
-    const auto sendButton = r::Rectangle{
-        menu.windowBoxPos.x + Pad,
-        phrasesListView.y + phrasesListViewH + PanelPad + Gap,
-        PhrasesMenu::windowBoxW - Pad * 2.f,
-        layout::ControlH};
-    const auto height = phrases_layout::windowBoxH(phrasesListViewH);
-    menu.windowBox = r::Rectangle{menu.windowBoxPos.x, menu.windowBoxPos.y, PhrasesMenu::windowBoxW, height};
+    const auto& scheme = currentSchemeAccents();
+    const auto accent = getGuiColor(BUTTON, BORDER_COLOR_FOCUSED);
+    const auto nameInks = std::array{
+        contrastingInk(scheme.green, palette.title.fill),
+        contrastingInk(scheme.yellow, palette.title.fill),
+        contrastingInk(accent, palette.title.fill)};
+    const auto right = frame.x + frame.width - (maxScroll > 0.f ? TextBarSpace : 0.f);
+    auto y = frame.y + std::max(0.f, frame.height - messages.height) - view.scroll;
+    beginClip(frame.x, frame.y, right - frame.x, frame.height);
+    for (const auto& entry : messages.history) {
+        if (y >= frame.y + frame.height) { break; }
+        const auto mine = entry.name.empty();
+        const auto x = mine ? right - entry.width : frame.x;
+        const auto bounds = r::Rectangle{x, y, entry.width, entry.height};
+        y += entry.height + layout::IconGap;
+        if (bounds.y + bounds.height <= frame.y) { continue; }
+        const auto fill = mine ? ColorLerp(palette.background, accent, 0.3f) : palette.title.fill;
+        surface(bounds, 15.f, fill);
+        const auto ink = contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
+        auto row = r::Rectangle{bounds.x + PanelPad, bounds.y + layout::IconGap, bounds.width - 2.f * PanelPad, lineH};
+        if (not mine) {
+            const auto nameInk = entry.nameColor ? nameInks[*entry.nameColor] : contrastingInk(accent, fill);
+            label(row, entry.name, nameInk, false, ctx().fontS, 0.9f);
+            row.y += lineH;
+        }
+        for (const auto& line : entry.lines) {
+            label(row, line, ink);
+            row.y += lineH;
+        }
+    }
+    EndScissorMode();
+}
+
+auto drawChatModes(ChatWindow& chat, const r::Rectangle& row) -> void
+{
+    using namespace roundedWindowUi;
+    using Mode = ChatWindow::Mode;
+    static constexpr auto id = WindowId::Chat;
+    static constexpr auto tabGap = layout::IconGap;
+    const auto tabW = (row.width - tabGap) * 0.5f;
+    const auto partyBox = r::Rectangle{row.x, row.y, tabW, row.height};
+    const auto tableBox = r::Rectangle{row.x + tabW + tabGap, row.y, tabW, row.height};
+    const auto partyEnabled = partyMessagesAvailable();
+    const auto tableEnabled = tableMessagesAvailable();
+    const auto partyHovered = hovered(id, partyBox);
+    const auto tableHovered = hovered(id, tableBox);
+    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+        const auto mode = partyEnabled and partyHovered ? Mode::Party
+            : tableEnabled and tableHovered             ? Mode::Table
+                                                        : chat.mode;
+        if (mode != chat.mode) {
+            setChatMode(mode);
+            playSound(UiSound::Select);
+        }
+    }
+    if (not tableEnabled and tableHovered) { ctx().tooltip = ctx().localizeText(GameText::YouAreDealer); }
+    const auto draw
+        = [&](const Mode mode, const r::Rectangle& box, const GameText title, const bool enabled, const bool pointsAt) {
+              if (enabled) { ctx().keyInputs.keepKeyboardRects.push_back({id, box}); }
+              const auto active = chat.mode == mode;
+              const auto state = not enabled ? STATE_DISABLED : active ? STATE_PRESSED : pointerState(pointsAt);
+              const auto paint = controlPaint(BUTTON, state);
+              surface(box, 10.f, paint.fill, paint.border);
+              const auto inner = r::Rectangle{box.x + PanelPad, box.y, box.width - 2.f * PanelPad, box.height};
+              label(inner, ctx().localizeText(title), paint.text, true);
+              if (mode == Mode::Party and enabled and chat.unread and not active) {
+                  smooth::fillCircle({box.x + box.width - tabGap, box.y + tabGap}, 4.f, greenColor());
+              }
+          };
+    draw(Mode::Party, partyBox, GameText::ChatMessages, partyEnabled, partyHovered);
+    draw(Mode::Table, tableBox, GameText::ChatPhrases, tableEnabled, tableHovered);
+}
+
+[[nodiscard]] auto drawChatPhrases(ChatWindow& chat, const r::Rectangle& frame, const bool edited) -> std::string
+{
+    using namespace roundedWindowUi;
+    const auto& source = menuPhrases(ctx().lang, ctx().hasSubscription);
+    if (edited or chat.phraseSource != &source) {
+        chat.phraseSource = &source;
+        chat.resetPhraseSelection();
+    }
+    const auto phrases = fuzzySearch(source, chat.tableInput.text);
+    if (phrases.empty()) {
+        label(frame, ctx().localizeText(GameText::NoMatchingPhrases), mutedTextColor(LABEL), true);
+        return {};
+    }
+    const auto listBorder = 4.f * getStyle(DEFAULT, BORDER_WIDTH);
+    const auto step = layout::ListRowH + layout::ListRowGap;
+    const auto rows = std::max(1, static_cast<int>((frame.height - listBorder) / step));
+    const auto list = r::Rectangle{
+        frame.x,
+        frame.y,
+        frame.width,
+        static_cast<float>(std::min(rows, static_cast<int>(phrases.size()))) * step + listBorder};
+    const auto joined = phrases | rv::intersperse(";") | rv::join | ToString;
+    const auto previous = chat.selectedPhrase;
+    withGuiFont(ctx().fontS, [&] {
+        withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
+            drawList(list, joined, chat.phraseScroll, chat.selectedPhrase);
+        });
+    });
+    if (chat.selectedPhrase != previous) { playSound(UiSound::Select); }
+    return chat.selectedPhrase >= 0 and chat.selectedPhrase < std::ssize(phrases)
+        ? phrases[static_cast<std::size_t>(chat.selectedPhrase)]
+        : std::string{};
+}
+
+auto drawChatWindow() -> void
+{
+    using namespace roundedWindowUi;
+    static constexpr auto id = WindowId::Chat;
+    static constexpr auto control = layout::ControlH;
+    auto& chat = ctx().chat;
+    if (not isChatShown()) { return; }
+    const auto& place = chat.placement();
+    const auto box = place.box();
     const auto palette = currentPalette();
-    if (drawChrome(WindowId::Phrases, menu.windowBox, GameText::Phrases, PhrasesIcon, CloseButton::Enabled, &palette)) {
-        menu.isVisible = false;
+    if (drawChrome(id, box, GameText::PartyMessages, PartyMessagesIcon, CloseButton::Enabled, &palette)) {
+        chat.hide();
         return;
     }
 
-    // Frame the editor and list together.
-    const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
-    panelSurface(r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, panelH} + PanelPad, palette);
+    const auto x = box.x + PanelPad;
+    const auto width = box.width - 2.f * PanelPad;
+    const auto hasModes = tableMessagesOffered();
+    const auto gap = hasModes ? layout::IconGap : Gap;
+    auto contentY = box.y + HeaderH + (hasModes ? gap : PanelPad);
+    if (hasModes) {
+        drawChatModes(chat, {x, contentY, width, layout::CompactH});
+        contentY += layout::CompactH + gap;
+    }
+
+    const auto tableMode = chat.mode == ChatWindow::Mode::Table;
+    auto& input = tableMode ? chat.tableInput : chat.partyInput;
+    const auto partyCharacters = [](const std::string_view before, const std::string_view after, const char32_t ch) {
+        const auto count = [](const std::string_view s) {
+            return s.size() - static_cast<std::size_t>(std::ranges::count_if(s, isUtf8Continuation));
+        };
+        return isPartyMessageCharacter(ch) and count(before) + count(after) < MaxPartyMessageLength;
+    };
+    const auto focused = hasKeyboard(id);
+    const auto edit = not focused ? TextEdit{}
+        : tableMode               ? editTextField(input, false, textCharacters(ChatWindow::MaxTableMessageLength))
+                                  : editTextField(input, false, partyCharacters);
+    const auto boxRight = box.x + box.width;
+    const auto boxBottom = box.y + box.height;
+    const auto inputY = boxBottom - ChatWindow::ResizeGrip - control;
+    const auto frame = r::Rectangle{x, contentY, width, inputY - gap - contentY};
+    auto phrase = std::string{};
+    if (tableMode) {
+        phrase = drawChatPhrases(chat, frame, edit.isChanged);
+    } else {
+        chat.layoutFor(box.width);
+        drawPartyHistory(chat, frame, palette);
+    }
+
     drawInputField(
-        {inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH},
+        {x, inputY, width - Gap - control, control},
         input,
         false,
-        hasKeys,
-        GameText::PhrasesFieldHint,
-        {.window = WindowId::Phrases,
+        focused,
+        tableMode ? GameText::PhrasesFieldHint : GameText::MessageHint,
+        {.window = id,
          .kind = TextFieldKind::Text,
          .enterKey = EnterKeyKind::Send,
-         .maxLength = PhrasesMenu::MaxMessageLength});
-    withGuiFont(ctx().fontS, [&] {
-        withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
-            const auto previous = activeIndex;
-            drawList(
-                {phrasesListView.x, phrasesListView.y, PhrasesMenu::ListViewW, phrasesListViewH},
-                joinedPhrases,
-                scrollIndex,
-                activeIndex);
-            if (activeIndex != previous and not joinedPhrases.empty()) { playSound(UiSound::Select); }
+         .maxLength = tableMode ? ChatWindow::MaxTableMessageLength : MaxPartyMessageLength});
+    const auto button = r::Rectangle{boxRight - PanelPad - control, inputY, control, control};
+    const auto now = ctx().window.GetTime();
+    const auto cooldown = tableMode ? static_cast<int>(std::ceil(std::max(0.0, chat.tableSendAfter - now))) : 0;
+    const auto& text = phrase.empty() ? input.text : phrase;
+    const auto canSend = tableMode
+        ? tableMessagesAvailable() and ctx().ws != 0 and cooldown == 0 and not text.empty()
+        : partyMessagesAvailable() and ctx().isSessionReady and lobbyActionAvailable() and isValidPartyMessage(text);
+    const auto sendHovered = hovered(id, button);
+    if (sendHovered) {
+        ctx().tooltip = ctx().localizeText(phrase.empty() ? GameText::SendMessage : GameText::SendPhrase);
+    }
+    ctx().keyInputs.keepKeyboardRects.push_back({id, button});
+    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { chat.sendPressed = canSend and sendHovered; }
+    const auto clicked = withGuiState(STATE_DISABLED, not canSend, [&] {
+        if (cooldown > 0) {
+            return withGuiFont(
+                ctx().fontS, [&] { return drawRoundedButtonInput(button, fmt::format("{}", cooldown).c_str()); });
+        }
+        return withGuiFont(ctx().fontAwesome, [&] {
+            return withGuiStyle(
+                DEFAULT, TEXT_SIZE, 30, [&] { return drawRoundedButtonInput(button, SendMessageIcon); });
         });
-        // what SEND sends: the selected phrase, or else what is typed, as a message of the player's own
-        const auto hasPhrase = activeIndex >= 0 and activeIndex < std::ssize(phrases);
-        const auto sendLabel = std::invoke([&] {
-            if (hasPhrase) { return GameText::SendPhrase; }
-            if (not std::empty(input.text)) { return GameText::SendMessage; }
-            return GameText::Send;
-        });
-        const auto sendText
-            = menu.isSendButtonActive ? ctx().localizeText(sendLabel) : fmt::format("{}", menu.cooldown);
-        const auto clicked = withGuiState(STATE_DISABLED, not menu.isSendButtonActive, [&] {
-            return drawRoundedButtonInput(sendButton, sendText.c_str());
-        });
-        if (not menu.isSendButtonActive or (not clicked and edit.formKey != KeyInput::Kind::Enter)) { return; }
-        auto text = hasPhrase ? phrases[static_cast<std::size_t>(activeIndex)] : input.text;
-        if (std::empty(text) or not sendSpeechBubble(text)) { return; }
-        playSound(UiSound::Send);
-        menu.text.insert_or_assign(ctx().myPlayerId, std::move(text));
-        input.wipe();
-        activeIndex = -1;
-        scrollIndex = 0;
-        menu.isSendButtonActive = false;
-        speechBubbleCooldown();
     });
+    if (canSend and ((clicked and chat.sendPressed) or edit.formKey == KeyInput::Kind::Enter)) {
+        const auto sent = tableMode ? sendSpeechBubble(text) : sendPartyMessage(text);
+        if (sent) {
+            if (tableMode) {
+                chat.tableMessages.insert_or_assign(ctx().myPlayerId, ChatWindow::TableMessage{text});
+                chat.tableSendAfter = now + ChatWindow::SendCooldown;
+                chat.resetPhraseSelection();
+            }
+            playSound(UiSound::Send);
+            input.wipe();
+        }
+    }
+    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { chat.sendPressed = false; }
+
+    const auto gripRect = r::Rectangle{
+        boxRight - ChatWindow::ResizeGrip,
+        boxBottom - ChatWindow::ResizeGrip,
+        ChatWindow::ResizeGrip,
+        ChatWindow::ResizeGrip};
+    const auto gripActive = place.resizing or (ownsMouse(id) and r::Mouse::GetPosition().CheckCollision(gripRect));
+    const auto gripColor = gripActive ? getGuiColor(BUTTON, BORDER_COLOR_FOCUSED) : palette.line;
+    smooth::line({boxRight - 22.f, boxBottom - 8.f}, {boxRight - 8.f, boxBottom - 22.f}, 2.f, gripColor);
+    smooth::line({boxRight - 15.f, boxBottom - 8.f}, {boxRight - 8.f, boxBottom - 15.f}, 2.f, gripColor);
 }
 
 namespace settingsUi {
@@ -18071,9 +18521,6 @@ using namespace roundedWindowUi;
             paint.text,
             true);
         if (drawBelow) { drawBelow(i, {cell.x, cell.y + labelH, cell.width, cell.height - labelH}); }
-        if (isSelected) {
-            r::Rectangle{cell.x + cell.width * 0.5f - 8.f, cell.y + cell.height - 5.f, 16.f, 2.f}.Draw(paint.text);
-        }
     }
     return selected;
 }
@@ -18081,7 +18528,7 @@ using namespace roundedWindowUi;
 // The cards that show a deck in its choice: a picture card and an ace, of the size of those of the last trick
 constexpr auto DeckSampleCards = std::array<CardNameView, 2>{"king_of_spades", "ace_of_diamonds"};
 constexpr auto DeckSampleGap = 8.f;
-constexpr auto DeckSampleH = LastTrickOrTalonCardH + 14.f; // below the name, down to the mark of the selected choice
+constexpr auto DeckSampleH = LastTrickOrTalonCardH + 14.f; // space for the cards and padding below the name
 
 // The sample cards of the deck (once its package is there: they are fetched as the settings open), in the middle of
 // `box`, in the language of the cards; faded when the choice is disabled
@@ -18205,7 +18652,9 @@ auto drawSettingsMenu() -> void
     const auto deck = nextPanel(choiceH + DeckSampleH);
     const auto isLoggedIn = ctx().isLoggedIn;
     const auto showVoiceChat = isLoggedIn and ctx().hasSubscription;
-    const auto communication = showVoiceChat ? std::optional{nextPanel(switchH)} : std::nullopt;
+    const auto communicationRows = showVoiceChat ? 2 : 1;
+    const auto communication
+        = nextPanel(switchH * static_cast<float>(communicationRows) + 2.f * static_cast<float>(communicationRows - 1));
     constexpr auto otherRows = 3;
     const auto other = nextPanel(switchH * static_cast<float>(otherRows) + 2.f * static_cast<float>(otherRows - 1));
     const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
@@ -18221,16 +18670,29 @@ auto drawSettingsMenu() -> void
     const auto langChoice = drawChoices(drawPanel(lang, GameText::Language, palette), langs, menu.langIdSelect);
     const auto schemeChoice = drawSchemeList(
         drawPanel(scheme, GameText::ColorScheme, palette), menu.colorSchemeIdScroll, menu.colorSchemeIdSelect, palette);
-    // the deck and the time of day are of the game: disabled until a player logs in, as PROFILE is
+    // the deck, the text chat and the time of day are of the game: disabled until a player logs in, as PROFILE is
     const auto deckChoice = drawChoices(
         drawPanel(deck, GameText::Deck, palette),
         decks,
         menu.deckIdSelect,
         [&](const int i, const auto& box) { drawDeckSample(i == 0 ? "atlas" : "poker", box, isLoggedIn); },
         isLoggedIn);
-    if (communication) {
-        const auto comm = drawPanel(*communication, GameText::Communication, palette);
-        const auto voiceRow = r::Rectangle{comm.x, comm.y, comm.width, switchH};
+    const auto comm = drawPanel(communication, GameText::Communication, palette);
+    const auto textChatRow = r::Rectangle{comm.x, comm.y, comm.width, switchH};
+    if (drawSwitch(textChatRow, GameText::TextChat, menu.textChat, isLoggedIn)) {
+        if (menu.textChat) {
+            removeFromLocalStorage(TextChatStorageKey);
+        } else {
+            saveToLocalStorage(TextChatStorageKey, "false");
+            ctx().chat.hide();
+            ctx().chat.unread = false;
+            ctx().chat.partyInput.wipe();
+            ctx().chat.clearTableMessages();
+        }
+    }
+    if (showVoiceChat) {
+        const auto voiceRow = r::Rectangle{comm.x, comm.y + switchH + 2.f, comm.width, switchH};
+        r::Rectangle{comm.x + 8.f, comm.y + switchH, comm.width - 16.f, 2.f}.Draw(palette.line);
         if (drawSwitch(voiceRow, GameText::VoiceChat, menu.voiceChat)) {
             if (menu.voiceChat) {
                 if (voiceAvailable()) { initAudioEngine(); }
@@ -19889,7 +20351,7 @@ auto teardownAudioEngine() -> void
 auto initAudioEngine() -> void
 {
     PREF_D();
-    if (std::empty(ctx().myPlayerId) or not voiceSignalingReady) { return; }
+    if (std::empty(ctx().myPlayerId) or not ctx().isSessionReady) { return; }
     const auto peersJson = peerIdsAsJson();
     // clang-format off
 #pragma GCC diagnostic push
@@ -20421,11 +20883,10 @@ auto drawClocks() -> void
     const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
     const auto hasDivider = showsTime and showsGame;
     const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
-    // after the left buttons of the upper row: the voice controls (with a subscription) and the pause (at the table,
-    // until the end of the game)
+    // After the voice controls, chat and pause (at the table, until the end of the game).
     const auto& pause = ctx().gamePause;
-    const auto leftButtons = (voiceAvailable() ? VoiceToolbarButtons : 0)
-        + (isTableShown() and pause.hasState and not ctx().isGameOver ? 1 : 0);
+    const auto leftButtons
+        = communicationButtons() + (isTableShown() and pause.hasState and not ctx().isGameOver ? 1 : 0);
     const auto left = leftButtons == 0
         ? BorderMargin
         : toolbarButtonRect(leftButtons, false, false).x + ToolbarButtonSize + ToolbarButtonGap;
@@ -20557,6 +21018,27 @@ struct WindowDrag {
 [[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
 { return roundedWindowUi::titleDragRect(*drag.windowBoxPos, drag.windowBoxW, drag.hasBack); }
 
+// How a window is resized from its bottom-right corner
+struct WindowResize {
+    bool* resizing{};
+    r::Vector2* grabOffset{};
+    const r::Vector2* windowBoxPos{};
+    float* width{};
+    float* height{};
+    float handleSize{};
+    r::Vector2 minSize{};
+    r::Vector2 maxSize{};
+};
+
+[[nodiscard]] auto resizeHandleRect(const WindowResize& resize) -> r::Rectangle
+{
+    return {
+        resize.windowBoxPos->x + *resize.width - resize.handleSize,
+        resize.windowBoxPos->y + *resize.height - resize.handleSize,
+        resize.handleSize,
+        resize.handleSize};
+}
+
 // A window of the client, as the window stack sees it (see `windowTable`)
 struct WindowEntry {
     WindowId id{};
@@ -20577,6 +21059,8 @@ struct WindowEntry {
     bool takesKeys{};
     // It is moved by its title bar
     std::optional<WindowDrag> (*drag)() = nullptr;
+    // It is resized from its bottom-right corner
+    std::optional<WindowResize> (*resize)() = nullptr;
 };
 
 [[nodiscard]] auto isTableShown() -> bool
@@ -20664,26 +21148,29 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              return true;
          },
      .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().voiceVolumeMenu); }},
-    {.id = WindowId::Phrases,
-     .isOpen =
-         [] {
-             return isTableShown()
-                 and phrasesAvailable()
-                 and not isDealer(ctx().myPlayerId)
-                 and ctx().phrasesMenu.isVisible;
-         },
-     .draw =
-         [](float) {
-             if (isTableShown()) { drawPhrasesMenu(); }
-         },
-     .rect = [] { return ctx().phrasesMenu.windowBox; },
+    {.id = WindowId::Chat,
+     .isOpen = isChatShown,
+     .draw = [](float) { drawChatWindow(); },
+     .rect = [] { return ctx().chat.placement().box(); },
      .close =
          [] {
-             ctx().phrasesMenu.isVisible = false;
+             ctx().chat.hide();
              return true;
          },
-     .takesKeys = true, // search the phrases or type a message
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().phrasesMenu); }},
+     .takesKeys = true,
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().chat.placement()); },
+     .resize = []() -> std::optional<WindowResize> {
+         auto& place = ctx().chat.placement();
+         return WindowResize{
+             .resizing = &place.resizing,
+             .grabOffset = &place.grabOffset,
+             .windowBoxPos = &place.windowBoxPos,
+             .width = &place.windowBoxW,
+             .height = &place.height,
+             .handleSize = ChatWindow::ResizeGrip,
+             .minSize = {ChatWindow::MinW, ChatWindow::MinH},
+             .maxSize = {VirtualW - layout::Margin, VirtualH - layout::Margin}};
+     }},
     {.id = WindowId::Settings,
      .isOpen = [] { return ctx().settingsMenu.isVisible; },
      .draw = [](float) { drawSettingsMenu(); },
@@ -20895,32 +21382,66 @@ auto beginWindowFrame() -> void
             partyPopUp.replacedDuringPress = true;
         }
     }
-    // a window that is closed is not moved anymore
+    // a window that is closed is not moved or resized anymore
     auto wasDragging = false;
     for (const auto& window : windowTable) {
         if (const auto drag = window.drag ? window.drag() : std::nullopt) {
             if (not window.isOpen()) { *drag->moving = false; }
             wasDragging = wasDragging or *drag->moving;
         }
+        if (const auto resize = window.resize ? window.resize() : std::nullopt) {
+            if (not window.isOpen()) { *resize->resizing = false; }
+            wasDragging = wasDragging or *resize->resizing;
+        }
     }
     if (isPressed and stack.hovered and not wasDragging and not partyPopUp.replacedDuringPress) {
-        if (const auto& window = windowEntry(*stack.hovered); window.drag) {
-            if (const auto drag = window.drag(); drag and mouse.CheckCollision(titleBarRect(*drag))) {
-                *drag->moving = true;
-                *drag->grabOffset = r::Vector2{mouse.x - drag->windowBoxPos->x, mouse.y - drag->windowBoxPos->y};
-            }
+        const auto& window = windowEntry(*stack.hovered);
+        if (const auto drag = window.drag ? window.drag() : std::nullopt;
+            drag and mouse.CheckCollision(titleBarRect(*drag))) {
+            *drag->moving = true;
+            *drag->grabOffset = r::Vector2{mouse.x - drag->windowBoxPos->x, mouse.y - drag->windowBoxPos->y};
+        } else if (
+            const auto resize = window.resize ? window.resize() : std::nullopt;
+            resize and mouse.CheckCollision(resizeHandleRect(*resize))) {
+            *resize->resizing = true;
+            *resize->grabOffset = r::Vector2{
+                mouse.x - (resize->windowBoxPos->x + *resize->width),
+                mouse.y - (resize->windowBoxPos->y + *resize->height)};
         }
     }
     auto isDragging = false;
+    auto isResizing = false;
     for (const auto& window : windowTable) {
-        const auto drag = window.drag ? window.drag() : std::nullopt;
-        if (not drag or not *drag->moving) { continue; }
-        *drag->windowBoxPos = r::Vector2{mouse.x - drag->grabOffset->x, mouse.y - drag->grabOffset->y};
-        if (isReleased) { *drag->moving = false; }
-        isDragging = true;
+        if (const auto drag = window.drag ? window.drag() : std::nullopt; drag and *drag->moving) {
+            *drag->windowBoxPos = r::Vector2{mouse.x - drag->grabOffset->x, mouse.y - drag->grabOffset->y};
+            if (isReleased or not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { *drag->moving = false; }
+            isDragging = true;
+        }
+        if (const auto resize = window.resize ? window.resize() : std::nullopt; resize and *resize->resizing) {
+            const auto maxW
+                = std::max(resize->minSize.x, std::min(resize->maxSize.x, VirtualW - resize->windowBoxPos->x));
+            const auto maxH
+                = std::max(resize->minSize.y, std::min(resize->maxSize.y, VirtualH - resize->windowBoxPos->y));
+            *resize->width
+                = std::clamp(mouse.x - resize->grabOffset->x - resize->windowBoxPos->x, resize->minSize.x, maxW);
+            *resize->height
+                = std::clamp(mouse.y - resize->grabOffset->y - resize->windowBoxPos->y, resize->minSize.y, maxH);
+            if (isReleased or not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { *resize->resizing = false; }
+            isDragging = true;
+            isResizing = true;
+        }
     }
     // the frame of the release too: what is under the mouse then isn't clicked
     stack.isDragging = wasDragging or isDragging;
+    auto hoversResize = false;
+    if (not stack.isDragging and stack.hovered) {
+        if (const auto& window = windowEntry(*stack.hovered); window.resize) {
+            if (const auto resize = window.resize(); resize and mouse.CheckCollision(resizeHandleRect(*resize))) {
+                hoversResize = true;
+            }
+        }
+    }
+    stack.showsResizeCursor = isResizing or hoversResize;
 
     stack.keyboard.reset();
     for (const auto id : stack.order | rv::reverse) {
@@ -21016,6 +21537,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     applyPendingTalonReveal();
     applyPendingLastTrickOrTalon();
     updateTimeControl();
+    updateChatMode();
     if (ctx().pendingDealerScoreSheet) {
         if (ctx().scoreSheet.isVisible) {
             ctx().pendingDealerScoreSheet = false;
@@ -21088,7 +21610,6 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             } else {
                 drawDealerBadge();
             }
-            if (phrasesAvailable()) { drawPhrasesButton(); }
             drawHandshakeOfferButton(offerRestriction);
             drawGamePause();
             drawTimeNotice();
@@ -21102,6 +21623,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
                 drawVoiceButton();
                 drawVoiceVolumeButton();
             }
+            drawChatButton();
             drawStatButton();
             drawLadderButton();
             drawClocks();
@@ -21116,7 +21638,10 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         drawPendingTooltip();
         requestAvatars(); // of the players drawn in this frame
     }
-    SetMouseCursor(ctx().friendsPanel.pointsAtFriendAction ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    SetMouseCursor(
+        ctx().windows.showsResizeCursor               ? MOUSE_CURSOR_RESIZE_NWSE
+            : ctx().friendsPanel.pointsAtFriendAction ? MOUSE_CURSOR_POINTING_HAND
+                                                      : MOUSE_CURSOR_DEFAULT);
     EndMode2D();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
@@ -21380,6 +21905,7 @@ int main(const int argc, const char* const argv[])
     ctx.settingsMenu.showTimeOfDay = std::empty(pref::loadFromLocalStorage("show_time_of_day"));
     ctx.settingsMenu.music = std::empty(pref::loadFromLocalStorage("music"));
     ctx.settingsMenu.soundEffects = std::empty(pref::loadFromLocalStorage("sound_effects"));
+    ctx.settingsMenu.textChat = pref::loadFromLocalStorage(pref::TextChatStorageKey) != "false";
     const auto voiceKey = fmt::format("{}{}", pref::LocalStoragePrefix, pref::VoiceChatStorageKey);
     // clang-format off
 #pragma GCC diagnostic push

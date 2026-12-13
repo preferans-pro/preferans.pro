@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 31 of 12 December 2026
+> Version 32 of 16 December 2026
 
 Welcome to Preferans! Please read these terms to the end before creating an account. They apply to everyone who plays here. Press ACCEPT if you agree; DECLINE stops sign-up without creating an account.
 
@@ -45,7 +45,8 @@ To run the game, we store:
 - account history: previous names, when you changed your name, password or avatar, and when you accepted these terms;
 - administrators' decisions about your account, including warnings, suspensions with reason and end, and other measures in section 7.
 The administrators see this data, to run the game and to keep it fair.
-Players see your name, rating and league in the lobby, and your avatar there and at the table. Everyone sees the season ladder: the best players' names, ratings, places, leagues and game counts, including yours if you are among them. Players at your table also see your place. Turn off “Appear in ladder” in PROFILE → Privacy to hide your row and place; your rating and league remain visible in the lobby and at the table. Only players at your table see your phrases and messages; the server relays but does not store them.
+Players see your name, rating and league in the lobby, and your avatar there and at the table. Everyone sees the season ladder: the best players' names, ratings, places, leagues and game counts, including yours if you are among them. Players at your table also see your place. Turn off “Appear in ladder” in PROFILE → Privacy to hide your row and place; your rating and league remain visible in the lobby and at the table.
+Only players in your party receive your messages in the lobby and during play, and your phrases at the table. The server relays them without storing them. Your browser keeps recent party messages in memory until you leave the party, log out or reload the page. Players who join later do not receive earlier messages.
 Your profile shows your ID to share with friends. Anyone knowing it can find your name and avatar and send a friend request, which you may accept or decline; nobody can search by name. Friends see your name, avatar, online status and whether you are in a party with players or bots; when you are offline, they see how long ago you were last online, if known.
 A friend sees who sent your party invitation or request to join theirs. Friends also see whether you are playing a practice game with bots and can invite you to their party during it; accepting ends that game for everyone at the table. You can withdraw it before acceptance. If disconnected, your friends and table see this while your seat is held. During a matchmaking ready check, a disconnected player's seat is released immediately; this exception does not apply to friends’ parties.
 An avatar upload sends only a 128×128-pixel square copy of the picture's centre, without other file data such as photo location or time.

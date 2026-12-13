@@ -3601,6 +3601,13 @@ template<typename Method>
     return result;
 }
 
+auto handlePartyMessage(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
+    if (not message or message->table_id() != table.id or not isValidPartyMessage(message->text())) { co_return; }
+    co_await forwardToAll(table, msg);
+}
+
 auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
     -> task<>
 {
@@ -4322,6 +4329,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
         co_return false;
     }
     if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
+    if (method == "PartyMessage") { co_await handlePartyMessage(table, session, msg); co_return false; }
     if (method == "ReadyCheck") {
         if (table.kind == PartyKind::PRACTICE) { co_return false; }
         co_return co_await handleReadyCheck(table, session, msg);

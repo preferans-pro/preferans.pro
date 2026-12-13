@@ -40,7 +40,8 @@ inline constexpr auto SettingsIcon = "";
 inline constexpr auto ScoreSheetIcon = "";
 inline constexpr auto EnterFullScreenIcon = "";
 inline constexpr auto ExitFullScreenIcon = "";
-inline constexpr auto PhrasesIcon = "";
+inline constexpr auto PartyMessagesIcon = "\uf086"; // comments
+inline constexpr auto SendMessageIcon = "\uf1d8"; // paper plane
 inline constexpr auto ScoreboardIcon = "";
 inline constexpr auto LadderIcon = "";
 inline constexpr auto StatIcon = "";
@@ -216,7 +217,7 @@ inline constexpr auto BidTable = std::array<std::array<std::string_view, 7>, 6>{
 {{           "",   PREF_SIX PREF_SPADE,   PREF_SIX PREF_CLUB,   PREF_SIX PREF_DIAMOND,   PREF_SIX PREF_HEART,   PREF_SIX, ""},
  {           "", PREF_SEVEN PREF_SPADE, PREF_SEVEN PREF_CLUB, PREF_SEVEN PREF_DIAMOND, PREF_SEVEN PREF_HEART, PREF_SEVEN, ""},
  {           "", PREF_EIGHT PREF_SPADE, PREF_EIGHT PREF_CLUB, PREF_EIGHT PREF_DIAMOND, PREF_EIGHT PREF_HEART, PREF_EIGHT, ""},
- {   PREF_MISER,  PREF_NINE PREF_SPADE,  PREF_NINE PREF_CLUB,  PREF_NINE PREF_DIAMOND,  PREF_NINE PREF_HEART,  PREF_NINE, PREF_MISER_WT},
+ {PREF_MISER_WT,  PREF_NINE PREF_SPADE,  PREF_NINE PREF_CLUB,  PREF_NINE PREF_DIAMOND,  PREF_NINE PREF_HEART,  PREF_NINE, PREF_MISER},
  { PREF_NINE_WT,   PREF_TEN PREF_SPADE,   PREF_TEN PREF_CLUB,   PREF_TEN PREF_DIAMOND,   PREF_TEN PREF_HEART,   PREF_TEN, PREF_PASS}}};
 // clang-format on
 
@@ -581,7 +582,13 @@ enum class GameLang : std::size_t {
     PREF_X(ForehandMark, "Forehand", "Перша рука", "Первая рука")                                                      \
     PREF_X(Dealer, "dealer", "дилер", "дилер")                                                                         \
     PREF_X(YouAreDealer, "You're the dealer", "Ви дилер", "Вы дилер")                                                  \
-    PREF_X(Phrases, "PHRASES AND MESSAGES", "ФРАЗИ ТА ПОВІДОМЛЕННЯ", "ФРАЗЫ И СООБЩЕНИЯ")                             \
+    PREF_X(PartyMessages, "CHAT", "ЧАТ", "ЧАТ")                                                                        \
+    PREF_X(ToolbarPartyMessages, "Chat", "Чат", "Чат")                                                                 \
+    PREF_X(ChatMessages, "Messages", "Повідомлення", "Сообщения")                                                      \
+    PREF_X(ChatPhrases, "Phrases", "Фрази", "Фразы")                                                                  \
+    PREF_X(NoMessages, "No messages yet", "Повідомлень ще немає", "Сообщений пока нет")                                 \
+    PREF_X(MessageHint, "Write a message", "Напишіть повідомлення", "Напишите сообщение")                               \
+    PREF_X(NoMatchingPhrases, "No matching phrases", "Фраз не знайдено", "Фразы не найдены")                            \
     PREF_X(Password, "Password", "Пароль", "Пароль")                                                                   \
     PREF_X(ShowPassword, "Show password", "Показати пароль", "Показать пароль")                                        \
     PREF_X(HidePassword, "Hide password", "Приховати пароль", "Скрыть пароль")                                         \
@@ -622,9 +629,7 @@ enum class GameLang : std::size_t {
                      "Вы вне рейтинга: ещё без игр")                                                                   \
     PREF_X(SendPhrase, "Send phrase", "Надіслати фразу", "Отправить фразу")                                            \
     PREF_X(SendMessage, "Send message", "Надіслати повідомлення", "Отправить сообщение")                               \
-    PREF_X(PhrasesFieldHint, "Type a message or search the phrases", "Напишіть повідомлення або знайдіть фразу",       \
-                     "Напишите сообщение или найдите фразу")                                                           \
-    PREF_X(Send, "Send", "Надіслати", "Отправить")                                                                     \
+    PREF_X(PhrasesFieldHint, "Message or find a phrase", "Повідомлення або пошук фраз", "Сообщение или поиск фраз")      \
     PREF_X(ServerIsFull, "The server is full.", "Сервер заповнений.", "Сервер заполнен.")                              \
     PREF_X(ServerIsUnavailable, "The server is unavailable. Try again later.", "Сервер недоступний. Спробуйте пізніше.", "Сервер недоступен. Попробуйте позже.")\
     PREF_X(SignUp, "SIGN UP", "РЕЄСТРАЦІЯ", "РЕГИСТРАЦИЯ")                                                             \
@@ -636,6 +641,7 @@ enum class GameLang : std::size_t {
     PREF_X(Music, "Music", "Музика", "Музыка")                                                                          \
     PREF_X(MyMicrophone, "My microphone", "Мій мікрофон", "Мой микрофон")                                              \
     PREF_X(VoiceChat, "Voice chat", "Голосовий чат", "Голосовой чат")                                                  \
+    PREF_X(TextChat, "Text chat", "Текстовий чат", "Текстовый чат")                                                    \
     PREF_X(Communication, "Communication", "Спілкування", "Общение")                                                   \
     PREF_X(SettingNotSaved, "Could not save the setting.", "Не вдалося зберегти налаштування.", "Не удалось сохранить настройку.") \
     PREF_X(VoiceVolume, "Voice volume", "Гучність голосу", "Громкость голоса")                                         \
@@ -646,7 +652,6 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarSettings, "Settings", "Налаштування", "Настройки") \
     PREF_X(ToolbarScoreboard, "Scoreboard", "Таблиця результатів", "Таблица результатов") \
     PREF_X(ToolbarScoreSheet, "Score sheet", "Пулька", "Пулька") \
-    PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази та повідомлення", "Фразы и сообщения") \
     PREF_X(ToolbarMakeOffer, "Make an offer", "Зробити пропозицію", "Сделать предложение") \
     PREF_X(ToolbarOfferBlocked, "Blocked for this deal", "Заблоковано до кінця роздачі", "Заблокировано до конца сдачи") \
     PREF_X(ToolbarOfferDealFinished, "Deal over", "Роздачу завершено", "Сдача закончилась") \

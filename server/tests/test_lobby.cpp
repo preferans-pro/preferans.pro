@@ -228,6 +228,57 @@ TEST_CASE("lobbies")
         }
     }
 
+    SECTION("party messages follow the table from the lobby into the game")
+    {
+        befriend(data, {"anna", "boris", "clara", "dmitri"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        auto& dmitri = test.auth("dmitri");
+        const auto tableId = authResponseOf(anna).table_id();
+        const auto oldTable = authResponseOf(boris).table_id();
+        test.join(anna, boris);
+        REQUIRE(tableId != oldTable);
+        REQUIRE(received<PartyState>(boris).back().table_id() == tableId);
+
+        auto message = makeFrom<PartyMessage>(boris.id);
+        message.set_table_id(tableId);
+        message.set_text("Привіт, Ґанку! Let’s play — давай ещё.");
+        test.send(boris, message);
+        for (const auto* player : {&anna, &boris}) {
+            const auto inbox = received<PartyMessage>(*player);
+            REQUIRE(inbox.size() == 1);
+            CHECK(inbox.front().player_id() == boris.id);
+            CHECK(inbox.front().text() == message.text());
+        }
+        test.join(anna, clara);
+        CHECK(received<PartyMessage>(clara).empty());
+        test.readyCheck({&anna, &boris, &clara});
+        test.run(server.deals.on_empty());
+        REQUIRE(test.tableOf("anna")->phase() == TablePhase::Game);
+
+        message.set_table_id(oldTable);
+        test.send(boris, message); // delayed from before the move
+        message.set_table_id(tableId);
+        test.send(anna, message); // names another player of this table
+        for (const auto* text : {"", "   ", "a\nb", "hello 🙂", "1️⃣"}) {
+            message.set_text(text);
+            test.send(boris, message);
+        }
+        auto longest = std::string{};
+        for (auto i = 0uz; i < MaxPartyMessageLength; ++i) { longest += "Ї"; }
+        message.set_text(longest + "a");
+        test.send(boris, message);
+        message.set_text(longest);
+        test.send(boris, message);
+        CHECK(received<PartyMessage>(anna).size() == 2);
+        CHECK(received<PartyMessage>(boris).size() == 2);
+        const auto inbox = received<PartyMessage>(clara);
+        REQUIRE(inbox.size() == 1);
+        CHECK(inbox.front().text() == longest);
+        CHECK(received<PartyMessage>(dmitri).empty());
+    }
+
     SECTION("a player who comes back to the lobby or a party gets the games of the season")
     {
         befriend(data, {"anna", "boris"});
