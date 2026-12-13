@@ -291,15 +291,27 @@ private:
         const auto wantsTricks = isMaximizer == isTarget;
         // One who wants tricks leads high and wins as cheaply as they can; one who doesn't leads low, ducks under the
         // winning card as high as they can, and takes, when they must, with their highest card
-        std::sort(out.begin(), out.begin() + n, [&](const int x, const int y) {
-            if (p.played == 0) { return wantsTricks ? rankOf(x) > rankOf(y) : rankOf(x) < rankOf(y); }
-            const auto wx = wins(x);
-            const auto wy = wins(y);
-            if (wx != wy) { return wantsTricks ? wx : wy; }
-            return wantsTricks and wx ? rankOf(x) < rankOf(y)
-                : wantsTricks         ? rankOf(x) < rankOf(y)
-                                      : rankOf(x) > rankOf(y);
-        });
+        // Each card's place is worked out once (winning or not, then its rank), and the few cards are put in order by
+        // insertion, which keeps the cards of an equal place in the order they were found
+        auto keys = std::array<int, Tricks>{};
+        for (auto i = 0; i < n; ++i) {
+            const auto card = out[static_cast<std::size_t>(i)];
+            const auto rank = rankOf(card);
+            auto key = 0;
+            if (p.played == 0) {
+                key = wantsTricks ? 15 - rank : rank;
+            } else {
+                const auto first = wins(card) == wantsTricks; // the winners for one who wants tricks, else the others
+                key = (first ? 0 : 16) + (wantsTricks ? rank : 15 - rank);
+            }
+            auto j = i;
+            for (; j > 0 and keys[static_cast<std::size_t>(j - 1)] > key; --j) {
+                keys[static_cast<std::size_t>(j)] = keys[static_cast<std::size_t>(j - 1)];
+                out[static_cast<std::size_t>(j)] = out[static_cast<std::size_t>(j - 1)];
+            }
+            keys[static_cast<std::size_t>(j)] = key;
+            out[static_cast<std::size_t>(j)] = card;
+        }
         return n;
     }
 

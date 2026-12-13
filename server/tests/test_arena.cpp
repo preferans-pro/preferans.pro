@@ -908,12 +908,19 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
     // the time of the decisions of each kind, with the deals they are given: what a machine takes (`[.arena-self]` on
     // two machines tells how many more deals the faster one gets in a turn's time)
     auto ms = std::array<std::vector<double>, Kinds>{};
+    // a digest of every decision, which a change that must not change them (a faster search) keeps
+    auto digest = std::uint64_t{1469598103934665603ULL};
     for (auto n = 0; n < deals; ++n) {
         const auto result
             = playDeal({bots, bots, bots}, dealCards(rng), n % Seats, static_cast<std::uint64_t>(n), start);
         ++contracts[result.contract];
         illegal += illegalIn(result.illegal);
-        for (const auto& d : result.decisions) { ms[static_cast<std::size_t>(d.kind)].push_back(d.ms); }
+        for (const auto& d : result.decisions) {
+            ms[static_cast<std::size_t>(d.kind)].push_back(d.ms);
+            for (const auto c : d.action + ';') {
+                digest = (digest ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+            }
+        }
         for (const auto& w : result.whistAnswers) {
             fmt::print(
                 "whist-answer level {} turn {} partner {} strength {:.2f} choice {}\n",
@@ -934,7 +941,12 @@ TEST_CASE("the arena: the bots among themselves", "[.arena-self]")
         }
     }
     for (const auto& [contract, times] : contracts) { fmt::print("  {}: {}\n", contract, times); }
-    fmt::print("arena-self: {} bots, previous all-pass round {}, {} deals\n", which, start.passRound, deals);
+    fmt::print(
+        "arena-self: {} bots, previous all-pass round {}, {} deals, decisions digest {:016x}\n",
+        which,
+        start.passRound,
+        deals,
+        digest);
     for (auto k = 0uz; k < Seats; ++k) {
         fmt::print(
             "  after {} passes: {} deals, all-pass {} ({:.3f})\n",
