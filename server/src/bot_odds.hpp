@@ -141,14 +141,7 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
 
     odds.set_measure(someoneBid ? ODDS_BID_AND_DEFEND : ODDS_BID_AND_ALL_PASS);
 
-    auto claims = std::vector<Claim>{};
-    for (auto s = 0; s < Seats; ++s) {
-        const auto contract = parseContract(turn.bids[static_cast<std::size_t>(s)]);
-        if (s != turn.seat and contract.level >= 6) {
-            claims.push_back(
-                {.seat = s, .trump = contract.trump, .atLeast = contract.level - tuning.bidSlack, .played = 0});
-        }
-    }
+    const auto claims = bidClaims(turn.bids, turn.seat);
 
     const auto budget = makeBudget(turn, 1000ms);
 

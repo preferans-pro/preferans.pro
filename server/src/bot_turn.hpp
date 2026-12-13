@@ -433,15 +433,9 @@ struct Turn {
         const auto nineWtAllowed = highest >= bidRank(PREF_NINE) and canBid(PREF_NINE_WT);
         auto choice = std::string{PREF_PASS};
         if (next >= 0 or miserAllowed or miserWtAllowed or nineWtAllowed) {
-            // who bid a contract has the cards for one, about
-            auto claims = std::vector<Claim>{};
-            for (auto s = 0; s < Seats; ++s) {
-                const auto contract = parseContract(turn.bids[static_cast<std::size_t>(s)]);
-                if (s != turn.seat and contract.level >= 6) {
-                    claims.push_back(
-                        {.seat = s, .trump = contract.trump, .atLeast = contract.level - tuning.bidSlack, .played = 0});
-                }
-            }
+            // who bid a contract has the cards for one, about, in the best strain: the bots bid the cheapest step, so
+            // the suit of a bid isn't what its bidder holds
+            const auto claims = bidClaims(turn.bids, turn.seat);
             const auto round = std::min(3, turn.passRound + 1);
             auto talonBudget = budget;
             if (nineWtAllowed and not turn.samples and next >= 0) {

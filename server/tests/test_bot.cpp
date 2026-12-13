@@ -22,6 +22,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -280,6 +281,298 @@ TEST_CASE("the bots deal the cards they don't see as they may lie", "[bot]")
     k.excluded[2] = unknown;
     k.excluded[Rest] = unknown;
     CHECK_FALSE(sample(k, rng));
+}
+
+namespace {
+
+// Every layout of the unknown cards that agrees with the hard facts, by trying every card in every slot
+[[nodiscard]] auto everyLayout(const Knowledge& k) -> std::set<Layout>
+{
+    auto result = std::set<Layout>{};
+    auto unknown = std::vector<int>{};
+    for (auto c = k.unknown; c != 0; c &= c - 1) { unknown.push_back(lowest(c)); }
+    auto total = 1uz;
+    for (auto i = 0uz; i < std::size(unknown); ++i) { total *= 4; }
+    for (auto code = 0uz; code < total; ++code) {
+        auto layout = Layout{k.known[0], k.known[1], k.known[2], 0};
+        auto rest = code;
+        auto allowed = true;
+        for (const auto card : unknown) {
+            const auto slot = rest % 4;
+            rest /= 4;
+            allowed = allowed and (k.excluded[slot] & bit(card)) == 0;
+            layout[slot] |= bit(card);
+        }
+        for (auto s = 0uz; s < Seats; ++s) { allowed = allowed and count(layout[s]) == k.sizes[s]; }
+        allowed = allowed and count(layout[Rest]) == k.restSize;
+        if (allowed) { result.insert(layout); }
+    }
+    return result;
+}
+
+// The cards of the tiny deals of the tests: an ace and a king of spades, three clubs, two hearts
+const auto TinyCards = std::array{
+    "ace_of_spades", "king_of_spades", "7_of_clubs", "8_of_clubs", "9_of_clubs", "7_of_hearts", "8_of_hearts"};
+
+[[nodiscard]] auto tiny(const std::size_t at) -> Cards
+{ return bit(encode(TinyCards[at])); }
+
+// The changed judgement calls of a test, put back at its end whatever happens
+struct TuningScope {
+    Tuning saved = tuning;
+
+    TuningScope() = default;
+    TuningScope(const TuningScope&) = delete;
+    auto operator=(const TuningScope&) -> TuningScope& = delete;
+
+    ~TuningScope()
+    { tuning = saved; }
+};
+
+} // namespace
+
+TEST_CASE("the bots deal the unseen cards exactly uniformly over what is possible", "[bot]")
+{
+    SECTION("an asymmetric tiny deal has the layouts counted by hand, each as likely")
+    {
+        // five cards: seat 1 takes two and has no clubs, seat 2 takes two, the rest takes one and has no spade
+        auto k = Knowledge{};
+        k.sizes = {0, 2, 2};
+        k.restSize = 1;
+        k.unknown = tiny(0) | tiny(1) | tiny(2) | tiny(3) | tiny(5);
+        k.excluded[1] = tiny(2) | tiny(3);
+        k.excluded[Rest] = tiny(0) | tiny(1);
+        // the rest holds 7 of hearts (the clubs go to seat 2, the spades to seat 1): 1 layout; or one of the clubs, and
+        // seat 2 takes the other and one of three cards: 3 each; 7 layouts in all
+        CHECK(layoutCount(k) == 7U);
+        const auto support = everyLayout(k);
+        REQUIRE(std::size(support) == 7U);
+        auto rng = std::mt19937_64{11};
+        auto seen = std::map<Layout, int>{};
+        for (auto n = 0; n < 7000; ++n) {
+            const auto layout = dealAny(k, rng);
+            REQUIRE(layout);
+            REQUIRE(support.contains(*layout));
+            ++seen[*layout];
+        }
+        REQUIRE(std::size(seen) == 7U); // the whole support turns up
+        for (const auto& [layout, n] : seen) {
+            CHECK(n > 1000 - 150); // 1000 each, 5 standard errors of 29 about
+            CHECK(n < 1000 + 150);
+        }
+        // the table of counts follows the facts, which are not copied: a fact changed gives the new count
+        k.excluded[1] |= tiny(5);
+        CHECK(layoutCount(k) == 3U);
+        CHECK(std::size(everyLayout(k)) == 3U);
+    }
+
+    SECTION("the counts of many asymmetric tiny deals are those of the enumeration")
+    {
+        auto rng = std::mt19937_64{5};
+        for (auto round = 0; round < 60; ++round) {
+            auto k = Knowledge{};
+            k.unknown = 0;
+            for (auto i = 0uz; i < std::size(TinyCards) - 1; ++i) { k.unknown |= tiny(i); }
+            auto left = count(k.unknown);
+            for (auto s = 0uz; s < Seats; ++s) {
+                k.sizes[s] = static_cast<int>(rng() % static_cast<std::uint64_t>(left + 1));
+                left -= k.sizes[s];
+            }
+            k.restSize = left;
+            for (auto& excluded : k.excluded) {
+                excluded = static_cast<Cards>(rng()) & k.unknown & static_cast<Cards>(rng());
+            }
+            const auto support = everyLayout(k);
+            CHECK(layoutCount(k) == std::size(support));
+            auto draws = std::mt19937_64{static_cast<std::uint64_t>(round)};
+            for (auto n = 0; n < 20; ++n) {
+                const auto layout = dealAny(k, draws);
+                CHECK(layout.has_value() == not support.empty());
+                if (layout) { CHECK(support.contains(*layout)); }
+            }
+        }
+    }
+
+    SECTION("cards with the same slots to go to need no table, and are as uniform")
+    {
+        const auto unknown = tiny(0) | tiny(1) | tiny(2) | tiny(3);
+        const auto plan = dealing::Plan{unknown, {0, 1, 2, 1}, {}};
+        CHECK(plan.isSingleGroup());
+        CHECK(plan.states() == 0U);
+        CHECK(plan.layouts() == 12U); // 4! / (1! 2! 1!)
+        // the same exclusion for every card changes nothing
+        const auto same = dealing::Plan{unknown, {0, 1, 2, 1}, {unknown, 0, 0, 0}};
+        CHECK(same.isSingleGroup());
+        CHECK(same.layouts() == 12U);
+        auto rng = std::mt19937_64{2};
+        auto seen = std::map<Layout, int>{};
+        for (auto n = 0; n < 12000; ++n) {
+            auto slots = Layout{};
+            plan.deal(rng, slots);
+            REQUIRE(count(slots[1]) == 1);
+            REQUIRE(count(slots[2]) == 2);
+            REQUIRE(count(slots[Rest]) == 1);
+            ++seen[slots];
+        }
+        REQUIRE(std::size(seen) == 12U);
+        for (const auto& [layout, n] : seen) {
+            CHECK(n > 1000 - 150);
+            CHECK(n < 1000 + 150);
+        }
+        // different slots for different cards do need one, and no slot that is full takes a card
+        const auto other = dealing::Plan{unknown, {0, 1, 2, 1}, {0, tiny(2), 0, 0}};
+        CHECK_FALSE(other.isSingleGroup());
+        CHECK(other.states() > 0U);
+        CHECK(other.layouts() == 9U); // 12 less the 3 that give seat 1 the 7 of clubs
+    }
+
+    SECTION("a deal of every card has counts that fit 64 bits")
+    {
+        const auto all = dealing::Plan{0xFFFFFFFFU, {8, 8, 8, 8}, {}};
+        CHECK(all.layouts() == 99561092450391000ULL); // 32! / (8!)^4
+        // a typical unseen set: 22 cards, 10 and 10 and the 2 of the talon, with a void for each of the hands
+        auto k = Knowledge{};
+        k.known[0] = 0xFFC00000U;
+        k.sizes = {10, 10, 10};
+        k.restSize = 2;
+        k.unknown = ~k.known[0];
+        CHECK(layoutCount(k) == 42678636U); // 22! / (10! 10! 2!)
+        k.excluded[1] = k.unknown & suitCards(0);
+        k.excluded[2] = k.unknown & suitCards(1);
+        CHECK(layoutCount(k) < 42678636U);
+        auto rng = std::mt19937_64{9};
+        for (auto n = 0; n < 200; ++n) {
+            const auto layout = dealAny(k, rng);
+            REQUIRE(layout);
+            CHECK(((*layout)[1] & k.excluded[1]) == 0);
+            CHECK(((*layout)[2] & k.excluded[2]) == 0);
+        }
+    }
+
+    SECTION("facts that can't hold leave no layout")
+    {
+        auto k = Knowledge{};
+        k.sizes = {0, 2, 1};
+        k.restSize = 0;
+        k.unknown = tiny(0) | tiny(1) | tiny(2);
+        auto rng = std::mt19937_64{1};
+        CHECK(layoutCount(k) == 3U);
+        k.sizes = {0, 2, 2}; // a card short
+        CHECK(layoutCount(k) == 0U);
+        CHECK_FALSE(dealAny(k, rng));
+        k.sizes = {0, 2, 1};
+        k.excluded[1] = k.unknown; // seat 1 can't have any card
+        CHECK(layoutCount(k) == 0U);
+        const auto before = samplingStats.infeasible;
+        CHECK_FALSE(sample(k, rng));
+        CHECK(samplingStats.infeasible == before + 1);
+    }
+}
+
+TEST_CASE("the claims of the bots weigh the layouts, and are observable", "[bot]")
+{
+    // six cards, seat 1 takes three: it has the ace of spades in 10 of the 20 layouts, and only then the strength of 1
+    auto k = Knowledge{};
+    k.sizes = {0, 3, 3};
+    k.restSize = 0;
+    k.unknown = tiny(0) | tiny(2) | tiny(3) | tiny(4) | tiny(5) | tiny(6);
+    REQUIRE(layoutCount(k) == 20U);
+    k.claims.push_back({.seat = 1, .trump = NoSuit, .atLeast = 1.0, .played = 0, .anyStrain = true});
+    const auto withAce = [&](const std::optional<Layout>& layout) { return ((*layout)[1] & tiny(0)) != 0; };
+    const auto run = [&](const double chance, const int draws) {
+        const auto scope = TuningScope{};
+        tuning.claimFloor = chance;
+        const auto before = samplingStats;
+        auto rng = std::mt19937_64{21};
+        auto aces = 0;
+        for (auto n = 0; n < draws; ++n) {
+            const auto layout = sample(k, rng);
+            REQUIRE(layout);
+            aces += withAce(layout) ? 1 : 0;
+        }
+        auto stats = samplingStats;
+        stats.calls -= before.calls;
+        stats.draws -= before.draws;
+        stats.kept -= before.kept;
+        stats.floored -= before.floored;
+        stats.exhausted -= before.exhausted;
+        return std::pair{static_cast<double>(aces) / draws, stats};
+    };
+
+    SECTION("a floor makes the layouts that break a claim less likely, not impossible")
+    {
+        const auto [share, stats] = run(0.25, 20000);
+        // the ace is kept by 10 layouts of 1, the others 10 of 0.25: 10 / (10 + 2.5) = 0.8 (the standard error is
+        // 0.003)
+        CHECK(share == Catch::Approx(0.8).margin(0.02));
+        CHECK(stats.calls == 20000U);
+        CHECK(stats.kept + stats.floored + stats.exhausted == 20000U);
+        CHECK(stats.kept > 0U);
+        CHECK(stats.floored > 0U);
+        CHECK(stats.exhausted == 0U);
+        CHECK(stats.draws > stats.calls); // the layouts that broke the claim were drawn again
+    }
+
+    SECTION("a floor of 0 makes the claim hard, and says so when no layout can keep it")
+    {
+        const auto [share, stats] = run(0.0, 400);
+        CHECK(share == 1.0);
+        CHECK(stats.floored == 0U);
+        CHECK(stats.exhausted == 0U);
+        k.claims.front().atLeast = 9.0; // no hand has it
+        const auto [none, gave] = run(0.0, 20);
+        CHECK(gave.exhausted == 20U); // each gave up after `MaxClaimDraws` draws, and still dealt a layout
+        CHECK(gave.draws == 20U * MaxClaimDraws);
+        CHECK(gave.kept == 0U);
+    }
+
+    SECTION("with a floor, a claim no layout keeps costs about 1 / floor draws and gives up never")
+    {
+        k.claims.front().atLeast = 9.0;
+        const auto [share, stats] = run(0.05, 2000);
+        CHECK(stats.floored == 2000U);
+        CHECK(stats.exhausted == 0U);
+        CHECK(stats.draws < 2000U * 40U); // 20 on average
+        CHECK(share == Catch::Approx(0.5).margin(0.05)); // the ace is where it is
+    }
+
+    SECTION("a bid claims the strength of its level in the best strain, a declaration the strength in its suit")
+    {
+        // five low hearts: the long trumps are worth two tricks with hearts, nothing in the other strains
+        const auto hearts = cards({"7_of_hearts", "8_of_hearts", "9_of_hearts", "10_of_hearts", "jack_of_hearts"});
+        const auto spades = Claim{.seat = 1, .trump = suitIndex(PREF_SPADES), .atLeast = 2.0, .played = 0};
+        const auto named = Claim{.seat = 1, .trump = suitIndex(PREF_HEARTS), .atLeast = 2.0, .played = 0};
+        const auto bid
+            = Claim{.seat = 1, .trump = suitIndex(PREF_SPADES), .atLeast = 2.0, .played = 0, .anyStrain = true};
+        CHECK_FALSE(Claim{}.anyStrain); // the claims of a declaration keep their suit
+        CHECK_FALSE(keeps(spades, hearts));
+        CHECK(keeps(named, hearts));
+        CHECK(keeps(bid, hearts)); // a 7 of spades bidder may as well hold hearts: the bots bid the cheapest step
+        // what was played counts with the cards dealt
+        auto played = named;
+        played.atLeast = 1.0;
+        played.trump = suitIndex(PREF_SPADES);
+        played.played = cards({"ace_of_spades"});
+        CHECK(keeps(played, 0));
+    }
+
+    SECTION("the bids of the others claim, the own bid, a pass and a misère don't")
+    {
+        const auto scope = TuningScope{};
+        const auto bids = std::array<std::string, Seats>{PREF_SEVEN PREF_SPADE, PREF_PASS, PREF_NINE_WT};
+        const auto claims = bidClaims(bids, 1);
+        REQUIRE(std::size(claims) == 2);
+        CHECK(claims[0].seat == 0);
+        CHECK(claims[0].atLeast == Catch::Approx(7 - tuning.bidSlack));
+        CHECK(claims[0].anyStrain);
+        CHECK(claims[1].seat == 2);
+        CHECK(claims[1].atLeast == Catch::Approx(9 - tuning.bidSlack));
+        CHECK(claims[1].anyStrain);
+        const auto own = bidClaims(bids, 0);
+        REQUIRE(std::size(own) == 1);
+        CHECK(own[0].seat == 2);
+        CHECK(std::empty(bidClaims({PREF_MISER, PREF_PASS, ""}, 2)));
+    }
 }
 
 namespace {
@@ -965,13 +1258,64 @@ TEST_CASE("a bot compares playing openly with playing closed", "[bot]")
     state.bids = {PREF_PASS, PREF_PASS, PREF_SIX};
     state.whisting = {PREF_WHIST, PREF_PASS, ""};
     auto turn = makeTurn(state, 3);
-    turn.samples = 12;
-    CHECK(as<HowToPlay>(decideTurn(turn)).choice() == PREF_OPENLY);
-    turn.samples = 1;
-    CHECK(as<HowToPlay>(decideTurn(turn)).choice() == "Closed");
-    turn.samples = 12;
-    turn.whisting[1] = PREF_WHIST;
-    CHECK(as<HowToPlay>(decideTurn(turn)).choice() == "Closed");
+    // The paired evidence of `samples` deals, as the decision takes it (the same seed and the same count of deals)
+    const auto evidence = [&](const int samples) {
+        turn.samples = samples;
+        return forecastOpenWhist(
+            turn.hand,
+            turn.seat,
+            turn.declarer,
+            turn.forehand,
+            turn.contract,
+            turn.talon,
+            Whist::Pass,
+            bot::detail::makeBudget(turn, std::chrono::milliseconds{500}),
+            turn.seed);
+    };
+    const auto choice = [&](const int samples) {
+        turn.samples = samples;
+        return as<HowToPlay>(decideTurn(turn)).choice();
+    };
+
+    SECTION("the decision follows the evidence of its own deals, whatever their number")
+    {
+        // How often a few deals show an advantage depends on which deals were dealt, so no count of deals is assumed to
+        // open: the choice has to be the one the same deals give.
+        for (const auto samples : {6, 12, 24, 48}) {
+            const auto forecast = evidence(samples);
+            REQUIRE(forecast.samples == samples);
+            CHECK(choice(samples) == (forecast.chooseOpen() ? PREF_OPENLY : "Closed"));
+        }
+    }
+
+    SECTION("fewer than six deals, or a whist of the partner, close")
+    {
+        CHECK_FALSE(evidence(5).chooseOpen());
+        CHECK(choice(5) == "Closed");
+        CHECK(choice(1) == "Closed");
+        turn.whisting[1] = PREF_WHIST;
+        CHECK(choice(12) == "Closed");
+    }
+
+    SECTION("an advantage opens only when it is beyond one standard error of the paired differences")
+    {
+        // the sums of the differences of the settled whists, open less closed, of `samples` paired deals
+        const auto opens = [](const int samples, const double sum, const double squares) {
+            return OpenWhistForecast{.samples = samples, .openOk = 0, .closedOk = 0, .sum = sum, .squares = squares}
+                .chooseOpen();
+        };
+        // too few deals, whatever they show
+        CHECK_FALSE(opens(5, 50.0, 500.0));
+        // the same gain in every deal: no spread, any gain is beyond it
+        CHECK(opens(6, 12.0, 24.0));
+        // a gain of 1 with a spread (the standard error is 0.6): beyond it
+        CHECK(opens(12, 12.0, 60.0));
+        // a gain of 0.25 with the spread of +1 and -1 (the standard error is 0.29): not beyond it
+        CHECK_FALSE(opens(12, 3.0, 12.0));
+        // no gain, and a loss
+        CHECK_FALSE(opens(12, 0.0, 0.0));
+        CHECK_FALSE(opens(12, -12.0, 12.0));
+    }
 }
 
 TEST_CASE("bots prove the last trick without seeing hidden cards", "[bot]")
@@ -1596,7 +1940,11 @@ TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play 
         CHECK(sixH->percent() == 100);
         CHECK(eightH->percent() > 0);
         CHECK(eightH->percent() < 100);
-        CHECK(miser->percent() == 0);
+        // A misère is not impossible with these cards: with 7 or 8 of hearts in the talon (about 1 deal in 6) the
+        // declarer can part with the high hearts and lose every trick, so a count of 16 deals can show a few of them.
+        // What it must be is unlikely, and far from the sure 6 of hearts. (The misère that is impossible is below.)
+        CHECK(miser->percent() < 50);
+        CHECK(miser->percent() < sixH->percent());
         CHECK(sixS->best());
         CHECK_FALSE(sixH->best());
         CHECK(sixS->reason() == ODDS_REASON_LOWEST_BID);
@@ -1635,6 +1983,33 @@ TEST_CASE("decision odds evaluate contracts, whisting, open play, and card play 
         turn.bids = {"", PREF_MISER_WT, ""};
         const auto defendMiserWt = evaluateDecisionOdds(turn);
         CHECK(findOption(defendMiserWt, PREF_PASS) != nullptr);
+    }
+
+    SECTION("odds give 0% to a forced first-trick win in misère without talon")
+    {
+        // The declarer leads and every card in their hand beats every outside card of its suit. With no pickup or
+        // discard, the first trick is lost in misère regardless of the opponents' hands.
+        const auto hand = cards(
+            {"ace_of_spades",
+             "king_of_spades",
+             "queen_of_spades",
+             "ace_of_clubs",
+             "king_of_clubs",
+             "queen_of_clubs",
+             "ace_of_hearts",
+             "king_of_hearts",
+             "ace_of_diamonds",
+             "king_of_diamonds"});
+        auto turn = biddingTurn(hand);
+        turn.stage = GameStage::WITHOUT_TALON;
+        turn.bids[static_cast<std::size_t>(turn.seat)] = PREF_MISER_WT;
+        REQUIRE(turn.forehand == turn.seat);
+        turn.samples = 16;
+        const auto odds = evaluateDecisionOdds(turn);
+        REQUIRE(odds.stage() == GameStage::WITHOUT_TALON);
+        const auto* miser = findOption(odds, PREF_MISER_WT);
+        REQUIRE(miser != nullptr);
+        CHECK(miser->percent() == 0);
     }
 
     SECTION("bidding odds prefer miser over miser without talon while miser is legal")

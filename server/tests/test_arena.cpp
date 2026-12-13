@@ -729,11 +729,12 @@ namespace {
 [[nodiscard]] auto parseTuning(const std::string_view text) -> Tuning
 {
     auto values = Tuning{};
-    const auto fields = std::array<std::pair<std::string_view, double Tuning::*>, 6>{{
+    const auto fields = std::array<std::pair<std::string_view, double Tuning::*>, 7>{{
         {"withoutMargin", &Tuning::withoutMargin},
         {"allPassChance", &Tuning::allPassChance},
         {"bidSlack", &Tuning::bidSlack},
         {"declarerSlack", &Tuning::declarerSlack},
+        {"claimFloor", &Tuning::claimFloor},
         {"whistShift", &Tuning::whistShift},
         {"miserExact", &Tuning::miserExact},
     }};
@@ -1007,6 +1008,7 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
     auto anotherContract = 0;
     auto total = 0;
     const auto weight = 1.0 / (Seats * rotations);
+    const auto samplingBefore = samplingStats;
     const auto started = std::chrono::steady_clock::now();
     for (auto n = 0; n < deals; ++n) {
         const auto deal = dealCards(rng);
@@ -1105,6 +1107,15 @@ TEST_CASE("the arena: a bot against the frozen control", "[.arena-compare]")
         "second more for a misère: not told apart, so only a bid past limit + 1 s counts as past its deadline):\n");
     printArm("A", statsA);
     printArm("B", statsB);
+    fmt::print(
+        "  candidate sampling: {} calls, {} infeasible, {} draws, {} matching claims, {} soft evidence floor, "
+        "{} exhausted\n",
+        samplingStats.calls - samplingBefore.calls,
+        samplingStats.infeasible - samplingBefore.infeasible,
+        samplingStats.draws - samplingBefore.draws,
+        samplingStats.kept - samplingBefore.kept,
+        samplingStats.floored - samplingBefore.floored,
+        samplingStats.exhausted - samplingBefore.exhausted);
 
     const auto illegalA = std::accumulate(statsA.illegal.begin(), statsA.illegal.end(), 0);
     const auto illegalB = std::accumulate(statsB.illegal.begin(), statsB.illegal.end(), 0);

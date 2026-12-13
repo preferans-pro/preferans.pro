@@ -4,6 +4,7 @@
 // whists of the final settlement (`values`).
 #pragma once
 
+#include "bot_layout.hpp"
 #include "bot_rules.hpp"
 #include "bot_solver.hpp"
 
@@ -13,9 +14,11 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <ranges>
+#include <string>
 #include <vector>
 
 namespace pref::bot {
@@ -47,6 +50,10 @@ struct Tuning {
     double declarerSlack = 1.5; // the declarer has the strength of the contract less this
     double whistShift = 0.0; // added to the strength a defender needs to whist
     double miserExact = 1.0; // 0: a misère declarer's tricks counted only up to `MiserCap`, as the bots once did
+    // The likelihood of a deal that breaks a claim of a bid or a declaration, against 1 for one that keeps to them all
+    // (`sample`): about 1 in 200 is let through, so that no claim is a sure thing, which a bluff or a careless bid
+    // would make wrong, without polluting rare strong declarations. 0 makes the claims hard, as the rejection once did.
+    double claimFloor = 0.005;
 };
 inline thread_local auto tuning = Tuning{};
 
@@ -76,12 +83,17 @@ inline thread_local auto tuning = Tuning{};
     return result;
 }
 
-// A seat's bid tells something of its cards: their strength for the contract (with the cards it has played already)
+// What a seat's bid or declaration tells of its cards: their strength for a contract (with the cards it has played
+// already). Soft evidence: `sample` prefers the deals that keep to it, and doesn't rule the others out.
 struct Claim {
     int seat{};
     int trump = NoSuit;
     double atLeast{};
     Cards played{}; // add to the hand dealt to the seat
+    // The strength is that of the best strain, whatever `trump` says. The bots bid the cheapest step of the auction, so
+    // the suit a bid names is only the next rung and tells nothing of the cards in it; the contract is named in the
+    // declaration, whose claim keeps its suit.
+    bool anyStrain = false;
 };
 
 // What a seat knows about where the cards are, for dealing the others: the slots are the three hands and the rest (the
@@ -93,76 +105,155 @@ struct Knowledge {
     int restSize{};
     Cards unknown{}; // to be dealt to the hands, `known` aside, and to the rest
     std::array<Cards, 4> excluded{}; // of `unknown`, the cards a slot can't have (a void suit; the talon of a contract)
-    std::vector<Claim> claims; // what the bids tell, which the deals keep to when they can
+    std::vector<Claim> claims; // what the bids tell: soft evidence, which the deals keep to more often than not
 };
 
 using Layout = std::array<Cards, 4>;
 
-[[nodiscard]] inline auto dealAny(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>;
+// The beliefs about the cards a bot doesn't see have two parts, which are kept apart. The hard facts (`known`, `sizes`,
+// `restSize`, `excluded`) define the layouts that can be: `dealAny` draws from them exactly uniformly (`dealing::Plan`:
+// integer chances from counts of the completions, no rounding, nothing rejected). The soft evidence (`claims`) is a
+// likelihood on top of them: 1 for a layout that keeps to every claim, `tuning.claimFloor` for any other. `sample`
+// draws layouts and accepts each by its likelihood, so the deals are those of the hard facts weighed by it. A floor of
+// 0 makes the claims hard: only a deal that keeps to all of them is taken, if one turns up.
+//
+// Nothing is dropped without a trace: `samplingStats` counts the draws, the layouts given because they keep to the
+// claims, those the floor let through, and the samples that gave up after `MaxClaimDraws` draws (returning the last
+// rejected layout, still consistent with the hard facts). The chance is at most `(1 - f)^MaxClaimDraws` for floor `f`;
+// a floor of 0 and claims no deal keeps to bring it about every time.
+struct SampleStats {
+    std::uint64_t calls{}; // of `sample`
+    std::uint64_t infeasible{}; // no layout agrees with the hard facts
+    std::uint64_t draws{}; // layouts drawn
+    std::uint64_t kept{}; // given because they keep to every claim (all of them when there are none)
+    std::uint64_t floored{}; // given though they break a claim: the likelihood floor let them through
+    std::uint64_t exhausted{}; // the last rejected layout, after `MaxClaimDraws` draws
+};
+inline thread_local auto samplingStats = SampleStats{};
+inline constexpr auto MaxClaimDraws = 400;
 
-// A random deal of the unknown cards that agrees with the knowledge, and with the claims of the bids when such a deal
-// turns up in a few hundred tries (otherwise with the cards alone: a bid may be a bluff)
-[[nodiscard]] inline auto sample(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
+// Whether a deal of the unknown cards to the seat of a claim keeps to it
+[[nodiscard]] inline auto keeps(const Claim& claim, const Cards dealt) -> bool
 {
-    auto layout = dealAny(k, rng);
-    if (not layout or std::empty(k.claims)) { return layout; }
-    for (auto attempt = 0; attempt < 300; ++attempt) {
-        const auto keeps = std::ranges::all_of(k.claims, [&](const Claim& c) {
-            return strength((*layout)[static_cast<std::size_t>(c.seat)] | c.played, c.trump) >= c.atLeast;
-        });
-        if (keeps) { return layout; }
-        auto next = dealAny(k, rng);
-        if (not next) { break; }
-        layout = next;
-    }
-    return layout;
+    const auto hand = dealt | claim.played;
+    if (not claim.anyStrain) { return strength(hand, claim.trump) >= claim.atLeast; }
+    return std::ranges::any_of(
+        std::array{NoSuit, 0, 1, 2, 3}, [&](const int trump) { return strength(hand, trump) >= claim.atLeast; });
 }
 
-// A random deal of the unknown cards that agrees with the knowledge: the most constrained cards first, each to a slot
-// with room for it, by chance in proportion to that room
-[[nodiscard]] inline auto dealAny(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
+// What a bid tells of the cards of whoever made it: a contract has about the strength of its level in the best strain.
+// A misère, a pass and no bid tell nothing, and nor does the bid of the seat that asks.
+[[nodiscard]] inline auto bidClaims(const std::array<std::string, Seats>& bids, const int seat) -> std::vector<Claim>
 {
-    auto need = std::array<int, 4>{};
+    auto claims = std::vector<Claim>{};
+    for (auto s = 0; s < Seats; ++s) {
+        const auto contract = parseContract(bids[static_cast<std::size_t>(s)]);
+        if (s != seat and contract.level >= 6) {
+            claims.push_back(
+                {.seat = s,
+                 .trump = contract.trump,
+                 .atLeast = contract.level - tuning.bidSlack,
+                 .played = 0,
+                 .anyStrain = true});
+        }
+    }
+    return claims;
+}
+
+namespace detail {
+
+// What the hard facts of a `Knowledge` are, which the plan of its layouts is kept for
+struct PlanKey {
+    std::array<Cards, Seats> known{};
+    std::array<int, Seats> sizes{};
+    int restSize{};
+    Cards unknown{};
+    std::array<Cards, 4> excluded{};
+
+    [[nodiscard]] auto operator==(const PlanKey&) const -> bool = default;
+};
+
+// The plan of the layouts of `k`: the counts are built once for the hard facts and serve every draw, of one `sample`
+// and of the ones that follow while the facts stay (the cards of a decision are dealt hundreds of times). The last few
+// are kept for a thread; the reference is good until the next call.
+[[nodiscard]] inline auto layoutPlan(const Knowledge& k) -> const dealing::Plan&
+{
+    struct Entry {
+        PlanKey key;
+        std::shared_ptr<const dealing::Plan> plan;
+    };
+    thread_local auto cache = std::array<Entry, 4>{};
+    thread_local auto next = 0uz;
+    const auto key = PlanKey{k.known, k.sizes, k.restSize, k.unknown, k.excluded};
+    for (const auto& entry : cache) {
+        if (entry.plan != nullptr and entry.key == key) { return *entry.plan; }
+    }
+    auto need = dealing::Room{};
     for (auto s = 0uz; s < Seats; ++s) { need[s] = k.sizes[s] - count(k.known[s]); }
     need[Rest] = k.restSize;
-    if (need[0] + need[1] + need[2] + need[3] != count(k.unknown)) { return std::nullopt; }
-    if (std::ranges::any_of(need, [](const int n) { return n < 0; })) { return std::nullopt; }
-    auto cards = std::vector<int>{};
-    for (auto c = k.unknown; c != 0; c &= c - 1) { cards.push_back(lowest(c)); }
-    const auto options = [&](const int card) {
-        auto n = 0;
-        for (auto s = 0uz; s < 4; ++s) { n += (k.excluded[s] & bit(card)) == 0 ? 1 : 0; }
-        return n;
-    };
-    for (auto attempt = 0; attempt < 64; ++attempt) {
-        std::ranges::shuffle(cards, rng);
-        std::ranges::stable_sort(cards, {}, options);
-        auto left = need;
-        auto result = Layout{k.known[0], k.known[1], k.known[2], 0};
-        auto ok = true;
-        for (const auto card : cards) {
-            auto room = 0;
-            for (auto s = 0uz; s < 4; ++s) {
-                if ((k.excluded[s] & bit(card)) == 0) { room += left[s]; }
-            }
-            if (room == 0) {
-                ok = false;
-                break;
-            }
-            auto pick = static_cast<int>(rng() % static_cast<std::uint64_t>(room));
-            for (auto s = 0uz; s < 4; ++s) {
-                if ((k.excluded[s] & bit(card)) != 0) { continue; }
-                if (pick < left[s]) {
-                    result[s] |= bit(card);
-                    --left[s];
-                    break;
-                }
-                pick -= left[s];
-            }
-        }
-        if (ok) { return result; }
+    auto& entry = cache[next];
+    next = (next + 1) % std::size(cache);
+    entry = {.key = key, .plan = std::make_shared<const dealing::Plan>(k.unknown, need, k.excluded)};
+    return *entry.plan;
+}
+
+[[nodiscard]] inline auto dealPlan(const dealing::Plan& plan, const Knowledge& k, std::mt19937_64& rng) -> Layout
+{
+    auto result = Layout{k.known[0], k.known[1], k.known[2], 0};
+    plan.deal(rng, result);
+    return result;
+}
+
+} // namespace detail
+
+// The number of layouts that agree with the hard facts of `k` (the claims aside)
+[[nodiscard]] inline auto layoutCount(const Knowledge& k) -> std::uint64_t
+{ return detail::layoutPlan(k).layouts(); }
+
+// A random deal of the unknown cards that agrees with the hard facts of the knowledge, every one as likely as any
+// other: the most constrained cards first, each to a slot by chance in proportion to the layouts that leaves
+[[nodiscard]] inline auto dealAny(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
+{
+    const auto& plan = detail::layoutPlan(k);
+    if (not plan.feasible()) { return std::nullopt; }
+    return detail::dealPlan(plan, k, rng);
+}
+
+// A random deal of the unknown cards that agrees with the knowledge, the claims of the bids weighing it: a deal that
+// keeps to all of them is taken, another with the chance `tuning.claimFloor` (a bid may be a bluff, a bidder may be
+// careless), and otherwise the next deal is drawn. The statistics are in `samplingStats`.
+[[nodiscard]] inline auto sample(const Knowledge& k, std::mt19937_64& rng) -> std::optional<Layout>
+{
+    ++samplingStats.calls;
+    const auto& plan = detail::layoutPlan(k);
+    if (not plan.feasible()) {
+        ++samplingStats.infeasible;
+        return std::nullopt;
     }
-    return std::nullopt;
+    auto layout = detail::dealPlan(plan, k, rng);
+    ++samplingStats.draws;
+    if (std::empty(k.claims)) {
+        ++samplingStats.kept;
+        return layout;
+    }
+    const auto floorChance = std::clamp(tuning.claimFloor, 0.0, 1.0);
+    for (auto attempt = 1;; ++attempt) {
+        const auto all = std::ranges::all_of(
+            k.claims, [&](const Claim& c) { return keeps(c, layout[static_cast<std::size_t>(c.seat)]); });
+        if (all) {
+            ++samplingStats.kept;
+            return layout;
+        }
+        if (floorChance > 0.0 and static_cast<double>(rng() >> 11U) * 0x1.0p-53 < floorChance) {
+            ++samplingStats.floored;
+            return layout;
+        }
+        if (attempt == MaxClaimDraws) { break; }
+        layout = detail::dealPlan(plan, k, rng);
+        ++samplingStats.draws;
+    }
+    ++samplingStats.exhausted;
+    return layout;
 }
 
 // What is at stake in the deal being played
