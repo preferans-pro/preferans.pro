@@ -544,8 +544,7 @@ struct Turn {
             const auto unanswered = std::ranges::count_if(std::views::iota(0, Seats), [&](const int s) {
                 return s != turn.seat and turn.bids[static_cast<std::size_t>(s)].empty();
             });
-            const auto openingChance
-                = unanswered == 1 and tuning.allPassChanceLast >= 0.0 ? tuning.allPassChanceLast : tuning.allPassChance;
+            const auto openingChance = openingAllPassChance(turn.minBid == PREF_SEVEN, unanswered);
             const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : openingChance;
             // the price of the highest bid of the others, which a pass leaves them to play
             auto othersPrice = 0;

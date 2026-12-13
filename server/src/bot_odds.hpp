@@ -361,7 +361,12 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
                                           : -std::numeric_limits<double>::infinity());
     }
 
-    const auto allPassChance = othersPassed ? 1.0 : someoneBid ? 0.0 : tuning.allPassChance;
+    const auto unanswered = std::ranges::count_if(std::views::iota(0, Seats), [&](const int s) {
+        return s != turn.seat and turn.bids[static_cast<std::size_t>(s)].empty();
+    });
+    const auto allPassChance = othersPassed ? 1.0
+        : someoneBid                        ? 0.0
+                                            : openingAllPassChance(turn.minBid == PREF_SEVEN, unanswered);
     const auto opening = tuning.openingPass != 0.0 and not someoneBid and not othersPassed;
     const auto allPassValue = passValueSum / static_cast<double>(samples);
     // a contested pass is worth its mean in the deals (as the bot's); an auction that ends on our own bid, nothing

@@ -753,6 +753,8 @@ namespace {
         {"downThreeFloor", &Tuning::downThreeFloor},
         {"contestedPassPerPrice", &Tuning::contestedPassPerPrice},
         {"allPassChanceLast", &Tuning::allPassChanceLast},
+        {"allPassChance7", &Tuning::allPassChance7},
+        {"allPassChanceLast7", &Tuning::allPassChanceLast7},
         {"partnerWhistClaims", &Tuning::partnerWhistClaims},
         {"whistShift", &Tuning::whistShift},
         {"miserExact", &Tuning::miserExact},

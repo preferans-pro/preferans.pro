@@ -513,6 +513,29 @@ TEST_CASE("a defender reads the other defender's answer", "[bot]")
     CHECK(std::ranges::any_of(unanswered.samples, [&](const DefenceSample& s) { return s.partner > needed + 0.5; }));
 }
 
+TEST_CASE("the chance of an all-pass deal after a pass depends on the seat and on the auction's start", "[bot]")
+{
+    const auto restore = TuningScope{};
+    // by default: one chance in an auction from six, the measured ones in an auction from seven
+    CHECK(openingAllPassChance(false, 2) == Catch::Approx(0.5));
+    CHECK(openingAllPassChance(false, 1) == Catch::Approx(0.5));
+    CHECK(openingAllPassChance(true, 2) == Catch::Approx(0.67));
+    CHECK(openingAllPassChance(true, 1) == Catch::Approx(0.78));
+    tuning.allPassChance7 = -1.0;
+    tuning.allPassChanceLast7 = -1.0;
+    CHECK(openingAllPassChance(true, 1) == Catch::Approx(0.5));
+    tuning.allPassChance = 0.47;
+    tuning.allPassChanceLast = 0.59;
+    CHECK(openingAllPassChance(false, 2) == Catch::Approx(0.47));
+    CHECK(openingAllPassChance(false, 1) == Catch::Approx(0.59));
+    CHECK(openingAllPassChance(true, 2) == Catch::Approx(0.47));
+    tuning.allPassChance7 = 0.67;
+    tuning.allPassChanceLast7 = 0.78;
+    CHECK(openingAllPassChance(true, 2) == Catch::Approx(0.67));
+    CHECK(openingAllPassChance(true, 1) == Catch::Approx(0.78));
+    CHECK(openingAllPassChance(false, 1) == Catch::Approx(0.59));
+}
+
 TEST_CASE("a bid claims a contract that ranks at least as high as itself", "[bot]")
 {
     // 6♥ with a bidder's slack of 2.5: 3.5 in hearts or no trump, 4.5 in spades, clubs or diamonds (7♠ is the lowest

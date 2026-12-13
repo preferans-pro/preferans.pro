@@ -86,6 +86,10 @@ struct Tuning {
     // `main`); and the chance of an all-pass deal when one opponent has yet to speak (below 0: `allPassChance`)
     double contestedPassPerPrice = 0.0;
     double allPassChanceLast = -1.0;
+    // The same two when the auction starts at seven, after an all-pass deal (below 0: the ones above), as measured
+    // among the bots: two thirds after a pass of the first to speak, four fifths after passes of the first two
+    double allPassChance7 = 0.67;
+    double allPassChanceLast7 = 0.78;
     // A defender reads the other defender's public answer: a whist claims a hand of at least the strength a whister
     // needs less this margin, a pass or a half-whist at most that strength plus it (0: nothing is read, as on `main`)
     double partnerWhistClaims = 0.0;
@@ -607,6 +611,18 @@ struct Play {
         if (std::size(result) == many) { break; }
     }
     return result;
+}
+
+// That a pass ends in an all-pass deal when nobody has bid yet, with `unanswered` opponents still to speak, in an
+// auction that starts at seven (after an all-pass deal) or at six
+[[nodiscard]] inline auto openingAllPassChance(const bool startsAtSeven, const long unanswered) -> double
+{
+    if (unanswered == 1) {
+        if (startsAtSeven and tuning.allPassChanceLast7 >= 0.0) { return tuning.allPassChanceLast7; }
+        if (tuning.allPassChanceLast >= 0.0) { return tuning.allPassChanceLast; }
+    }
+    if (startsAtSeven and tuning.allPassChance7 >= 0.0) { return tuning.allPassChance7; }
+    return tuning.allPassChance;
 }
 
 // The contracts a declarer can name: the four suits and no trump
