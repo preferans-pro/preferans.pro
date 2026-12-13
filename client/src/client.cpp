@@ -5243,7 +5243,12 @@ auto sendBidding(const std::string& bid) -> bool
 { return sendMessage(ctx().ws, makeMessage(makeBidding(ctx().myPlayerId, bid))); }
 
 auto sendDiscardTalon(const std::string& bid) -> bool
-{ return sendMessage(ctx().ws, makeMessage(makeDiscardTalon(ctx().myPlayerId, bid, ctx().discardedTalon))); }
+{
+    static const auto NoCards = std::vector<CardNameView>{};
+    return sendMessage(
+        ctx().ws,
+        makeMessage(makeDiscardTalon(ctx().myPlayerId, bid, bid == PREF_PASS ? NoCards : ctx().discardedTalon)));
+}
 
 auto sendWhisting(const std::string& choice) -> bool
 { return sendMessage(ctx().ws, makeMessage(makeWhisting(ctx().myPlayerId, choice))); }
@@ -7352,11 +7357,16 @@ auto handleDealFinished(const Message& msg) -> void
     // An abandonment between deals ends the game after the last deal was already reported.
     if (not dealFinished or ctx().isGameOver or (ctx().isDealFinished and not dealFinished->is_game_over())) { return; }
     if (const auto cards = std::exchange(ctx().gameInput.downThree, std::nullopt)) {
-        startMyTalonDiscardAnimation(*cards);
-        removeCardsFromHand(ctx().myPlayer(), *cards);
-        ctx().talonDiscardPopUp.isVisible = false;
-        ctx().talonDiscardPopUp.isDownThreeTricks = false;
+        if (not std::empty(*cards)) {
+            startMyTalonDiscardAnimation(*cards);
+            removeCardsFromHand(ctx().myPlayer(), *cards);
+        } else if (not isChoosingContractAfterDiscard()) {
+            setLastTrickOrTalon({});
+        }
     }
+    ctx().talonDiscardPopUp.isVisible = false;
+    ctx().talonDiscardPopUp.isDownThreeTricks = false;
+    ctx().bidding.isVisible = false;
     ctx().isDealFinished = true;
     ctx().gameInput = {};
     clearDecisionOdds();
@@ -11135,7 +11145,10 @@ auto drawTalonDiscardPopUp() -> void
     if (clicked == PREF_OK_CLICK) {
         if (popUp.isDownThreeTricks) {
             // Only DealFinished confirms this action. A pause can reject it without touching the hand or bid.
-            if (sendDiscardTalon(PREF_PASS)) { ctx().gameInput.downThree = ctx().discardedTalon; }
+            if (sendDiscardTalon(PREF_PASS)) {
+                ctx().gameInput.downThree
+                    = isChoosingContractAfterDiscard() ? std::vector<CardNameView>{} : ctx().discardedTalon;
+            }
             return;
         }
         startMyTalonDiscardAnimation(ctx().discardedTalon);
@@ -13176,12 +13189,11 @@ auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 ce
         and not isOfferPending();
 }
 
-[[nodiscard]] auto isTalonChoiceReady() -> bool
+[[nodiscard]] auto isTalonTurnReady() -> bool
 {
     return ctx().stage == GameStage::TALON_PICKING
         and isMyTurn()
         and not ctx().turnActionSeen
-        and not ctx().bidding.isVisible
         and not ctx().isGameFreezed
         and not ctx().isGameOver
         and not gameActionBlocked()
@@ -13189,6 +13201,9 @@ auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 ce
         and ctx().pendingTalonReveal.empty()
         and not isTalonTransferAnimating();
 }
+
+[[nodiscard]] auto isTalonChoiceReady() -> bool
+{ return isTalonTurnReady() and not ctx().bidding.isVisible; }
 
 [[nodiscard]] auto canShowTalonDiscardOdds() -> bool
 { return isTalonChoiceReady() and not ctx().talonDiscardPopUp.isVisible; }
@@ -13199,9 +13214,9 @@ auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 ce
 [[nodiscard]] auto canChooseDownThree() -> bool
 {
     return isDownThreeOffered()
-        and isTalonChoiceReady()
+        and isTalonTurnReady()
         and not gameActionReleaseBlocked()
-        and ctx().discardedTalon.size() < 2U;
+        and (ctx().discardedTalon.size() < 2U or ctx().bidding.isVisible);
 }
 
 auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const float cardGap) -> void
@@ -15132,14 +15147,14 @@ auto drawOddsCaption(const GameText textId, const r::Vector2 center, const float
 auto drawBiddingMenu() -> void
 {
     if (not ctx().bidding.isVisible or isInitialDealAnimating()) { return; }
-    const auto actionsDisabled = gameActionBlocked();
+    const auto actionsDisabled = gameActionBlocked() or ctx().talonDiscardPopUp.isVisible;
     const auto blocksClick = not sceneOwnsMouse() or gameActionReleaseBlocked();
     const auto finalBid = (std::size(ctx().discardedTalon) == 2) or (ctx().stage == WITHOUT_TALON);
     auto enabled = BidTable | rv::join | rv::filter([&](const std::string_view bid) {
                        return not std::empty(bid)
                            and not isBidDisabled(bid, ctx().myPlayer().bid, bidRank(bid), ctx().bidding.rank, finalBid);
                    });
-    if (not actionsDisabled and rng::distance(enabled) == 1U) {
+    if (not actionsDisabled and rng::distance(enabled) == 1U and not(finalBid and isDownThreeOffered())) {
         const auto bid = std::string{rng::back(enabled)};
         sendBid(bid, finalBid, bidRank(bid));
         return;

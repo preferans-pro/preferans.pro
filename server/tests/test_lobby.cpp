@@ -13625,4 +13625,203 @@ TEST_CASE("the server doesn't read the practice games of the database, and doesn
     CHECK(store.nextGameId() == 10);
 }
 
+TEST_CASE("declarer can go down three with or without discarded cards in a party", "[lobby]")
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-down-three-{}", ::getpid());
+    fs::create_directories(dir);
+    auto cleanup = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
+
+    auto test = TestServer{};
+    test.server.shared.store.path = dir / "game.db";
+    test.server.shared.saveDelay = 0ms;
+    auto& data = test.server.shared.store.data;
+    for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    REQUIRE(storeGameData(test.server.shared.store.path, data));
+
+    const auto clients = test.party({"anna", "boris", "clara"});
+    auto& anna = *clients.front();
+    const auto table = test.tableOf("anna");
+    REQUIRE(table != nullptr);
+    test.readyCheck(clients);
+
+    const auto checkDownThree = [&](const bool includeCards) {
+        const auto declarer = PlayerId{table->whoseTurnId()};
+        test.bid(*table, "6♣");
+        test.bid(*table, PREF_PASS);
+        test.bid(*table, PREF_PASS);
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        REQUIRE(table->whoseTurnId() == declarer);
+
+        auto discard = makeFrom<DiscardTalon>(declarer);
+        discard.set_bid(PREF_PASS);
+        if (includeCards) {
+            const auto& hand = table->player(declarer).hand;
+            REQUIRE(hand.size() == 12U);
+            discard.add_cards(*hand.begin());
+            discard.add_cards(*std::next(hand.begin()));
+        }
+        const auto finishedBefore = received<DealFinished>(anna).size();
+        test.send(test.clientOf(declarer), discard);
+
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE(finished.size() == finishedBefore + 1);
+        const auto& last = finished.back().last_deal_score_sheet();
+        REQUIRE(last.size() == 3);
+        for (const auto& [id, sheet] : last) {
+            REQUIRE(sheet.dump().values_size() == 1);
+            REQUIRE(sheet.pool().values_size() == 1);
+            CHECK(sheet.pool().values(0) == 0);
+            CHECK(sheet.whists().empty());
+            CHECK(sheet.dump().values(0) == (id == declarer ? 6 : 0));
+        }
+
+        test.run(test.server.shared.flush());
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        REQUIRE(game->deals_size() == 1);
+        const auto& deal = game->deals(0);
+        CHECK(deal.discarded_cards().empty());
+        CHECK(deal.contract() == "6♣");
+        CHECK(deal.declarer_id() == declarer);
+        CHECK(deal.tricks().at(declarer) == 3);
+        CHECK(table->dealId == 2);
+        CHECK(table->stage == GameStage::BIDDING);
+    };
+
+    SECTION("without discarded cards")
+    { checkDownThree(false); }
+
+    SECTION("with two discarded cards")
+    { checkDownThree(true); }
+
+    SECTION("invalid down-three requests are ignored")
+    {
+        const auto sendDownThree = [&](const PlayerId& declarer) {
+            auto discard = makeFrom<DiscardTalon>(declarer);
+            discard.set_bid(PREF_PASS);
+            const auto finishedBefore = received<DealFinished>(anna).size();
+            test.send(test.clientOf(declarer), discard);
+            CHECK(received<DealFinished>(anna).size() == finishedBefore);
+            CHECK(table->dealId == 1);
+        };
+
+        SECTION("on miser")
+        {
+            const auto declarer = PlayerId{table->whoseTurnId()};
+            test.bid(*table, PREF_MISER);
+            test.bid(*table, PREF_PASS);
+            test.bid(*table, PREF_PASS);
+            REQUIRE(table->stage == GameStage::TALON_PICKING);
+            sendDownThree(declarer);
+            CHECK(table->stage == GameStage::TALON_PICKING);
+        }
+
+        SECTION("without talon")
+        {
+            const auto declarer = PlayerId{table->whoseTurnId()};
+            test.bid(*table, PREF_NINE_WT);
+            test.bid(*table, PREF_PASS);
+            test.bid(*table, PREF_PASS);
+            REQUIRE(table->stage == GameStage::WITHOUT_TALON);
+            sendDownThree(declarer);
+            CHECK(table->stage == GameStage::WITHOUT_TALON);
+        }
+
+        SECTION("after declaring a contract")
+        {
+            const auto declarer = PlayerId{table->whoseTurnId()};
+            test.bid(*table, "6♣");
+            test.bid(*table, PREF_PASS);
+            test.bid(*table, PREF_PASS);
+            REQUIRE(table->stage == GameStage::TALON_PICKING);
+            auto discard = makeFrom<DiscardTalon>(declarer);
+            discard.set_bid("6♣");
+            const auto& hand = table->player(declarer).hand;
+            discard.add_cards(*hand.begin());
+            discard.add_cards(*std::next(hand.begin()));
+            test.send(test.clientOf(declarer), discard);
+            REQUIRE(table->stage == GameStage::WHISTING);
+            sendDownThree(declarer);
+            CHECK(table->stage == GameStage::WHISTING);
+        }
+    }
+}
+
+TEST_CASE("practice player can go down three after requesting discard odds", "[practice][odds]")
+{
+    auto test = TestServer{};
+    test.server.botSamples = 8;
+    addUser(test.server.shared.store.data, "anna");
+    subscribe(test.server.shared.store.data, {"anna"});
+    auto& anna = test.auth("anna");
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    settle();
+    const auto table = test.tableOf("anna");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->isDecisionOddsActive());
+    takeTalonInPractice(test, anna, *table);
+
+    const auto dealBefore = table->dealId;
+    const auto hand = std::vector<CardName>(table->player(anna.id).hand.begin(), table->player(anna.id).hand.end());
+    REQUIRE(hand.size() == 12U);
+
+    auto downThree = makeFrom<DiscardTalon>(anna.id);
+    downThree.set_bid(PREF_PASS);
+
+    SECTION("after receiving discard odds")
+    {
+        test.send(anna, requestDecisionOdds({hand[0], hand[1]}));
+        settle();
+        const auto allOdds = received<DecisionOdds>(anna);
+        REQUIRE_FALSE(allOdds.empty());
+        CHECK(allOdds.back().stage() == GameStage::TALON_PICKING);
+        CHECK(allOdds.back().discard_cards_size() == 2);
+
+        const auto finishedBefore = received<DealFinished>(anna).size();
+        test.send(anna, downThree);
+        settle();
+
+        const auto finished = received<DealFinished>(anna);
+        REQUIRE(finished.size() == finishedBefore + 1);
+        const auto& last = finished.back().last_deal_score_sheet();
+        REQUIRE(last.contains(anna.id));
+        REQUIRE(last.at(anna.id).dump().values_size() == 1);
+        CHECK(last.at(anna.id).dump().values(0) == 30);
+        CHECK(table->dealId == dealBefore + 1);
+        CHECK(table->stage == GameStage::BIDDING);
+    }
+
+    SECTION("with pending discard odds and deal pause")
+    {
+        table->dealPause = 200ms;
+        table->oddsSpacing = 2500ms;
+        test.send(anna, requestDecisionOdds({hand[0], hand[1]}));
+        settle();
+        REQUIRE(table->oddsNotBefore > std::chrono::steady_clock::now());
+
+        const auto oddsBefore = received<DecisionOdds>(anna).size();
+        const auto finishedBefore = received<DealFinished>(anna).size();
+        test.send(anna, requestDecisionOdds({hand[0], hand[2]}));
+        test.send(anna, downThree);
+
+        REQUIRE(received<DealFinished>(anna).size() == finishedBefore + 1);
+        REQUIRE(table->betweenDeals);
+        const auto jobsDuringPause = table->oddsJobs;
+        test.send(anna, requestDecisionOdds({hand[1], hand[2]}));
+        CHECK(table->oddsJobs == jobsDuringPause);
+
+        settle();
+        const auto allOdds = received<DecisionOdds>(anna);
+        for (auto i = oddsBefore; i < allOdds.size(); ++i) { CHECK(allOdds[i].stage() != GameStage::TALON_PICKING); }
+        CHECK(table->dealId == dealBefore + 1);
+        CHECK_FALSE(table->isOddsRunning);
+    }
+}
+
 } // namespace pref

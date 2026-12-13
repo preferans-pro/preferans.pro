@@ -2150,6 +2150,13 @@ auto handleDiscardTalon(Table& table, const Message& msg) -> task<>
     const auto playerId = discardTalon->player_id();
     auto& declarer = table.player(playerId);
     if (const auto isDownThreeTricks = discardTalon->bid() == PREF_PASS; isDownThreeTricks) {
+        if (table.stage != GameStage::TALON_PICKING
+            or table.betweenDeals
+            or table.whoseTurnId() != playerId
+            or declarer.bid.contains(PREF_MIS)
+            or not std::empty(table.talon.discardedCards)) {
+            co_return;
+        }
         declarer.tricksTaken = declarerReqTricks(makeContractLevel(declarer.bid)) - 3;
         assert(declarer.tricksTaken >= 3 and declarer.tricksTaken <= 7);
         for (auto& p : getTwoPassers(table)) { p.get().whistingChoice = PREF_PASS; }
@@ -2274,6 +2281,9 @@ auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
     // nobody has a turn until the next deal: the clock stops before anything is waited for
     stopTurnClock(table);
     notifyTurnClock(table);
+    ++table.botTurnSerial;
+    table.pendingOddsDiscard.reset();
+    if (table.oddsTimer) { table.oddsTimer->cancel(); }
     const auto isGameOver = co_await dealFinished(table, isDownThreeTricks);
     if (not isGameOver) { co_return; } // a player has left: that game is over
     PREF_DD(table.id, *isGameOver);
@@ -4215,7 +4225,11 @@ auto waitForReconnect(Server& server, const PlayerSession& session) -> task<>
     if (method == "DiscardTalon" and (table.stage == TALON_PICKING or table.stage == WITHOUT_TALON)) {
         const auto move = makeMethod<DiscardTalon>(msg);
         if (not move or move->player_id() != turn) { return false; }
-        if (move->bid() == PREF_PASS) { return table.stage == TALON_PICKING and not player.bid.contains(PREF_MIS); }
+        if (move->bid() == PREF_PASS) {
+            return table.stage == TALON_PICKING
+                and not player.bid.contains(PREF_MIS)
+                and std::empty(table.talon.discardedCards);
+        }
         if (not bidding::mayName(move->bid(), player.bid, true)) { return false; }
         if (table.stage == WITHOUT_TALON) { return move->cards().empty(); }
         return move->cards_size() == 2
@@ -4251,6 +4265,7 @@ auto handleRequestDecisionOdds(Table& table, const PlayerSession& session, const
     constexpr auto MaxRequestSize = 64uz;
     if (not isTwoBotPractice(table)
         or table.isPaused()
+        or table.betweenDeals
         or table.stage != GameStage::TALON_PICKING
         or clockPlayerId(table) != session.playerId) {
         // the request may have crossed a change of the table (the discard made, a pause)
