@@ -18066,8 +18066,8 @@ auto drawFourPlayerScoreSheet() -> void
     const auto sheetS = rl.width;
     const auto center = r::Vector2{rl.x + sheetS * 0.5f, rl.y + sheetS * 0.5f};
     const auto radius = sheetS / 20.f;
-    static constexpr auto posm = 0.20f;
-    static constexpr auto poss = 0.36f;
+    static constexpr auto posm = 0.19f;
+    static constexpr auto poss = 0.27f;
     static constexpr auto frameRadius = 22.f;
 
     const auto rm = r::Rectangle{
@@ -18171,6 +18171,12 @@ auto drawFourPlayerScoreSheet() -> void
     const auto finalResult = calculateFinalResult(makeFinalScore(scores));
     const auto dealResultFontSize = ctx().fontSizeS();
     const auto dealResultGap = gap * 0.5f;
+    // Keep dump lines clear of the total and last-deal result labels around the center circle.
+    const auto dumpInnerDist = radius + ctx().fontSizeM() + dealResultGap + dealResultFontSize + gap - Padding;
+    const auto tlIn = r::Vector2{center.x - dumpInnerDist, center.y - dumpInnerDist};
+    const auto trIn = r::Vector2{center.x + dumpInnerDist, center.y - dumpInnerDist};
+    const auto blIn = r::Vector2{center.x - dumpInnerDist, center.y + dumpInnerDist};
+    const auto brIn = r::Vector2{center.x + dumpInnerDist, center.y + dumpInnerDist};
     static const auto emptyValues = std::vector<std::int32_t>{};
     static const auto emptyScore = Score{};
 
@@ -18228,8 +18234,7 @@ auto drawFourPlayerScoreSheet() -> void
             });
 
         if (playerId == bottomId) {
-            drawBox(
-                score.dump, lastDealScore.dump, bl2, br2, center, center, TextFlow::BottomToTop, ShapeRotation::Deg0);
+            drawBox(score.dump, lastDealScore.dump, bl2, br2, brIn, blIn, TextFlow::BottomToTop, ShapeRotation::Deg0);
             drawBox(
                 score.pool, lastDealScore.pool, bl1, br1, br2, bl2, TextFlow::TopToBottom, ShapeRotation::Deg0, true);
             {
@@ -18289,8 +18294,7 @@ auto drawFourPlayerScoreSheet() -> void
                 }
             }
         } else if (playerId == topId) {
-            drawBox(
-                score.dump, lastDealScore.dump, center, center, tr2, tl2, TextFlow::TopToBottom, ShapeRotation::Deg0);
+            drawBox(score.dump, lastDealScore.dump, tlIn, trIn, tr2, tl2, TextFlow::TopToBottom, ShapeRotation::Deg0);
             drawBox(
                 score.pool, lastDealScore.pool, tl2, tr2, tr1, tl1, TextFlow::BottomToTop, ShapeRotation::Deg0, true);
             {
@@ -18327,8 +18331,7 @@ auto drawFourPlayerScoreSheet() -> void
                 }
             }
         } else if (playerId == leftId) {
-            drawBox(
-                score.dump, lastDealScore.dump, bl2, center, center, tl2, TextFlow::BottomToTop, ShapeRotation::Deg90);
+            drawBox(score.dump, lastDealScore.dump, bl2, blIn, tlIn, tl2, TextFlow::BottomToTop, ShapeRotation::Deg90);
             drawBox(
                 score.pool, lastDealScore.pool, bl1, bl2, tl2, tl1, TextFlow::TopToBottom, ShapeRotation::Deg90, true);
             {
@@ -18357,8 +18360,7 @@ auto drawFourPlayerScoreSheet() -> void
                 }
             }
         } else if (playerId == rightId) {
-            drawBox(
-                score.dump, lastDealScore.dump, center, br2, tr2, center, TextFlow::BottomToTop, ShapeRotation::Deg270);
+            drawBox(score.dump, lastDealScore.dump, brIn, br2, tr2, trIn, TextFlow::BottomToTop, ShapeRotation::Deg270);
             drawBox(
                 score.pool, lastDealScore.pool, br2, br1, tr1, tr2, TextFlow::TopToBottom, ShapeRotation::Deg270, true);
             {
