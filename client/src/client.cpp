@@ -16134,7 +16134,8 @@ auto drawWhistingOrMiserMenu() -> void
         const auto bottom = std::max(prefixPos.y + prefixSize.y, bidPos.y + bidSize.y);
         const auto highlight = drawDecisionHighlight({startX, top, totalW, bottom - top}, headerEmphasis);
         if (not std::empty(prefix)) {
-            font.DrawText(prefix, prefixPos, playerNameOrGameOverFontSize, FontSpacing, highlight.textColor);
+            const auto nameColor = ColorLerp(yellowColor(), textColorOn(bonusColor()), headerEmphasis);
+            font.DrawText(prefix, prefixPos, playerNameOrGameOverFontSize, FontSpacing, nameColor);
         }
         if (isRedSuit(bidText)) {
             drawRankAndSuitText(bidText, font, fontSize, bidPos, highlight.textColor, highlight.redSuitColor);
