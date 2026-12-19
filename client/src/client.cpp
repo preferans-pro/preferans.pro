@@ -6021,13 +6021,29 @@ auto resetReadyCheck() -> void
     for (auto& player : players()) { player.readyCheckState = ReadyCheckState::NOT_REQUESTED; }
 }
 
+auto readyCheckSucceeded() -> void
+{
+    assert(not ctx().startGameButton.isVisible);
+    assert(not ctx().readyCheckPopUp.isVisible);
+    stopSound(ctx().sound.readyCheckAccepted);
+    stopSound(ctx().sound.readyCheckReceived);
+    stopSound(ctx().sound.readyCheckRequested);
+    playSound(ctx().sound.readyCheckSucceeded);
+}
+
 // Nobody has asked when it is the server that does, for the players of a match: nobody is ready yet then
 auto startReadyCheck(const PlayerId& playerId) -> void
 {
     ctx().startGameButton.isVisible = false;
     resetReadyCheck();
     if (not std::empty(playerId)) { ctx().player(playerId).readyCheckState = ReadyCheckState::ACCEPTED; }
-    if (playerId == ctx().myPlayerId) {
+    for (auto& player : players()) {
+        if (player.isBot and ctx().isLivePlayer(player.id)) { player.readyCheckState = ReadyCheckState::ACCEPTED; }
+    }
+    if (isReadyCheckSucceeded()) {
+        ctx().readyCheckPopUp.isVisible = false;
+        readyCheckSucceeded();
+    } else if (playerId == ctx().myPlayerId) {
         playSound(ctx().sound.readyCheckRequested);
     } else {
         playSound(ctx().sound.readyCheckReceived);
@@ -6042,17 +6058,8 @@ auto whenReadyCheckDeclined(const PlayerId& playerId) -> void
     stopSound(ctx().sound.readyCheckAccepted);
     stopSound(ctx().sound.readyCheckReceived);
     stopSound(ctx().sound.readyCheckRequested);
+    stopSound(ctx().sound.readyCheckSucceeded);
     playSound(ctx().sound.readyCheckDeclined);
-}
-
-auto readyCheckSucceeded() -> void
-{
-    assert(not ctx().startGameButton.isVisible);
-    assert(not ctx().readyCheckPopUp.isVisible);
-    stopSound(ctx().sound.readyCheckAccepted);
-    stopSound(ctx().sound.readyCheckReceived);
-    stopSound(ctx().sound.readyCheckRequested);
-    playSound(ctx().sound.readyCheckSucceeded);
 }
 
 [[nodiscard]] auto isReadyCheckAccepted(const PlayerId& playerId) -> bool
@@ -6107,7 +6114,9 @@ auto handleReadyCheck(const Message& msg) -> void
     if (playerId == ctx().myPlayerId and readyCheck->state() == ReadyCheckState::ACCEPTED) {
         ctx().readyCheckPopUp.isVisible = false;
     }
-    ctx().player(playerId).readyCheckState = readyCheck->state();
+    auto& state = ctx().player(playerId).readyCheckState;
+    if (state == readyCheck->state()) { return; }
+    state = readyCheck->state();
     evaluateReadyCheck(playerId);
 }
 
@@ -6695,6 +6704,9 @@ auto handlePartyState(const Message& msg) -> void
     if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
     if (addedBot) { ctx().readyCheckHighWater = previousHighWater; }
     if (isPractice()) {
+        // The ready check has succeeded and the first deal is on its way: keep everyone marked ready
+        // until the table screen takes over (`handleDealCards`).
+        for (auto& player : players()) { player.readyCheckState = ReadyCheckState::ACCEPTED; }
         // Invitations stay, since accepting one ends the practice game; requests to join the party are gone.
         auto& popUp = ctx().partyPopUp;
         auto invitations = std::exchange(popUp.invitations, {});
@@ -12273,6 +12285,123 @@ auto drawConnectedPlayers() -> void
         : std::clamp((VirtualW - totalWidth) * 0.5f, roomLeft, roomRight - totalWidth);
     const auto centerX = startX + totalWidth * 0.5f;
     const auto y = (VirtualH - maxSide) / 2.0f;
+    const auto isFull = ctx().isPartyFull();
+    const auto canStart = ctx().canStartGame();
+    const auto isMatch = ctx().partyKind == PartyKind::MATCH;
+    const auto playerCount = std::size(ctx().players);
+    const auto hasBots = rng::any_of(players, &Player::isBot);
+    // solo players who look for a match see how many of them there are
+    const auto title = isPractice() ? ctx().localizeText(GameText::PracticeLabel)
+        : isMatch and not isFull
+        ? fmt::format("{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), playerCount, MinPlayers)
+        : hasBots ? fmt::format("{} {}/{}", ctx().localizeText(GameText::CurrentPlayers), playerCount, MinPlayers)
+                  : ctx().localizeText(GameText::CurrentPlayers);
+    drawGuiLabelCentered(title, {centerX, y - ctx().fontSizeM()});
+    ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
+    // The buttons are as wide as three usual tiles, whoever comes or leaves
+    const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
+        + (fontSpacingX * (static_cast<float>(NumberOfPlayers) - 1.f));
+    static constexpr auto buttonH = layout::PrimaryH;
+    const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
+    const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
+    ctx().lobbyButtonsTop = buttonY;
+
+    const auto showOddsSwitch = ctx().hasSubscription
+        and not isMatch
+        and canStart
+        and ctx().partyKind == PartyKind::PARTY
+        and ctx().startGameButton.isVisible
+        and not isReadyCheckSucceeded()
+        and not hasOtherHuman()
+        and hasBots;
+    const auto playY = showOddsSwitch ? buttonY + layout::ControlH + layout::Gap : buttonY;
+    const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), playY, buttonW, buttonH};
+    const auto leaveButton = r::Rectangle{mainButton.x, playY + buttonH + layout::Gap, buttonW, layout::ControlH};
+    // Handle ready-check buttons before drawing avatars so a click updates the marks on the same frame.
+    [&] {
+        if (isPractice()) { return; } // the ready check is over, and the first deal is about to be shown
+        if (not canStart) {
+            // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
+            if (isMatch) {
+                if (drawRoundedButton(
+                        mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str(), UiSound::Cancel)) {
+                    sendLeaveParty();
+                }
+            } else if (playerCount == 1) {
+                if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
+                        return drawRoundedButtonInput(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str());
+                    })) {
+                    sendFindMatch();
+                }
+            } else {
+                drawGuiLabelCentered(ctx().localizeText(GameText::FillLastSeat), {centerX, buttonY + buttonH * 0.5f});
+                if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
+                        return drawRoundedButton(
+                            leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel);
+                    })) {
+                    sendLeaveParty();
+                }
+            }
+            return;
+        }
+        if (showOddsSwitch) {
+            const auto oddsRow = r::Rectangle{mainButton.x, buttonY, buttonW, layout::ControlH};
+            const auto palette = roundedWindowUi::currentPalette();
+            roundedWindowUi::surface(oddsRow, 15.f, palette.background, palette.line);
+            if (roundedWindowUi::drawSceneSwitch(
+                    oddsRow, GameText::ShowDecisionOdds, ctx().practiceDecisionOdds, GameText::PracticeNotRecorded)) {
+                if (ctx().practiceDecisionOdds) {
+                    saveToLocalStorage(PracticeDecisionOddsStorageKey, "true");
+                } else {
+                    removeFromLocalStorage(PracticeDecisionOddsStorageKey);
+                }
+            }
+        }
+        // Everyone is ready: the game is about to start, nobody leaves it anymore
+        if (not isMatch
+            and not isReadyCheckSucceeded()
+            and drawRoundedButton(
+                leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel)) {
+            sendLeaveParty();
+            return;
+        }
+        // The ready check has its own sounds for requests and answers, whether by button or shortcut.
+        const auto readyButton = [](const r::Rectangle& bounds, const GameText label, const int key) {
+            return isSceneKeyPressed(key)
+                or drawRoundedButtonInput(bounds, upperText(ctx().localizeText(label)).c_str());
+        };
+        if (not isMatch and ctx().startGameButton.isVisible and readyButton(mainButton, GameText::PLAY, KEY_ENTER)) {
+            sendReadyCheck(ReadyCheckState::REQUESTED);
+            if (ctx().livePartySize() != MaxPlayers) { startReadyCheck(ctx().myPlayerId); }
+            return;
+        }
+        // After accepting, a player can still cancel while waiting for the others.
+        if (not ctx().readyCheckPopUp.isVisible
+            and not ctx().startGameButton.isVisible
+            and isReadyCheckAccepted(ctx().myPlayerId)
+            and not isReadyCheckSucceeded()) {
+            if (readyButton(mainButton, GameText::CANCEL, KEY_ESCAPE)) {
+                ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
+                sendReadyCheck(ReadyCheckState::DECLINED);
+                evaluateReadyCheck(ctx().myPlayerId);
+            }
+            return;
+        }
+        if (not ctx().readyCheckPopUp.isVisible) { return; }
+        const auto isAccepted
+            = readyButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH}, GameText::ACCEPT, KEY_ENTER);
+        const auto isDeclined = readyButton(
+            {mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
+            GameText::DECLINE,
+            KEY_ESCAPE);
+        if (not isAccepted and not isDeclined) { return; }
+        ctx().readyCheckPopUp.isVisible = false;
+        ctx().myPlayer().readyCheckState = (isAccepted) //
+            ? ReadyCheckState::ACCEPTED
+            : ReadyCheckState::DECLINED;
+        sendReadyCheck(ctx().myPlayer().readyCheckState);
+        evaluateReadyCheck(ctx().myPlayerId);
+    }();
     auto x = startX;
     for (auto&& [i, entry] : rv::zip(players, widths) | rv::enumerate) {
         const auto& [seat, tileW] = entry;
@@ -12334,7 +12463,7 @@ auto drawConnectedPlayers() -> void
                 radius,
                 state == ReadyCheckState::ACCEPTED,
                 not areBadgesBeside,
-                picture != nullptr,
+                picture != nullptr or seat.isBot,
                 rectColor,
                 textColor);
         }
@@ -12355,119 +12484,6 @@ auto drawConnectedPlayers() -> void
         }
         x += tileW + gap;
     }
-    const auto isFull = ctx().isPartyFull();
-    const auto canStart = ctx().canStartGame();
-    const auto isMatch = ctx().partyKind == PartyKind::MATCH;
-    const auto playerCount = std::size(ctx().players);
-    const auto hasBots = rng::any_of(players, &Player::isBot);
-    // solo players who look for a match see how many of them there are
-    const auto title = isPractice() ? ctx().localizeText(GameText::PracticeLabel)
-        : isMatch and not isFull
-        ? fmt::format("{} {}/{}", ctx().localizeText(GameText::SearchingForPlayers), playerCount, MinPlayers)
-        : hasBots ? fmt::format("{} {}/{}", ctx().localizeText(GameText::CurrentPlayers), playerCount, MinPlayers)
-                  : ctx().localizeText(GameText::CurrentPlayers);
-    drawGuiLabelCentered(title, {centerX, y - ctx().fontSizeM()});
-    ctx().lobbyTop = y - ctx().fontSizeM() * 1.5f; // with the title
-    // The buttons are as wide as three usual tiles, whoever comes or leaves
-    const auto buttonW = (maxSide * static_cast<float>(NumberOfPlayers)) //
-        + (fontSpacingX * (static_cast<float>(NumberOfPlayers) - 1.f));
-    static constexpr auto buttonH = layout::PrimaryH;
-    const auto acceptDenyButtonsW = (buttonW - fontSpacingX) * 0.5f;
-    const auto buttonY = y + maxSide + (fontSpacingX * 2.f);
-    ctx().lobbyButtonsTop = buttonY;
-
-    const auto showOddsSwitch = ctx().hasSubscription
-        and not isMatch
-        and canStart
-        and ctx().partyKind == PartyKind::PARTY
-        and ctx().startGameButton.isVisible
-        and not isReadyCheckSucceeded()
-        and not hasOtherHuman()
-        and hasBots;
-    const auto playY = showOddsSwitch ? buttonY + layout::ControlH + layout::Gap : buttonY;
-    const auto mainButton = r::Rectangle{centerX - (buttonW * 0.5f), playY, buttonW, buttonH};
-    const auto leaveButton = r::Rectangle{mainButton.x, playY + buttonH + layout::Gap, buttonW, layout::ControlH};
-    if (isPractice()) { return; } // the ready check is over, and the first deal is about to be shown
-    if (not canStart) {
-        // Three play: a solo player can look for a match, and two can fill the last seat with a friend or a bot.
-        if (isMatch) {
-            if (drawRoundedButton(
-                    mainButton, upperText(ctx().localizeText(GameText::CANCEL)).c_str(), UiSound::Cancel)) {
-                sendLeaveParty();
-            }
-        } else if (playerCount == 1) {
-            if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                    return drawRoundedButtonInput(mainButton, ctx().localizeText(GameText::FINDMATCH).c_str());
-                })) {
-                sendFindMatch();
-            }
-        } else {
-            drawGuiLabelCentered(ctx().localizeText(GameText::FillLastSeat), {centerX, buttonY + buttonH * 0.5f});
-            if (withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
-                    return drawRoundedButton(
-                        leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel);
-                })) {
-                sendLeaveParty();
-            }
-        }
-        return;
-    }
-    if (showOddsSwitch) {
-        const auto oddsRow = r::Rectangle{mainButton.x, buttonY, buttonW, layout::ControlH};
-        const auto palette = roundedWindowUi::currentPalette();
-        roundedWindowUi::surface(oddsRow, 15.f, palette.background, palette.line);
-        if (roundedWindowUi::drawSceneSwitch(
-                oddsRow, GameText::ShowDecisionOdds, ctx().practiceDecisionOdds, GameText::PracticeNotRecorded)) {
-            if (ctx().practiceDecisionOdds) {
-                saveToLocalStorage(PracticeDecisionOddsStorageKey, "true");
-            } else {
-                removeFromLocalStorage(PracticeDecisionOddsStorageKey);
-            }
-        }
-    }
-    // Everyone is ready: the game is about to start, nobody leaves it anymore
-    if (not isMatch
-        and not isReadyCheckSucceeded()
-        and drawRoundedButton(
-            leaveButton, upperText(ctx().localizeText(GameText::LEAVEPARTY)).c_str(), UiSound::Cancel)) {
-        sendLeaveParty();
-        return;
-    }
-    // The ready check has its own sounds for requests and answers, whether by button or shortcut.
-    const auto readyButton = [](const r::Rectangle& bounds, const GameText label, const int key) {
-        return isSceneKeyPressed(key) or drawRoundedButtonInput(bounds, upperText(ctx().localizeText(label)).c_str());
-    };
-    if (not isMatch and ctx().startGameButton.isVisible and readyButton(mainButton, GameText::PLAY, KEY_ENTER)) {
-        sendReadyCheck(ReadyCheckState::REQUESTED);
-        if (ctx().livePartySize() != MaxPlayers) { startReadyCheck(ctx().myPlayerId); }
-        return;
-    }
-    // After accepting, a player can still cancel while waiting for the others.
-    if (not ctx().readyCheckPopUp.isVisible
-        and not ctx().startGameButton.isVisible
-        and isReadyCheckAccepted(ctx().myPlayerId)
-        and not isReadyCheckSucceeded()) {
-        if (readyButton(mainButton, GameText::CANCEL, KEY_ESCAPE)) {
-            ctx().myPlayer().readyCheckState = ReadyCheckState::DECLINED;
-            sendReadyCheck(ReadyCheckState::DECLINED);
-            evaluateReadyCheck(ctx().myPlayerId);
-        }
-        return;
-    }
-    if (not ctx().readyCheckPopUp.isVisible) { return; }
-    const auto isAccepted
-        = readyButton({mainButton.x, buttonY, acceptDenyButtonsW, buttonH}, GameText::ACCEPT, KEY_ENTER);
-    const auto isDeclined = readyButton(
-        {mainButton.x + acceptDenyButtonsW + fontSpacingX, buttonY, acceptDenyButtonsW, buttonH},
-        GameText::DECLINE,
-        KEY_ESCAPE);
-    if (not isAccepted and not isDeclined) { return; }
-    ctx().readyCheckPopUp.isVisible = false;
-    ctx().myPlayer().readyCheckState = (isAccepted) //
-        ? ReadyCheckState::ACCEPTED
-        : ReadyCheckState::DECLINED;
-    sendReadyCheck(ctx().myPlayer().readyCheckState);
-    evaluateReadyCheck(ctx().myPlayerId);
 }
 
 // A row of the friends panel
