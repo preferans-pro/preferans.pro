@@ -2301,7 +2301,7 @@ struct VoiceVolumeMenu {
 }
 
 // A short sound made here rather than loaded: the notes one after another (their pitch in Hz and how long they last
-// in seconds), each one struck and fading out. For the clock of the turn, which has no file of its own.
+// in seconds), each one struck and fading out.
 [[nodiscard]] auto makeTone(const std::initializer_list<std::pair<float, float>> notes, const float volume)
     -> std::optional<r::Sound>
 {
@@ -2373,6 +2373,7 @@ struct Sound {
     std::optional<UiSound> playingDecision;
     std::optional<r::Sound> gameAboutToStarted; // of the game: `loadGameSounds`
     std::optional<r::Sound> gameStarted; // of the game: `loadGameSounds`
+    std::optional<r::Sound> gameOver = makeTone({{659.25f, 0.14f}, {523.25f, 0.14f}, {392.f, 0.32f}}, 0.35f);
     std::optional<r::Sound> readyCheckAccepted = makeSound("ready_check_accepted.mp3");
     std::optional<r::Sound> readyCheckDeclined = makeSound("ready_check_declined.mp3");
     std::optional<r::Sound> readyCheckReceived = makeSound("ready_check_received.mp3");
@@ -2429,6 +2430,7 @@ struct Sound {
         // TODO: add sounds to a container and replace with a loop
         stopSound(gameAboutToStarted);
         stopSound(gameStarted);
+        stopSound(gameOver);
         stopSound(readyCheckAccepted);
         stopSound(readyCheckDeclined);
         stopSound(readyCheckReceived);
@@ -7603,6 +7605,8 @@ auto handleDealFinished(const Message& msg) -> void
     ctx().isGameOver = dealFinished->is_game_over();
     if (ctx().isGameOver) {
         ctx().sound.stopAllMusic(); // the end screen has no music
+        // A lobby departure also sends DealFinished; the seat order is set on the first deal, before the start cue.
+        if (ctx().isGameStarted or not ctx().gameOrder.empty()) { playSound(ctx().sound.gameOver); }
         // the end screen keeps the time of the whole game
         auto clock = ctx().gameClock;
         if (clock.hasState) { clock.set(clock.seconds(now), false, now); }
