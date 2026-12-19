@@ -1342,6 +1342,7 @@ namespace {
         {"talonInner", &Tuning::talonInner},
         {"talonFinalists", &Tuning::talonFinalists},
         {"allPassRollout", &Tuning::allPassRollout},
+        {"lowCardTie", &Tuning::lowCardTie},
         {"whistSequence", &Tuning::whistSequence},
         {"whistLine", &Tuning::whistLine},
         {"openVoids", &Tuning::openVoids},

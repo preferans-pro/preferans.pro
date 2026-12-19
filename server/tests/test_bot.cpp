@@ -2036,6 +2036,41 @@ TEST_CASE("bot whists an eight or nine only with a margin over the pass", "[bot]
     CHECK(Tuning{}.whistMargin9 == 20.0);
 }
 
+TEST_CASE("bot low card tie keeps the chosen suit and exact score", "[bot]")
+{
+    const auto restore = TuningScope{};
+    REQUIRE(Tuning{}.lowCardTie == 1.0);
+    const auto candidates = std::vector{6, 3, 11, 2};
+    const auto tied = std::vector{4.0, 4.0, 4.0, 3.0};
+    tuning.lowCardTie = 0.0;
+    CHECK(scoredCard(candidates, tied, 6, 1) == 6);
+    tuning.lowCardTie = Tuning{}.lowCardTie;
+    CHECK(scoredCard(candidates, tied, 6, 1) == 3);
+    CHECK(scoredCard(candidates, tied, 10, 1) == 3);
+    CHECK(scoredCard(candidates, tied, Miser, 1) == 6);
+    CHECK(scoredCard(candidates, tied, AllPass, 1) == 6);
+    CHECK(scoredCard(candidates, tied, 6, 0) == 6);
+    CHECK(scoredCard(candidates, std::vector{4.0, 3.0, 4.0, 2.0}, 7, 1) == 6);
+    CHECK(scoredCard(candidates, std::vector{3.0, 3.0, 4.0, 3.0}, 7, 1) == 11);
+    CHECK(scoredCard(candidates, std::vector{4.0, 4.0 - 1e-12, 3.0, 2.0}, 7, 1) == 6);
+
+    auto play = Play{};
+    play.stakes.contract.level = 6;
+    play.stakes.declarer = 0;
+    play.position.trickNo = 8;
+    play.knowledge.sizes = {2, 2, 2};
+    play.knowledge.known
+        = {cards({"7_of_clubs", "9_of_clubs"}),
+           cards({"8_of_clubs", "7_of_hearts"}),
+           cards({"10_of_clubs", "8_of_hearts"})};
+    const auto hand = play.knowledge.known[0];
+    tuning.lowCardTie = 0.0;
+    CHECK(chooseCard(play, hand, Budget{}, 1) == encode("9_of_clubs"));
+    tuning.lowCardTie = Tuning{}.lowCardTie;
+    CHECK(chooseCard(play, hand, Budget{}, 1) == encode("7_of_clubs"));
+    CHECK(chooseCard(play, hand, Budget{.maxSamples = 0}, 1) == encode("9_of_clubs"));
+}
+
 TEST_CASE("a bot offers an exact optimal continuation with visible hands", "[bot]")
 {
     auto play = Play{};

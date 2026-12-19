@@ -146,6 +146,7 @@ struct Tuning {
     double talonInner = 6.0; // the hidden deals each finalist is valued on, in each talon (at most `MaxTalonInner`)
     double talonFinalists = 4.0; // the discards valued on all of them (at most `MaxTalonFinalists`)
     double allPassRollout = 0.0;
+    double lowCardTie = 1.0; // ordinary contracts: prefer the lower equally scored card of the chosen suit
     double whistSequence = 0.0;
     double whistLine = 0.0; // 1: extract one optimal defensive line from the warm search for two-whister settlement
     double openVoids = 0.0;
@@ -549,6 +550,23 @@ struct Play {
 [[nodiscard]] inline auto forecastAllPass(
     Solver& solver, const Layout& layout, int first, int second, int forehand, int round, int seat) -> double;
 
+// Select only among the existing scored representatives: equivalent legal runs stay collapsed as before.
+[[nodiscard]] inline auto scoredCard(
+    const std::vector<int>& candidates, const std::vector<double>& scores, const int level, const int samples) -> int
+{
+    if (samples == 0) { return candidates.front(); }
+    const auto best = static_cast<std::size_t>(std::ranges::max_element(scores) - scores.begin());
+    auto card = candidates[best];
+    if (tuning.lowCardTie != 0.0 and level >= 6 and level <= 10) {
+        for (auto i = 0uz; i < candidates.size(); ++i) {
+            if (scores[i] == scores[best] and suitOf(candidates[i]) == suitOf(card) and candidates[i] < card) {
+                card = candidates[i];
+            }
+        }
+    }
+    return card;
+}
+
 // The card to play, of the legal ones
 [[nodiscard]] inline auto chooseCard(
     const Play& play, const Cards legalCards, const Budget& budget, const std::uint64_t seed) -> int
@@ -602,8 +620,7 @@ struct Play {
         for (auto i = 0uz; i < scores.size(); ++i) { scores[i] += compared[i]; }
         ++samples;
     }
-    if (samples == 0) { return candidates.front(); }
-    return candidates[static_cast<std::size_t>(std::ranges::max_element(scores) - scores.begin())];
+    return scoredCard(candidates, scores, play.stakes.contract.level, samples);
 }
 
 // The two cards a declarer would discard from the twelve for a contract in `trump` (none: no trump, or a misère): the
