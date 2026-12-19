@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 32 of 16 December 2026
+> Version 33 of 17 December 2026
 
 Welcome to Preferans! Please read these terms to the end before creating an account. They apply to everyone who plays here. Press ACCEPT if you agree; DECLINE stops sign-up without creating an account.
 
@@ -22,7 +22,7 @@ Welcome to Preferans! Please read these terms to the end before creating an acco
 - If someone breaks these rules, report it privately rather than answering in kind (section 9).
 
 ## 3. Fair play
-- Each player can pause up to three times per game, except while sitting out as dealer in a four-player game. The table sees who paused. That player can resume immediately; other active players can resume after 30 seconds. Fair-play rules still apply.
+- Each player can pause up to three times per game, except while sitting out as dealer in a four-player game; pauses are unlimited when practicing alone against two bots. The table sees who paused. That player can resume immediately; other active players can resume after 30 seconds. Fair-play rules still apply.
 - During a game, do not tell anyone your cards or how to play by any means beyond what Preferans rules allow.
 - Do not team up with another player against any other player, whether by phone, through another app, with hints in your messages or by sitting in the same room.
 - Do not use bots, scripts or any program that plays for you or advises you during a game.

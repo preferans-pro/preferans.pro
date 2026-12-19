@@ -468,6 +468,8 @@ struct Table : std::enable_shared_from_this<Table> {
                     return not player.isBot and player.subscription;
                 });
     }
+    [[nodiscard]] auto hasUnlimitedPauses() const -> bool
+    { return kind == PartyKind::PRACTICE and std::ranges::count_if(players | std::views::values, &Player::isBot) == 2; }
     // What every player has in the game against bots so far (the bots too: the deals tell the points of each deal), as
     // it is written to the disk for the humans; the shared state keeps none of it
     std::map<Player::Id, UserGame> practiceUserGames;

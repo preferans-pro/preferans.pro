@@ -3501,8 +3501,9 @@ auto handleGamePause(Table& table, const PlayerSession& session, const Message& 
         }
         if (isDealer(table, playerId)) { co_return refuse("dealer cannot pause"); }
         if (table.isPaused()) { co_return refuse("already paused"); }
+        const auto unlimited = table.hasUnlimitedPauses();
         auto& used = table.pause.used[playerId];
-        if (used >= rules.pausesPerGame) { co_return refuse("no pauses left"); }
+        if (not unlimited and used >= rules.pausesPerGame) { co_return refuse("no pauses left"); }
         ++used;
         ++table.pause.count;
         table.pause.played = table.pause.playedBy(rules.now()); // before the ID: it counts while the game runs

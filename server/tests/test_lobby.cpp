@@ -14403,4 +14403,67 @@ TEST_CASE("deal-ending notices reach all other seated players including sitting-
     }
 }
 
+TEST_CASE("practice pause limits", "[practice]")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    auto& data = test.server.shared.store.data;
+    addUser(data, "anna");
+    addUser(data, "boris");
+    befriend(data, {"anna", "boris"});
+
+    const auto pauseAndResume = [&](Client& client) {
+        auto req = GamePauseRequest{};
+        req.set_pause(true);
+        test.send(client, req);
+        const auto paused = received<GamePauseState>(client);
+        REQUIRE_FALSE(std::empty(paused));
+        const auto pauseId = paused.back().pause_id();
+        REQUIRE(pauseId != 0);
+
+        req.set_pause(false);
+        req.set_pause_id(pauseId);
+        test.send(client, req);
+        test.run(test.server.deals.on_empty());
+        return paused.back().pauses_left();
+    };
+
+    SECTION("a solo player practicing with two bots has unlimited pauses")
+    {
+        auto& anna = test.auth("anna");
+        test.send(anna, makeFrom<StartPractice>(anna.id));
+        test.run(test.server.deals.on_empty());
+        const auto table = test.tableOf("anna");
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE(table->hasUnlimitedPauses());
+
+        for (auto i = 0; i < 5; ++i) { CHECK(pauseAndResume(anna) == test.server.pauseRules.pausesPerGame); }
+    }
+
+    SECTION("a practice party with two humans and one bot keeps the pause limit")
+    {
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        test.join(anna, boris);
+        test.send(anna, makeFrom<AddBot>(anna.id));
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+        const auto table = test.tableOf("anna");
+        REQUIRE(table->phase() == TablePhase::Game);
+        REQUIRE_FALSE(table->hasUnlimitedPauses());
+
+        for (auto i = 0; i < 3; ++i) { CHECK(pauseAndResume(anna) == static_cast<std::uint32_t>(2 - i)); }
+
+        auto req = GamePauseRequest{};
+        req.set_pause(true);
+        test.send(anna, req);
+        const auto states = received<GamePauseState>(anna);
+        REQUIRE_FALSE(std::empty(states));
+        CHECK(states.back().pause_id() == 0);
+        CHECK(states.back().pauses_left() == 0);
+        CHECK_FALSE(table->isPaused());
+    }
+}
+
 } // namespace pref

@@ -359,6 +359,7 @@ inline auto sendMiserCards(const Table& table) -> task<>
 
 [[nodiscard]] inline auto pausesLeft(const Table& table, const Player::IdView playerId) -> std::uint32_t
 {
+    if (table.hasUnlimitedPauses()) { return table.pauseRules.pausesPerGame; }
     const auto it = table.pause.used.find(playerId);
     const auto used = it != std::end(table.pause.used) ? it->second : 0u;
     return table.pauseRules.pausesPerGame > used ? table.pauseRules.pausesPerGame - used : 0u;

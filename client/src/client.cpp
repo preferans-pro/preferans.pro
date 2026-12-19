@@ -17037,10 +17037,11 @@ auto drawGamePause() -> void
     const auto isPauser = isPaused and ctx().myPlayerId == pause.pausedBy;
     const auto seconds
         = isPaused and not isPauser ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - now))) : 0;
+    const auto unlimited = isPractice() and not hasOtherHuman();
     const auto available = not isSittingOut
         and ctx().ws
         and not pause.needsSnapshot
-        and (isPaused ? seconds == 0 : pause.pausesLeft != 0);
+        and (isPaused ? seconds == 0 : unlimited or pause.pausesLeft != 0);
     const auto format = [](const GameText key, const auto& value) {
         return fmt::format(fmt::runtime(ctx().localizeText(key)), value);
     };
@@ -17050,7 +17051,7 @@ auto drawGamePause() -> void
                                      : ctx().localizeText(GameText::ResumeGame);
     const auto quota = pause.pausesLeft == 0 ? ctx().localizeText(GameText::NoPausesLeft)
                                              : format(GameText::PausesLeft, pause.pausesLeft);
-    const auto tooltip = fmt::format("{}\n{}", action, quota);
+    const auto tooltip = unlimited ? action : fmt::format("{}\n{}", action, quota);
     const auto mouse = r::Mouse::GetPosition();
     const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
 
