@@ -279,6 +279,87 @@ TEST_CASE("lobbies")
         CHECK(received<PartyMessage>(dmitri).empty());
     }
 
+    SECTION("party typing and receipts stay within the original seats")
+    {
+        befriend(data, {"anna", "boris", "clara", "dmitri"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        auto& dmitri = test.auth("dmitri");
+        const auto tableId = authResponseOf(anna).table_id();
+        const auto otherTable = authResponseOf(dmitri).table_id();
+        test.join(anna, boris);
+        test.join(anna, clara);
+
+        auto typing = makeFrom<PartyTyping>(boris.id);
+        typing.set_table_id(tableId);
+        typing.set_active(true);
+        test.send(boris, typing);
+        REQUIRE(received<PartyTyping>(anna).size() == 1);
+        CHECK(received<PartyTyping>(anna).back().active());
+        CHECK(received<PartyTyping>(boris).empty());
+        CHECK(received<PartyTyping>(clara).size() == 1);
+        typing.set_active(false);
+        test.send(boris, typing);
+        CHECK_FALSE(received<PartyTyping>(anna).back().active());
+        test.send(anna, typing); // spoofed
+        typing.set_table_id(otherTable);
+        test.send(boris, typing);
+        CHECK(received<PartyTyping>(anna).size() == 2);
+        CHECK(received<PartyTyping>(dmitri).empty());
+
+        auto message = makeFrom<PartyMessage>(anna.id);
+        message.set_table_id(tableId);
+        message.set_text("hello");
+        test.send(anna, message);
+        const auto id = received<PartyMessage>(anna).back().message_id();
+        auto receipt = makeFrom<PartyReceipt>(boris.id);
+        receipt.set_table_id(tableId);
+        receipt.set_message_id(id);
+        test.send(clara, receipt); // spoofed
+        receipt.set_table_id(otherTable);
+        test.send(boris, receipt);
+        receipt.set_table_id(tableId);
+        receipt.set_message_id(id + 1);
+        test.send(boris, receipt);
+        CHECK(received<PartyReceipt>(anna).empty());
+        receipt.set_message_id(id);
+        receipt.set_read(true); // partial read also acknowledges delivery
+        test.send(boris, receipt);
+        test.send(boris, receipt);
+        receipt.set_read(false);
+        test.send(boris, receipt);
+        auto inbox = received<PartyReceipt>(anna);
+        REQUIRE(inbox.size() == 1);
+        CHECK(inbox[0].player_id() == anna.id);
+        CHECK(inbox[0].message_id() == id);
+        CHECK(inbox[0].table_id() == tableId);
+        CHECK_FALSE(inbox[0].read());
+        receipt.set_player_id(clara.id);
+        test.send(clara, receipt);
+        receipt.set_read(true);
+        test.send(clara, receipt);
+        test.send(clara, receipt);
+        inbox = received<PartyReceipt>(anna);
+        REQUIRE(inbox.size() == 2);
+        CHECK(inbox[1].read());
+        CHECK(received<PartyReceipt>(boris).empty());
+        CHECK(received<PartyReceipt>(clara).empty());
+        CHECK(received<PartyReceipt>(dmitri).empty());
+
+        test.send(anna, message);
+        const auto oldId = received<PartyMessage>(anna).back().message_id();
+        test.leaveParty(clara);
+        test.join(anna, clara);
+        receipt.set_message_id(oldId);
+        test.send(clara, receipt); // rejoining does not restore the original seat
+        CHECK(received<PartyReceipt>(anna).size() == 2);
+        for (auto i = 0uz; i < MaxPartyHistory; ++i) { test.send(anna, message); }
+        receipt.set_player_id(boris.id);
+        test.send(boris, receipt); // evicted metadata
+        CHECK(received<PartyReceipt>(anna).size() == 2);
+    }
+
     SECTION("party reactions refer to messages and their original recipients")
     {
         befriend(data, {"anna", "boris", "clara", "dmitri"});
@@ -2448,6 +2529,22 @@ TEST_CASE("unranked practice with two bots", "[practice]")
     REQUIRE(received<ReadyCheck>(anna).empty());
     REQUIRE(received<TurnClock>(anna).empty());
     REQUIRE(received<DecisionOdds>(anna).empty() != withOdds);
+
+    auto partyMessage = makeFrom<PartyMessage>(anna.id);
+    partyMessage.set_table_id(table->id);
+    partyMessage.set_text("practice");
+    test.send(anna, partyMessage);
+    auto partyReceipt = makeFrom<PartyReceipt>(anna.id);
+    partyReceipt.set_table_id(table->id);
+    partyReceipt.set_message_id(received<PartyMessage>(anna).back().message_id());
+    partyReceipt.set_read(true);
+    test.send(anna, partyReceipt); // the author and bots are not recipients
+    CHECK(received<PartyReceipt>(anna).empty());
+    auto partyTyping = makeFrom<PartyTyping>(anna.id);
+    partyTyping.set_table_id(table->id);
+    partyTyping.set_active(true);
+    test.send(anna, partyTyping);
+    CHECK(received<PartyTyping>(anna).empty());
 
     auto pause = GamePauseRequest{};
     pause.set_pause(true);

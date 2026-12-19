@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 37 of 21 December 2026
+> Version 38 of 21 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -33,7 +33,7 @@ We store:
 We use this data only to run the game and keep it fair, and never sell it. Administrators can view it.
 Others see:
 - everyone: your name, rating, league and avatar in the lobby and at the table, and your place in the season ladder unless you turn off “Appear in ladder” in PROFILE → Privacy;
-- your party: your messages, phrases and reactions. The server does not save messages;
+- your party: your messages, phrases and reactions, when you are typing, and whether your messages were received and viewed. The server does not save messages;
 - anyone who knows your ID (shown in your profile): your name and avatar, and they can send you a friend request;
 - friends: whether you are online or when you last were, whether you are in a party or practicing, and your statistics and recorded games, practice included. Friends of the players you played with see those shared games too.
 Your browser keeps your player ID, login token and settings in local storage and cookies; logging out removes the token.

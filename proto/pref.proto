@@ -684,6 +684,21 @@ message PartyMessage {
   uint64 message_id = 4; // Assigned by the server, unique within the table.
 }
 
+message PartyTyping {
+  string player_id = 1;
+  uint64 table_id = 2;
+  bool active = 3;
+}
+
+// Recipients acknowledge individual messages. Only the author gets the
+// aggregate: delivered to at least one recipient, then read by all.
+message PartyReceipt {
+  string player_id = 1;
+  uint64 table_id = 2;
+  uint64 message_id = 3;
+  bool read = 4;
+}
+
 // A player has one reaction to a message: an active one replaces the earlier one.
 message PartyReaction {
   reserved 4; // the kind, while a heart was the only reaction

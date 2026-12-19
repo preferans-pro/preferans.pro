@@ -417,6 +417,18 @@ struct Table : std::enable_shared_from_this<Table> {
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
     std::uint64_t rosterGeneration{};
     std::uint64_t lastPartyMessageId{};
+    struct PartyReceiptState {
+        struct Recipient {
+            std::uint64_t seatGeneration{};
+            bool read{};
+        };
+        PlayerId author;
+        std::uint64_t authorSeatGeneration{};
+        std::map<PlayerId, Recipient> recipients;
+        bool delivered{};
+        bool read{};
+    };
+    std::map<std::uint64_t, PartyReceiptState> partyReceipts;
     std::optional<SteadyTimer> rosterTimer; // wakes ready requests waiting for join announcements
     std::optional<SteadyTimer> gameStartTimer; // wakes reconnects after startup has published the deal
     bool betweenDeals{}; // the previous deal was cleared, and the next has not been dealt

@@ -1410,8 +1410,12 @@ struct ChatWindow {
     static constexpr auto ResizeGrip = 26.f; // bottom margin under the composer and hit size of the corner grip
     static constexpr auto MaxTableMessageLength = 31uz; // bytes of UTF-8
     static constexpr auto SendCooldown = 10.0; // seconds between table messages
+    static constexpr auto TypingRefresh = 1.5; // seconds between updates while editing
+    static constexpr auto TypingIdle = 3.0;
+    static constexpr auto TypingExpiry = 5.0; // also clear a peer whose stop never arrived
 
     enum class Mode { Party, Table };
+    enum class Receipt { None, Delivered, Read };
 
     struct Placement {
         r::Vector2 windowBoxPos;
@@ -1434,6 +1438,9 @@ struct ChatWindow {
     // Each destination has its own draft so changing modes cannot send a draft to the wrong place.
     TextField partyInput;
     TextField tableInput;
+    double typingUntil{};
+    double refreshTypingAt{};
+    std::map<PlayerId, double> typingPeers; // expires at
     bool sendPressed{};
     bool unread{};
     TextScroll view;
@@ -1455,6 +1462,7 @@ struct ChatWindow {
     };
     struct Entry {
         std::uint64_t messageId{};
+        Receipt receipt{}; // received for our own message, sent for another player's
         PlayerId sender;
         std::string name; // empty for our own messages
         std::optional<std::size_t> nameColor;
@@ -1464,6 +1472,7 @@ struct ChatWindow {
         HeartMotion heart;
         float width{};
         float height{};
+        bool receiptRow{}; // the checks are below the last line rather than after it
 
         // Which reaction the player gave, if any: one at most.
         [[nodiscard]] auto reactionOf(const PlayerId& id) const -> std::optional<std::size_t>
@@ -5588,6 +5597,59 @@ auto sendPartyMessage(const std::string& text) -> bool
     return sendMessage(ctx().ws, makeMessage(message));
 }
 
+[[nodiscard]] auto pageFocused() -> bool
+{
+    return EM_ASM_INT({ return !document.hidden && document.hasFocus() ? 1 : 0; }) != 0;
+}
+
+auto sendPartyTyping(const bool active) -> bool
+{
+    auto typing = PartyTyping{};
+    typing.set_player_id(ctx().myPlayerId);
+    typing.set_table_id(ctx().chat.tableId);
+    typing.set_active(active);
+    return sendMessage(ctx().ws, makeMessage(typing));
+}
+
+auto stopPartyTyping() -> void
+{
+    auto& chat = ctx().chat;
+    if (chat.typingUntil == 0.0) { return; }
+    chat.typingUntil = 0.0;
+    if (ctx().isSessionReady and ctx().ws) { sendPartyTyping(false); }
+}
+
+// Only an edit starts or refreshes the indicator. A draft can stay in the composer indefinitely.
+auto notePartyEdit(const double now) -> void
+{
+    auto& chat = ctx().chat;
+    if (not partyMessagesAvailable()
+        or not ctx().isSessionReady
+        or not lobbyActionAvailable()
+        or not isValidPartyMessage(chat.partyInput.text)
+        or not pageFocused()) {
+        stopPartyTyping();
+        return;
+    }
+    if (chat.typingUntil == 0.0 or now >= chat.refreshTypingAt) {
+        if (not sendPartyTyping(true)) { return; }
+        chat.refreshTypingAt = now + ChatWindow::TypingRefresh;
+    }
+    chat.typingUntil = now + ChatWindow::TypingIdle;
+}
+
+auto sendPartyReceipt(ChatWindow::Entry& entry, const bool read) -> void
+{
+    auto receipt = PartyReceipt{};
+    receipt.set_player_id(ctx().myPlayerId);
+    receipt.set_table_id(ctx().chat.tableId);
+    receipt.set_message_id(entry.messageId);
+    receipt.set_read(read);
+    if (sendMessage(ctx().ws, makeMessage(receipt))) {
+        entry.receipt = read ? ChatWindow::Receipt::Read : ChatWindow::Receipt::Delivered;
+    }
+}
+
 auto sendPartyReaction(const std::uint64_t messageId, const std::size_t emoji, const bool active) -> void
 {
     auto reaction = PartyReaction{};
@@ -6319,6 +6381,7 @@ auto handlePlayerConnectionChanged(const Message& msg) -> void
     if (not change) { return; }
     if (const auto it = ctx().players.find(PlayerId{change->player_id()}); it != ctx().players.end()) {
         setPlayerConnection(it->second, *change);
+        if (it->second.disconnected) { ctx().chat.typingPeers.erase(it->first); }
     }
 }
 
@@ -6391,6 +6454,7 @@ auto handlePlayerLeft(const Message& msg) -> void
         return;
     }
     // Keep all three seats for the results, but only a departure before DealFinished is an abandonment.
+    ctx().chat.typingPeers.erase(playerId);
     const auto keepsSeatForResults = ctx().isGameStarted and ctx().players.contains(playerId);
     if (keepsSeatForResults and not ctx().isGameOver) {
         ctx().gameOverWindow
@@ -7815,7 +7879,10 @@ auto handlePartyMessage(const Message& msg) -> void
     auto& messages = ctx().chat;
     if (not ctx().settingsMenu.textChat
         or not message
+        or messages.tableId == 0
         or message->table_id() != messages.tableId
+        or message->message_id() == 0
+        or (not messages.history.empty() and message->message_id() <= messages.history.back().messageId)
         or not isValidPartyMessage(message->text())) {
         return;
     }
@@ -7826,13 +7893,42 @@ auto handlePartyMessage(const Message& msg) -> void
     if (mine) {
         messages.atBottom = true;
     } else {
+        messages.typingPeers.erase(id);
+        sendPartyReceipt(messages.history.back(), false);
         messages.unread = messages.unread
             or not(messages.isVisible
                    and messages.mode == ChatWindow::Mode::Party
                    and messages.atBottom
-                   and hasKeyboard(WindowId::Chat));
+                   and hasKeyboard(WindowId::Chat)
+                   and pageFocused());
         playSound(UiSound::Send);
     }
+}
+
+auto handlePartyTyping(const Message& msg) -> void
+{
+    const auto typing = makeMethod<PartyTyping>(msg);
+    auto& chat = ctx().chat;
+    if (not typing or not partyMessagesAvailable() or typing->table_id() != chat.tableId) { return; }
+    const auto id = PlayerId{typing->player_id()};
+    if (id == ctx().myPlayerId or not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
+    if (typing->active() and not ctx().player(id).disconnected) {
+        chat.typingPeers[id] = ctx().window.GetTime() + ChatWindow::TypingExpiry;
+    } else {
+        chat.typingPeers.erase(id);
+    }
+}
+
+auto handlePartyReceipt(const Message& msg) -> void
+{
+    const auto receipt = makeMethod<PartyReceipt>(msg);
+    auto& chat = ctx().chat;
+    if (not receipt or receipt->table_id() != chat.tableId or receipt->player_id() != ctx().myPlayerId) { return; }
+    const auto entry = rng::find(chat.history, receipt->message_id(), &ChatWindow::Entry::messageId);
+    if (entry == chat.history.end() or not entry->name.empty() or entry->receipt == ChatWindow::Receipt::Read) {
+        return;
+    }
+    entry->receipt = receipt->read() ? ChatWindow::Receipt::Read : ChatWindow::Receipt::Delivered;
 }
 
 auto handlePartyReaction(const Message& msg) -> void
@@ -8134,7 +8230,9 @@ auto updateWindowSize() -> void
     PREF_X(PartyInviteReply) \
     PREF_X(PartyMessage) \
     PREF_X(PartyReaction) \
+    PREF_X(PartyReceipt) \
     PREF_X(PartyState) \
+    PREF_X(PartyTyping) \
     PREF_X(PingPong) \
     PREF_X(PlayCard) \
     PREF_X(PlayerConnectionChanged) \
@@ -8230,12 +8328,14 @@ auto dispatchMessage(const Message& msg) -> void
         const auto state = makeMethod<PartyState>(msg);
         return state and state->kind() == PartyKind::PARTY and state->error().empty();
     }
-    static constexpr auto methods = std::array<std::string_view, 10>{
+    static constexpr auto methods = std::array<std::string_view, 12>{
         "CancelPartyInvite",
         "PartyInvite",
         "PartyInviteReply",
         "PartyMessage",
         "PartyReaction",
+        "PartyReceipt",
+        "PartyTyping",
         "PlayerConnectionChanged",
         "PlayerJoined",
         "PlayerLeft",
@@ -8364,6 +8464,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
     ctx().isSessionReady = false;
+    stopPartyTyping();
+    ctx().chat.typingPeers.clear();
     teardownAudioEngine();
     ctx().lobbyAction = Context::LobbyAction::None;
     ctx().practiceReplay = {};
@@ -17620,6 +17722,10 @@ auto setChatMode(const ChatWindow::Mode mode) -> void
 auto updateChatMode() -> void
 {
     auto& chat = ctx().chat;
+    const auto now = ctx().window.GetTime();
+    std::erase_if(chat.typingPeers, [&](const auto& peer) {
+        return peer.second <= now or not ctx().isLivePlayer(peer.first) or ctx().player(peer.first).disconnected;
+    });
     if (not chat.isVisible) { return; }
     const auto party = partyMessagesAvailable();
     const auto table = tableMessagesAvailable();
@@ -18663,6 +18769,7 @@ inline constexpr auto BadgeOutset = 6.f; // the row of badges is closer to the s
 inline constexpr auto PanelCell = 60.f;
 inline constexpr auto PanelInset = 6.f;
 inline constexpr auto BadgeEmoji = 30.f;
+inline constexpr auto ReceiptSpace = 38.f;
 
 [[nodiscard]] auto badgeWidth(const ChatWindow::Reactors& reactors) -> float
 { return BadgeH + AvatarSide + BadgePad + AvatarStep * static_cast<float>(reactors.size() - 1); }
@@ -18726,18 +18833,24 @@ auto layoutPartyMessageEntry(ChatWindow::Entry& entry, const float maxWidth) -> 
         entry.width = std::max(entry.width, lastWidth);
         entry.lines.push_back(std::move(line.front().text));
     }
-        entry.width = std::max(entry.width, std::min(maxWidth, partyReactionUi::badgeWidth(reactors)));
     // Our message has both checks in its lower right corner: beside the reactions, or else after the last line, in a
+    // row of their own when that line leaves them no room. Reserve them before the first receipt, so delivery never
     // reflows a message or moves a reaction.
+    const auto receiptSpace = entry.name.empty() ? partyReactionUi::ReceiptSpace : 0.f;
     const auto badges = partyReactionUi::flowBadges(
         entry.reactions,
+        partyBadgesWidth(maxWidth) - receiptSpace,
         DefaultPartyBadgesWidth,
         [](const auto&, const auto&) { });
+    entry.receiptRow = badges.y == 0.f and receiptSpace > 0.f and lastWidth + receiptSpace > maxWidth;
+    if (entry.receiptRow) {
+        entry.width = std::max(entry.width, receiptSpace);
         entry.height += size + layout::ListRowGap;
     } else if (badges.y == 0.f) {
+        entry.width = std::max(entry.width, lastWidth + receiptSpace);
     }
-    entry.width += 2.f * layout::PanelPad;
     entry.width
+        = std::max(entry.width, badges.x + receiptSpace - 2.f * partyReactionUi::BadgeOutset) + 2.f * layout::PanelPad;
     entry.height += badges.y;
     entry.height += 2.f * layout::IconGap + static_cast<float>(entry.lines.size()) * (size + layout::ListRowGap);
 }
@@ -18848,6 +18961,24 @@ auto ChatWindow::layoutFor(const float boxWidth) -> void
 }
 
 namespace partyReactionUi {
+
+auto drawReceipt(const ChatWindow::Receipt receipt, const r::Rectangle& box, const Color fill) -> void
+{
+    if (receipt == ChatWindow::Receipt::None) { return; }
+    const auto violet = isDraculaScheme() ? r::Color{dracula::Cyan} : contrastingInk({157, 113, 255, 255}, fill, 3.f);
+    const auto right = box.x + box.width - layout::PanelPad;
+    const auto bottom = box.y + box.height - layout::PanelPad;
+    constexpr auto stroke = 2.6f;
+    const auto check = [&](const float x, const float tail) {
+        const auto corner = r::Vector2{x - 13.f, bottom};
+        smooth::line({corner.x - tail, bottom - tail}, corner, stroke, violet);
+        smooth::fillCircle(corner, stroke * 0.5f, violet);
+        smooth::line(corner, {x, bottom - 15.f}, stroke, violet);
+    };
+    const auto read = receipt == ChatWindow::Receipt::Read;
+    check(read ? right - 10.f : right, 7.f);
+    if (read) { check(right, 3.f); } // the short tail stops just before the first check
+}
 
 auto drawHeart(const r::Vector2 center, const float size, const float alpha) -> void
 {
@@ -19003,6 +19134,29 @@ auto drawPanel(
 
 } // namespace partyReactionUi
 
+// A name, a reaction or the gap below a clipped message isn't its text. Other windows (even ones that don't
+// take the keyboard) can also cover the history.
+[[nodiscard]] auto partyLineVisible(const r::Rectangle& row, const r::Rectangle& frame) -> bool
+{
+    if (row.y < std::max(0.f, frame.y)
+        or row.y + row.height > std::min(VirtualH, frame.y + frame.height)
+        or row.x < 0.f
+        or row.x + row.width > VirtualW) {
+        return false;
+    }
+    const auto& stack = ctx().windows;
+    for (const auto id : stack.order | rv::reverse) {
+        if (id == WindowId::Chat) { break; }
+        const auto i = windowIndex(id);
+        if (not stack.isOpen[i]) { continue; }
+        if (stack.rects[i].empty()
+            or rng::any_of(stack.rects[i], [&](const auto& rect) { return CheckCollisionRecs(rect, row); })) {
+            return false;
+        }
+    }
+    return true;
+}
+
 auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const roundedWindowUi::Palette& palette) -> void
 {
     using namespace roundedWindowUi;
@@ -19014,7 +19168,8 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     if (messages.atBottom) { view.scroll = maxScroll; }
     const auto scroll = scrollText(id, frame, frame, view, maxScroll, lineH);
     messages.atBottom = view.scroll >= maxScroll - 1.f;
-    if (hasKeyboard(id) and messages.atBottom) { messages.unread = false; }
+    const auto viewing = hasKeyboard(id) and pageFocused();
+    if (viewing and messages.atBottom) { messages.unread = false; }
     if (messages.history.empty()) {
         label(frame, ctx().localizeText(GameText::NoMessages), mutedTextColor(LABEL), true);
     }
@@ -19087,10 +19242,11 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             ? (mine ? r::Color{dracula::Comment} : r::Color{dracula::Selection})
             : (mine ? r::Color{ColorLerp(palette.background, accent, 0.3f)} : r::Color{palette.title.fill});
         surface(bounds, 15.f, fill);
+        if (mine) { drawReceipt(entry.receipt, bounds, fill); }
         const auto ink
             = isDracula ? r::Color{dracula::Foreground} : contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
-        auto row = r::Rectangle{bounds.x + PanelPad, bounds.y + layout::IconGap, bounds.width - 2.f * PanelPad, lineH};
         const auto width = bounds.width - 2.f * PanelPad;
+        auto row = r::Rectangle{bounds.x + PanelPad, bounds.y + layout::IconGap, width, lineH};
         if (not mine) {
             const auto nameInk = entry.nameColor ? nameInks[*entry.nameColor] : contrastingInk(accent, fill);
             label(row, entry.name, nameInk, false, ctx().fontS, 0.9f);
@@ -19098,13 +19254,23 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
         }
         for (const auto& line : entry.lines) {
             label(row, line, ink);
+            if (not mine
+                and viewing
+                and entry.receipt != ChatWindow::Receipt::Read
+                and ctx().isSessionReady
+                and lobbyActionAvailable()
+                and partyLineVisible(row, frame)) {
+                sendPartyReceipt(entry, true);
+            }
             row.y += lineH;
         }
+        if (entry.receiptRow) { row.y += lineH; }
         const auto enabled = canReact and entry.messageId != 0 and not overPanel;
         const auto myReaction = entry.reactionOf(ctx().myPlayerId);
         auto onBadge = false;
         // as the message was laid out
         const auto badgesWidth
+            = partyBadgesWidth(partyMessageTextWidth(messages.layoutWidth)) - (mine ? ReceiptSpace : 0.f);
         flowBadges(
             entry.reactions,
             badgesWidth,
@@ -19243,6 +19409,20 @@ auto drawChatModes(ChatWindow& chat, const r::Rectangle& row) -> void
         : std::string{};
 }
 
+[[nodiscard]] auto chatTitle(const ChatWindow& chat) -> std::string
+{
+    if (chat.mode != ChatWindow::Mode::Party or chat.typingPeers.empty()) {
+        return ctx().localizeText(GameText::PartyMessages);
+    }
+    const auto text = chat.typingPeers.size() == 1 ? GameText::PartyTypingOne : GameText::PartyTypingMany;
+    auto names = std::string{};
+    for (const auto& id : chat.typingPeers | rv::keys) {
+        if (not names.empty()) { names += ", "; }
+        names += ctx().player(id).name;
+    }
+    return fmt::format(fmt::runtime(ctx().localizeText(text)), names);
+}
+
 auto drawChatWindow() -> void
 {
     using namespace roundedWindowUi;
@@ -19253,7 +19433,7 @@ auto drawChatWindow() -> void
     const auto& place = chat.placement();
     const auto box = place.box();
     const auto palette = currentPalette();
-    if (drawChrome(id, box, GameText::PartyMessages, PartyMessagesIcon, CloseButton::Enabled, &palette)) {
+    if (drawChrome(id, box, chatTitle(chat), PartyMessagesIcon, CloseButton::Enabled, &palette)) {
         chat.hide();
         return;
     }
@@ -19337,6 +19517,7 @@ auto drawChatWindow() -> void
             input.wipe();
         }
     }
+    if (not tableMode and edit.isChanged) { notePartyEdit(now); }
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { chat.sendPressed = false; }
 }
 
@@ -19548,6 +19729,7 @@ auto drawSettingsMenu() -> void
             saveToLocalStorage(TextChatStorageKey, "false");
             ctx().chat.hide();
             ctx().chat.unread = false;
+            ctx().chat.typingPeers.clear();
             ctx().chat.partyInput.wipe();
             ctx().chat.clearTableMessages();
         }
@@ -22623,6 +22805,13 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         }
     }
     if (not firstFrame) { loadNextCards(); }
+    // The party composer may have been cleared, hidden or replaced, or another window may have taken its keys.
+    const auto& chat = ctx().chat;
+    if (chat.typingUntil != 0.0
+        and (ctx().window.GetTime() >= chat.typingUntil or ctx().keyInputs.focused != &chat.partyInput
+             or chat.partyInput.text.empty() or not chat.isVisible or not lobbyActionAvailable() or not pageFocused())) {
+        stopPartyTyping();
+    }
     endKeyInputFrame();
 }
 
@@ -22867,6 +23056,13 @@ int main(const int argc, const char* const argv[])
           };
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, resize);
     emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, resize);
+    // A background tab may get no more frames until it is visible again.
+    const auto stopTyping = [](int, const auto*, void*) {
+        pref::stopPartyTyping();
+        return EM_FALSE;
+    };
+    emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, false, stopTyping);
+    emscripten_set_visibilitychange_callback(nullptr, false, stopTyping);
     // the keys for the text fields, in order and with every repeat (`editTextField`)
     emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyDown);
     emscripten_set_keypress_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, pref::onKeyPress);

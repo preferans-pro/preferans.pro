@@ -595,6 +595,8 @@ enum class GameLang : std::size_t {
     PREF_X(YouAreDealer, "You're the dealer", "Ви дилер", "Вы дилер")                                                  \
     PREF_X(PartyMessages, "CHAT", "ЧАТ", "ЧАТ")                                                                        \
     PREF_X(ToolbarPartyMessages, "Chat", "Чат", "Чат")                                                                 \
+    PREF_X(PartyTypingOne, "{} is typing…", "{} друкує…", "{} печатает…")                                               \
+    PREF_X(PartyTypingMany, "{} are typing…", "{} друкують…", "{} печатают…")                                          \
     PREF_X(ChatMessages, "Messages", "Повідомлення", "Сообщения")                                                      \
     PREF_X(ChatPhrases, "Phrases", "Фрази", "Фразы")                                                                  \
     PREF_X(NoMessages, "No messages yet", "Повідомлень ще немає", "Сообщений пока нет")                                 \

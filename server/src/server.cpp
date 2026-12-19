@@ -3968,7 +3968,60 @@ auto handlePartyMessage(Table& table, const PlayerSession& session, const Messag
     auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
     if (not message or message->table_id() != table.id or not isValidPartyMessage(message->text())) { co_return; }
     message->set_message_id(++table.lastPartyMessageId);
+    auto state = Table::PartyReceiptState{};
+    state.author = session.playerId;
+    state.authorSeatGeneration = table.player(session.playerId).seatGeneration;
+    for (const auto& player : players(table)) {
+        if (player.id != session.playerId
+            and not player.isBot
+            and player.conn.ch
+            and player.conn.ch->is_open()
+            and not player.conn.outOfSync) {
+            state.recipients.emplace(player.id, Table::PartyReceiptState::Recipient{player.seatGeneration});
+        }
+    }
+    table.partyReceipts.emplace(message->message_id(), std::move(state));
+    while (table.partyReceipts.size() > MaxPartyHistory) { table.partyReceipts.erase(table.partyReceipts.begin()); }
     co_await forwardToAll(table, makeMessage(*message));
+}
+
+auto handlePartyTyping(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto typing = makeSessionMethod<PartyTyping>(session, msg, &PartyTyping::player_id);
+    if (not typing or typing->table_id() != table.id) { co_return; }
+    co_await forwardToAllExcept(table, msg, session.playerId);
+}
+
+auto handlePartyReceipt(Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto receipt = makeSessionMethod<PartyReceipt>(session, msg, &PartyReceipt::player_id);
+    if (not receipt or receipt->table_id() != table.id) { co_return; }
+    const auto found = table.partyReceipts.find(receipt->message_id());
+    if (found == table.partyReceipts.end()) { co_return; }
+    auto& state = found->second;
+    const auto recipient = state.recipients.find(session.playerId);
+    if (recipient == state.recipients.end()
+        or recipient->second.seatGeneration != table.player(session.playerId).seatGeneration) {
+        co_return;
+    }
+    if (receipt->read()) { recipient->second.read = true; }
+    const auto allRead = rng::all_of(state.recipients, [](const auto& entry) { return entry.second.read; });
+    if (state.read or (state.delivered and not allRead)) { co_return; }
+    state.delivered = true;
+    state.read = allRead;
+    const auto author = table.players.find(state.author);
+    if (author == table.players.end() or author->second.seatGeneration != state.authorSeatGeneration) { co_return; }
+    auto result = PartyReceipt{};
+    result.set_player_id(state.author);
+    result.set_table_id(table.id);
+    result.set_message_id(receipt->message_id());
+    result.set_read(allRead);
+    const auto envelope = makeMessage(result);
+    if (table.kind == PartyKind::PRACTICE) {
+        sendToPracticePlayer(table, author->second, envelope.SerializeAsString());
+    } else {
+        co_await forwardToOne(table, state.author, envelope);
+    }
 }
 
 auto handlePartyReaction(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
@@ -4755,6 +4808,8 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     }
     if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
     if (method == "PartyMessage") { co_await handlePartyMessage(table, session, msg); co_return false; }
+    if (method == "PartyTyping") { co_await handlePartyTyping(table, session, msg); co_return false; }
+    if (method == "PartyReceipt") { co_await handlePartyReceipt(table, session, msg); co_return false; }
     if (method == "PartyReaction") { co_await handlePartyReaction(table, session, msg); co_return false; }
     if (method == "ReadyCheck") {
         if (table.kind == PartyKind::PRACTICE) { co_return false; }
