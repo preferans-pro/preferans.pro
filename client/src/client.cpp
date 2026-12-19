@@ -18186,7 +18186,7 @@ auto drawSettingsMenu() -> void
 
     const auto palette = currentPalette();
     constexpr auto choiceH = layout::ControlH;
-    constexpr auto switchH = layout::ControlH;
+    constexpr auto switchH = layout::CompactH;
     constexpr auto profileH = layout::ControlH;
     constexpr auto contentW = SettingsMenu::windowBoxW - Pad * 2.f;
     const auto pos = menu.windowBoxPos;
@@ -18202,7 +18202,8 @@ auto drawSettingsMenu() -> void
     const auto deck = nextPanel(choiceH + DeckSampleH);
     const auto isLoggedIn = ctx().isLoggedIn;
     const auto showVoiceChat = isLoggedIn and ctx().hasSubscription;
-    const auto otherRows = showVoiceChat ? 4 : 3;
+    const auto communication = showVoiceChat ? std::optional{nextPanel(switchH)} : std::nullopt;
+    constexpr auto otherRows = 3;
     const auto other = nextPanel(switchH * static_cast<float>(otherRows) + 2.f * static_cast<float>(otherRows - 1));
     const auto profile = r::Rectangle{pos.x + Pad, y, contentW, profileH};
     menu.windowBox = r::Rectangle{pos.x, pos.y, SettingsMenu::windowBoxW, profile.y + profile.height + Pad - pos.y};
@@ -18224,6 +18225,37 @@ auto drawSettingsMenu() -> void
         menu.deckIdSelect,
         [&](const int i, const auto& box) { drawDeckSample(i == 0 ? "atlas" : "poker", box, isLoggedIn); },
         isLoggedIn);
+    if (communication) {
+        const auto comm = drawPanel(*communication, GameText::Communication, palette);
+        const auto voiceRow = r::Rectangle{comm.x, comm.y, comm.width, switchH};
+        if (drawSwitch(voiceRow, GameText::VoiceChat, menu.voiceChat)) {
+            if (menu.voiceChat) {
+                if (voiceAvailable()) { initAudioEngine(); }
+            } else {
+                teardownAudioEngine();
+            }
+            const auto key = fmt::format("{}{}", LocalStoragePrefix, VoiceChatStorageKey);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+            const auto saved = EM_ASM_INT(
+                {
+                    try {
+                        localStorage.setItem(UTF8ToString($0), $1 ? 'true' : 'false');
+                        return 1;
+                    } catch (error) {
+                        console.warn('Cannot save voice setting', error);
+                        return 0;
+                    }
+                },
+                key.c_str(),
+                menu.voiceChat);
+            if (not saved) {
+                const auto warning = ctx().localizeText(GameText::SettingNotSaved);
+                EM_ASM({ window.alert(UTF8ToString($0)); }, warning.c_str());
+            }
+#pragma GCC diagnostic pop
+        }
+    }
     const auto toggles = drawPanel(other, GameText::Other, palette);
     const auto fpsRow = r::Rectangle{toggles.x, toggles.y, toggles.width, switchH};
     const auto timeRow = r::Rectangle{toggles.x, toggles.y + switchH + 2.f, toggles.width, switchH};
@@ -18251,37 +18283,6 @@ auto drawSettingsMenu() -> void
         } else {
             saveToLocalStorage("sound_effects", "false");
             ctx().sound.withoutSoundEffects();
-        }
-    }
-    if (showVoiceChat) {
-        const auto voiceRow = r::Rectangle{toggles.x, toggles.y + (switchH + 2.f) * 3.f, toggles.width, switchH};
-        r::Rectangle{toggles.x + 8.f, toggles.y + switchH * 3.f + 4.f, toggles.width - 16.f, 2.f}.Draw(palette.line);
-        if (drawSwitch(voiceRow, GameText::VoiceChat, menu.voiceChat)) {
-            if (menu.voiceChat) {
-                if (voiceAvailable()) { initAudioEngine(); }
-            } else {
-                teardownAudioEngine();
-            }
-            const auto key = fmt::format("{}{}", LocalStoragePrefix, VoiceChatStorageKey);
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
-            const auto saved = EM_ASM_INT(
-                {
-                    try {
-                        localStorage.setItem(UTF8ToString($0), $1 ? 'true' : 'false');
-                        return 1;
-                    } catch (error) {
-                        console.warn('Cannot save voice setting', error);
-                        return 0;
-                    }
-                },
-                key.c_str(),
-                menu.voiceChat);
-            if (not saved) {
-                const auto warning = ctx().localizeText(GameText::SettingNotSaved);
-                EM_ASM({ window.alert(UTF8ToString($0)); }, warning.c_str());
-            }
-#pragma GCC diagnostic pop
         }
     }
 
