@@ -1082,6 +1082,7 @@ struct PhrasesMenu {
 };
 
 struct Scoreboard {
+    static constexpr auto ToolbarIndex = 3;
     using Table = std::vector<std::vector<std::string>>;
     float windowBoxW{};
     bool isVisible{};
@@ -16886,10 +16887,12 @@ auto drawGamePause() -> void
     }
 }
 
-auto drawMenuButton(auto& menu, const int pos, const char* icon, const GameText tooltip) -> void
+auto drawMenuButton(auto& menu, const int pos, const char* icon, const GameText tooltip, const bool isBottom = true)
+    -> void
 {
     withGuiState(STATE_PRESSED, menu.isVisible, [&] {
-        drawToolbarButton(pos, icon, tooltip, menuSound(menu.isVisible), [&] { menu.isVisible = not menu.isVisible; });
+        drawToolbarButton(
+            pos, icon, tooltip, menuSound(menu.isVisible), [&] { menu.isVisible = not menu.isVisible; }, isBottom);
     });
 }
 
@@ -16954,10 +16957,10 @@ auto drawSettingsButton() -> void
 }
 
 auto drawScoreboardButton() -> void
-{ drawMenuButton(ctx().scoreboard, 3, ScoreboardIcon, GameText::ToolbarScoreboard); }
+{ drawMenuButton(ctx().scoreboard, Scoreboard::ToolbarIndex, ScoreboardIcon, GameText::ToolbarScoreboard, false); }
 
 auto drawScoreSheetButton() -> void
-{ drawMenuButton(ctx().scoreSheet, 4, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
+{ drawMenuButton(ctx().scoreSheet, 3, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
 
 auto drawPhrasesButton() -> void
 {
@@ -16965,14 +16968,14 @@ auto drawPhrasesButton() -> void
     withGuiState(STATE_DISABLED, isSittingOut, [&] {
         withGuiState(STATE_PRESSED, not isSittingOut and ctx().phrasesMenu.isVisible, [&] {
             drawToolbarButton(
-                5, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, menuSound(ctx().phrasesMenu.isVisible), [&] {
+                4, PhrasesIcon, GameText::ToolbarPhrasesAndMessages, menuSound(ctx().phrasesMenu.isVisible), [&] {
                     ctx().phrasesMenu.isVisible = not ctx().phrasesMenu.isVisible;
                 });
         });
     });
     if (isSittingOut
         and sceneOwnsMouse()
-        and r::Mouse::GetPosition().CheckCollision(toolbarButtonRect(5, true, true))) {
+        and r::Mouse::GetPosition().CheckCollision(toolbarButtonRect(4, true, true))) {
         ctx().tooltip = fmt::format(
             "{}\n{}",
             ctx().localizeText(GameText::ToolbarPhrasesAndMessages),
@@ -16981,7 +16984,7 @@ auto drawPhrasesButton() -> void
 }
 
 [[nodiscard]] auto offerToolbarIndex() -> int
-{ return phrasesAvailable() ? 6 : 5; }
+{ return phrasesAvailable() ? 5 : 4; }
 
 auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
 {
@@ -17081,7 +17084,7 @@ auto drawStatButton() -> void
               "{}\n{}", ctx().localizeText(GameText::ToolbarStatistics), ctx().localizeText(GameText::GameNotRecorded))
         : ctx().localizeText(GameText::ToolbarStatistics);
     drawToolbarButton(
-        3,
+        4,
         StatIcon,
         tooltip,
         UiSound::Open,
@@ -17721,7 +17724,7 @@ auto drawLadderButton() -> void
 {
     const auto sheet = scoreSheetRect();
     const auto left = sheet.x + sheet.width + layout::Gap;
-    const auto button = toolbarButtonRect(3, false, true);
+    const auto button = toolbarButtonRect(4, false, true);
     return {left, button.y, button.x - ToolbarButtonGap - left, button.height};
 }
 
