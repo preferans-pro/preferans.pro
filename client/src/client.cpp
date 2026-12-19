@@ -14325,6 +14325,36 @@ auto updateTimeControl() -> void
     }
 }
 
+// The contract line at the top of the table, also the anchor for the clock's notice below it.
+[[nodiscard]] auto contractHeaderCenter() -> r::Vector2
+{ return {VirtualW * 0.5f, BorderMargin + ctx().fontSizeL() * 0.5f}; }
+
+// The reference cards replace the contract line in misère.
+[[nodiscard]] auto miserCardsPanelBounds() -> r::Rectangle
+{
+    const auto cellSize = ctx().fontM.MeasureText("10", ctx().fontSizeM(), FontSpacing).x * 1.1f;
+    const auto gap = cellSize * 0.2f;
+    const auto width = gap * 10.f + cellSize * 9.f;
+    const auto height = gap * 5.f + cellSize * 4.f;
+    return {(VirtualW - width) * 0.5f, BorderMargin, width, height};
+}
+
+inline constexpr auto NoticeRim = 3.f;
+inline constexpr auto NoticeShadowX = 4.f;
+inline constexpr auto NoticeShadowY = 8.f;
+inline constexpr auto TimeNoticeGap = 4.f;
+
+// One fixed anchor immediately below the actual declaration text, or below the reference table in misère.
+// Neither the current cards, bidding nor an offer moves it. Foreground drawing keeps their controls and cards clear.
+[[nodiscard]] auto timeNoticeTop() -> float
+{
+    if (ctx().miserCardsPanel.isVisible) {
+        const auto panel = miserCardsPanelBounds();
+        return panel.y + panel.height + TimeNoticeGap;
+    }
+    return contractHeaderCenter().y + ctx().fontSizeL() * 0.5f + TimeNoticeGap;
+}
+
 // The colors of a notice over the table: its fill, the border inside its edge (none: the fill), the icon and the title.
 // A cooldown fills it with `doneFill` from the left, `done` of its width (0 to 1), as the wait goes.
 struct NoticePaint {
@@ -14351,8 +14381,9 @@ struct NoticePaint {
 }
 
 // A notice over the table (the clock's, drawTimeNotice, and the pause's, drawGamePause): an icon and a title over an
-// optional line, in a pill that comes up a little as it appears, `shownFor` seconds ago. `paintFor` gives its colors
-// once it knows where the pill is (where the pause's is pointed at, as a button). Returns where the pill is.
+// optional line, in a natural-size pill. The clock's stays anchored; the pause's comes up a little as it appears,
+// `shownFor` seconds ago. `paintFor` gives its colors once it knows where the pill is (where the pause's is pointed
+// at, as a button). Returns where the pill is.
 auto drawNoticeBox(
     const char* icon,
     const std::string& title,
@@ -14360,7 +14391,8 @@ auto drawNoticeBox(
     const double shownFor,
     const float alpha,
     std::invocable<const r::Rectangle&> auto paintFor,
-    const bool textIsPlayerName = false) -> r::Rectangle
+    const bool textIsPlayerName = false,
+    const bool isTimeNotice = false) -> r::Rectangle
 {
     const auto& titleFont = ctx().fontM;
     const auto titleSize = ctx().fontSizeM();
@@ -14389,18 +14421,20 @@ auto drawNoticeBox(
     });
     const auto width = std::max(headW, textExtent.x) + padX * 2.f;
     const auto height = padY * 2.f + titleExtent.y + lineGap + textExtent.y;
-    // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer
+    // The pause keeps its original position and entrance rise, independent of the clock's fixed anchor.
     const auto& offer = ctx().offerButton;
     const auto centerY = VirtualH * (offer.isVisible or offer.isCountering ? 0.27f : 0.71f);
-    // it comes up a little as it appears
     const auto rise = (1.f - std::min(1.f, static_cast<float>(shownFor / 0.2))) * titleExtent.y * 0.3f;
-    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, centerY - height * 0.5f + rise, width, height};
+    const auto box = r::Rectangle{
+        (VirtualW - width) * 0.5f, isTimeNotice ? timeNoticeTop() : centerY - height * 0.5f + rise, width, height};
     const auto roundness = std::min(1.f, titleExtent.y * 0.9f / height);
     const NoticePaint paint = paintFor(box);
     const auto ink = Fade(paint.ink, alpha);
     smooth::fillRoundedRectangle(
-        {box.x + 4.f, box.y + 8.f, box.width, box.height}, roundness, Fade(r::Color::Black(), 0.25f * alpha));
-    static constexpr auto rim = 3.f;
+        {box.x + NoticeShadowX, box.y + NoticeShadowY, box.width, box.height},
+        roundness,
+        Fade(r::Color::Black(), 0.25f * alpha));
+    static constexpr auto rim = NoticeRim;
     smooth::fillRoundedRectangle(
         {box.x - rim, box.y - rim, box.width + rim * 2.f, box.height + rim * 2.f},
         roundness,
@@ -14435,12 +14469,17 @@ auto drawNoticeBox(
 }
 
 // The notice of the clock to the own player, over the table for a few seconds: in the color of the bonus when it
-// starts, red when there is none left at the start of the turn. Not while the pause is told.
+// starts, red when there is none left at the start of the turn. Not while the pause is told or the initial cards
+// are still flying through the table; a no-bonus warning stays available after they land.
 auto drawTimeNotice() -> void
 {
     const auto& notice = ctx().timeControl.notice;
     const auto now = ctx().window.GetTime();
-    if (notice.title == GameText::None or now >= notice.until or ctx().gamePause.id != 0 or ctx().isGameOver) {
+    if (notice.title == GameText::None
+        or now >= notice.until
+        or ctx().gamePause.id != 0
+        or ctx().isGameOver
+        or isInitialDealAnimating()) {
         return;
     }
     const auto alpha
@@ -14452,7 +14491,9 @@ auto drawTimeNotice() -> void
         notice.text == GameText::None ? std::string{} : ctx().localizeText(notice.text),
         now - notice.since,
         alpha,
-        [&](const r::Rectangle&) { return paint; });
+        [&](const r::Rectangle&) { return paint; },
+        false,
+        true);
 }
 
 // The mark of the player who paused the game: a pill on the top edge of their circle (where their time is otherwise,
@@ -16207,17 +16248,14 @@ auto drawMenu(
 auto drawMiserCards() -> void
 {
     if (not ctx().miserCardsPanel.isVisible) { return; }
-    static const auto screenCenter = r::Vector2{VirtualW, VirtualH} * 0.5f;
     static const auto maxCellSize = ctx().fontM.MeasureText("10", ctx().fontSizeM(), FontSpacing);
     static const auto cellSize = maxCellSize.x * 1.1f;
     static const auto gap = cellSize * 0.2f;
     static constexpr auto cols = 9.f;
     static constexpr auto rows = 4.f;
-    static const auto panelWidth = gap * (cols + 1.f) + cellSize * cols;
-    static const auto panelHeight = gap * (rows + 1.f) + cellSize * rows;
-    const auto startX = screenCenter.x - (panelWidth * 0.5f);
-    const auto startY = BorderMargin;
-    const auto panel = r::Rectangle{startX, startY, panelWidth, panelHeight};
+    const auto panel = miserCardsPanelBounds();
+    const auto startX = panel.x;
+    const auto startY = panel.y;
     const auto cards = buildMiserCards(ctx().miserCardsPanel.remaining, ctx().miserCardsPanel.played);
     const auto cardsView
         = std::mdspan{std::data(cards), static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)};
@@ -16288,7 +16326,7 @@ auto drawWhistingOrMiserMenu() -> void
     static const auto& font = ctx().fontL;
     static const auto fontSize = ctx().fontSizeL();
     static const auto playerNameOrGameOverFontSize = fontSize * 0.6f;
-    static const auto pos = r::Vector2{VirtualW * 0.5f, BorderMargin + fontSize * 0.5f};
+    const auto pos = contractHeaderCenter();
     const auto bids = players() | rv::transform(&Player::bid);
     const auto ranks = bids
         | rv::filter(notEqualTo(PREF_PASS))
@@ -21901,6 +21939,9 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
                 button.isPossible = offerRestriction == GameText::None;
                 if (not button.isPossible) { button.isVisible = false; }
             }
+            // Keep every table control, card and player mark in front of the non-interactive clock notice,
+            // even if a long name or an animated card reaches its otherwise free strip.
+            drawTimeNotice();
             drawWhistingOrMiserMenu();
             drawHowToPlayMenu();
             drawBiddingMenu();
@@ -21930,7 +21971,6 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             }
             drawHandshakeOfferButton(offerRestriction);
             drawGamePause();
-            drawTimeNotice();
         } else {
             drawConnectedPlayers();
         }
