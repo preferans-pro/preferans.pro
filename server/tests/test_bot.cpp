@@ -2030,6 +2030,12 @@ TEST_CASE("a defending bot that leads cards nobody can beat takes the rest witho
     CHECK_FALSE(defenderRemainingTricks(play)); // the worlds disagree
 }
 
+TEST_CASE("bot whists an eight or nine only with a margin over the pass", "[bot]")
+{
+    CHECK(Tuning{}.whistMargin8 == 0.0); // an eight has none
+    CHECK(Tuning{}.whistMargin9 == 20.0);
+}
+
 TEST_CASE("a bot offers an exact optimal continuation with visible hands", "[bot]")
 {
     auto play = Play{};

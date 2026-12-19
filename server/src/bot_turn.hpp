@@ -769,7 +769,11 @@ struct Turn {
             // (`defenceChoices`)
             const auto value
                 = defenceChoices(forecast, turn.contract, turn.seat, turn.declarer, partnerWhist, turn.canHalfWhist);
-            choice = value.whist >= value.pass ? Whist::Whist : Whist::Pass;
+            // a whist of an eight or nine must show a margin over the pass (`Tuning::whistMargin8`, `whistMargin9`)
+            const auto margin = turn.contract.level == 8 ? tuning.whistMargin8
+                : turn.contract.level == 9               ? tuning.whistMargin9
+                                                         : 0.0;
+            choice = value.whist >= value.pass + margin ? Whist::Whist : Whist::Pass;
             if (turn.canHalfWhist and value.half > std::max(value.whist, value.pass)) { choice = Whist::HalfWhist; }
         }
         msg.set_choice(choice == Whist::Whist ? PREF_WHIST : choice == Whist::HalfWhist ? PREF_HALF_WHIST : PREF_PASS);

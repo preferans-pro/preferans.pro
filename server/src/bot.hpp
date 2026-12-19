@@ -92,6 +92,14 @@ struct Tuning {
     // How a lone whister chooses to play openly (`OpenWhistForecast::chooseOpen`; 0 as on `main`)
     double openWhistRule = 0.0;
     double openWhistRule89 = 3.0;
+    // The whists a defender of an eight wants from a whist over a pass before it whists (0: none): none, since a margin
+    // there passed whists that pay (on fresh deals no margin on eights gave +0.73 whists a deal on eights and +0.12
+    // over all)
+    double whistMargin8 = 0.0;
+    // The same for a nine (a ten is caught or trusted, `trustValues`). On fresh deals a margin of 20 over 5 gave +1.37
+    // whists a deal on nines (+1.65 at the real time limits) and +0.16 over all; 99 (no whist of a nine) gained no more
+    // and would let anyone bid nine on any hand.
+    double whistMargin9 = 20.0;
     // A declarer's forecast of a contract of six to nine: the tricks more than the solver it takes when both defenders
     // whist, and when one does (they play closed, mostly); and whether the second defender half-whists a six or a seven
     // the first has passed rather than pass too (1), as the bots do (0: the solver's tricks and passes, as on `main`)

@@ -1175,6 +1175,8 @@ namespace {
         {"closedDefenceGap", &Tuning::closedDefenceGap},
         {"openWhistRule", &Tuning::openWhistRule},
         {"openWhistRule89", &Tuning::openWhistRule89},
+        {"whistMargin8", &Tuning::whistMargin8},
+        {"whistMargin9", &Tuning::whistMargin9},
         {"declarerGapTwo", &Tuning::declarerGapTwo},
         {"declarerGapOne", &Tuning::declarerGapOne},
         {"declarerHalfWhist", &Tuning::declarerHalfWhist},
