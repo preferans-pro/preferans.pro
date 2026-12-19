@@ -2012,16 +2012,25 @@ struct TalonDiscardPopUp {
 struct OfferButton {
     bool isPossible{};
     bool isVisible{};
+    bool isCountering{};
     bool beenClicked{};
+    int pressedControl = -1;
     int selectedTricks = -1;
     int currentTricks = -1;
 
-    auto clear() -> void
+    auto closeEditor() -> void
     {
-        isPossible = {};
-        isVisible = {};
+        isVisible = false;
+        isCountering = false;
+        pressedControl = -1;
         selectedTricks = -1;
         currentTricks = -1;
+    }
+
+    auto clear() -> void
+    {
+        isPossible = false;
+        closeEditor();
     }
 };
 
@@ -2029,6 +2038,9 @@ struct OfferPopUp {
     bool isVisible{};
     PlayerId requesterId;
     bool declineForDeal{};
+    bool isCounteroffer{};
+    std::uint64_t proposalId{};
+    std::uint32_t offeredTricksMask{};
     double botProposalUntil{}; // practice replay: give a spectator time to read before a bot replies (ms)
 };
 
@@ -2181,9 +2193,8 @@ struct GameInput {
     std::optional<CardPlay> cardPlay;
     std::optional<PlayerId> cardPress; // armed for this hand, not for the card originally pressed
     std::optional<std::vector<CardNameView>> downThree;
-    bool offerInFlight{}; // practice offers and deal-wide declines wait for the server's reply
+    std::optional<Offer> offerInFlight; // a proposal or a reply that echoes back to its sender
     bool offeredThisTurn{};
-    std::uint64_t offeredThisTurnRevision{}; // changes with every change of the flag, so that a rollback can tell
     // These decisions don't necessarily echo to their sender. A rejected method can undo just its own edits.
     std::map<std::string_view, std::function<void()>, std::less<>> undo;
     std::uint64_t offerRevision{};
@@ -3296,6 +3307,7 @@ auto preventSilentPasswordAccess() -> void
 [[nodiscard]] auto isMyTurn() -> bool
 { return isPlayerTurn(ctx().myPlayerId); }
 
+[[nodiscard]] auto isAllPassGame() -> bool;
 [[nodiscard]] auto isOpenNonPassGame() -> bool;
 [[nodiscard]] auto isTwoDefendersOpenMiserOrTen() -> bool;
 [[nodiscard]] auto isDeclarer(const Player& player) -> bool;
@@ -4886,13 +4898,18 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 }
 
 [[nodiscard]] auto makeOffer(
-    const std::string& playerId, const Offer offer, const int tricks, const bool declineForDeal) -> MakeOffer
+    const std::string& playerId,
+    const Offer offer,
+    const int tricks,
+    const bool declineForDeal,
+    const std::uint64_t proposalId) -> MakeOffer
 {
     auto result = MakeOffer{};
     result.set_player_id(playerId);
     result.set_offer(offer);
     result.set_tricks(tricks);
     result.set_decline_for_deal(declineForDeal);
+    result.set_proposal_id(proposalId);
     return result;
 }
 
@@ -5427,10 +5444,17 @@ auto sendHowToPlay(const std::string& choice) -> bool
 
 auto sendMakeOffer(const Offer offer, const int tricks = 0, const bool declineForDeal = false) -> bool
 {
-    if (offer == Offer::OFFER_REQUESTED and areMyOffersBlocked()) { return false; }
+    const auto initial = offer == Offer::OFFER_REQUESTED;
+    const auto counter = offer == Offer::OFFER_COUNTERED;
+    if ((initial or counter) and areMyOffersBlocked()) { return false; }
     assert(not declineForDeal or offer == Offer::OFFER_DECLINED);
-    const auto sent = sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks, declineForDeal)));
-    if (sent and (isPractice() or declineForDeal)) { ctx().gameInput.offerInFlight = true; }
+    const auto proposalId = initial ? 0 : ctx().offerPopUp.proposalId;
+    const auto sent
+        = sendMessage(ctx().ws, makeMessage(makeOffer(ctx().myPlayerId, offer, tricks, declineForDeal, proposalId)));
+    if (sent and (isPractice() or declineForDeal or counter or (initial and not isAllPassGame()))) {
+        ctx().gameInput.offerInFlight = offer;
+        ctx().gameInput.undo.erase("MakeOffer");
+    }
     return sent;
 }
 
@@ -6080,15 +6104,24 @@ auto evaluateReadyCheck(const PlayerId& playerId) -> void
     }
 }
 
-auto whenOfferDeclined(const PlayerId& playerId) -> void
+auto whenOfferDeclined(const PlayerId& playerId, const bool optimistic = false) -> void
 {
     if (ctx().player(playerId).offer != Offer::OFFER_DECLINED) { return; }
-    if (ctx().offerPopUp.requesterId != playerId) {
-        if (const auto it = ctx().players.find(ctx().offerPopUp.requesterId); it != ctx().players.end()) {
+    auto& popUp = ctx().offerPopUp;
+    if (popUp.requesterId != playerId) {
+        if (const auto it = ctx().players.find(popUp.requesterId); it != ctx().players.end()) {
             it->second.offer = Offer::NO_OFFER;
         }
     }
-    ctx().offerPopUp = {};
+    // We don't get our ordinary ranked decline back. Still recognize a peer's reply to the same proposal.
+    const auto proposalId = popUp.proposalId;
+    const auto countered = popUp.isCounteroffer;
+    popUp = {};
+    if (optimistic) {
+        popUp.proposalId = proposalId;
+        popUp.isCounteroffer = countered;
+    }
+    if (ctx().offerButton.isCountering) { ctx().offerButton.closeEditor(); }
 }
 
 auto handleReadyCheck(const Message& msg) -> void
@@ -7090,13 +7123,6 @@ auto handleHowToPlay(const Message& msg) -> void
     PREF_DD(playerId, choice);
 }
 
-// Every change of the flag counts, so that the rollback of a refused request knows whether it is still its own mark
-auto setOfferedThisTurn(const bool value) -> void
-{
-    ctx().gameInput.offeredThisTurn = value;
-    ++ctx().gameInput.offeredThisTurnRevision;
-}
-
 auto clearOffers() -> void
 {
     for (auto& player : players()) {
@@ -7110,7 +7136,9 @@ auto clearOffers() -> void
 [[nodiscard]] auto isSpectatedBotReply(const MakeOffer& offer) -> bool
 {
     if (ctx().offerPopUp.botProposalUntil == 0.0
-        or (offer.offer() != Offer::OFFER_ACCEPTED and offer.offer() != Offer::OFFER_DECLINED)) {
+        or (offer.offer() != Offer::OFFER_ACCEPTED
+            and offer.offer() != Offer::OFFER_DECLINED
+            and offer.offer() != Offer::OFFER_COUNTERED)) {
         return false;
     }
     const auto responder = ctx().players.find(PlayerId{offer.player_id()});
@@ -7133,34 +7161,36 @@ auto handleMakeOffer(const Message& msg) -> void
     const auto makeOffer = makeMethod<MakeOffer>(msg);
     if (not makeOffer) { return; }
     const auto playerId = std::string{makeOffer->player_id()};
-    const auto offer = makeOffer->offer();
-    if (isPractice() and not ctx().players.contains(playerId)) { return; }
-    if (playerId == ctx().myPlayerId or offer == Offer::OFFER_DECLINED) { ctx().gameInput.offerInFlight = false; }
-    if (offer == Offer::OFFER_REQUESTED and areOffersBlockedFor(ctx().player(playerId))) { return; }
-    if (playerId != ctx().myPlayerId and not makeOffer->reconnect_snapshot()) { playOfferSound(offer); }
-    if (isPractice()) {
-        // A held click belongs to the old controls, not to an answer that just appeared.
-        if (offer != Offer::OFFER_ACCEPTED or playerId == ctx().myPlayerId) {
-            ctx().gamePause.suppressActionRelease = true;
-        }
-        if (offer == Offer::OFFER_REQUESTED) {
-            if (playerId == ctx().myPlayerId and not isAllPassGame()) { setOfferedThisTurn(true); }
-            clearOffers();
-            ctx().offerStatusMessage.clear();
-            if (playerId == ctx().myPlayerId
-                and not isAllPassGame()
-                and isDeclarer(ctx().myPlayer())
-                and hasOtherHuman()) {
+    if (not ctx().players.contains(playerId)) { return; }
+    const auto isCounter = makeOffer->offer() == Offer::OFFER_COUNTERED;
+    const auto offer = isCounter ? Offer::OFFER_REQUESTED : makeOffer->offer();
+    const auto mine = playerId == ctx().myPlayerId;
+    const auto snapshot = makeOffer->reconnect_snapshot();
+    const auto proposalId = makeOffer->proposal_id();
+    const auto& current = ctx().offerPopUp;
+    if ((offer == Offer::OFFER_ACCEPTED or offer == Offer::OFFER_DECLINED)
+        and (proposalId != 0 ? proposalId != current.proposalId : current.isCounteroffer)) {
+        return; // an answer to an earlier proposal cannot affect its replacement
+    }
+    auto& inFlight = ctx().gameInput.offerInFlight;
+    if (mine or (offer == Offer::OFFER_DECLINED and inFlight != Offer::OFFER_COUNTERED)) { inFlight.reset(); }
+    if (not mine and not snapshot) { playOfferSound(offer); }
+    // A held click belongs to the old controls, not to an answer that just appeared.
+    if (offer == Offer::OFFER_REQUESTED or (isPractice() and (offer == Offer::OFFER_DECLINED or mine))) {
+        ctx().gamePause.suppressActionRelease = true;
+    }
+    if (offer == Offer::OFFER_REQUESTED) {
+        clearOffers();
+        if (mine and not isAllPassGame() and not snapshot) {
+            if (not isCounter) { ctx().gameInput.offeredThisTurn = true; }
+            if (isDeclarer(ctx().myPlayer()) and (isCounter or not isPractice() or hasOtherHuman())) {
                 ctx().offerButton.beenClicked = true;
             }
-        } else if (offer == Offer::OFFER_ACCEPTED and playerId == ctx().myPlayerId) {
-            // Other answers may still be due. Keep cards locked until a decline or the end of the deal.
-            ctx().offerPopUp.isVisible = false;
         }
-    }
-    // the server tells a returning player the answer it already has (nobody else is told of one's own answer)
-    if (not isPractice() and offer == Offer::OFFER_ACCEPTED and playerId == ctx().myPlayerId) {
+    } else if (offer == Offer::OFFER_ACCEPTED and mine) {
+        // Other answers may still be due. Keep cards locked until a decline or the end of the deal.
         ctx().offerPopUp.isVisible = false;
+        if (ctx().offerButton.isCountering) { ctx().offerButton.closeEditor(); }
     }
     ctx().player(playerId).offer = offer;
     ctx().player(playerId).offerTricks = makeOffer->tricks();
@@ -7173,7 +7203,7 @@ auto handleMakeOffer(const Message& msg) -> void
         ++ctx().gameInput.offerRevision;
         ctx().offerStatusMessage.clear();
         if (isAllPassGame()) {
-            if (playerId != ctx().myPlayerId and not makeOffer->reconnect_snapshot()) {
+            if (not mine and not snapshot) {
                 constexpr auto totalTricksPerDeal = 10;
                 const auto remainingTricks
                     = std::max(0, totalTricksPerDeal - sum(players() | rv::transform(&Player::tricksTaken)));
@@ -7184,28 +7214,28 @@ auto handleMakeOffer(const Message& msg) -> void
                     ctx().window.GetTime(),
                     std::pair{remainingTricks, requester.tricksTaken + remainingTricks});
             }
-            ctx().offerButton.isPossible = false;
-            ctx().offerButton.isVisible = false;
             return;
         }
         const auto needsMyAnswer = shouldRespondToOffer(playerId);
-        ctx().offerPopUp = {.isVisible = needsMyAnswer, .requesterId = playerId};
+        ctx().offerPopUp
+            = {.isVisible = needsMyAnswer,
+               .requesterId = playerId,
+               .isCounteroffer = isCounter,
+               .proposalId = proposalId,
+               .offeredTricksMask = makeOffer->offered_tricks_mask()};
         if (isPractice()
             and not ctx().practiceReplay.awaitingSnapshot
-            and not isAllPassGame()
+            and not snapshot
             and not needsMyAnswer
             and ctx().player(playerId).isBot) {
             ctx().offerPopUp.botProposalUntil = emscripten_get_now() + PracticeOfferCaptionMs;
         }
-        ctx().offerButton.isPossible = false;
-        ctx().offerButton.isVisible = false;
-        if (ctx().offerPopUp.isVisible) { ctx().gamePause.suppressActionRelease = true; }
         return;
     }
     if (offer == Offer::OFFER_ACCEPTED) {
-        if (playerId == ctx().myPlayerId) {
+        if (mine) {
             ctx().offerStatusMessage.clear();
-        } else if (not makeOffer->reconnect_snapshot()) {
+        } else if (not snapshot) {
             ctx().offerStatusMessage.show(GameText::OfferAccepted, ctx().player(playerId).name, ctx().window.GetTime());
         }
     }
@@ -7233,7 +7263,7 @@ auto handlePlayCard(const Message& msg) -> void
 {
     auto playCard = makeMethod<PlayCard>(msg);
     if (not playCard) { return; }
-    setOfferedThisTurn(false);
+    ctx().gameInput.offeredThisTurn = false;
     auto playerId = std::string{playCard->player_id()};
     const auto cardName = playCard->card();
     const auto& pending = ctx().gameInput.cardPlay;
@@ -7315,7 +7345,8 @@ auto handleGamePauseState(const Message& msg) -> void
     if (method == "PlayCard") { ctx().gameInput.cardPlay.reset(); }
     if (method == "DiscardTalon") { ctx().gameInput.downThree.reset(); }
     if (method == "MakeOffer" and (isPractice() or ctx().gameInput.offerInFlight)) {
-        ctx().gameInput.offerInFlight = false;
+        // Echoed offers make no optimistic edits. A refused counter can simply unlock its editor if it is still open.
+        ctx().gameInput.offerInFlight.reset();
         pause.suppressActionRelease = true;
     }
     if (const auto it = ctx().gameInput.undo.find(method); it != ctx().gameInput.undo.end()) {
@@ -7409,7 +7440,7 @@ auto handleGameState(const Message& msg) -> void
     ctx().defenderOffersBlocked = gameState->defender_offers_blocked();
     ctx().isDecisionOddsEnabled = gameState->decision_odds_enabled();
     // only the state of a reconnection tells it: the client has lost whether its player proposed on this turn
-    if (gameState->has_offered_this_turn()) { setOfferedThisTurn(gameState->offered_this_turn()); }
+    if (gameState->has_offered_this_turn()) { ctx().gameInput.offeredThisTurn = gameState->offered_this_turn(); }
     // the shown hand makes the next proposal an offer, not the reveal of the cards
     if (gameState->has_hand_revealed()) { ctx().offerButton.beenClicked = gameState->hand_revealed(); }
     if (not ctx().isDecisionOddsEnabled) { clearDecisionOdds(); }
@@ -8464,20 +8495,6 @@ auto withRoundedControl(const r::Rectangle& bounds, const int control, const Gui
 [[nodiscard]] auto drawRoundedButton(const r::Rectangle& bounds, const char* text, const UiSound sound) -> bool
 { return withClickSound(drawRoundedButtonInput(bounds, text), sound); }
 
-auto drawRoundedToggle(const r::Rectangle& bounds, const char* text, bool& active) -> void
-{
-    auto state = guiButtonState(bounds);
-    // GuiToggle paints the returned-to-normal selection on the release frame.
-    const auto released = state == STATE_FOCUSED
-        and not GuiIsLocked()
-        and not guiControlExclusiveMode
-        and CheckCollisionPointRec(guiMousePosition(), bounds)
-        and IsMouseButtonReleased(MOUSE_LEFT_BUTTON);
-    if (released) { state = STATE_NORMAL; }
-    if (state == STATE_NORMAL and (active != released)) { state = STATE_PRESSED; }
-    withRoundedControl(bounds, TOGGLE, state, [&] { GuiToggle(bounds, text, &active); });
-}
-
 namespace roundedWindowUi {
 
 using layout::Gap;
@@ -8499,6 +8516,9 @@ struct ControlPaint {
     Color border;
     Color text;
 };
+
+[[nodiscard]] auto controlPaint(int control, GuiState state) -> ControlPaint;
+auto paintCloseMark(const r::Rectangle& box, float halfSize, float thickness, Color color) -> void;
 
 struct Palette {
     Color background;
@@ -13847,11 +13867,14 @@ auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 ce
 
 [[nodiscard]] auto canShowPlayDecisionOdds(const Player& player) -> bool
 {
+    // Keep card recommendations out of the offer editor; returning to play brings them back.
     return ctx().stage == GameStage::PLAYING
         and player.id == ctx().turnPlayerId
         and ((isMyTurn() and not isSomeonePlayingOnMyBehalf()) or isMyTurnOnBehalfOfSomeone())
         and not player.hand.empty()
         and not ctx().bidding.isVisible
+        and not ctx().offerButton.isVisible
+        and not ctx().offerButton.isCountering
         and not ctx().cardsOnTable.contains(player.id)
         and not ctx().gameInput.cardPlay
         and not ctx().isGameFreezed
@@ -14366,7 +14389,8 @@ auto drawNoticeBox(
     const auto width = std::max(headW, textExtent.x) + padX * 2.f;
     const auto height = padY * 2.f + titleExtent.y + lineGap + textExtent.y;
     // between YOUR TURN and the own hand, or above the cards in the middle of the table for the offer
-    const auto centerY = VirtualH * (ctx().offerButton.isVisible and isOpenNonPassGame() ? 0.27f : 0.71f);
+    const auto& offer = ctx().offerButton;
+    const auto centerY = VirtualH * (offer.isVisible or offer.isCountering ? 0.27f : 0.71f);
     // it comes up a little as it appears
     const auto rise = (1.f - std::min(1.f, static_cast<float>(shownFor / 0.2))) * titleExtent.y * 0.3f;
     const auto box = r::Rectangle{(VirtualW - width) * 0.5f, centerY - height * 0.5f + rise, width, height};
@@ -14838,10 +14862,14 @@ struct PlayerNameLayout {
     return fmt::format(fmt::runtime(text), extraTricks, currentTricks + extraTricks);
 }
 
+inline constexpr auto MaxOfferTricks = 10;
+
+[[nodiscard]] auto offerRemainingTricks() -> int
+{ return std::clamp(MaxOfferTricks - sum(players() | rv::transform(&Player::tricksTaken)), 0, MaxOfferTricks); }
+
 [[nodiscard]] auto offerGameText(const Player& requester) -> std::string
 {
-    constexpr auto totalTricksPerDeal = 10;
-    const auto remainingTricks = totalTricksPerDeal - sum(players() | rv::transform(&Player::tricksTaken));
+    const auto remainingTricks = offerRemainingTricks();
     const auto text = ctx().localizeText(GameText::TakeMoreTotal);
     return fmt::format(fmt::runtime(text), remainingTricks, requester.tricksTaken + remainingTricks);
 }
@@ -14893,21 +14921,17 @@ struct PlayerNameLayout {
 [[nodiscard]] auto isOfferUiVisible() -> bool
 { return ctx().offerPopUp.isVisible or ctx().offerButton.isVisible; }
 
-[[nodiscard]] auto currentOfferText(
-    const bool beenClicked, const Player& requester, const std::optional<int> extraTricks = std::nullopt)
+[[nodiscard]] auto offerEditorAction(const OfferButton& button, const Player& requester) -> GameText
 {
-    const auto offerTarget = extraTricks ? offerTricksText(requester, *extraTricks) : offerGameText(requester);
-    if (isAllPassGame()) { return offerTarget; }
-    const auto offerOrReveal
-        = (isPractice() and not hasOtherHuman()) or beenClicked or (isOpenNonPassGame() and isActiveWhister(requester))
-        ? GameText::Offer
-        : GameText::RevealCards;
-    return fmt::format("{}: {}", ctx().localizeText(offerOrReveal), offerTarget);
+    if (isAllPassGame()) { return GameText::OfferTakeRest; }
+    const auto sendsWithoutReveal = (isPractice() and not hasOtherHuman())
+        or button.beenClicked
+        or (isOpenNonPassGame() and isActiveWhister(requester));
+    return sendsWithoutReveal ? GameText::Offer : GameText::RevealCards;
 }
 
-// Keep a peer's newer offer/decline if it was delivered before the rejection of our own click.
-// `marksOfferedThisTurn`: the click that is saved is a proposal, which marks the turn
-auto saveOfferUndo(const bool marksOfferedThisTurn = false) -> void
+// A ranked concession and ordinary replies do not echo. Never roll one back over a newer offer or reply.
+auto saveOfferUndo() -> void
 {
     const auto& context = ctx();
     const auto& player = context.myPlayer();
@@ -14922,21 +14946,11 @@ auto saveOfferUndo(const bool marksOfferedThisTurn = false) -> void
          tricks = player.offerTricks,
          button = context.offerButton,
          popUp = context.offerPopUp,
-         marksOfferedThisTurn,
-         offeredThisTurn = context.gameInput.offeredThisTurn,
-         markRevision = context.gameInput.offeredThisTurnRevision + 1,
          requesterOffer,
          revision = context.gameInput.offerRevision] {
-            const auto sameOffer = revision == ctx().gameInput.offerRevision;
-            ctx().myPlayer().offer = not sameOffer and offer == Offer::OFFER_REQUESTED ? Offer::NO_OFFER : offer;
+            if (revision != ctx().gameInput.offerRevision) { return; }
+            ctx().myPlayer().offer = offer;
             ctx().myPlayer().offerTricks = tricks;
-            // The refused request didn't count, whatever happened to the other offers meanwhile. The mark is taken
-            // back only if it is still the one it made: a card, or a reconnection, may have changed it since.
-            if (marksOfferedThisTurn and ctx().gameInput.offeredThisTurnRevision == markRevision) {
-                ctx().gameInput.offeredThisTurn = offeredThisTurn;
-                ctx().offerButton.beenClicked = button.beenClicked;
-            }
-            if (not sameOffer) { return; }
             if (not areMyOffersBlocked()) { ctx().offerButton = button; }
             ctx().offerPopUp = popUp;
             if (requesterOffer and ctx().players.contains(popUp.requesterId)) {
@@ -14945,8 +14959,220 @@ auto saveOfferUndo(const bool marksOfferedThisTurn = false) -> void
         });
 }
 
-// The top of the offer's buttons (to make one, to accept or decline one), above the hand
-inline constexpr auto OfferAnswersY = VirtualH - 364.f - layout::PrimaryH;
+// All three views share a panel, centered between the played cards and the hand.
+namespace offerUi {
+
+inline constexpr auto Top = VirtualH - 364.f - layout::PrimaryH - layout::Gap;
+inline constexpr auto Inset = 10.f;
+inline constexpr auto RowY = Top + Inset;
+inline constexpr auto SlotW = 88.f;
+inline constexpr auto Width = (MaxOfferTricks + 1) * SlotW;
+inline constexpr auto Left = (VirtualW - Width) * 0.5f;
+
+auto drawPanel(const float contentBottom) -> void
+{
+    const auto box = r::Rectangle{Left - Inset, Top, Width + 2.f * Inset, contentBottom - Top + Inset};
+    roundedWindowUi::surface(box, RoundedButtonRadius, getGuiColor(BACKGROUND_COLOR), getGuiColor(LINE_COLOR));
+}
+
+[[nodiscard]] auto drawControl(const r::Rectangle& bounds, const GuiState state, const int control = BUTTON) -> r::Color
+{
+    const auto paint = roundedWindowUi::controlPaint(control, state);
+    drawRoundedButtonSurface(bounds, paint.fill, paint.border);
+    return paint.text;
+}
+
+auto drawAction(const r::Rectangle& bounds, const std::string& text, const GuiState state) -> void
+{
+    const auto ink = drawControl(bounds, state);
+    roundedWindowUi::label(
+        {bounds.x + Inset, bounds.y, bounds.width - 2.f * Inset, bounds.height}, text, ink, true, ctx().fontM, 0.66f);
+}
+
+[[nodiscard]] auto drawAnswer(const r::Rectangle& bounds, const std::string& text, const bool disabled) -> bool
+{
+    return withGuiState(STATE_DISABLED, disabled, [&] {
+        drawAction(bounds, text, guiButtonState(bounds));
+        return roundedWindowUi::withoutGuiPaint([&] { return GuiButton(bounds, nullptr) != 0; });
+    });
+}
+
+} // namespace offerUi
+
+[[nodiscard]] constexpr auto isOfferCountUsed(const std::uint32_t mask, const int count) -> bool
+{ return (mask & (std::uint32_t{1} << count)) != 0; }
+
+[[nodiscard]] auto nearestUnusedOfferCount(const std::uint32_t mask, const int maxTricks, const int preferred) -> int
+{
+    auto best = -1;
+    for (auto count = 0; count <= maxTricks; ++count) {
+        if (not isOfferCountUsed(mask, count)
+            and (best < 0 or std::abs(preferred - count) < std::abs(preferred - best))) {
+            best = count;
+        }
+    }
+    return best;
+}
+
+[[nodiscard]] auto drawOfferEditor(
+    OfferButton& button, const Player& requester, const bool actionsBlocked, const bool counterBlocked)
+    -> std::optional<int>
+{
+    const auto countering = button.isCountering;
+    const auto canClose = not ctx().gameInput.offerInFlight;
+    const auto close = [&] {
+        playSound(UiSound::Close);
+        button.closeEditor();
+    };
+    if (canClose and isSceneKeyPressed(KEY_ESCAPE)) {
+        close();
+        return std::nullopt;
+    }
+
+    const auto chooseCount = isOpenNonPassGame();
+    const auto remaining = offerRemainingTricks();
+    const auto current = offerCurrentTricks(requester);
+    const auto used = countering ? ctx().offerPopUp.offeredTricksMask : 0u;
+    if (chooseCount
+        and (button.selectedTricks < 0 or button.selectedTricks > remaining
+             or isOfferCountUsed(used, button.selectedTricks) or button.currentTricks != current)) {
+        button.selectedTricks = nearestUnusedOfferCount(used, remaining, declaredOfferTotalTricks() - current);
+        button.currentTricks = current;
+    }
+    const auto noCounts = chooseCount and button.selectedTricks < 0;
+    const auto canChoose
+        = not(countering ? counterBlocked : actionsBlocked and (isPractice() or ctx().gameInput.offerInFlight));
+    const auto canSubmit = not noCounts and not(countering ? counterBlocked : actionsBlocked);
+
+    // All-pass uses only the top row, with the controls in their usual positions.
+    constexpr auto controlsY = offerUi::RowY;
+    constexpr auto controlsH = 62.f;
+    constexpr auto railY = controlsY + controlsH + layout::LineGap;
+    constexpr auto submitW = 334.f;
+    constexpr auto summaryX = offerUi::Left;
+    constexpr auto summaryW = offerUi::Width - submitW - controlsH - 2.f * layout::Gap;
+    const auto rail = r::Rectangle{offerUi::Left, railY, offerUi::Width, layout::ControlH};
+    const auto submit = r::Rectangle{summaryX + summaryW + layout::Gap, controlsY, submitW, controlsH};
+    const auto dismiss = r::Rectangle{submit.x + submit.width + layout::Gap, controlsY, controlsH, controlsH};
+
+    // A raygui button accepts any release inside it. In this group a press and release must be on
+    // the same enabled control; dragging from Close/Back, a count, or elsewhere cannot submit.
+    constexpr auto noControl = -1;
+    constexpr auto dismissControl = MaxOfferTricks + 1;
+    constexpr auto submitControl = MaxOfferTricks + 2;
+    const auto mouse = r::Mouse::GetPosition();
+    const auto countUnderPointer = chooseCount and sceneOwnsMouse() and mouse.CheckCollision(rail)
+        ? static_cast<int>((mouse.x - rail.x) / offerUi::SlotW)
+        : noControl;
+    const auto hovered = std::invoke([&] {
+        if (not sceneOwnsMouse() or GuiGetState() == STATE_DISABLED or GuiIsLocked() or guiControlExclusiveMode) {
+            return noControl;
+        }
+        if (canClose and mouse.CheckCollision(dismiss)) { return dismissControl; }
+        if (canSubmit and mouse.CheckCollision(submit)) { return submitControl; }
+        if (canChoose
+            and countUnderPointer >= 0
+            and countUnderPointer <= remaining
+            and not isOfferCountUsed(used, countUnderPointer)) {
+            return countUnderPointer;
+        }
+        return noControl;
+    });
+    const auto held = IsMouseButtonDown(MOUSE_LEFT_BUTTON);
+    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) { button.pressedControl = hovered; }
+    const auto clicked
+        = IsMouseButtonReleased(MOUSE_LEFT_BUTTON) and hovered == button.pressedControl ? hovered : noControl;
+    if (not held) { button.pressedControl = noControl; }
+    if (clicked == dismissControl) {
+        close();
+        return std::nullopt;
+    }
+    if (clicked >= 0 and clicked <= MaxOfferTricks and clicked != button.selectedTricks) {
+        button.selectedTricks = clicked;
+        playSound(UiSound::Select);
+    }
+    const auto controlState = [&](const int control, const bool enabled, const bool selected = false) -> GuiState {
+        if (not enabled) { return STATE_DISABLED; }
+        if (hovered == control) { return held and button.pressedControl == control ? STATE_PRESSED : STATE_FOCUSED; }
+        return selected ? STATE_PRESSED : STATE_NORMAL;
+    };
+
+    using roundedWindowUi::label;
+    const auto ink = getGuiColor(LABEL, TEXT_COLOR_NORMAL);
+    const auto heading = roundedWindowUi::currentPalette().heading;
+    offerUi::drawPanel(chooseCount ? rail.y + rail.height : controlsY + controlsH);
+    if (chooseCount) {
+        const auto railInk = offerUi::drawControl(rail, STATE_NORMAL, TOGGLE);
+        const auto muted = r::Color{ColorBrightness(getGuiColor(TOGGLE, TEXT_COLOR_DISABLED), -0.10f)};
+        for (auto i = 0; i <= MaxOfferTricks; ++i) {
+            const auto cell
+                = r::Rectangle{rail.x + static_cast<float>(i) * offerUi::SlotW, rail.y, offerUi::SlotW, rail.height};
+            const auto beyond = i > remaining;
+            const auto taken = not beyond and isOfferCountUsed(used, i);
+            const auto selected = i == button.selectedTricks;
+            const auto enabled = canChoose and not(beyond or taken);
+            auto textInk = enabled ? railInk : muted;
+            if (selected or hovered == i) {
+                const auto tile = r::Rectangle{cell.x + 4.f, cell.y + 4.f, cell.width - 8.f, cell.height - 8.f};
+                textInk = offerUi::drawControl(tile, controlState(i, enabled, selected), TOGGLE);
+            }
+            label(cell, std::to_string(i), textInk, true, ctx().fontM, 0.76f);
+            const auto centerX = cell.x + cell.width * 0.5f;
+            if (taken) {
+                const auto centerY = cell.y + cell.height * 0.5f;
+                const auto half = i == MaxOfferTricks ? 22.f : 12.f;
+                smooth::line({centerX - half, centerY}, {centerX + half, centerY}, 3.f, textInk);
+            }
+            if (i == countUnderPointer and (beyond or taken)) {
+                ctx().tooltip
+                    = ctx().localizeText(beyond ? GameText::OfferCountBeyondRemaining : GameText::OfferCountUsed);
+            }
+        }
+    }
+
+    const auto dismissInk = offerUi::drawControl(dismiss, controlState(dismissControl, canClose));
+    if (countering) {
+        auto bytes = 0;
+        const auto* icon = CodepointToUTF8(LeftArrowIcon, &bytes);
+        const auto& font = ctx().fontAwesomeXL;
+        label(dismiss, icon, dismissInk, true, font, 32.f / fontSize(font));
+    } else {
+        roundedWindowUi::paintCloseMark(dismiss, 10.f, 3.5f, dismissInk);
+    }
+    if (hovered == dismissControl) {
+        ctx().tooltip = ctx().localizeText(countering ? GameText::Back : GameText::OfferClose);
+    }
+
+    if (noCounts) {
+        label(
+            {summaryX, controlsY, summaryW, controlsH},
+            ctx().localizeText(GameText::OfferNoUnusedTricks),
+            ink,
+            true,
+            ctx().fontS,
+            0.9f);
+    } else {
+        const auto half = summaryW * 0.5f;
+        const auto metric = [&](const float left, const GameText title, const std::string& value) {
+            label({left, controlsY, half, 27.f}, ctx().localizeText(title), heading, true);
+            label({left, controlsY + 27.f, half, controlsH - 27.f}, value, ink, true, ctx().fontM, 0.74f);
+        };
+        const auto additional = chooseCount ? button.selectedTricks : remaining;
+        const auto direction
+            = offerTextKey(requester) == GameText::GiveMoreTotal ? GameText::OfferGiveMore : GameText::OfferTakeMore;
+        metric(summaryX, direction, fmt::format("+{}", additional));
+        metric(summaryX + half, GameText::OfferTotalTricks, std::to_string(current + additional));
+    }
+
+    offerUi::drawAction(
+        submit,
+        upperText(ctx().localizeText(offerEditorAction(button, requester))),
+        controlState(submitControl, canSubmit));
+
+    if (clicked != submitControl) { return std::nullopt; }
+    playSound(UiSound::Send);
+    return chooseCount ? button.selectedTricks : 0; // the all-pass concession sends zero, not the displayed remainder
+}
 
 auto drawOfferDeclineOption(const float top, bool& checked) -> void
 {
@@ -14963,30 +15189,21 @@ auto drawOfferDeclineOption(const float top, bool& checked) -> void
     const auto state = guiButtonState(row);
     if (roundedWindowUi::withoutGuiPaint([&] { return GuiButton(row, nullptr) != 0; })) { toggleControl(checked); }
 
-    const auto offset = 3 * static_cast<int>(state);
-    const auto disabled = state == STATE_DISABLED;
-    const auto background = getGuiColor(BACKGROUND_COLOR);
-    const auto accent = getGuiColor(BUTTON, BORDER_COLOR_NORMAL + offset);
-    const auto fill
-        = ColorLerp(background, getGuiColor(BUTTON, BASE_COLOR_NORMAL + offset), state == STATE_NORMAL ? 0.36f : 0.68f);
-    roundedWindowUi::surface(row, 12.f, fill, checked ? ColorLerp(fill, accent, 0.42f) : BLANK);
-    const auto boxFill = checked ? accent : background;
-    const auto boxBorder = disabled ? accent : contrastingInk(accent, fill, 3.f);
-    roundedWindowUi::surface(box, 5.f, boxFill, boxBorder, 2.f);
-    const auto textColor = getGuiColor(LABEL, disabled ? TEXT_COLOR_DISABLED : TEXT_COLOR_NORMAL);
+    const Color background = getGuiColor(BACKGROUND_COLOR);
+    const auto rowState = checked and state == STATE_NORMAL ? STATE_PRESSED : state;
+    const auto ink = state == STATE_NORMAL and not checked ? getGuiColor(LABEL, TEXT_COLOR_NORMAL)
+                                                           : offerUi::drawControl(row, rowState);
+    const auto check = roundedWindowUi::controlPaint(CHECKBOX, rowState);
+    const auto boxFill = checked ? check.text : background;
+    roundedWindowUi::surface(box, 5.f, boxFill, check.border, 2.f);
     if (checked) {
-        const auto mark = disabled ? background : contrastingInk(background, boxFill);
+        const auto mark = background;
         const auto corner = r::Vector2{box.x + 11.f, box.y + 18.f};
         smooth::line({box.x + 6.f, box.y + 13.f}, corner, 2.5f, mark);
         smooth::line(corner, {box.x + 20.f, box.y + 8.f}, 2.5f, mark);
         smooth::fillCircle(corner, 1.25f, mark);
     }
-    font.DrawText(
-        label,
-        {box.x + boxSide + pad, row.y + (rowH - labelSize.y) * 0.5f},
-        size,
-        FontSpacing,
-        disabled ? textColor : contrastingInk(textColor, fill));
+    font.DrawText(label, {box.x + boxSide + pad, row.y + (rowH - labelSize.y) * 0.5f}, size, FontSpacing, ink);
 }
 
 auto drawOfferButton() -> void
@@ -14995,24 +15212,21 @@ auto drawOfferButton() -> void
     const auto& requester = ctx().myPlayer();
     if (requester.whistingChoice == PREF_PASS and requester.bid == PREF_PASS and not isAllPassGame()) { return; }
 
+    auto& button = ctx().offerButton;
+    auto& popUp = ctx().offerPopUp;
     const auto actionsBlocked = gameActionReleaseBlocked() or (isPractice() and ctx().gameInput.cardPlay.has_value());
-    static constexpr auto buttonH = layout::PrimaryH;
-    static constexpr auto pad = layout::Pad;
-    static constexpr auto gap = layout::Gap;
-    static constexpr auto buttonY = OfferAnswersY;
-    const auto textAccept = upperText(ctx().localizeText(GameText::ACCEPT));
-    const auto textDecline = upperText(ctx().localizeText(GameText::DECLINE));
-    const auto acceptDeclineW = std::max(
-        layout::ButtonW,
-        (pad * 2.f)
-            + std::max(
-                ctx().fontM.MeasureText(textAccept, ctx().fontSizeM(), FontSpacing).x,
-                ctx().fontM.MeasureText(textDecline, ctx().fontSizeM(), FontSpacing).x));
-    const auto totalW = acceptDeclineW * 2.f + gap;
-    if (ctx().offerPopUp.isVisible) {
-        assert(not ctx().offerButton.isPossible);
-        const auto acceptX = (VirtualW * 0.5f) - (totalW * 0.5f);
-        auto& popUp = ctx().offerPopUp;
+    const auto counterBlocked = actionsBlocked or ctx().gameInput.cardPlay.has_value() or ctx().isGameFreezed;
+    if (popUp.isVisible and not button.isCountering) {
+        assert(not button.isPossible);
+        // Keep the same button width in every language, even when the counteroffer button is absent.
+        constexpr auto gap = layout::Gap;
+        constexpr auto answerW = (offerUi::Width - 2.f * gap) / 3.f;
+        constexpr auto answerH = 72.f;
+        constexpr auto step = answerW + gap;
+        const auto showCounter = popUp.proposalId != 0 and isOpenNonPassGame();
+        const auto totalW = (showCounter ? 3.f : 2.f) * step - gap;
+        const auto acceptX = (VirtualW - totalW) * 0.5f;
+        const auto declineX = acceptX + (showCounter ? 2.f : 1.f) * step;
         const auto& offerSender = ctx().player(popUp.requesterId);
         const auto canDeclineDeclarer = not ctx().declarerOffersBlocked
             and requester.bid == PREF_PASS
@@ -15021,104 +15235,65 @@ auto drawOfferButton() -> void
         const auto canDeclineDefender
             = not ctx().defenderOffersBlocked and isDeclarer(requester) and isActiveWhister(offerSender);
         const auto canDeclineForDeal = canDeclineDeclarer or canDeclineDefender;
-        // Leave room for the option without moving the offer caption or overlapping the cards.
-        const auto answerH = canDeclineForDeal ? 84.f : buttonH;
+        constexpr auto optionY = offerUi::RowY + answerH + layout::LineGap;
+        offerUi::drawPanel(canDeclineForDeal ? optionY + layout::CompactH : offerUi::RowY + answerH);
         if (canDeclineForDeal) {
-            withGuiState(STATE_DISABLED, actionsBlocked, [&] {
-                drawOfferDeclineOption(buttonY + answerH + layout::LineGap, popUp.declineForDeal);
-            });
+            withGuiState(
+                STATE_DISABLED, actionsBlocked, [&] { drawOfferDeclineOption(optionY, popUp.declineForDeal); });
         }
+        const auto blockForDeal = canDeclineForDeal and popUp.declineForDeal;
         const auto handleOffer = [&](Offer offer) {
             playOfferSound(offer);
-            const auto declineForDeal = offer == Offer::OFFER_DECLINED and canDeclineForDeal and popUp.declineForDeal;
+            const auto declineForDeal = offer == Offer::OFFER_DECLINED and blockForDeal;
             if (not sendMakeOffer(offer, 0, declineForDeal)) { return; }
             if (offer == Offer::OFFER_ACCEPTED) { ctx().offerStatusMessage.clear(); }
             if (isPractice() or declineForDeal) { return; }
             saveOfferUndo();
             ctx().offerPopUp.isVisible = false;
             ctx().myPlayer().offer = offer;
-            whenOfferDeclined(ctx().myPlayerId);
+            whenOfferDeclined(ctx().myPlayerId, true);
         };
-        const auto answer = [&](const float x, const std::string& text, const bool disabled = false) {
-            return withGuiState(STATE_DISABLED, actionsBlocked or disabled, [&] {
-                return drawRoundedButtonInput({x, buttonY, acceptDeclineW, answerH}, text.c_str());
-            });
+        const auto answer = [&](const float x, const GameText text, const bool disabled = false) {
+            return offerUi::drawAnswer(
+                {x, offerUi::RowY, answerW, answerH}, ctx().localizeText(text), actionsBlocked or disabled);
         };
-        if (answer(acceptX, textAccept, canDeclineForDeal and popUp.declineForDeal)) {
+        if (answer(acceptX, GameText::ACCEPT, blockForDeal)) {
             handleOffer(Offer::OFFER_ACCEPTED);
-        } else if (answer(acceptX + gap + acceptDeclineW, textDecline)) {
+        } else if (answer(declineX, GameText::DECLINE)) {
             handleOffer(Offer::OFFER_DECLINED);
+        } else if (showCounter) {
+            const auto bounds = r::Rectangle{acceptX + step, offerUi::RowY, answerW, answerH};
+            const auto noCounts = nearestUnusedOfferCount(popUp.offeredTricksMask, offerRemainingTricks(), 0) < 0;
+            const auto sideBlocked = areMyOffersBlocked();
+            if (withClickSound(
+                    offerUi::drawAnswer(
+                        bounds,
+                        ctx().localizeText(GameText::CounterOfferAction),
+                        counterBlocked or blockForDeal or noCounts or sideBlocked),
+                    UiSound::Open)) {
+                button.closeEditor();
+                button.isCountering = true;
+            }
+            if ((noCounts or sideBlocked) and sceneOwnsMouse() and r::Mouse::GetPosition().CheckCollision(bounds)) {
+                const auto reason = sideBlocked ? GameText::ToolbarOfferBlocked : GameText::OfferNoUnusedTricks;
+                ctx().tooltip = ctx().localizeText(reason);
+            }
         }
         return;
     }
-    if (ctx().offerButton.isVisible and not areMyOffersBlocked()) {
-        assert(ctx().offerButton.isPossible);
-        assert(not ctx().offerPopUp.isVisible);
-        const auto useToggleGroup = isOpenNonPassGame();
-        const auto maxTricks = isPractice() and useToggleGroup
-            ? 10 - sum(players() | rv::transform(&Player::tricksTaken))
-            : static_cast<int>(std::ssize(ctx().myPlayer().hand));
-        const auto currentTricks = offerCurrentTricks(requester);
-        if (useToggleGroup
-            and (ctx().offerButton.selectedTricks < 0 or ctx().offerButton.selectedTricks > maxTricks
-                 or ctx().offerButton.currentTricks != currentTricks)) {
-            const auto defaultExtraTricks = declaredOfferTotalTricks() - currentTricks;
-            ctx().offerButton.selectedTricks = std::clamp(defaultExtraTricks, 0, maxTricks);
-            ctx().offerButton.currentTricks = currentTricks;
-        }
-        const auto extraTricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
-        const auto offerText = upperText(currentOfferText(
-            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{extraTricks} : std::nullopt));
-        const auto maxOfferText = upperText(currentOfferText(
-            ctx().offerButton.beenClicked, requester, useToggleGroup ? std::optional{maxTricks} : std::nullopt));
-        if (isSceneKeyPressed(KEY_ESCAPE)) {
-            playSound(UiSound::Close);
-            ctx().offerButton.isVisible = false;
-            return;
-        }
-        const auto offerW = std::max(
-            layout::ButtonW,
-            (pad * 2.0f) + ctx().fontM.MeasureText(maxOfferText.c_str(), ctx().fontSizeM(), FontSpacing).x);
-        const auto buttonX = (VirtualW * 0.5f) - (offerW * 0.5f);
-        if (useToggleGroup) {
-            auto toggleIndex = extraTricks;
-            const auto toggleItemW = (pad * 1.2f)
-                + ctx().fontM.MeasureText(std::to_string(maxTricks).c_str(), ctx().fontSizeM(), FontSpacing).x;
-            const auto togglePad = static_cast<float>(GuiGetStyle(TOGGLE, GROUP_PADDING));
-            const auto toggleGroupW
-                = (toggleItemW * static_cast<float>(maxTricks + 1)) + (togglePad * static_cast<float>(maxTricks));
-            const auto toggleX = (VirtualW * 0.5f) - (toggleGroupW * 0.5f);
-            auto cell = r::Rectangle{toggleX, buttonY - gap - layout::ControlH, toggleItemW, layout::ControlH};
-            // This single-row group keeps GuiToggle's input and cannot deselect its current choice.
-            for (auto i = 0; i <= maxTricks; ++i) {
-                const auto selected = i == toggleIndex;
-                auto toggled = selected;
-                withGuiState(STATE_DISABLED, isPractice() and actionsBlocked, [&] {
-                    drawRoundedToggle(cell, std::to_string(i).c_str(), toggled);
-                });
-                if (not selected and toggled) {
-                    playSound(UiSound::Select);
-                    toggleIndex = i;
-                }
-                cell.x += cell.width + togglePad;
-            }
-            ctx().offerButton.selectedTricks = std::clamp(toggleIndex, 0, maxTricks);
-        }
-        const auto sent = withGuiState(STATE_DISABLED, actionsBlocked, [&] {
-            return drawRoundedButton({buttonX, buttonY, offerW, buttonH}, offerText.c_str(), UiSound::Send);
-        });
-        if (sent) {
-            const auto tricks = useToggleGroup ? ctx().offerButton.selectedTricks : 0;
-            if (not sendMakeOffer(Offer::OFFER_REQUESTED, tricks) or isPractice()) { return; }
-            saveOfferUndo(not isAllPassGame());
-            ctx().myPlayer().offerTricks = tricks;
+    if ((button.isVisible or button.isCountering) and not areMyOffersBlocked()) {
+        const auto countering = button.isCountering;
+        assert(countering ? popUp.isVisible : button.isPossible);
+        if (const auto tricks = drawOfferEditor(button, requester, actionsBlocked, counterBlocked)) {
+            if (not sendMakeOffer(countering ? Offer::OFFER_COUNTERED : Offer::OFFER_REQUESTED, *tricks)) { return; }
+            if (countering or isPractice() or not isAllPassGame()) { return; }
+            // Ranked all-pass concessions do not echo to the sender.
+            saveOfferUndo();
+            ctx().myPlayer().offerTricks = *tricks;
             ctx().myPlayer().offer = Offer::OFFER_REQUESTED;
-            if (not isAllPassGame()) { setOfferedThisTurn(true); }
-            ctx().offerPopUp.requesterId = ctx().myPlayerId;
-            ctx().offerButton.beenClicked = true;
-            ctx().offerButton.isPossible = false;
-            ctx().offerButton.isVisible = false;
-            return;
+            popUp.requesterId = ctx().myPlayerId;
+            button.beenClicked = true;
+            button.clear();
         }
     }
 }
@@ -15127,7 +15302,8 @@ auto drawOfferButton() -> void
 [[nodiscard]] auto drawYourTurn(const float handTop, const float gap, const PlayerId& playerId, const bool hasOffer)
     -> std::optional<float>
 {
-    if (isOfferPending() or isOfferUiVisible() or isInitialDealAnimating()) { return std::nullopt; }
+    // A local draft doesn't stop the turn. A pending offer does, including while drafting its counter.
+    if (isOfferPending() or isInitialDealAnimating()) { return std::nullopt; }
     const auto isPlayerTurnOnBehalfOfSomeone = pref::isPlayerTurnOnBehalfOfSomeone(playerId);
     if (ctx().isGameFreezed
         or gameActionBlocked()
@@ -15151,7 +15327,12 @@ auto drawOfferButton() -> void
         if (isPlayerTurnOnBehalfOfSomeone) {
             // The own card can already be in the bottom slot. Reserve that space even before it arrives.
             if (hasOffer) { return std::nullopt; } // keep the active offer caption in its usual row
-            rect.y = std::max(rect.y, playSlots().bottom.y + CardHeight + CardHeight / 10.f);
+            const auto cardBottom = playSlots().bottom.y + CardHeight;
+            rect.y = std::max(rect.y, cardBottom + CardHeight / 10.f);
+            // Keep the delegated cue at the same higher position, with or without an offer draft.
+            // Move text and arrow together, leaving the played card clear and room for the panel.
+            const auto abovePanel = offerUi::Top - layout::Gap - rect.height;
+            rect.y = std::max(cardBottom + layout::IconGap, std::min(rect.y, abovePanel));
         } else if (ctx().cardsOnTable.contains(playerId)) {
             return std::nullopt; // the played card has arrived, but the next turn has not
         }
@@ -15460,16 +15641,16 @@ auto drawMyHand() -> void
                 return wrap(offerStatus.name, statusText);
             }
             const auto& requester = ctx().player(ctx().offerPopUp.requesterId);
-            return wrap(
-                requester.name,
-                isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester));
+            const auto terms
+                = isOpenNonPassGame() ? offerTricksText(requester, requester.offerTricks) : offerGameText(requester);
+            return wrap(requester.name, terms);
         }();
         const auto lineH = font.MeasureText("Ag", offerTextSize, FontSpacing).y;
         const auto linesH = lineH * static_cast<float>(offerLines.size());
         // Keep offer captions centered between the own card on the table and the answers (drawOfferButton).
         // When an offer reply shares the center with "Your turn", place it below "Your turn".
         const auto cardBottom = playSlots().bottom.y + CardHeight;
-        const auto usualTop = (cardBottom + OfferAnswersY - linesH) * 0.5f;
+        const auto usualTop = (cardBottom + offerUi::Top - linesH) * 0.5f;
         const auto top = showOfferStatus and turnBottom ? std::max(usualTop, *turnBottom + gap) : usualTop;
         drawCenteredLines(font, offerTextSize, offerLines, box, top, lineH);
     }
@@ -17332,6 +17513,10 @@ auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
     }
     auto& button = ctx().offerButton;
     const auto reason = std::invoke([&] {
+        // Closing the counter editor returns to the same pending answer; it's not a new offer.
+        if (button.isCountering) {
+            return ctx().gameInput.offerInFlight ? GameText::ToolbarOfferPending : GameText::None;
+        }
         if (ruleRestriction != GameText::None) { return ruleRestriction; }
         if (ctx().gamePause.id != 0) { return GameText::GamePaused; }
         if (not button.isPossible
@@ -17344,9 +17529,14 @@ auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
         return GameText::None;
     });
     withGuiState(STATE_DISABLED, reason != GameText::None, [&] {
-        withGuiState(STATE_PRESSED, reason == GameText::None and button.isVisible, [&] {
-            drawToolbarButton(index, HandshakeIcon, GameText::ToolbarMakeOffer, menuSound(button.isVisible), [&] {
-                button.isVisible = not button.isVisible;
+        const auto editorOpen = button.isVisible or button.isCountering;
+        withGuiState(STATE_PRESSED, reason == GameText::None and editorOpen, [&] {
+            drawToolbarButton(index, HandshakeIcon, GameText::ToolbarMakeOffer, menuSound(editorOpen), [&] {
+                if (editorOpen) {
+                    button.closeEditor();
+                } else {
+                    button.isVisible = true;
+                }
             });
         });
     });

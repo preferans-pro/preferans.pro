@@ -252,6 +252,7 @@ enum class GameLang : std::size_t {
     PREF_X(AsksToJoinParty, "{} asks to join the party.", "{} просить прийняти до групи.", "{} просит принять в группу.") \
     PREF_X(Assistance, "Assistance", "Допомога", "Помощь")                                                             \
     PREF_X(Atlas, "Atlas", "Атласна", "Атласная")                                                                      \
+    PREF_X(Back, "Back", "Назад", "Назад")                                                                            \
     PREF_X(Bluish, "Bluish", "Блакитний", "Голубоватый")                                                               \
     PREF_X(Catch, PREF_CATCH, "Ловлю", "Ловлю")                                                                        \
     PREF_X(CANCEL, "CANCEL", "СКАСУВАТИ", "ОТМЕНА")                                                                    \
@@ -397,9 +398,19 @@ enum class GameLang : std::size_t {
     PREF_X(None, "", "", "")                                                                                           \
     PREF_X(UnknownGame, "Unknown", "Невідома", "Неизвестная")                                                                    \
     PREF_X(Offer, "Offer", "Запропонувати", "Предложить")                                                              \
+    PREF_X(CounterOfferAction, "COUNTER", "СВІЙ ВАРІАНТ", "СВОЙ ВАРИАНТ")                                              \
+    PREF_X(OfferClose, "Close offer", "Закрити пропозицію", "Закрыть предложение")                                    \
+    PREF_X(OfferTakeMore, "Take more", "Беру ще", "Беру ещё")                                                         \
+    PREF_X(OfferGiveMore, "Give more", "Віддаю ще", "Отдаю ещё")                                                       \
+    PREF_X(OfferTotalTricks, "Total tricks", "Усього взяток", "Всего взяток")                                          \
+    PREF_X(OfferCountUsed, "Already offered", "Вже було запропоновано", "Уже было предложено")                         \
+    PREF_X(OfferCountBeyondRemaining, "Fewer tricks remain", "Залишилося менше взяток", "Осталось меньше взяток")     \
+    PREF_X(OfferTakeRest, "Take the rest", "Решта мої", "Остальные мои")                                              \
     PREF_X(OfferAccepted, "Offer accepted", "Пропозицію прийнято", "Предложение принято")                              \
     PREF_X(OfferDeclined, "Offer declined", "Пропозицію відхилено", "Предложение отклонено")                           \
     PREF_X(OfferDeclineForDeal, "Don't ask again", "Більше не пропонувати", "Больше не предлагать")                     \
+    PREF_X(OfferNoUnusedTricks, "All trick counts have been offered", "Усі варіанти вже запропоновано",               \
+           "Все варианты уже предложены")                                                                           \
     PREF_X(Ok, "OK", "OK", "OK")                                                                                       \
     PREF_X(Openly, PREF_OPENLY, "У світлу", "В светлую")                                                               \
     PREF_X(Other, "Other", "Інше", "Другое")                                                                           \

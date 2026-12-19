@@ -538,6 +538,7 @@ enum Offer {
   OFFER_REQUESTED = 2;
   OFFER_ACCEPTED = 3;
   OFFER_DECLINED = 4;
+  OFFER_COUNTERED = 5;
 }
 
 message MakeOffer {
@@ -546,6 +547,8 @@ message MakeOffer {
     int32 tricks = 3;
     bool decline_for_deal = 4; // declines the current offer and blocks further offers from that side for the rest of the deal
     bool reconnect_snapshot = 5; // a pending offer or answer already known to the table
+    uint64 proposal_id = 6; // replies reference the current proposal; broadcasts identify the resulting proposal
+    uint32 offered_tricks_mask = 7; // server only: bit n means n additional tricks were already proposed in this exchange
 }
 
 message MiserCards {

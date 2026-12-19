@@ -380,6 +380,10 @@ struct Table : std::enable_shared_from_this<Table> {
         isTrustCheckTieBreakPending = false;
         declarerOffersBlocked = false;
         defenderOffersBlocked = false;
+        pendingOfferId = 0;
+        offeredTricksMask = 0;
+        counteredOffer = false;
+        offerPublishing = false;
         practiceOffer.reset();
         practiceRevealedPlayer.clear();
         for (auto&& [_, p] : players) { p.clear(); }
@@ -501,6 +505,11 @@ struct Table : std::enable_shared_from_this<Table> {
     bool isDeclarerFirstMiserTurn{};
     bool declarerOffersBlocked{};
     bool defenderOffersBlocked{};
+    std::uint64_t nextOfferId{};
+    std::uint64_t pendingOfferId{};
+    std::uint32_t offeredTricksMask{};
+    bool counteredOffer{};
+    bool offerPublishing{};
     struct PracticeOffer {
         MakeOffer request;
         std::array<int, NumberOfPlayers> tricks;
