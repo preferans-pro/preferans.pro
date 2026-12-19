@@ -247,6 +247,47 @@
         image-rendering: pixelated;
         -ms-interpolation-mode: nearest-neighbor;
       }
+      #pref-mobile-input-form {
+        position: fixed;
+        left: 0;
+        top: 0;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        pointer-events: none;
+        z-index: 1;
+      }
+      #pref-mobile-input {
+        position: fixed;
+        left: 0;
+        top: 0;
+        width: 1px;
+        height: 20px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        outline: 0;
+        opacity: 0;
+        color: transparent;
+        background: transparent;
+        caret-color: transparent;
+        font-size: 16px;
+        line-height: 16px;
+        pointer-events: none;
+        overflow: hidden;
+      }
+      #pref-mobile-input-submit {
+        position: fixed;
+        left: -100px;
+        top: -100px;
+        width: 0;
+        height: 0;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        opacity: 0;
+        pointer-events: none;
+      }
     </style>
   </head>
   <body>
@@ -288,6 +329,10 @@
         </div>
       </div>
     </dialog>
+    <form id="pref-mobile-input-form" autocomplete="off" novalidate aria-hidden="true">
+      <input id="pref-mobile-input" type="text" tabindex="-1" aria-hidden="true" autocomplete="off"/>
+      <button id="pref-mobile-input-submit" type="submit" tabindex="-1" aria-hidden="true"></button>
+    </form>
     <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()"></canvas>
     <script type="text/javascript">
       // What a link of the pages around the game asks for: `#lang=...&signup`, in the fragment so that search engines
@@ -505,6 +550,336 @@
       });
       cardWait.addEventListener("cancel", function (event) { event.preventDefault(); });
 
+      function createMobileInput(win, doc, canvas, getModule) {
+        var form = doc.getElementById("pref-mobile-input-form");
+        var input = doc.getElementById("pref-mobile-input");
+        var FORM_KEY = { Tab: 0, ShiftTab: 1, Up: 2, Down: 3, Enter: 4 };
+        var composing = false;
+        var syncingFromGame = false;
+        var reopening = false;
+        var currentKind = "text";
+        var activeRect = null;
+        var canvasShiftY = 0;
+        var unfocusedInnerHeight = win.innerHeight || 0;
+        var lastInnerWidth = win.innerWidth || 0;
+        var lastSent = { value: "", anchor: 0, cursor: 0, composing: false };
+
+        function ccallModule(name, ret, types, args) {
+          var mod = getModule();
+          if (!mod || typeof mod.ccall !== "function" || mod.calledRun === false) { return undefined; }
+          if ("calledRun" in mod && typeof mod["_" + name] !== "function") { return undefined; }
+          return mod.ccall(name, ret, types, args);
+        }
+
+        function getSelection() {
+          var value = input.value || "";
+          var start = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+          var end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+          var backward = input.selectionDirection === "backward";
+          return { value: value, anchor: backward ? end : start, cursor: backward ? start : end };
+        }
+
+        function setSelection(anchor, cursor) {
+          var start = Math.min(anchor, cursor);
+          var end = Math.max(anchor, cursor);
+          var dir = anchor > cursor ? "backward" : "forward";
+          try { input.setSelectionRange(start, end, dir); } catch (e) {}
+        }
+
+        function applyAttrs(kind, enterKey, maxLength) {
+          currentKind = kind || "text";
+          var desiredType = currentKind === "password" ? "password" : "text";
+          if (input.type !== desiredType) { input.type = desiredType; }
+          if (currentKind === "password" || currentKind === "identifier") {
+            input.setAttribute("autocomplete", "off");
+            input.setAttribute("autocorrect", "off");
+            input.setAttribute("autocapitalize", "none");
+            input.spellcheck = false;
+          } else {
+            input.setAttribute("autocomplete", "on");
+            input.setAttribute("autocorrect", "on");
+            input.setAttribute("autocapitalize", "sentences");
+            input.spellcheck = true;
+          }
+          input.enterKeyHint = enterKey || "done";
+          if (maxLength > 0) {
+            input.maxLength = maxLength;
+          } else {
+            input.removeAttribute("maxlength");
+          }
+        }
+
+        function isKeyboardOpen() {
+          var vv = win.visualViewport;
+          var innerH = win.innerHeight || 0;
+          return Boolean((vv && innerH - vv.height >= 60) || (unfocusedInnerHeight - innerH >= 60));
+        }
+
+        function positionInput(rect) {
+          var vv = win.visualViewport;
+          var visibleTop = vv ? (vv.offsetTop || 0) : 0;
+          var visibleBottom = vv ? visibleTop + vv.height : (win.innerHeight || 0);
+          var maxTop = Math.max(visibleTop, visibleBottom - 20);
+          var maxLeft = Math.max(0, (win.innerWidth || 0) - 2);
+          var top = Math.max(visibleTop, Math.min(rect.top - canvasShiftY, maxTop));
+          var left = Math.max(0, Math.min(rect.left, maxLeft));
+          input.style.top = Math.round(top) + "px";
+          input.style.left = Math.round(left) + "px";
+        }
+
+        function toViewportRect(relLeft, relTop, width, height) {
+          var rect = canvas.getBoundingClientRect();
+          return {
+            left: rect.left + relLeft,
+            top: rect.top + canvasShiftY + relTop,
+            width: width,
+            height: height,
+          };
+        }
+
+        function updateViewportShift() {
+          if (doc.activeElement !== input || !activeRect) {
+            if (canvasShiftY !== 0) {
+              canvasShiftY = 0;
+              canvas.style.transform = "";
+            }
+            return;
+          }
+          var vv = win.visualViewport;
+          if (!vv) {
+            if (canvasShiftY !== 0) {
+              canvasShiftY = 0;
+              canvas.style.transform = "";
+            }
+            positionInput(activeRect);
+            return;
+          }
+          var innerH = win.innerHeight || 0;
+          var keyboardOverlay = (innerH - vv.height >= 60) || ((vv.offsetTop || 0) > 0)
+            || (unfocusedInnerHeight - innerH >= 60);
+          var shift = 0;
+          if (keyboardOverlay) {
+            var margin = 12;
+            var visibleTop = vv.offsetTop || 0;
+            var visibleBottom = visibleTop + vv.height;
+            var fieldBottom = activeRect.top + activeRect.height;
+            if (fieldBottom + margin > visibleBottom) {
+              var desired = fieldBottom + margin - visibleBottom;
+              var maxShift = Math.max(0, activeRect.top - (visibleTop + margin));
+              shift = Math.round(Math.min(desired, maxShift));
+            }
+          }
+          if (shift !== canvasShiftY) {
+            canvasShiftY = shift;
+            canvas.style.transform = shift ? "translateY(" + (-shift) + "px)" : "";
+          }
+          positionInput(activeRect);
+        }
+
+        function reportValue(isComposing, forceReport) {
+          var sel = getSelection();
+          var comp = Boolean(isComposing);
+          if (!forceReport && sel.value === lastSent.value && sel.anchor === lastSent.anchor
+              && sel.cursor === lastSent.cursor && comp === lastSent.composing) {
+            return;
+          }
+          lastSent = { value: sel.value, anchor: sel.anchor, cursor: sel.cursor, composing: comp };
+          ccallModule("pref_on_text_input", null, ["string", "number", "number", "number"],
+            [sel.value, sel.anchor, sel.cursor, comp ? 1 : 0]);
+        }
+
+        function sendFormKey(code) {
+          reportValue(false, false);
+          ccallModule("pref_on_form_key", null, ["number"], [code]);
+        }
+
+        function focusSafely() {
+          try {
+            input.focus({ preventScroll: true });
+          } catch (e) {
+            input.focus();
+          }
+        }
+
+        function resetUnfocusedHeight() {
+          var width = win.innerWidth || 0;
+          var height = win.innerHeight || 0;
+          if (doc.activeElement !== input || Math.abs(width - lastInnerWidth) > 50) {
+            unfocusedInnerHeight = height;
+          }
+          lastInnerWidth = width;
+        }
+
+        ["keydown", "keypress", "keyup"].forEach(function (type) {
+          win.addEventListener(type, function (event) {
+            if (event.target !== input) { return; }
+            if (type === "keydown") {
+              if (event.key === "Escape") {
+                input.blur();
+                return;
+              }
+              if (event.key === "Tab") {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                sendFormKey(event.shiftKey ? FORM_KEY.ShiftTab : FORM_KEY.Tab);
+                return;
+              }
+              if (event.key === "ArrowUp") {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                sendFormKey(FORM_KEY.Up);
+                return;
+              }
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                sendFormKey(FORM_KEY.Down);
+                return;
+              }
+              if (event.key === "Enter" && !event.isComposing && !composing && event.keyCode !== 229) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                sendFormKey(FORM_KEY.Enter);
+                return;
+              }
+            }
+            event.stopImmediatePropagation();
+          }, true);
+        });
+
+        input.addEventListener("input", function (event) {
+          if (syncingFromGame) { return; }
+          reportValue(composing || Boolean(event && event.isComposing), false);
+        });
+        input.addEventListener("compositionstart", function () { composing = true; });
+        input.addEventListener("compositionend", function () {
+          composing = false;
+          if (!syncingFromGame) { reportValue(false, true); }
+        });
+        ["copy", "cut"].forEach(function (type) {
+          input.addEventListener(type, function (event) {
+            if (currentKind === "password") { event.preventDefault(); }
+          });
+        });
+        form.addEventListener("submit", function (event) {
+          event.preventDefault();
+          composing = false;
+          sendFormKey(FORM_KEY.Enter);
+        });
+        doc.addEventListener("selectionchange", function () {
+          if (doc.activeElement === input && !syncingFromGame) { reportValue(composing, false); }
+        });
+        input.addEventListener("focus", function () {
+          if (reopening) { return; }
+          ccallModule("pref_on_mobile_input_focus", null, ["number"], [1]);
+          updateViewportShift();
+        });
+        input.addEventListener("blur", function () {
+          if (reopening) { return; }
+          if (composing) { reportValue(false, false); }
+          composing = false;
+          if (input.value !== "") {
+            syncingFromGame = true;
+            input.value = "";
+            syncingFromGame = false;
+          }
+          lastSent = { value: "", anchor: 0, cursor: 0, composing: false };
+          activeRect = null;
+          if (canvasShiftY !== 0) {
+            canvasShiftY = 0;
+            canvas.style.transform = "";
+          }
+          if (win.scrollX || win.scrollY) {
+            try { win.scrollTo(0, 0); } catch (e) {}
+          }
+          ccallModule("pref_on_mobile_input_focus", null, ["number"], [0]);
+        });
+        if (win.visualViewport && typeof win.visualViewport.addEventListener === "function") {
+          win.visualViewport.addEventListener("resize", function () {
+            resetUnfocusedHeight();
+            updateViewportShift();
+          });
+          win.visualViewport.addEventListener("scroll", updateViewportShift);
+        }
+        win.addEventListener("resize", function () {
+          resetUnfocusedHeight();
+          updateViewportShift();
+        });
+        win.addEventListener("orientationchange", function () {
+          unfocusedInnerHeight = win.innerHeight || 0;
+          lastInnerWidth = win.innerWidth || 0;
+          updateViewportShift();
+        });
+
+        function deactivate() {
+          activeRect = null;
+          composing = false;
+          if (input.value !== "") {
+            syncingFromGame = true;
+            input.value = "";
+            syncingFromGame = false;
+          }
+          lastSent = { value: "", anchor: 0, cursor: 0, composing: false };
+          if (canvasShiftY !== 0) {
+            canvasShiftY = 0;
+            canvas.style.transform = "";
+          }
+          if (doc.activeElement === input) { input.blur(); }
+        }
+
+        return {
+          handleCanvasTap: function (clientX, clientY) {
+            var rect = canvas.getBoundingClientRect();
+            var hit = ccallModule("pref_touch_text_field", "number", ["number", "number", "number", "number"],
+              [clientX - rect.left, clientY - rect.top, rect.width, rect.height]);
+            if (hit === 0 && doc.activeElement === input) { input.blur(); }
+          },
+          focusField: function (text, anchor, cursor, kind, enterKey, maxLength, relLeft, relTop, width, height) {
+            var wasFocused = doc.activeElement === input;
+            activeRect = toViewportRect(relLeft, relTop, width, height);
+            composing = false;
+            syncingFromGame = true;
+            applyAttrs(kind, enterKey, maxLength);
+            if (input.value !== text) { input.value = text; }
+            setSelection(anchor, cursor);
+            lastSent = { value: text, anchor: anchor, cursor: cursor, composing: false };
+            syncingFromGame = false;
+            positionInput(activeRect);
+            if (wasFocused && !isKeyboardOpen()) {
+              reopening = true;
+              input.blur();
+              focusSafely();
+              reopening = false;
+            } else if (!wasFocused) {
+              focusSafely();
+            }
+            updateViewportShift();
+          },
+          syncField: function (text, anchor, cursor, kind, enterKey, maxLength, relLeft, relTop, width, height, force) {
+            if (doc.activeElement !== input) { return; }
+            activeRect = toViewportRect(relLeft, relTop, width, height);
+            applyAttrs(kind, enterKey, maxLength);
+            if (force || !composing) {
+              if (force) { composing = false; }
+              var cur = getSelection();
+              if (cur.value !== text || cur.anchor !== anchor || cur.cursor !== cursor) {
+                syncingFromGame = true;
+                if (input.value !== text) { input.value = text; }
+                setSelection(anchor, cursor);
+                lastSent = { value: text, anchor: anchor, cursor: cursor, composing: false };
+                syncingFromGame = false;
+              }
+            }
+            updateViewportShift();
+          },
+          blur: deactivate,
+          deactivate: deactivate,
+        };
+      }
+      var prefMobileInput = createMobileInput(
+        window, document, document.getElementById("canvas"), function () { return Module; });
+      window.prefMobileInput = prefMobileInput;
+
       // A package of files made by Emscripten's file packager, put into the file system of the running game
       function loadPackage(url) {
         return import(url).then(function (loader) {
@@ -604,7 +979,11 @@
           var canvas = document.getElementById("canvas");
           let activeTouchId = null;
           let hoverClearHandle = null;
+          let touchStartX = 0;
+          let touchStartY = 0;
+          let touchMoved = false;
           const hoverClearDelayMs = 125;
+          const tapMoveLimitPx = 12;
 
           function emitMouse(type, touch) {
             canvas.dispatchEvent(new MouseEvent(type, {
@@ -648,20 +1027,36 @@
               }
               if (activeTouchId !== null || event.changedTouches.length === 0) { return; }
               activeTouchId = event.changedTouches[0].identifier;
+              touchStartX = event.changedTouches[0].clientX;
+              touchStartY = event.changedTouches[0].clientY;
+              touchMoved = false;
             }
 
             const touch = activeTouch(event.changedTouches);
             if (!touch) {
-              if (event.type === "touchcancel") { activeTouchId = null; }
+              if (event.type === "touchcancel") {
+                activeTouchId = null;
+                touchMoved = false;
+              }
               return;
+            }
+
+            if (event.type === "touchmove" && !touchMoved
+                && Math.hypot(touch.clientX - touchStartX, touch.clientY - touchStartY) > tapMoveLimitPx) {
+              touchMoved = true;
             }
 
             emitMouse("mousemove", touch);
             if (event.type === "touchstart") { emitMouse("mousedown", touch); }
             if (event.type === "touchend" || event.type === "touchcancel") {
+              const wasTap = event.type === "touchend" && !touchMoved;
               emitMouse("mouseup", touch);
               scheduleHoverClear();
               activeTouchId = null;
+              touchMoved = false;
+              event.preventDefault();
+              if (wasTap) { prefMobileInput.handleCanvasTap(touch.clientX, touch.clientY); }
+              return;
             }
             event.preventDefault();
           }

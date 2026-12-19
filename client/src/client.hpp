@@ -52,7 +52,6 @@ inline constexpr auto MicOffIcon = "";
 inline constexpr auto VoiceOnIcon = "";
 inline constexpr auto VoiceOffIcon = "";
 inline constexpr auto VoiceVolumeIcon = "\uf1de"; // sliders
-inline constexpr auto KeyboardIcon = "";
 inline constexpr auto AbandonGameIcon = "\uf52b"; // door-open: the toolbar's last button during a game
 inline constexpr auto PauseIcon = ""; // pause and resume the game
 inline constexpr auto ClockIcon = "\uf017"; // clock: the time of day
@@ -644,7 +643,6 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarExitFullscreen, "Exit fullscreen", "Вийти з повноекранного режиму", "Выйти из полноэкранного режима") \
     PREF_X(ToolbarBrowserFullscreen, "Exit fullscreen in the browser", "Вийдіть з повноекранного режиму в браузері", "Выйдите из полноэкранного режима в браузере") \
     PREF_X(ToolbarSettings, "Settings", "Налаштування", "Настройки") \
-    PREF_X(ToolbarKeyboard, "On-screen keyboard", "Екранна клавіатура", "Экранная клавиатура") \
     PREF_X(ToolbarScoreboard, "Scoreboard", "Таблиця результатів", "Таблица результатов") \
     PREF_X(ToolbarScoreSheet, "Score sheet", "Пулька", "Пулька") \
     PREF_X(ToolbarPhrasesAndMessages, "Phrases and messages", "Фрази та повідомлення", "Фразы и сообщения") \

@@ -1029,10 +1029,6 @@ struct SettingsMenu {
     r::Rectangle windowBox{};
 };
 
-struct VirtualKeyboard {
-    bool isVisible{};
-};
-
 struct ScoreSheetMenu {
     ScoreSheet score;
     ScoreSheet lastDealScore;
@@ -1210,6 +1206,7 @@ struct InitialDealAnimation {
     double startedAt{};
 };
 
+enum class WindowId : std::uint8_t;
 struct TextField;
 
 // A key that the player has pressed, as the browser has told it (`onKeyDown`, `onKeyPress`), in the order it came:
@@ -1225,6 +1222,7 @@ struct KeyInput {
         End,
         SelectAll,
         Cut, // the clipboard has taken the selection
+        Replace, // full-state update from native browser text input (`text`, `selStart`, `selEnd`)
         // the keys of the form, which a field doesn't take: the next field, the previous one, send it
         Tab,
         ShiftTab,
@@ -1244,7 +1242,33 @@ struct KeyInput {
     char32_t codepoint{};
     Span span = Span::Character;
     bool extend{}; // Shift held while moving the cursor
-    const TextField* target{}; // a cut or paste belongs to the field that had the keys when it came
+    const TextField* target{}; // a cut, paste, or mobile edit belongs to the field that had the keys when it came
+    std::string text{};
+    std::size_t selStart{};
+    std::size_t selEnd{};
+    bool isComposing{};
+};
+
+enum class TextFieldKind : std::uint8_t {
+    Text,
+    Identifier,
+    Password,
+};
+
+enum class EnterKeyKind : std::uint8_t {
+    Done,
+    Go,
+    Next,
+    Search,
+    Send,
+};
+
+struct TextFieldMeta {
+    WindowId window{};
+    TextFieldKind kind = TextFieldKind::Text;
+    EnterKeyKind enterKey = EnterKeyKind::Done;
+    std::size_t maxLength{};
+    bool isEditable = true;
 };
 
 [[nodiscard]] constexpr auto isFormKey(const KeyInput::Kind kind) noexcept -> bool
@@ -1299,6 +1323,26 @@ struct KeyInputs {
     // The field's character rule for keys still queued when the browser asks for the selection (`selectedText`).
     // Empty when the field is a password or has handed the keys back to its form.
     std::function<bool(std::string_view, std::string_view, char32_t)> copyRule;
+
+    struct DrawnField {
+        TextFieldMeta meta;
+        r::Rectangle rect{};
+        TextField* field{};
+    };
+    struct KeepKeyboardRect {
+        WindowId window{};
+        r::Rectangle rect{};
+    };
+    struct PendingTouch {
+        const TextField* field{};
+        r::Vector2 virtualPos{};
+    };
+    std::vector<DrawnField> drawnFields;
+    std::vector<KeepKeyboardRect> keepKeyboardRects;
+    PendingTouch pendingTouch;
+    bool isMobileInputActive{};
+    const TextField* lastSyncedField{};
+    std::string textAfterEdit;
 };
 
 // The terms of use and messages from the administrators share a small subset of Markdown. Keep the layout in
@@ -2094,8 +2138,8 @@ struct PracticeReplay {
 // The windows of the client, which are stacked (`WindowStack`) and drawn over the scene from one table
 // (`windowTable`)
 enum class WindowId : std::uint8_t {
-    Login, // with the virtual keyboard under it
-    SignUp, // its terms of use first, then its fields, with the virtual keyboard under them
+    Login,
+    SignUp, // its terms of use first, then its fields
     LoginTerms, // the terms of use at a login of a user who hasn't accepted them yet
     RemoveFriend, // confirmation opened from the friends panel
     ScoreSheet,
@@ -2534,7 +2578,6 @@ struct Context {
     bool visiblePassGameTalonLanded = false;
     GameLang lang{};
     SettingsMenu settingsMenu;
-    VirtualKeyboard virtualKeyboard;
     KeyInputs keyInputs;
     ScoreSheetMenu scoreSheet;
     PhrasesMenu phrasesMenu;
@@ -2818,8 +2861,8 @@ auto raiseWindow(const WindowId id) -> void
 [[nodiscard]] auto isSceneKeyPressed(const int key) -> bool
 { return ctx().windows.areSceneKeysFree and r::Keyboard::IsKeyPressed(key); }
 
-// The window has drawn this (of several, e.g., the login and the virtual keyboard under it): the mouse over it is
-// over the window in the next frame
+// The window has drawn this (of several, e.g., the login and its switch button): the mouse over it is over the window
+// in the next frame
 auto addWindowRect(const WindowId id, const r::Rectangle& rect) -> void
 { ctx().windows.rects[windowIndex(id)].push_back(rect); }
 
@@ -8731,6 +8774,7 @@ auto drawAgreements(const float reservedTop) -> float
 // The eye beside a password, with its tooltip
 auto drawPasswordToggle(const WindowId id, const r::Rectangle rec, bool& isShown) -> void
 {
+    ctx().keyInputs.keepKeyboardRects.push_back({id, rec});
     const auto isHovered = ownsMouse(id) and r::Mouse::GetPosition().CheckCollision(rec);
     if (isHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { toggleControl(isShown); }
     const auto state = isHovered ? (r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON) ? STATE_PRESSED : STATE_FOCUSED)
@@ -8757,10 +8801,14 @@ inline constexpr auto LoginWindowShiftY = (LoginSwitchButtonGap + LoginSwitchBut
 // The frames of the game, a second: as many as the display shows while a text field has the focus (`endKeyInputFrame`)
 inline constexpr auto FramesPerSecond = 30;
 
-auto pushKeyInput(const KeyInput input) -> void
+auto pushKeyInput(KeyInput input) -> void
 {
     auto& queue = ctx().keyInputs.queue;
-    if (std::size(queue) < KeyInputs::MaxSize) { queue.push_back(input); }
+    if (std::size(queue) < KeyInputs::MaxSize) {
+        queue.push_back(std::move(input));
+    } else {
+        std::ranges::fill(input.text, '\0');
+    }
 }
 
 // Use the browser's clipboard events: the system's shortcuts (Ctrl or Cmd+C/X/V, Shift+Insert) and its menus work
@@ -8885,6 +8933,55 @@ auto onKeyPress(
     return codepoint < 0x10000 ? 3 : 4;
 }
 
+[[nodiscard]] constexpr auto utf8SequenceSize(const char leadByte) noexcept -> std::size_t
+{
+    const auto lead = static_cast<unsigned char>(leadByte);
+    if (lead >= 0xF0u) { return 4uz; }
+    if (lead >= 0xE0u) { return 3uz; }
+    if (lead >= 0xC0u) { return 2uz; }
+    return 1uz;
+}
+
+[[nodiscard]] constexpr auto utf8OffsetToUtf16(const std::string_view text, std::size_t byteOffset) noexcept
+    -> std::size_t
+{
+    byteOffset = std::min(byteOffset, std::size(text));
+    auto utf16 = 0uz;
+    for (auto i = 0uz; i < byteOffset;) {
+        const auto size = utf8SequenceSize(text[i]);
+        i = std::min(i + size, std::size(text));
+        utf16 += size == 4uz ? 2uz : 1uz;
+    }
+    return utf16;
+}
+
+[[nodiscard]] constexpr auto utf16OffsetToUtf8(const std::string_view text, const std::size_t utf16Offset) noexcept
+    -> std::size_t
+{
+    auto utf16 = 0uz;
+    auto i = 0uz;
+    while (i < std::size(text) and utf16 < utf16Offset) {
+        const auto size = utf8SequenceSize(text[i]);
+        const auto units = size == 4uz ? 2uz : 1uz;
+        if (utf16 + units > utf16Offset) { break; }
+        i = std::min(i + size, std::size(text));
+        utf16 += units;
+    }
+    return i;
+}
+
+auto wipeKeyInput(KeyInput& input) noexcept -> void
+{
+    std::ranges::fill(input.text, '\0');
+    input.text.clear();
+}
+
+auto clearKeyInputQueue(std::deque<KeyInput>& queue) noexcept -> void
+{
+    for (auto& input : queue) { wipeKeyInput(input); }
+    queue.clear();
+}
+
 // where the character before `at` starts
 [[nodiscard]] constexpr auto previousCharacter(const std::string_view text, std::size_t at) noexcept -> std::size_t
 {
@@ -8994,6 +9091,77 @@ auto applyTextKey(TextField& field, const KeyInput& input, const bool isPassword
         field.anchor = 0;
         field.cursor = std::size(text);
         break;
+    case Replace: {
+        const auto oldText = std::string_view{text};
+        const auto rawText = std::string_view{input.text};
+        const auto rawAnchor = utf16OffsetToUtf8(rawText, input.selStart);
+        const auto rawCursor = utf16OffsetToUtf8(rawText, input.selEnd);
+        if (rawText == oldText) {
+            field.anchor = rawAnchor;
+            field.cursor = rawCursor;
+            return false;
+        }
+        const auto minSize = std::min(std::size(oldText), std::size(rawText));
+        auto prefix = 0uz;
+        while (prefix < minSize and oldText[prefix] == rawText[prefix]) { ++prefix; }
+        while (
+            prefix > 0
+            and ((prefix < std::size(oldText) and isUtf8Continuation(oldText[prefix])) or (prefix < std::size(rawText) and isUtf8Continuation(rawText[prefix])))) {
+            --prefix;
+        }
+        auto suffix = 0uz;
+        const auto maxSuffix = minSize - prefix;
+        while (suffix < maxSuffix
+               and oldText[std::size(oldText) - 1 - suffix] == rawText[std::size(rawText) - 1 - suffix]) {
+            ++suffix;
+        }
+        while (
+            suffix > 0
+            and (isUtf8Continuation(oldText[std::size(oldText) - suffix]) or isUtf8Continuation(rawText[std::size(rawText) - suffix]))) {
+            --suffix;
+        }
+        const auto before = oldText.substr(0, prefix);
+        const auto after = oldText.substr(std::size(oldText) - suffix);
+        const auto insertedStart = prefix;
+        const auto insertedEnd = std::size(rawText) - suffix;
+        const auto inserted = rawText.substr(insertedStart, insertedEnd - insertedStart);
+        auto built = std::string{before};
+        auto mappedAnchor = rawAnchor <= insertedStart ? std::optional{rawAnchor} : std::nullopt;
+        auto mappedCursor = rawCursor <= insertedStart ? std::optional{rawCursor} : std::nullopt;
+        auto acceptedCount = 0uz;
+        for (auto at = 0uz; at < std::size(inserted);) {
+            const auto rawPos = insertedStart + at;
+            if (not mappedAnchor and rawPos >= rawAnchor) { mappedAnchor = std::size(built); }
+            if (not mappedCursor and rawPos >= rawCursor) { mappedCursor = std::size(built); }
+            auto size = 0;
+            const auto codepoint = static_cast<char32_t>(GetCodepointNext(std::data(inserted) + at, &size));
+            at += static_cast<std::size_t>(std::max(size, 1));
+            if (codepoint == U'\r' or codepoint == U'\n' or codepoint == U'\t') { continue; }
+            if (not isAllowed(built, after, codepoint)) { continue; }
+            auto encodedSize = 0;
+            const auto* const encoded = CodepointToUTF8(static_cast<int>(codepoint), &encodedSize);
+            built.append(encoded, static_cast<std::size_t>(encodedSize));
+            ++acceptedCount;
+        }
+        if (not std::empty(inserted) and acceptedCount == 0 and prefix + suffix < std::size(oldText)) {
+            if (isPassword) { std::ranges::fill(built, '\0'); }
+            return false;
+        }
+        if (not mappedAnchor) {
+            mappedAnchor = rawAnchor >= insertedEnd ? std::size(built) + (rawAnchor - insertedEnd) : std::size(built);
+        }
+        if (not mappedCursor) {
+            mappedCursor = rawCursor >= insertedEnd ? std::size(built) + (rawCursor - insertedEnd) : std::size(built);
+        }
+        auto newText = built + std::string{after};
+        if (isPassword) { std::ranges::fill(built, '\0'); }
+        const auto changed = newText != text;
+        if (isPassword) { std::ranges::fill(text, '\0'); }
+        text = std::move(newText);
+        field.anchor = *mappedAnchor;
+        field.cursor = *mappedCursor;
+        return changed;
+    }
     case Tab:
     case ShiftTab:
     case Up:
@@ -9044,9 +9212,12 @@ struct TextEdit {
     field.anchor = std::size(fitText(field.text, field.anchor));
     auto edit = TextEdit{};
     while (not std::empty(inputs.queue)) {
-        const auto input = inputs.queue.front();
+        auto input = std::move(inputs.queue.front());
         inputs.queue.pop_front();
-        if (input.target and input.target != &field) { continue; }
+        if (input.target and input.target != &field) {
+            wipeKeyInput(input);
+            continue;
+        }
         if (isFormKey(input.kind)) {
             inputs.isKept = true;
             edit.formKey = input.kind;
@@ -9054,12 +9225,15 @@ struct TextEdit {
         }
         field.typedAt = now;
         if (applyTextKey(field, input, isPassword, isAllowed)) { edit.isChanged = true; }
+        wipeKeyInput(input);
     }
     if (isPassword or edit.formKey) {
         inputs.copyRule = {};
     } else {
         inputs.copyRule = isAllowed;
     }
+    std::ranges::fill(inputs.textAfterEdit, '\0');
+    inputs.textAfterEdit = field.text;
     return edit;
 }
 
@@ -9069,14 +9243,191 @@ struct TextEdit {
 {
     auto& inputs = ctx().keyInputs;
     while (not std::empty(inputs.queue)) {
-        const auto input = inputs.queue.front();
+        auto input = std::move(inputs.queue.front());
         inputs.queue.pop_front();
-        if (isFormKey(input.kind)) {
+        const auto kind = input.kind;
+        wipeKeyInput(input);
+        if (isFormKey(kind)) {
             inputs.isKept = true;
-            return input.kind;
+            return kind;
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] auto cssToVirtualPos(const float cssX, const float cssY, const float canvasCssW, const float canvasCssH)
+    -> std::optional<r::Vector2>
+{
+    if (canvasCssW <= 0.f
+        or canvasCssH <= 0.f
+        or ctx().scale <= 0.f
+        or ctx().windowWidth <= 0
+        or ctx().windowHeight <= 0) {
+        return std::nullopt;
+    }
+    const auto fbX = cssX * (static_cast<float>(ctx().windowWidth) / canvasCssW);
+    const auto fbY = cssY * (static_cast<float>(ctx().windowHeight) / canvasCssH);
+    return r::Vector2{(fbX - ctx().offsetX) / ctx().scale, (fbY - ctx().offsetY) / ctx().scale};
+}
+
+[[nodiscard]] auto virtualRectToCss(const r::Rectangle& rect, const float canvasCssW, const float canvasCssH)
+    -> r::Rectangle
+{
+    if (canvasCssW <= 0.f or canvasCssH <= 0.f or ctx().windowWidth <= 0 or ctx().windowHeight <= 0) { return {}; }
+    const auto pxToCssX = canvasCssW / static_cast<float>(ctx().windowWidth);
+    const auto pxToCssY = canvasCssH / static_cast<float>(ctx().windowHeight);
+    return {
+        (rect.x * ctx().scale + ctx().offsetX) * pxToCssX,
+        (rect.y * ctx().scale + ctx().offsetY) * pxToCssY,
+        rect.width * ctx().scale * pxToCssX,
+        rect.height * ctx().scale * pxToCssY};
+}
+
+[[nodiscard]] constexpr auto textFieldKindName(const TextFieldKind kind) noexcept -> const char*
+{
+    switch (kind) {
+    case TextFieldKind::Text: return "text";
+    case TextFieldKind::Identifier: return "identifier";
+    case TextFieldKind::Password: break;
+    }
+    return "password";
+}
+
+[[nodiscard]] constexpr auto enterKeyKindName(const EnterKeyKind kind) noexcept -> const char*
+{
+    switch (kind) {
+    case EnterKeyKind::Done: return "done";
+    case EnterKeyKind::Go: return "go";
+    case EnterKeyKind::Next: return "next";
+    case EnterKeyKind::Search: return "search";
+    case EnterKeyKind::Send: break;
+    }
+    return "send";
+}
+
+auto callMobileInputField(
+    const TextField& field,
+    const TextFieldMeta& meta,
+    const r::Rectangle& rect,
+    const float canvasCssW,
+    const float canvasCssH,
+    const bool focus,
+    const bool force) -> void
+{
+    const auto cssRect = virtualRectToCss(rect, canvasCssW, canvasCssH);
+    const auto anchorUtf16 = static_cast<int>(utf8OffsetToUtf16(field.text, field.anchor));
+    const auto cursorUtf16 = static_cast<int>(utf8OffsetToUtf16(field.text, field.cursor));
+    const auto* const kind = textFieldKindName(meta.kind);
+    const auto* const enterKey = enterKeyKindName(meta.enterKey);
+    const auto maxLength = static_cast<int>(meta.maxLength);
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    if (focus) {
+        EM_ASM(
+            {
+                window.prefMobileInput?.focusField(
+                    UTF8ToString($0), $1, $2, UTF8ToString($3), UTF8ToString($4), $5, $6, $7, $8, $9);
+            },
+            field.text.c_str(),
+            anchorUtf16,
+            cursorUtf16,
+            kind,
+            enterKey,
+            maxLength,
+            cssRect.x,
+            cssRect.y,
+            cssRect.width,
+            cssRect.height);
+    } else {
+        EM_ASM(
+            {
+                window.prefMobileInput?.syncField(
+                    UTF8ToString($0), $1, $2, UTF8ToString($3), UTF8ToString($4), $5, $6, $7, $8, $9, $10 !== 0);
+            },
+            field.text.c_str(),
+            anchorUtf16,
+            cursorUtf16,
+            kind,
+            enterKey,
+            maxLength,
+            cssRect.x,
+            cssRect.y,
+            cssRect.width,
+            cssRect.height,
+            force ? 1 : 0);
+    }
+#pragma GCC diagnostic pop
+    // clang-format on
+}
+
+[[nodiscard]] auto windowUnderMouse(const r::Vector2& mouse) -> std::optional<WindowId>;
+
+[[nodiscard]] auto onTouchTextField(const float cssX, const float cssY, const float canvasCssW, const float canvasCssH)
+    -> int
+{
+    const auto virtualPos = cssToVirtualPos(cssX, cssY, canvasCssW, canvasCssH);
+    if (not virtualPos) { return 0; }
+    const auto topWindow = windowUnderMouse(*virtualPos);
+    if (not topWindow) { return 0; }
+    auto& inputs = ctx().keyInputs;
+    for (const auto& entry : inputs.drawnFields) {
+        if (entry.meta.window == *topWindow and entry.meta.isEditable and virtualPos->CheckCollision(entry.rect)) {
+            raiseWindow(*topWindow);
+            inputs.pendingTouch = {entry.field, *virtualPos};
+            callMobileInputField(*entry.field, entry.meta, entry.rect, canvasCssW, canvasCssH, true, false);
+            return 1;
+        }
+    }
+    for (const auto& entry : inputs.keepKeyboardRects) {
+        if (entry.window == *topWindow and virtualPos->CheckCollision(entry.rect)) { return 2; }
+    }
+    return 0;
+}
+
+auto onMobileTextInput(
+    const std::string_view text, const int anchorUtf16, const int cursorUtf16, const bool isComposing) -> void
+{
+    auto& inputs = ctx().keyInputs;
+    const auto* const target = inputs.pendingTouch.field ? inputs.pendingTouch.field : inputs.wasFocused;
+    if (target == nullptr) { return; }
+    const auto anchor = static_cast<std::size_t>(std::max(anchorUtf16, 0));
+    const auto cursor = static_cast<std::size_t>(std::max(cursorUtf16, 0));
+    if (not std::empty(inputs.queue)
+        and inputs.queue.back().kind == KeyInput::Kind::Replace
+        and inputs.queue.back().target == target) {
+        auto& back = inputs.queue.back();
+        std::ranges::fill(back.text, '\0');
+        back.text.assign(text);
+        back.selStart = anchor;
+        back.selEnd = cursor;
+        back.isComposing = isComposing;
+        return;
+    }
+    pushKeyInput({
+        .kind = KeyInput::Kind::Replace,
+        .target = target,
+        .text = std::string{text},
+        .selStart = anchor,
+        .selEnd = cursor,
+        .isComposing = isComposing,
+    });
+}
+
+auto onMobileFormKey(const int kindCode) -> void
+{
+    using enum KeyInput::Kind;
+    const auto kind = std::invoke([&] -> std::optional<KeyInput::Kind> {
+        switch (kindCode) {
+        case 0: return Tab;
+        case 1: return ShiftTab;
+        case 2: return Up;
+        case 3: return Down;
+        case 4: return Enter;
+        default: return std::nullopt;
+        }
+    });
+    if (kind) { pushKeyInput({.kind = *kind}); }
 }
 
 // At the end of a frame: the keys that no field has taken are gone. While a field has the focus, the frames follow the
@@ -9084,7 +9435,8 @@ struct TextEdit {
 auto endKeyInputFrame() -> void
 {
     auto& inputs = ctx().keyInputs;
-    if (not std::exchange(inputs.isKept, false)) { inputs.queue.clear(); }
+    const auto touchedField = std::exchange(inputs.pendingTouch, {}).field;
+    if (not std::exchange(inputs.isKept, false)) { clearKeyInputQueue(inputs.queue); }
     const auto wasFocused = inputs.wasFocused != nullptr;
     inputs.wasFocused = std::exchange(inputs.focused, nullptr);
     inputs.wasFocusedHidden = std::exchange(inputs.isFocusedHidden, false);
@@ -9095,6 +9447,38 @@ auto endKeyInputFrame() -> void
             emscripten_set_main_loop_timing(EM_TIMING_SETTIMEOUT, 1000 / FramesPerSecond);
         }
     }
+    if (inputs.isMobileInputActive) {
+        const auto it = std::ranges::find_if(inputs.drawnFields, [&](const KeyInputs::DrawnField& entry) {
+            return entry.field == inputs.wasFocused and entry.meta.isEditable;
+        });
+        auto canvasCssW = 0.0;
+        auto canvasCssH = 0.0;
+        if (it == std::end(inputs.drawnFields)
+            or emscripten_get_element_css_size("#canvas", &canvasCssW, &canvasCssH) != EMSCRIPTEN_RESULT_SUCCESS) {
+            inputs.lastSyncedField = nullptr;
+            inputs.isMobileInputActive = false;
+            EM_ASM({
+                if (window.prefMobileInput) { window.prefMobileInput.deactivate(); }
+            });
+        } else {
+            const auto force = inputs.lastSyncedField != inputs.wasFocused
+                or touchedField == inputs.wasFocused
+                or it->field->text != inputs.textAfterEdit;
+            callMobileInputField(
+                *it->field,
+                it->meta,
+                it->rect,
+                static_cast<float>(canvasCssW),
+                static_cast<float>(canvasCssH),
+                false,
+                force);
+            inputs.lastSyncedField = inputs.wasFocused;
+        }
+    } else {
+        inputs.lastSyncedField = nullptr;
+    }
+    std::ranges::fill(inputs.textAfterEdit, '\0');
+    inputs.textAfterEdit.clear();
 }
 
 // The rules of the fields, given the text before and after the selection. Passwords and friend searches take
@@ -9127,97 +9511,6 @@ auto endKeyInputFrame() -> void
     return isNameSeparator(c)
         and not isNameSeparator(before.back())
         and (std::empty(after) or not isNameSeparator(after.front()));
-}
-
-// The keys of the login and the sign-up screens, for those without a keyboard: all the printable ASCII, laid out as an
-// ANSI keyboard. The caps lock stays on until pressed again and changes the letters only; the shift (either of the two)
-// changes every key and is off again after the next character or Tab. What is pressed goes to the field that has the
-// focus as the keys of a real keyboard do (`pushKeyInput`), the Tab and the Enter to its form. It is a part of the
-// window `id` (the login, the sign-up), drawn with it.
-auto drawVirtualKeyboard(const WindowId id, const float startY) -> void
-{
-    static constexpr auto keyW = 100.f;
-    static constexpr auto keyH = 80.f;
-    static constexpr auto keyGap = BorderMargin / 5.f;
-    static constexpr auto keyStep = keyW + keyGap;
-    // the width of a key that takes the place of `steps` keys
-    static constexpr auto wideKeyW = [](const float steps) { return keyStep * steps - keyGap; };
-    // the top row: 13 keys and the erase, as wide as two
-    static constexpr auto keyboardWidth = keyStep * 15.f - keyGap;
-    static constexpr auto startX = VirtualW * 0.5f - keyboardWidth * 0.5f;
-    struct Row {
-        std::string_view keys;
-        std::string_view shiftedKeys;
-        float offset; // where the first character starts, in keys: the Tab, the caps lock and the shift are before it
-    };
-    static constexpr auto rows = std::array{
-        Row{"`1234567890-="sv, "~!@#$%^&*()_+"sv, 0.f},
-        Row{"qwertyuiop[]\\"sv, "QWERTYUIOP{}|"sv, 1.5f},
-        Row{"asdfghjkl;'"sv, "ASDFGHJKL:\""sv, 1.75f},
-        Row{"zxcvbnm,./"sv, "ZXCVBNM<>?"sv, 2.25f},
-    };
-    static_assert(
-        std::ranges::all_of(rows, [](const Row& row) { return std::size(row.keys) == std::size(row.shiftedKeys); }));
-    static auto isCapsLockOn = false;
-    static auto isShiftOn = false;
-    const auto drawKey = [](const float x, const float y, const float w, const char* text) {
-        return drawRoundedButton({x, y, w, keyH}, text, UiSound::Press);
-    };
-    const auto drawToggleKey = [](const float x, const float y, const float w, const char* text, bool& isOn) {
-        if (withGuiState(STATE_PRESSED, isOn, [&] { return drawRoundedButtonInput({x, y, w, keyH}, text); })) {
-            toggleControl(isOn);
-        }
-    };
-    const auto type = [&](const char ch) {
-        pushKeyInput({.kind = KeyInput::Kind::Character, .codepoint = static_cast<char32_t>(ch)});
-        isShiftOn = false;
-    };
-    auto y = startY;
-    for (const auto [i, row] : rows | rv::enumerate) {
-        auto x = startX + keyStep * row.offset;
-        for (const auto [j, key] : row.keys | rv::enumerate) {
-            const auto isLetter = isAsciiLetter(key);
-            const auto isShifted = isLetter ? isCapsLockOn != isShiftOn : isShiftOn;
-            const auto ch = isShifted ? row.shiftedKeys[static_cast<std::size_t>(j)] : key;
-            // the last key of the second row reaches the end of the erase above it
-            const auto isLastOfSecondRow = i == 1 and static_cast<std::size_t>(j) + 1 == std::size(row.keys);
-            const auto w = isLastOfSecondRow ? startX + keyboardWidth - x : keyW;
-            const auto label = std::string(1, ch);
-            if (drawKey(x, y, w, label.c_str())) { type(ch); }
-            x += keyStep;
-        }
-        // the keys after the characters reach the right edge
-        const auto restW = startX + keyboardWidth - x;
-        switch (i) {
-        case 0:
-            if (drawKey(x, y, restW, "⌫")) { pushKeyInput({.kind = KeyInput::Kind::Backspace}); }
-            break;
-        case 1:
-            if (drawKey(startX, y, wideKeyW(row.offset), "↹")) {
-                pushKeyInput(
-                    {.kind = std::exchange(isShiftOn, false) ? KeyInput::Kind::ShiftTab : KeyInput::Kind::Tab});
-            }
-            break;
-        case 2:
-            drawToggleKey(startX, y, wideKeyW(row.offset), "⇪", isCapsLockOn);
-            // Enter sounds once, when the form accepts it, as on a physical keyboard.
-            if (drawRoundedButtonInput({x, y, restW, keyH}, "⏎")) { pushKeyInput({.kind = KeyInput::Kind::Enter}); }
-            break;
-        case 3:
-            drawToggleKey(startX, y, wideKeyW(row.offset), "⇧", isShiftOn);
-            drawToggleKey(x, y, restW, "⇧", isShiftOn);
-            break;
-        default: break;
-        }
-        y += keyH + keyGap;
-    }
-    // the space, in the middle: from the middle of `x` to two thirds of `.`
-    const auto keyX
-        = [&](const std::size_t index) { return startX + keyStep * (rows[3].offset + static_cast<float>(index)); };
-    const auto spaceX = keyX(rows[3].keys.find('x')) + keyW * 0.5f;
-    const auto spaceEndX = keyX(rows[3].keys.find('.')) + keyW * 2.f / 3.f;
-    if (drawKey(spaceX, y, spaceEndX - spaceX, "␣")) { type(' '); }
-    addWindowRect(id, {startX, startY, keyboardWidth, y + keyH - startY});
 }
 
 // name, password, the hint and the button (Enter); under the password as much room as under the fields of the sign-up
@@ -9418,9 +9711,14 @@ auto drawLoginHint(
 // cursor in sight. The active field highlights the part of its selection in sight. A click places the cursor and
 // clears the selection, or extends it from its anchor with Shift. The cursor blinks, but not while the player types.
 auto drawInputField(
-    const r::Rectangle& rect, TextField& field, const bool isHidden, const bool isActive, const GameText placeholder)
-    -> void
+    const r::Rectangle& rect,
+    TextField& field,
+    const bool isHidden,
+    const bool isActive,
+    const GameText placeholder,
+    const TextFieldMeta& meta) -> void
 {
+    ctx().keyInputs.drawnFields.push_back({meta, rect, &field});
     static constexpr auto pad = layout::Pad;
     static constexpr auto cursorW = 4.f;
     const auto& font = ctx().fontS;
@@ -9471,13 +9769,16 @@ auto drawInputField(
     const auto textHeight = font.MeasureText("Ag", fontSize, FontSpacing).y;
     const auto pos = r::Vector2{rect.x + textPad, rect.y + (rect.height - textHeight) * 0.5f};
     const auto now = ctx().window.GetTime();
-    if (isActive and isHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
+    const auto isTouchClick = ctx().keyInputs.pendingTouch.field == &field;
+    if (isActive and ((isHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) or isTouchClick)) {
+        const auto clickX = isTouchClick ? ctx().keyInputs.pendingTouch.virtualPos.x : mousePos.x;
         // between the two characters nearest to the click
         cursor = first;
-        while (cursor < last and pos.x + widthOf(first, cursor + 1) - widthOf(cursor, cursor + 1) * 0.5f < mousePos.x) {
+        while (cursor < last and pos.x + widthOf(first, cursor + 1) - widthOf(cursor, cursor + 1) * 0.5f < clickX) {
             ++cursor;
         }
-        const auto extend = r::Keyboard::IsKeyDown(KEY_LEFT_SHIFT) or r::Keyboard::IsKeyDown(KEY_RIGHT_SHIFT);
+        const auto extend
+            = not isTouchClick and (r::Keyboard::IsKeyDown(KEY_LEFT_SHIFT) or r::Keyboard::IsKeyDown(KEY_RIGHT_SHIFT));
         field.moveCursor(starts[cursor], extend);
         field.typedAt = now;
     }
@@ -9575,7 +9876,6 @@ auto drawLoginScreen() -> void
         textInputBox.width - pad * 2.f,
         buttonH};
     const auto switchButton = loginSwitchButtonRect(textInputBox);
-    const auto keyboardStartY = switchButton.y + switchButton.height + LoginSwitchButtonGap;
 
     static bool passwordViewActive = false;
     // the name is typed first, as when the game is opened: the click that led to the sign-up took it out of the field
@@ -9627,10 +9927,12 @@ auto drawLoginScreen() -> void
             isEditing = false;
         }
     }
-    // a click on the virtual keyboard doesn't take the field out of the edit mode
-    if (ctx().virtualKeyboard.isVisible) {
+    if (ctx().keyInputs.pendingTouch.field == &loginField) {
+        activeField = LoginInputField::login;
         isEditing = true;
-        drawVirtualKeyboard(WindowId::Login, keyboardStartY);
+    } else if (ctx().keyInputs.pendingTouch.field == &passwordField) {
+        activeField = LoginInputField::password;
+        isEditing = true;
     }
     // what is sent stays as it is until the answer
     const auto formKey = std::invoke([&] -> std::optional<KeyInput::Kind> {
@@ -9641,9 +9943,16 @@ auto drawLoginScreen() -> void
         }
         return editTextField(passwordField, true, asciiCharacters(MaxPasswordLength)).formKey;
     });
-    // of the two fields, the other one (Tab of the virtual keyboard or of the real one)
+    // of the two fields, the other one
     if (formKey == KeyInput::Kind::Tab or formKey == KeyInput::Kind::ShiftTab) {
         activeField = activeField == LoginInputField::login ? LoginInputField::password : LoginInputField::login;
+        isEditing = true;
+    } else if (
+        formKey == KeyInput::Kind::Enter
+        and activeField == LoginInputField::login
+        and not std::empty(loginField.text)
+        and std::empty(passwordField.text)) {
+        activeField = LoginInputField::password;
         isEditing = true;
     }
 
@@ -9651,15 +9960,34 @@ auto drawLoginScreen() -> void
         WindowId::Login, textInputBox, GameText::Login, LoginIcon, roundedWindowUi::CloseButton::Hidden);
     addWindowRect(WindowId::Login, textInputBox);
     addWindowRect(WindowId::Login, switchButton);
+    const auto hasName = not std::empty(loginField.text);
+    const auto hasPassword = not std::empty(passwordField.text);
     // the password is typed as in the sign-up: stars unless the eye is pressed
-    const auto isActive = [&](const LoginInputField field) { return isEditing and activeField == field; };
-    drawInputField(loginInputBox, loginField, false, isActive(LoginInputField::login), GameText::PlayerName);
+    const auto isActive = [&](const LoginInputField field) {
+        return isKeyboard and not ctx().isLoginPending and isEditing and activeField == field;
+    };
+    drawInputField(
+        loginInputBox,
+        loginField,
+        false,
+        isActive(LoginInputField::login),
+        GameText::PlayerName,
+        {.window = WindowId::Login,
+         .kind = TextFieldKind::Identifier,
+         .enterKey = hasPassword ? EnterKeyKind::Go : EnterKeyKind::Next,
+         .maxLength = MaxPlayerNameLength,
+         .isEditable = not ctx().isLoginPending});
     drawInputField(
         passwordInputBox,
         passwordField,
         not passwordViewActive,
         isActive(LoginInputField::password),
-        GameText::Password);
+        GameText::Password,
+        {.window = WindowId::Login,
+         .kind = TextFieldKind::Password,
+         .enterKey = EnterKeyKind::Go,
+         .maxLength = MaxPasswordLength,
+         .isEditable = not ctx().isLoginPending});
     drawPasswordToggle(WindowId::Login, eye, passwordViewActive);
 
     // what the server didn't accept is told until the player changes what they have typed
@@ -9670,8 +9998,6 @@ auto drawLoginScreen() -> void
         }
         typed = std::move(nowTyped);
     }
-    const auto hasName = not std::empty(loginField.text);
-    const auto hasPassword = not std::empty(passwordField.text);
     drawLoginHint(
         hintArea,
         std::invoke([&] {
@@ -10140,16 +10466,14 @@ auto drawSignUpScreen(const float reservedTop) -> void
     static constexpr auto fields = std::array{Field::Name, Field::Password, Field::Confirmation};
     // the field clicked is the one typed in
     for (const auto field : fields) {
-        if (isClicked(fieldRect(field))) { signUp.activeField = field; }
+        if (isClicked(fieldRect(field)) or ctx().keyInputs.pendingTouch.field == &bufferOf(field)) {
+            signUp.activeField = field;
+        }
     }
 
-    // the keyboard, and the virtual one
     const auto switchButton = loginSwitchButtonRect(window);
-    if (ctx().virtualKeyboard.isVisible) {
-        drawVirtualKeyboard(WindowId::SignUp, switchButton.y + switchButton.height + LoginSwitchButtonGap);
-    }
     const auto edit = std::invoke([&] {
-        if (not isKeyboard) { return TextEdit{}; }
+        if (not isKeyboard or signUp.isPending) { return TextEdit{}; }
         if (signUp.activeField == Field::Name) { return editTextField(signUp.name, false, isSignUpNameCharacter); }
         return editTextField(bufferOf(signUp.activeField), true, asciiCharacters(MaxPasswordLength));
     });
@@ -10174,15 +10498,31 @@ auto drawSignUpScreen(const float reservedTop) -> void
         and isValidPassword(password)
         and not isPasswordTheName(name, password)
         and signUp.confirmation.text == password;
+    if (edit.formKey == KeyInput::Kind::Enter and not canSignUp) {
+        if (signUp.activeField == Field::Name and isValidPlayerName(name)) {
+            signUp.activeField = Field::Password;
+        } else if (
+            signUp.activeField == Field::Password
+            and isValidPassword(password)
+            and not isPasswordTheName(name, password)) {
+            signUp.activeField = Field::Confirmation;
+        }
+    }
 
     roundedWindowUi::drawChrome(
         WindowId::SignUp, window, GameText::SignUp, SignUpIcon, roundedWindowUi::CloseButton::Hidden);
     addWindowRect(WindowId::SignUp, window);
     addWindowRect(WindowId::SignUp, switchButton);
     const auto drawField = [&](const Field field, const GameText placeholder) {
-        const auto isActive = signUp.activeField == field;
+        const auto isActive = isKeyboard and not signUp.isPending and signUp.activeField == field;
         const auto isSecret = field != Field::Name and not signUp.isPasswordShown;
-        drawInputField(fieldRect(field), bufferOf(field), isSecret, isActive, placeholder);
+        const auto meta = TextFieldMeta{
+            .window = WindowId::SignUp,
+            .kind = field == Field::Name ? TextFieldKind::Identifier : TextFieldKind::Password,
+            .enterKey = field == Field::Confirmation or canSignUp ? EnterKeyKind::Go : EnterKeyKind::Next,
+            .maxLength = field == Field::Name ? MaxPlayerNameLength : MaxPasswordLength,
+            .isEditable = not signUp.isPending};
+        drawInputField(fieldRect(field), bufferOf(field), isSecret, isActive, placeholder, meta);
     };
     drawField(Field::Name, GameText::PlayerName);
     drawField(Field::Password, GameText::Password);
@@ -10572,14 +10912,24 @@ auto drawDeleteAccountWindow() -> void
     const auto passwordBox = r::Rectangle{inner.x, y, inner.width - eyeGap - rowH, rowH};
     const auto eye = r::Rectangle{passwordBox.x + passwordBox.width + eyeGap, y, rowH, rowH};
     auto isEnterPressed = false;
+    // users made with pref-cli aren't held to the rules of the passwords: only a bound
+    static constexpr auto maxPasswordSize = 256uz;
     if (not window.isPending and isKeyboard) {
-        // users made with pref-cli aren't held to the rules of the passwords: only a bound
-        static constexpr auto maxPasswordSize = 256uz;
         const auto edit = editTextField(window.password, true, asciiCharacters(maxPasswordSize));
         if (edit.isChanged) { window.error = GameText::None; }
         isEnterPressed = edit.formKey == KeyInput::Kind::Enter;
     }
-    drawInputField(passwordBox, window.password, not window.isPasswordShown, not window.isPending, GameText::Password);
+    drawInputField(
+        passwordBox,
+        window.password,
+        not window.isPasswordShown,
+        isKeyboard and not window.isPending,
+        GameText::Password,
+        {.window = WindowId::DeleteAccount,
+         .kind = TextFieldKind::Password,
+         .enterKey = EnterKeyKind::Done,
+         .maxLength = maxPasswordSize,
+         .isEditable = not window.isPending});
     drawPasswordToggle(WindowId::DeleteAccount, eye, window.isPasswordShown);
     y += rowH + gap;
     // only what the server didn't accept: an answer comes at once, a wait shown for it would flicker
@@ -10818,6 +11168,13 @@ auto drawProfileWindow() -> void
     };
     const auto typed
         = [&](const Field field) { (isNameField(field) ? window.nameNotice : window.passwordNotice) = {}; };
+    static constexpr auto fields
+        = std::array{Field::NewName, Field::CurrentPassword, Field::NewPassword, Field::Confirmation};
+    for (const auto field : fields) {
+        if (ctx().keyInputs.pendingTouch.field == &bufferOf(field) and isEditable(field)) {
+            window.activeField = field;
+        }
+    }
     const auto edit = std::invoke([&] -> TextEdit {
         if (not isKeyboard) { return {}; }
         const auto field = window.activeField;
@@ -10830,8 +11187,6 @@ auto drawProfileWindow() -> void
             bufferOf(field), true, asciiCharacters(isCurrent ? maxCurrentPassword : MaxPasswordLength));
     });
     if (edit.isChanged) { typed(window.activeField); }
-    static constexpr auto fields
-        = std::array{Field::NewName, Field::CurrentPassword, Field::NewPassword, Field::Confirmation};
     const auto step = [&](const std::size_t by) {
         const auto next = (static_cast<std::size_t>(std::to_underlying(window.activeField)) + by) % std::size(fields);
         window.activeField = fields[next];
@@ -10840,6 +11195,15 @@ auto drawProfileWindow() -> void
         step(std::size(fields) - 1);
     } else if (edit.formKey == KeyInput::Kind::Down or edit.formKey == KeyInput::Kind::Tab) {
         step(1);
+    } else if (edit.formKey == KeyInput::Kind::Enter and not canChangePassword) {
+        if (window.activeField == Field::CurrentPassword and not std::empty(window.currentPassword.text)) {
+            window.activeField = Field::NewPassword;
+        } else if (
+            window.activeField == Field::NewPassword
+            and isValidPassword(newPassword)
+            and not isPasswordTheName(me, newPassword)) {
+            window.activeField = Field::Confirmation;
+        }
     }
 
     const auto palette = currentPalette();
@@ -10867,7 +11231,28 @@ auto drawProfileWindow() -> void
     const auto drawField = [&](const r::Rectangle& rect, const Field field, const GameText placeholder) {
         if (isClicked(rect)) { window.activeField = field; }
         const auto isSecret = field != Field::NewName and not window.isPasswordShown;
-        drawInputField(rect, bufferOf(field), isSecret, window.activeField == field and isEditable(field), placeholder);
+        const auto isCurrent = field == Field::CurrentPassword;
+        const auto enterKey = std::invoke([&] {
+            if (field == Field::NewName or field == Field::Confirmation or canChangePassword) {
+                return EnterKeyKind::Done;
+            }
+            return EnterKeyKind::Next;
+        });
+        const auto meta = TextFieldMeta{
+            .window = WindowId::Profile,
+            .kind = isNameField(field) ? TextFieldKind::Identifier : TextFieldKind::Password,
+            .enterKey = enterKey,
+            .maxLength = isNameField(field) ? MaxPlayerNameLength
+                : isCurrent                 ? maxCurrentPassword
+                                            : MaxPasswordLength,
+            .isEditable = isEditable(field)};
+        drawInputField(
+            rect,
+            bufferOf(field),
+            isSecret,
+            isKeyboard and window.activeField == field and isEditable(field),
+            placeholder,
+            meta);
     };
     const auto drawButton = [&](const r::Rectangle& rect, const GameText text, const bool isEnabled) {
         return withGuiFont(ctx().fontS, [&] {
@@ -12884,7 +13269,16 @@ auto drawFindFriendsWindow() -> void
         return;
     }
     auto y = box.y + roundedWindowUi::HeaderH + pad;
-    drawInputField({inner.x, y, inner.width, fieldH}, window.query, false, hasKeys, GameText::FriendIdLabel);
+    drawInputField(
+        {inner.x, y, inner.width, fieldH},
+        window.query,
+        false,
+        hasKeys,
+        GameText::FriendIdLabel,
+        {.window = WindowId::FindFriends,
+         .kind = TextFieldKind::Identifier,
+         .enterKey = EnterKeyKind::Search,
+         .maxLength = MaxSearchQueryLength});
     y += fieldH + layout::Gap;
     if (hint == GameText::SearchRules) {
         y += (contentH - rulesH) * 0.5f;
@@ -15660,7 +16054,7 @@ inline constexpr auto TextCodepoints = concat(
     closedRange<0x0410, 0x044F>(), // А..я
     codepoints( // clang-format off
         "Ё", "ё", "Ґ", "ґ", "Є", "є", "І", "і", "Ї", "ї", "è", "é",
-        "♠", "♣", "♦", "♥", "’", "—", "⌫", "⇪", "⇧", "⏎", "↹", "␣", "“", "”", "«", "»", "→", "−", CheckMark, CrossMark, Ellipsis,
+        "♠", "♣", "♦", "♥", "’", "—", "“", "”", "«", "»", "→", "−", CheckMark, CrossMark, Ellipsis,
         PREF_SPADE, PREF_CLUB, PREF_HEART, PREF_DIAMOND, "×",
         PREF_NUMBER_01, PREF_NUMBER_02, PREF_NUMBER_03, PREF_NUMBER_04, PREF_NUMBER_05,
         PREF_NUMBER_06, PREF_NUMBER_07, PREF_NUMBER_08, PREF_NUMBER_09, PREF_NUMBER_10)); // clang-format on
@@ -15690,7 +16084,6 @@ inline constexpr auto ToolbarIconCodepoints = codepoints(
     VoiceOnIcon,
     VoiceOffIcon,
     VoiceVolumeIcon,
-    KeyboardIcon,
     LoginIcon,
     SignUpIcon,
     ProfileIcon,
@@ -16558,12 +16951,6 @@ auto drawSettingsButton() -> void
             }
         });
     });
-}
-
-auto drawVirtualKeyboardButton() -> void
-{
-    if (ctx().isLoggedIn or ctx().isLoginInProgress) { return; }
-    drawMenuButton(ctx().virtualKeyboard, 3, KeyboardIcon, GameText::ToolbarKeyboard);
 }
 
 auto drawScoreboardButton() -> void
@@ -17594,7 +17981,15 @@ auto drawPhrasesMenu() -> void
     const auto panelH = phrasesListView.y + phrasesListViewH - inputPos.y;
     panelSurface(r::Rectangle{inputPos.x, inputPos.y, PhrasesMenu::ListViewW, panelH} + PanelPad, palette);
     drawInputField(
-        {inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH}, input, false, hasKeys, GameText::PhrasesFieldHint);
+        {inputPos.x, inputPos.y, PhrasesMenu::ListViewW, inputH},
+        input,
+        false,
+        hasKeys,
+        GameText::PhrasesFieldHint,
+        {.window = WindowId::Phrases,
+         .kind = TextFieldKind::Text,
+         .enterKey = EnterKeyKind::Send,
+         .maxLength = PhrasesMenu::MaxMessageLength});
     withGuiFont(ctx().fontS, [&] {
         withGuiStyle(LISTVIEW, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT, [&] {
             const auto previous = activeIndex;
@@ -20169,7 +20564,7 @@ struct WindowEntry {
     // it. Custom controls ask `ownsMouse` and keyboard controls ask `hasKeyboard`.
     void (*draw)(float reservedTop) = nullptr;
     // Where it is, after `draw`. Empty for a window that `draw` places itself (`addWindowRect`): one of several pieces
-    // (the login with the virtual keyboard under it) or whose place is known only there.
+    // (the login and its switch button) or whose place is known only there.
     r::Rectangle (*rect)() = nullptr;
     // Escape closes it, when it is the topmost open window whose `close` closes it (returns true; false: not now, the
     // window under it is tried). Empty: Escape doesn't close it.
@@ -20597,6 +20992,8 @@ auto noteWindowScale() -> void
 
 auto updateDrawFrame([[maybe_unused]] void* ud) -> void
 {
+    ctx().keyInputs.drawnFields.clear();
+    ctx().keyInputs.keepKeyboardRects.clear();
     // the frame of the size of the window: made again when it has changed (`updateWindowSize`)
     if (const auto [width, height] = frameSize();
         ctx().target.texture.width != width or ctx().target.texture.height != height) {
@@ -20706,7 +21103,6 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             drawClocks();
         }
         drawSettingsButton();
-        drawVirtualKeyboardButton();
         drawFullScreenButton();
         drawPingAndFps();
         drawVersion();
@@ -20945,6 +21341,23 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_cut() -> void
 // The text pasted (`listenForClipboard`): 1 when a text field takes it
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_paste(const char* text) -> int
 { return text != nullptr and pref::onPaste(text) ? 1 : 0; }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_touch_text_field(
+    const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> int
+{ return pref::onTouchTextField(cssX, cssY, canvasCssW, canvasCssH); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_text_input(
+    const char* text, const int anchorUtf16, const int cursorUtf16, const int isComposing) -> void
+{
+    if (text == nullptr) { return; }
+    pref::onMobileTextInput(text, anchorUtf16, cursorUtf16, isComposing != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_form_key(const int kind) -> void
+{ pref::onMobileFormKey(kind); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_mobile_input_focus(const int isFocused) -> void
+{ pref::ctx().keyInputs.isMobileInputActive = isFocused != 0; }
 
 int main(const int argc, const char* const argv[])
 {

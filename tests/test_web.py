@@ -161,6 +161,15 @@ def test_game_page_reads_the_link_and_picks_the_language(project_dir):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_game_page_mobile_input_bridge(project_dir):
+    # Runs the mobile text input bridge and canvas touch handler against fake browser objects
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = Path(project_dir) / 'tests' / 'test_mobile_input.js'
+    result = subprocess.run(['node', str(script)], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_links_to_the_game_carry_the_language_and_the_sign_up_in_the_fragment(project_dir, web):
     shell = Path(project_dir) / 'client' / 'resources' / 'html' / 'index.html.in'
     accepted = re.search(r'var languages = \[([^\]]*)\]', shell.read_text(encoding='utf-8'))
