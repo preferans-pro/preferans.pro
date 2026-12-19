@@ -100,6 +100,12 @@ struct Tuning {
     // whists a deal on nines (+1.65 at the real time limits) and +0.16 over all; 99 (no whist of a nine) gained no more
     // and would let anyone bid nine on any hand.
     double whistMargin9 = 20.0;
+    // With `allPassForecast` 1: the share of the all-pass value taken from the others pushing every trick they can on
+    // the bidder (the uncapped solver) rather than from the rollout of independent players (0: none)
+    double allPassPessimism = 0.0;
+    // 1: an all-pass deal in the forecast of a bid by the fit of the rollout and the pushed tricks to the deals played
+    // (`forecastAllPass`; 0: the rollout alone)
+    double allPassCalibrated = 0.0; // the same for an eight or a nine (below 0: `openWhistRule`)
     // A declarer's forecast of a contract of six to nine: the tricks more than the solver it takes when both defenders
     // whist, and when one does (they play closed, mostly); and whether the second defender half-whists a six or a seven
     // the first has passed rather than pass too (1), as the bots do (0: the solver's tricks and passes, as on `main`)

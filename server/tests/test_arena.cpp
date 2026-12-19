@@ -1127,6 +1127,159 @@ TEST_CASE("the arena: the proofs of the settlements hold", "[.offer-proofs]")
     CHECK(wrong == std::array<int, 3>{});
 }
 
+// One all-pass deal of a game, checked with the solver: the fewest and the most tricks the seat could have taken from
+// the start, however the others play (`PREF_DEAL_HANDS`: the three hands in the order of play from forehand, card
+// names apart by spaces and hands by commas; `PREF_DEAL_TALON`; `PREF_DEAL_SEAT`, 0 being forehand)
+TEST_CASE("the arena: a deal checked with the solver", "[.deal-check]")
+{
+    const auto split = [](const std::string& text, const char by) {
+        auto parts = std::vector<std::string>{};
+        for (const auto part : text | std::views::split(by)) {
+            auto item = std::string{part.begin(), part.end()};
+            if (not item.empty()) { parts.push_back(item); }
+        }
+        return parts;
+    };
+    const auto* handsText = std::getenv("PREF_DEAL_HANDS");
+    const auto* talonText = std::getenv("PREF_DEAL_TALON");
+    REQUIRE(handsText != nullptr);
+    REQUIRE(talonText != nullptr);
+    const auto hands = split(handsText, ',');
+    REQUIRE(std::size(hands) == 3uz);
+    const auto talon = split(talonText, ' ');
+    REQUIRE(std::size(talon) == 2uz);
+    const auto seat = fromEnvironment("PREF_DEAL_SEAT", 0);
+    auto position = SolverPosition{};
+    for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = toCards(split(hands[s], ' ')); }
+    const auto first = lowest(toCards(std::vector{talon[0]}));
+    const auto second = lowest(toCards(std::vector{talon[1]}));
+    position.seat = 0;
+    position.lead = suitOf(first);
+    auto solver = Solver{};
+    const auto me = 1U << static_cast<unsigned>(seat);
+    auto rules = SolverRules{
+        .trump = NoSuit,
+        .target = me,
+        .maximizers = 0U,
+        .allPass = true,
+        .forehand = 0,
+        .talonSuits = {suitOf(first), suitOf(second)}};
+    solver.reset(rules);
+    const auto fewest = solver.solve(position);
+    rules.maximizers = 7U & ~me;
+    solver.reset(rules);
+    const auto againstAll = solver.solve(position);
+    fmt::print(
+        "deal-check: seat {} takes at least {} (everyone helping it) and {} when the others push tricks on it\n",
+        seat,
+        fewest,
+        againstAll);
+    // the forecast's models of every seat, on the hands as they were: the rollout of independent players, and the most
+    // the others can push on each
+    auto deal = AllPassDeal{};
+    for (auto s = 0uz; s < Seats; ++s) { deal.hands[s] = position.hands[s]; }
+    deal.seat = 0;
+    deal.forehand = 0;
+    deal.round = 3;
+    deal.lead = suitOf(first);
+    deal.out = bit(first);
+    deal.talon = {first, second};
+    const auto rolled = rolloutAllPass(deal);
+    auto pushed = std::array<int, Seats>{};
+    for (auto s = 0; s < Seats; ++s) {
+        const auto target = 1U << static_cast<unsigned>(s);
+        rules.target = target;
+        rules.maximizers = 7U & ~target;
+        solver.reset(rules);
+        pushed[static_cast<std::size_t>(s)] = solver.solve(position);
+    }
+    fmt::print(
+        "deal-models: rollout {} {} {} pushed {} {} {}\n",
+        rolled[0],
+        rolled[1],
+        rolled[2],
+        pushed[0],
+        pushed[1],
+        pushed[2]);
+}
+
+// One bid of a game, as the bot weighs it: an all-pass deal, the best contract from seven up, and going down three
+// (`PREF_CHECK_HAND`, card names apart by spaces; `PREF_CHECK_SEAT` and `PREF_CHECK_FOREHAND`; `PREF_CHECK_ROUND`,
+// the all-pass deals before; `PREF_CHECK_BIDS`, the three bids so far apart by commas, empty when not made)
+TEST_CASE("the arena: a bid checked", "[.bid-check]")
+{
+    const auto text = [](const char* name) {
+        const auto* value = std::getenv(name);
+        return value == nullptr ? std::string{} : std::string{value};
+    };
+    auto hand = std::vector<std::string>{};
+    for (const auto part : text("PREF_CHECK_HAND") | std::views::split(' ')) {
+        if (not std::ranges::empty(part)) { hand.emplace_back(part.begin(), part.end()); }
+    }
+    REQUIRE(std::size(hand) == 10uz);
+    const auto seat = fromEnvironment("PREF_CHECK_SEAT", 0);
+    const auto forehand = fromEnvironment("PREF_CHECK_FOREHAND", 0);
+    const auto passRound = fromEnvironment("PREF_CHECK_ROUND", 0);
+    auto bids = std::array<std::string, Seats>{};
+    auto i = 0uz;
+    for (const auto part : text("PREF_CHECK_BIDS") | std::views::split(',')) {
+        if (i < Seats) { bids[i++] = std::string{part.begin(), part.end()}; }
+    }
+    const auto cards = toCards(hand);
+    const auto saved = tuning;
+    tuning.allPassForecast = fromEnvironment("PREF_CHECK_ALL_PASS", static_cast<int>(tuning.allPassForecast));
+    tuning.allPassPessimism = fromEnvironment("PREF_CHECK_PESSIMISM", 0) / 100.0;
+    tuning.allPassCalibrated = fromEnvironment("PREF_CHECK_CALIBRATED", 0);
+    const auto round = std::min(3, passRound + 1);
+    const auto someoneBid = std::ranges::any_of(bids, [](const auto& b) { return not b.empty() and b != PREF_PASS; });
+    const auto forecast = forecastBidding(
+        cards,
+        seat,
+        forehand,
+        round,
+        bidClaims(bids, seat),
+        Budget{.maxSamples = 64, .minSamples = 64},
+        7,
+        not someoneBid);
+    auto best = -std::numeric_limits<double>::infinity();
+    auto bestName = std::string{};
+    for (auto level = 7; level <= 10; ++level) {
+        for (const auto trump : Trumps) {
+            const auto value = forecast.value({.level = level, .trump = trump});
+            if (value > best) {
+                best = value;
+                bestName = fmt::format("{}/{}", level, trump);
+            }
+        }
+    }
+    fmt::print(
+        "bid-check: all-pass {:+.1f}; best contract from seven {} {:+.1f}; down three on seven {:+.1f}\n",
+        forecast.allPass / std::max(1, forecast.samples),
+        bestName,
+        best,
+        threeDownValue({.level = 7, .trump = 0}, seat));
+    auto state = DealState{};
+    state.ids = {"s0", "s1", "s2"};
+    state.stage = GameStage::BIDDING;
+    state.toMove = state.controller = seat;
+    state.forehand = forehand;
+    state.hands[static_cast<std::size_t>(seat)] = cards;
+    state.bids = bids;
+    state.passRound = passRound;
+    auto passGame = PassGame{};
+    passGame.round = passRound;
+    state.minBid = passGame.minBid();
+    for (const auto seed : {1, 2, 3}) {
+        auto turn = makeTurn(state, static_cast<std::uint64_t>(seed));
+        turn.samples = 24;
+        const auto message = decideTurn(turn);
+        auto bid = Bidding{};
+        REQUIRE(bid.ParseFromString(message.payload()));
+        fmt::print("bid-check: the bot bids {}\n", bid.bid());
+    }
+    tuning = saved;
+}
+
 namespace {
 
 // The bot with other judgement calls (`Tuning`) and its own numbers of deals, for a card and for the other decisions
@@ -1177,6 +1330,8 @@ namespace {
         {"openWhistRule89", &Tuning::openWhistRule89},
         {"whistMargin8", &Tuning::whistMargin8},
         {"whistMargin9", &Tuning::whistMargin9},
+        {"allPassPessimism", &Tuning::allPassPessimism},
+        {"allPassCalibrated", &Tuning::allPassCalibrated},
         {"declarerGapTwo", &Tuning::declarerGapTwo},
         {"declarerGapOne", &Tuning::declarerGapOne},
         {"declarerHalfWhist", &Tuning::declarerHalfWhist},

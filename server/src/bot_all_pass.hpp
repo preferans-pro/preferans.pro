@@ -318,7 +318,7 @@ inline constexpr auto AllPassExactCards = 4;
     const int seat) -> double
 {
     const auto stake = std::max(1, round);
-    if (tuning.allPassForecast == 1.0) {
+    const auto rollout = [&] {
         auto deal = AllPassDeal{};
         for (auto s = 0uz; s < Seats; ++s) { deal.hands[s] = layout[s]; }
         deal.seat = forehand;
@@ -327,8 +327,71 @@ inline constexpr auto AllPassExactCards = 4;
         deal.lead = suitOf(first);
         deal.out = bit(first);
         deal.talon = {first, second};
-        tricks = rolloutAllPass(deal);
+        return rolloutAllPass(deal);
+    };
+    if (tuning.allPassForecast == 1.0 and tuning.allPassCalibrated != 0.0) {
+        // Fitted on the all-pass deals of the game's database (420 deals, the people's and the bots' seats, the hands
+        // as dealt): the tricks a seat takes are about 0.32 of the rollout's, 0.45 of the most the others can push on
+        // it, and 0.2 more. The rollout keeps the spread of the tricks too narrow: it gives a hand of middling cards
+        // too few, and one of low cards too many.
+        const auto rolled = rollout();
+        const auto me = 1U << static_cast<unsigned>(seat);
+        auto position = SolverPosition{};
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = layout[s]; }
+        position.seat = forehand;
+        position.lead = suitOf(first);
+        solver.reset(
+            {.trump = NoSuit,
+             .target = me,
+             .maximizers = 7U & ~me,
+             .allPass = true,
+             .forehand = forehand,
+             .talonSuits = {suitOf(first), suitOf(second)}});
+        const auto mine = static_cast<std::size_t>(seat);
+        const auto expected = std::clamp(0.32 * rolled[mine] + 0.45 * solver.solve(position) + 0.2, 0.0, 10.0);
+        // the others share the rest as the rollout has them, whole tricks about the expected number averaged
+        const auto settle = [&](const int taken) {
+            auto tricks = std::array<int, Seats>{};
+            tricks[mine] = taken;
+            const auto a = (mine + 1) % Seats;
+            const auto b = (mine + 2) % Seats;
+            const auto theirs = rolled[a] + rolled[b];
+            const auto rest = Tricks - taken;
+            tricks[a] = theirs == 0 ? (rest + 1) / 2 : static_cast<int>(std::lround(rest * rolled[a] / double(theirs)));
+            tricks[b] = rest - tricks[a];
+            return values(allPassOutcome(stake, tricks))[mine];
+        };
+        const auto low = static_cast<int>(expected);
+        const auto part = expected - low;
+        return part <= 0.0 or low >= Tricks ? settle(low) : (1.0 - part) * settle(low) + part * settle(low + 1);
+    }
+    if (const auto blend = tuning.allPassPessimism; tuning.allPassForecast == 1.0 and blend > 0.0) {
+        // the rollout of three independent players, and the others pushing every trick they can on `seat`
+        const auto easy = values(allPassOutcome(stake, rollout()))[static_cast<std::size_t>(seat)];
+        const auto me = 1U << static_cast<unsigned>(seat);
+        auto position = SolverPosition{};
+        for (auto s = 0uz; s < Seats; ++s) { position.hands[s] = layout[s]; }
+        position.seat = forehand;
+        position.lead = suitOf(first);
+        solver.reset(
+            {.trump = NoSuit,
+             .target = me,
+             .maximizers = 7U & ~me,
+             .allPass = true,
+             .forehand = forehand,
+             .talonSuits = {suitOf(first), suitOf(second)}});
+        const auto t = solver.solve(position);
+        const auto mine = static_cast<std::size_t>(seat);
+        auto pushed = std::array<int, Seats>{};
+        pushed[mine] = t;
+        pushed[(mine + 1) % Seats] = (Tricks - t + 1) / 2;
+        pushed[(mine + 2) % Seats] = (Tricks - t) / 2;
+        const auto hard = values(allPassOutcome(stake, pushed))[mine];
+        return (1.0 - blend) * easy + blend * hard;
+    }
     auto tricks = std::array<int, Seats>{};
+    if (tuning.allPassForecast == 1.0) {
+        tricks = rollout();
     } else {
         const auto me = 1U << static_cast<unsigned>(seat);
         auto rules = SolverRules{
