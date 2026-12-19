@@ -1,82 +1,57 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 33 of 17 December 2026
+> Version 34 of 17 December 2026
 
-Welcome to Preferans! Please read these terms to the end before creating an account. They apply to everyone who plays here. Press ACCEPT if you agree; DECLINE stops sign-up without creating an account.
-
-“We” run this Preferans server; “the game” includes the lobby, player names and avatars, friends and friend requests, phrases, messages and the ladder; “you” create the account.
+Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
 ## 1. Your account
-- You must be at least 13, or older if your country's law requires it to use an online service independently. If you are a minor where you live, a parent or guardian must agree on your behalf.
-- One person, one account. Do not create accounts to get around a restriction, to manipulate the ladder or to pass yourself off as somebody else.
-- You are responsible for everything done with your account. Keep your password secret; if someone may know it, change it in SETTINGS → PROFILE. Saved logins on other devices will stop working.
-- Your name and avatar, including replacements, must not be offensive, hateful, sexual or violent, or imitate another player or the administrators. Do not change your name to mislead players.
-- Upload only an avatar you have the right to use: not another person's photo without consent or someone else's work without rights. Strangers see it too.
+- You must be at least 13, or older if local law requires it; minors need a parent or guardian’s consent.
+- One person, one account. You are responsible for it: keep your password secret.
+- Names and avatars must not be offensive, hateful, sexual, violent, misleading or imitate other players or administrators. Upload only images you have the right to use.
 
 ## 2. Code of conduct
-- Respect every player, friend or stranger. Insults, harassment, threats, hate speech and discrimination are forbidden in messages and everywhere else in the game. Banter about cards is fine; making someone feel unwelcome is not.
-- Leave politics, religion and similar topics out of the game: no propaganda, provocations or arguments about them, whether in your name, your avatar or your messages.
-- Do not flood the table with phrases or messages, and do not use them, your name or your avatar to advertise or to post links that have nothing to do with the game.
-- Do not pester other players with friend requests or invitations to your party: when somebody declines or does not answer, leave it at that.
-- Respect the privacy of others: do not share personal information about other players or the IDs they have given you, and do not publish their messages without their consent.
-- Finish the games you start with other players. Leaving on purpose, or stalling to make the others give up, spoils the game for them.
-- If someone breaks these rules, report it privately rather than answering in kind (section 9).
+- Respect every player: no insults, harassment, threats, hate speech or discrimination.
+- Keep politics and religion out of names, avatars and messages.
+- No flooding, advertising or unrelated links, and no repeated friend requests or invitations after a decline.
+- Do not share others’ personal information, player IDs or messages without consent.
+- Finish the games you start; do not leave on purpose or stall.
 
 ## 3. Fair play
-- Each player can pause up to three times per game, except while sitting out as dealer in a four-player game; pauses are unlimited when practicing alone against two bots. The table sees who paused. That player can resume immediately; other active players can resume after 30 seconds. Fair-play rules still apply.
-- During a game, do not tell anyone your cards or how to play by any means beyond what Preferans rules allow.
-- Do not team up with another player against any other player, whether by phone, through another app, with hints in your messages or by sitting in the same room.
-- Do not use bots, scripts or any program that plays for you or advises you during a game.
-- Friends’ parties play with three or four players. Use ADD BOT in the lobby to play with a friend and one built-in bot, or alone with two; parties with bots have three participants. Games with a built-in bot are practice: they do not affect rating, league or ladder position, but are saved apart from other games and shown to you and your friends in the statistics.
-- In open play (misère, a ten-trick contract, or a whist played openly) and in all-pass deals, players may offer to finish the deal early. The rules are the same at every table: friends, matchmaking and practice games with bots; where a bot has to answer, a misère declarer can offer only after the first card, when the defenders’ cards are open. The declarer or an active whister may offer in open play, and any player in an all-pass deal, where the offer is a concession: the player takes all the remaining tricks and nobody has to answer. An offer can be made only on your own turn (an active whister also on the turn of the passive hand they play) and only once per turn; after a decline you may offer again on a later turn, unless the decline was marked “Don’t ask again”. In closed play, out of turn and after “Don’t ask again” the offer button is disabled and a tooltip says why. Everyone at the table can see the offer and its outcome.
-- Bots use only information available to their own seats. Bots can make offers as well and answer offers from people and from each other. A declarer who makes an offer, a person or a bot, shows their cards to the other people at the table. Bots show their cards when they offer in open play, but not when they concede an all-pass deal. A bot declarer accepts an offer that is at least as good as the result it expects from play: more tricks in a regular contract, or fewer in misère. A bot defender accepts only an offer that matches the result it can prove for the declarer from the cards it sees. A bot concedes an all-pass deal when it is sure to take all the remaining tricks. If a human is the declarer or an active whister, bots need that player’s agreement to settle between themselves.
-- When a declarer offers to finish a deal, a whister can decline and block further offers from that declarer for the rest of the deal; when a whister offers, the declarer can decline and block further offers from defenders for the rest of the deal. The table sees that choice; it does not carry over to the next deal.
-- Do not exploit bugs. If you find one, report it instead (see section 9).
-- Do not manipulate the ladder: no arranged results, no losing on purpose, no playing against your own accounts.
+- Do not share cards or advice beyond the rules of Preferans, collude with another player, or use external bots, scripts or advising programs.
+- Do not exploit bugs or manipulate the ladder: no arranged results, losing on purpose or playing against your own accounts.
+- Games with built-in bots are practice and do not count for rating, league or ladder.
 
 ## 4. Points, not money
-Play is for points only. Points, ratings, leagues and ladder places have no monetary value and cannot be bought, sold or exchanged for money or anything else of value. Playing for money, betting or arranging either through the game is forbidden. If gambling is a problem for you or someone close to you, please seek help.
+Play is for points only. Points, ratings, leagues and ladder places have no monetary value and cannot be bought, sold or exchanged. Playing for money or betting through the game is forbidden.
 
 ## 5. Your data
-To run the game, we store:
-- your name, uploaded avatar, password and login tokens; passwords and tokens are kept only as one-way hashes, never the password itself;
-- your games: the participants, the deals, the bids, the cards played and the scores, together with your rating, your leagues and seasons; in a four-player game this includes the player sitting out each deal;
-- your friends, sent and received friend requests, and subscription status;
-- account creation time and each session's start, duration, app type (browser or desktop app) and version, but not your IP address;
-- account history: previous names, when you changed your name, password or avatar, and when you accepted these terms;
-- administrators' decisions about your account, including warnings, suspensions with reason and end, and other measures in section 7.
-The administrators see this data, to run the game and to keep it fair.
-Players see your name, rating and league in the lobby, and your avatar there and at the table. Everyone sees the season ladder: the best players' names, ratings, places, leagues and game counts, including yours if you are among them. Players at your table also see your place. Turn off “Appear in ladder” in PROFILE → Privacy to hide your row and place; your rating and league remain visible in the lobby and at the table.
-Only players in your party receive your messages in the lobby and during play, and your phrases at the table. The server relays them without storing them. Your browser keeps recent party messages in memory until you leave the party, log out or reload the page. Players who join later do not receive earlier messages.
-Your profile shows your ID to share with friends. Anyone knowing it can find your name and avatar and send a friend request, which you may accept or decline; nobody can search by name. Friends see your name, avatar, online status and whether you are in a party with players or bots; when you are offline, they see how long ago you were last online, if known.
-A friend sees who sent your party invitation or request to join theirs. Friends also see whether you are playing a practice game with bots and can invite you to their party during it; accepting ends that game for everyone at the table. You can withdraw it before acceptance. If disconnected, your friends and table see this while your seat is held. During a matchmaking ready check, a disconnected player's seat is released immediately; this exception does not apply to friends’ parties.
-An avatar upload sends only a 128×128-pixel square copy of the picture's centre, without other file data such as photo location or time.
-Signed-in players can view their own and their friends’ statistics and recorded games. A recorded game includes the other participants and its deal history, including hands, bids, cards played and scores. This means your play in a recorded game can also be seen by friends of another participant.
-Your browser keeps your player ID, login token and settings in local storage and cookies to keep you logged in. Leaving a game does not log you out; logging out removes the token.
-We use your data to run the game and do not sell it. Outside a game, you can delete your account at any time using your password and DELETE ACCOUNT in SETTINGS → PROFILE. Your account, avatar, login tokens, friends, requests, results, sessions and account history are permanently removed. Games with others remain in their history without your account. Administrators' decisions (such as suspensions) are retained to prevent bypassing a suspension with a new account.
+We store:
+- your name, your avatar, and your password and login tokens as one-way hashes;
+- your games (participants, deals, bids, cards played and scores), ratings, leagues and seasons;
+- your friends, friend requests and subscription status;
+- your sessions (start, duration, app type and version) and account history (creation, previous names, changes of name, password and avatar, terms acceptance), but never your IP address;
+- administrator decisions about your account.
+We use this data only to run the game and keep it fair, and never sell it. Administrators can view it.
+Others see:
+- everyone: your name, rating, league and avatar in the lobby and at the table, and your place in the season ladder unless you turn off “Appear in ladder” in PROFILE → Privacy;
+- your party: your messages and phrases. The server does not save messages;
+- anyone who knows your ID (shown in your profile): your name and avatar, and they can send you a friend request;
+- friends: whether you are online or when you last were, whether you are in a party or practicing, and your statistics and recorded games, practice included. Friends of the players you played with see those shared games too.
+Your browser keeps your player ID, login token and settings in local storage and cookies; logging out removes the token.
+You can delete your account with DELETE ACCOUNT in SETTINGS → PROFILE. It is removed for good with your avatar, friends, results and history; games with others stay in their history without your account, and administrator decisions are kept so that they cannot be bypassed.
 
-## 6. Subscriptions
-Some features are available only to players with a subscription; a subscription comes with terms of its own.
+## 6. Moderation and service
+For breaches or to protect the game, we may warn a player, change a name, remove an avatar, suspend or close an account, disconnect a player, reset a password, and remove unfair games and results. We decide in good faith and record every decision.
+We may change the game, reset ratings at new seasons, pause it for maintenance, or suspend or end the service at any time. Some features require a subscription under its own terms.
 
-## 7. What we may do
-For breaches or to protect the game and players, we may warn a player, change a name or remove an avatar that breaks these terms, limit or close an account, and remove unfair games and results. We decide in good faith but may not always explain decisions in detail.
-A suspended account cannot log in until the suspension ends, or ever if permanent; a login attempt shows the reason and end. We may disconnect a player, ending an ongoing game for others as leaving does; an administrator may reset a password or log an account out on all devices. We record these decisions.
-We may show announcements to everyone online, for example before maintenance. During maintenance, new logins and games may be temporarily refused while ongoing games can finish. We may change the game, reset ratings at the start of a new season, or suspend or end the service at any time.
+## 7. Disclaimer
+The game is provided “as is”, without warranties: we cannot guarantee availability, freedom from bugs, accurate scoring or against data loss. We are not responsible for what other players write, upload or do. To the extent permitted by law, we are not liable for any loss or damage from using or being unable to use the game.
 
-## 8. Disclaimer
-The game is provided “as is” and “as available”, without warranties. We try to keep it running, fair and error-free, but cannot guarantee availability, freedom from bugs, correct scoring or against data loss. Server-recorded results count; we may correct errors.
-We are not responsible for what other players write, upload or do, or for what happens between players outside the game. Phrases and messages may contain strong language.
-To the extent permitted by law, we are not liable for indirect or consequential loss, data loss, or damage from using or being unable to use the game. These terms do not limit your rights or liability that cannot be limited under applicable law.
-
-## 9. Open source and reports
-The game is open source under the GNU Affero General Public License version 3: anyone can read it, report bugs or suggest improvements. These server terms do not limit rights under that license.
-Bug reports and suggestions are public. Send security problems, complaints about players and data requests privately via “Report a vulnerability” on the private reports page; only administrators see them. Both kinds require a GitHub account.
+## 8. Open source and reports
+The game is open source under GNU Affero General Public License version 3; these terms do not limit rights under that license. Bug reports and suggestions are public. Send security issues, complaints about players and data requests privately via “Report a vulnerability” on the private reports page (seen only by administrators).
 - Bugs and suggestions: https://github.com/preferans-pro/preferans.pro/issues
 - Private reports: https://github.com/preferans-pro/preferans.pro/security
 
-## 10. Changes to these terms
-We may change these terms; the version shown at sign-up is current. We will try to notify players of important changes. Continuing to play accepts the new version; otherwise stop playing and delete your account.
-
-## 11. Agreement
-By pressing ACCEPT, you confirm that you have read and understood these terms, that you meet the age requirement, and that you agree to follow the code of conduct and the rules of fair play. If you do not agree, press DECLINE: the sign-up stops, and no account is created.
+## 9. Changes and agreement
+We may update these terms; continuing to play accepts the new version. By pressing ACCEPT, you confirm that you have read these terms, meet the age requirement and agree to follow them.
 
 > Have a good game, and may the talon be kind to you!
