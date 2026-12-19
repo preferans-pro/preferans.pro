@@ -1031,7 +1031,7 @@ struct GameStore {
         -> std::optional<PlayerId>
     {
         if (isNameTaken(playerName)) { return std::nullopt; }
-        const auto created = localTimeSinceEpochInSec();
+        const auto created = nowInSec();
         // the season as it is, before the user: it is kept up to date rather than made again of all the users
         auto* current = season ? &currentSeason() : nullptr;
         auto& user = *data.add_users();
@@ -1245,7 +1245,7 @@ struct GameStore {
             LoginStarted{
                 .id = id,
                 .playerId = PlayerId{playerId},
-                .started = localTimeSinceEpochInSec(),
+                .started = nowInSec(),
                 .kind = std::move(kind),
                 .client = std::move(client),
                 .clientVersion = std::move(clientVersion)});
@@ -1256,7 +1256,7 @@ struct GameStore {
     auto endLogin(const std::int64_t id, const PlayerIdView playerId, const std::int64_t duration) -> void
     {
         recordChange(LoginEnded{.id = id, .duration = duration});
-        setLastSeen(playerId, localTimeSinceEpochInSec());
+        setLastSeen(playerId, nowInSec());
     }
 
     // Something has happened to an account or to the server: written, not kept. It is given its ID, and the time
@@ -1264,7 +1264,7 @@ struct GameStore {
     auto recordEvent(EventAdded event) -> std::int64_t
     {
         event.id = ++eventId;
-        if (event.time == 0) { event.time = localTimeSinceEpochInSec(); }
+        if (event.time == 0) { event.time = nowInSec(); }
         const auto id = event.id;
         recordChange(std::move(event));
         return id;

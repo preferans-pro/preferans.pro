@@ -111,7 +111,7 @@ auto listUsers(const GameData& data) -> void
                 "{}{}{}",
                 user.subscription() ? " | subscription" : "",
                 user.admin() ? " | admin" : "",
-                isBanned(user, localTimeSinceEpochInSec()) ? " | banned" : ""));
+                isBanned(user, nowInSec()) ? " | banned" : ""));
     });
 }
 
@@ -143,9 +143,7 @@ auto printStandings(const std::vector<SeasonStanding>& standings) -> void
     const auto span = seasonGamesTimeSpan(data, seasonId);
     if (not span) { return {}; }
     const auto first = formatDate(span->first);
-    if (isCurrent) {
-        return fmt::format("since {} ({})", first, formatSeasonDuration(span->first, localTimeSinceEpochInSec()));
-    }
+    if (isCurrent) { return fmt::format("since {} ({})", first, formatSeasonDuration(span->first, nowInSec())); }
     const auto last = formatDate(span->second);
     const auto dates = first == last ? first : fmt::format("{} - {}", first, last);
     return fmt::format("{} ({})", dates, formatSeasonDuration(span->first, span->second));
@@ -175,7 +173,7 @@ auto showSeasons(const GameData& data) -> void
     if (not user.banned()) { return "no"; }
     const auto reason = std::empty(user.ban_reason()) ? std::string{} : fmt::format(", {}", user.ban_reason());
     if (user.banned_until() == 0) { return fmt::format("for good{}", reason); }
-    if (not isBanned(user, localTimeSinceEpochInSec())) {
+    if (not isBanned(user, nowInSec())) {
         return fmt::format("no (the ban ended {}{})", formatDate(user.banned_until()), reason);
     }
     return fmt::format("until {}{}", formatDate(user.banned_until()), reason);
@@ -412,7 +410,7 @@ auto addUser(GameData& data, const PlayerName& name, const std::string& password
     newUser.set_player_name(name);
     newUser.set_password(hashPassword(password));
     newUser.set_version(1);
-    newUser.set_created(localTimeSinceEpochInSec());
+    newUser.set_created(nowInSec());
     PREF_I("Added profileId: {}", newUser.player_id());
 }
 
@@ -459,7 +457,7 @@ auto addSeason(GameData& data) -> void
         PREF_W("Season {} has no games yet, a new season is not started", finishedId);
         return;
     }
-    const auto& season = startNewSeason(data, localTimeSinceEpochInSec());
+    const auto& season = startNewSeason(data, nowInSec());
     std::println("Season {} is finished:", finishedId);
     printStandings(standings);
     std::println("Season {} is started: everyone begins from zero MMR", season.id());
@@ -578,7 +576,7 @@ auto setBan(
 
 using Errors = std::vector<std::string>;
 
-// A date, YYYY-MM-DD: the start of that day, on the clock of the data (`localTimeSinceEpochInSec`), which is to come
+// A date, YYYY-MM-DD: the start of that day, on the clock of the data (`nowInSec`), which is to come
 [[nodiscard]] auto parseFutureDate(const std::string_view arg) -> std::expected<std::int64_t, std::string>
 {
     const auto invalid = std::unexpected{fmt::format("invalid date {}, not YYYY-MM-DD", arg)};
@@ -601,7 +599,7 @@ using Errors = std::vector<std::string>;
     if (not date.ok()) { return invalid; }
     const auto time
         = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::sys_days{date}.time_since_epoch()).count();
-    if (time <= localTimeSinceEpochInSec()) { return std::unexpected{fmt::format("date {} is not to come", arg)}; }
+    if (time <= nowInSec()) { return std::unexpected{fmt::format("date {} is not to come", arg)}; }
     return time;
 }
 

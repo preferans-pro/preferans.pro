@@ -14,19 +14,13 @@ namespace pref {
 [[nodiscard]] inline auto toDateSysSec(const std::int64_t sec) -> date::sys_seconds
 { return date::sys_seconds{std::chrono::seconds{sec}}; }
 
-[[nodiscard]] inline auto toLocalTime(const std::int64_t timeSinceEpochInSec) -> std::int64_t
-{
-    const auto sec = toDateSysSec(timeSinceEpochInSec);
-    return date::floor<std::chrono::seconds>(sec + date::current_zone()->get_info(sec).offset)
-        .time_since_epoch()
-        .count();
-}
-
-[[nodiscard]] inline auto localTimeSinceEpochInSec() -> std::int64_t
-{ return toLocalTime(date::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count()); }
+// The clock of the data: real UTC seconds since the Unix epoch, whatever the time zone of the server is.
+// Viewers format it in their own zone (Prefbuff does in the browser).
+[[nodiscard]] inline auto nowInSec() -> std::int64_t
+{ return date::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count(); }
 
 [[nodiscard]] inline auto durationInSec(const std::int64_t start) -> std::int32_t
-{ return static_cast<std::int32_t>(localTimeSinceEpochInSec() - start); }
+{ return static_cast<std::int32_t>(nowInSec() - start); }
 
 [[nodiscard]] inline auto formatDate(const std::int64_t sec) -> std::string
 { return date::format("%m/%d/%Y", toDateSysSec(sec)); }

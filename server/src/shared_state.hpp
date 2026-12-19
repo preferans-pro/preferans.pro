@@ -209,7 +209,7 @@ struct SharedState {
                 .passwordHash = std::string{user.password()},
                 .termsAccepted = user.terms_accepted(),
                 .admin = user.admin(),
-                .banned = isBanned(user, localTimeSinceEpochInSec()),
+                .banned = isBanned(user, nowInSec()),
                 .bannedUntil = user.banned_until(),
                 .banReason = std::string{user.ban_reason()}};
         });
@@ -428,7 +428,7 @@ struct SharedState {
             return Authenticated{
                 .playerName = PlayerName{user.player_name()},
                 .termsAccepted = user.terms_accepted(),
-                .banned = isBanned(user, localTimeSinceEpochInSec()),
+                .banned = isBanned(user, nowInSec()),
                 .bannedUntil = user.banned_until(),
                 .banReason = std::string{user.ban_reason()}};
         });
@@ -441,9 +441,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         if (not verifyPlayerIdAndAuthToken(store, playerId, serverAuthToken)) { co_return std::nullopt; }
         const auto user = userByPlayerId(std::as_const(store), playerId);
-        if (not user or not user->get().admin() or isBanned(user->get(), localTimeSinceEpochInSec())) {
-            co_return std::nullopt;
-        }
+        if (not user or not user->get().admin() or isBanned(user->get(), nowInSec())) { co_return std::nullopt; }
         co_return PlayerName{user->get().player_name()};
     }
 
@@ -458,7 +456,7 @@ struct SharedState {
     auto setMaintenance(const bool on, std::string message, const PlayerIdView actorId) -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (on != maintenance.on) { maintenance.since = localTimeSinceEpochInSec(); }
+        if (on != maintenance.on) { maintenance.since = nowInSec(); }
         maintenance.on = on;
         maintenance.message = on ? std::move(message) : std::string{};
         store.recordEvent(makeEvent(event_kind::Maintenance, {}, actorId, {}, maintenance.message, on ? 1 : 0));
@@ -487,8 +485,7 @@ struct SharedState {
         result.set_text(std::move(text));
         result.set_until(until);
         result.set_kind(AnnouncementKind::ANNOUNCEMENT_ALL);
-        result.set_seconds_left(
-            static_cast<std::int32_t>(std::max<std::int64_t>(0, until - localTimeSinceEpochInSec())));
+        result.set_seconds_left(static_cast<std::int32_t>(std::max<std::int64_t>(0, until - nowInSec())));
         store.save();
         co_return result;
     }
@@ -497,7 +494,7 @@ struct SharedState {
     [[nodiscard]] auto activeAnnouncement() -> task<std::optional<Announcement>>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        const auto now = localTimeSinceEpochInSec();
+        const auto now = nowInSec();
         if (announcement and announcement->until() <= now) { announcement.reset(); }
         if (announcement) { announcement->set_seconds_left(static_cast<std::int32_t>(announcement->until() - now)); }
         co_return announcement;
@@ -509,7 +506,7 @@ struct SharedState {
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (not maintenance.on) { co_return std::nullopt; }
-        auto season = store.startSeason(localTimeSinceEpochInSec());
+        auto season = store.startSeason(nowInSec());
         if (season) {
             store.recordEvent(makeEvent(event_kind::SeasonStarted, {}, actorId, {}, {}, season->id()));
             store.save();
@@ -542,7 +539,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         const auto user = userByPlayerId(std::as_const(store), playerId);
         if (not user) { co_return AdminError::ADMIN_NOT_FOUND; }
-        const auto now = localTimeSinceEpochInSec();
+        const auto now = nowInSec();
         if (flag == UserFlag::FLAG_ADMIN and not value and user->get().admin()) {
             const auto others = rng::count_if(store.data.users(), [&](const User& other) {
                 return other.admin() and not isBanned(other, now) and other.player_id() != playerId;
@@ -714,9 +711,7 @@ struct SharedState {
         stats.mutable_maintenance()->set_on(maintenance.on);
         stats.mutable_maintenance()->set_since(maintenance.since);
         stats.mutable_maintenance()->set_message(maintenance.message);
-        if (announcement and announcement->until() > localTimeSinceEpochInSec()) {
-            *stats.mutable_announcement() = *announcement;
-        }
+        if (announcement and announcement->until() > nowInSec()) { *stats.mutable_announcement() = *announcement; }
         co_return result;
     }
 
@@ -755,9 +750,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         const auto user = userByPlayerId(std::as_const(store), playerId);
         // a ban may have come since the password or the token was checked
-        if (user and isBanned(user->get(), localTimeSinceEpochInSec())) {
-            co_return std::unexpected{std::string{Banned}};
-        }
+        if (user and isBanned(user->get(), nowInSec())) { co_return std::unexpected{std::string{Banned}}; }
         // during the maintenance a player who sits at a table comes back, and an administrator is let in
         if (maintenance.on and not tableByPlayer(playerId) and not(user and user->get().admin())) {
             co_return std::unexpected{std::string{Maintenance}};
@@ -866,7 +859,7 @@ struct SharedState {
         auto result = FriendsData{};
         const auto user = userByPlayerId(std::as_const(store), playerId);
         if (not user) { co_return result; }
-        const auto now = localTimeSinceEpochInSec();
+        const auto now = nowInSec();
         for (const auto& friendId : user->get().friends()) {
             userByPlayerId(std::as_const(store), friendId) | OnValue([&](const User& friendUser) {
                 const auto tableId = lobbies->findByPlayer(friendId);
@@ -1787,7 +1780,7 @@ private:
             store.onWritten();
             ++writes;
             if (not isWritten) { ++failedWrites; }
-            lastWrite = localTimeSinceEpochInSec();
+            lastWrite = nowInSec();
             isLastWriteOk = isWritten;
         }
         isSaving = false;

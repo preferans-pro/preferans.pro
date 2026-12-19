@@ -440,7 +440,7 @@ TEST_CASE("lobbies")
         befriend(data, {"anna", "clara"});
         befriend(data, {"anna", "elena"});
         const auto age = std::chrono::seconds{std::chrono::hours{34}}.count();
-        const auto lastSeen = localTimeSinceEpochInSec() - age;
+        const auto lastSeen = nowInSec() - age;
         userByPlayerId(data, idOf("boris"))->get().set_last_seen(lastSeen);
         auto& anna = test.auth("anna");
         test.auth("clara");
@@ -464,7 +464,7 @@ TEST_CASE("lobbies")
         REQUIRE(offline.status() == FriendStatus::OFFLINE);
         REQUIRE(offline.has_last_seen_ago_seconds());
         REQUIRE(offline.last_seen_ago_seconds() >= age);
-        REQUIRE(offline.last_seen_ago_seconds() <= localTimeSinceEpochInSec() - lastSeen);
+        REQUIRE(offline.last_seen_ago_seconds() <= nowInSec() - lastSeen);
         REQUIRE(std::empty(friendsOf(dmitri)));
         auto& boris = test.auth("boris");
         const auto online = friendsOf(anna).at(idOf("boris"));
@@ -6876,7 +6876,7 @@ TEST_CASE("the administrators and the activity in the database")
             REQUIRE(userOf(stored, "boris").banned());
             REQUIRE(userOf(stored, "boris").banned_until() == 4'000'000'000);
             REQUIRE(userOf(stored, "boris").ban_reason() == "spam");
-            REQUIRE(isBanned(userOf(stored, "boris"), localTimeSinceEpochInSec()));
+            REQUIRE(isBanned(userOf(stored, "boris"), nowInSec()));
             REQUIRE_FALSE(isBanned(userOf(stored, "boris"), 4'000'000'000)); // it has ended then
             REQUIRE_FALSE(userOf(stored, "clara").terms_accepted());
         };
@@ -6933,7 +6933,7 @@ TEST_CASE("the administrators and the activity in the database")
     SECTION("a user made by an administrator has the time it was made, and is asked to accept the terms")
     {
         auto store = GameStore{path};
-        const auto before = localTimeSinceEpochInSec();
+        const auto before = nowInSec();
         const auto id = store.addUser("dmitri", "hash", false);
         REQUIRE(id);
         REQUIRE(store.makeFriends(*id, idOf("anna")));

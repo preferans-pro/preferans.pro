@@ -535,7 +535,7 @@ struct Table : std::enable_shared_from_this<Table> {
     std::int32_t dealId{};
     std::int64_t gameStarted{};
     std::int32_t gameDuration{};
-    std::int64_t created = localTimeSinceEpochInSec(); // the clock of the data
+    std::int64_t created = nowInSec(); // the clock of the data
     std::int64_t kindSince = created; // since when the table is of its kind: a match, since it looks for players
 };
 
@@ -559,7 +559,7 @@ struct Server {
     auto shutdown() -> task<>;
 
     // the clock of the data, and the steady one for how long it has run
-    std::int64_t started = localTimeSinceEpochInSec();
+    std::int64_t started = nowInSec();
     std::chrono::steady_clock::time_point startedSteady = std::chrono::steady_clock::now();
     std::atomic<std::int32_t> openConnections{}; // of the game, logged in or not
     std::atomic<std::int32_t> adminConnections{}; // of the admin API

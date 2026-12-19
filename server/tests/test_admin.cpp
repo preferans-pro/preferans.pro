@@ -515,7 +515,7 @@ TEST_CASE("the moderation of the admin API")
         auto& boris = test.connect("boris");
         test.send(boris, makeLoginRequest(boris, "secret password"));
         REQUIRE(boris.session.id != 0);
-        const auto until = localTimeSinceEpochInSec() + 3600;
+        const auto until = nowInSec() + 3600;
         const auto ban = [&](const std::string_view name, const std::int64_t time) {
             return errorOf([&](AdminRequest& r) {
                 r.mutable_ban()->set_player_id(idOf(name));
@@ -524,7 +524,7 @@ TEST_CASE("the moderation of the admin API")
             });
         };
         REQUIRE(ban("anna", until) == AdminError::ADMIN_SELF);
-        REQUIRE(ban("boris", localTimeSinceEpochInSec() - 1) == AdminError::ADMIN_BAD_REQUEST);
+        REQUIRE(ban("boris", nowInSec() - 1) == AdminError::ADMIN_BAD_REQUEST);
         REQUIRE(ban("nobody", until) == AdminError::ADMIN_NOT_FOUND);
         REQUIRE(ban("boris", until) == AdminError::ADMIN_OK);
         const auto notice = sessionEndedOf(boris);

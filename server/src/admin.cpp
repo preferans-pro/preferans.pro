@@ -390,7 +390,7 @@ auto ban(Server& server, const Actor& actor, const Ban request) -> task<AdminRes
 {
     const auto& playerId = request.player_id();
     if (playerId == actor.id) { co_return failure(AdminError::ADMIN_SELF, "not oneself"); }
-    if (request.until() != 0 and request.until() <= localTimeSinceEpochInSec()) {
+    if (request.until() != 0 and request.until() <= nowInSec()) {
         co_return failure(AdminError::ADMIN_BAD_REQUEST, "the ban would be over already");
     }
     if (isTooLong(request.reason(), MaxReasonLength)) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long"); }
@@ -667,7 +667,7 @@ auto announce(Server& server, const Actor& actor, const Announce request) -> tas
     }
     const auto minutes = request.minutes() > 0 ? request.minutes() : DefaultAnnouncementMinutes;
     if (minutes > MaxAnnouncementMinutes) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long a time"); }
-    const auto until = localTimeSinceEpochInSec() + std::int64_t{minutes} * 60;
+    const auto until = nowInSec() + std::int64_t{minutes} * 60;
     const auto announcement = co_await server.shared.announce(std::string{request.text()}, until, actor.id);
     // the one there is is taken away from whoever has it, a new one is shown to everyone online
     const auto delivered = announcement ? co_await announceToAll(server, *announcement) : 0;
@@ -840,7 +840,7 @@ auto waitForStop(AdminContext& admin) -> task<>
 auto collectStats(Server& server, AdminContext& admin, const StatsRequest request) -> task<ServerStats>
 {
     auto [stats, tables] = co_await server.shared.adminSnapshot();
-    const auto now = localTimeSinceEpochInSec();
+    const auto now = nowInSec();
     stats.set_now(now);
     stats.set_started(server.started);
     stats.set_uptime_sec(

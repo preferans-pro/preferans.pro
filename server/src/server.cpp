@@ -1107,7 +1107,7 @@ auto setKind(Table& table, const PartyKind kind) -> void
     if (table.kind == kind) { return; }
     table.kind = kind;
     table.isMatchPlayed = false; // the last player of a match that is over stays at it, solo
-    table.kindSince = localTimeSinceEpochInSec();
+    table.kindSince = nowInSec();
 }
 
 // The player of the session goes to another table: into a party, to a match, or out of either. The seat
@@ -1209,7 +1209,7 @@ auto disconnected(const TablePtr tablePtr, const PlayerSession session) -> task<
     // finds the timer armed and the player marked, and cancels the one and clears the other.
     player.conn.armReconnectTimer(table.reconnectTimeout, table.isPaused());
     if (holdsSeat) {
-        player.conn.disconnectedAt = localTimeSinceEpochInSec();
+        player.conn.disconnectedAt = nowInSec();
         notifyConnectionChanged(table, playerId, true);
     }
     // A pause and a resume wake the wait too, as they arm the timer again: it goes on until the time has run out
@@ -1589,7 +1589,7 @@ auto startGame(Table& table) -> task<>
     }};
     const auto playerIds = table.players | rv::keys | rng::to_vector;
     // TODO: use UTC on the server and local time zone on the client
-    const auto gameStarted = localTimeSinceEpochInSec();
+    const auto gameStarted = nowInSec();
     const auto newBotParty = table.kind == PartyKind::PARTY and rng::any_of(players(table), &Player::isBot);
     if (newBotParty) {
         const auto humans = players(table)
@@ -1706,7 +1706,7 @@ auto takeSeat(
         Player{session.playerId, session.playerName, session.subscription, session.avatarVersion, session.id, ch});
     rosterChanged(table);
     it->second.seatGeneration = table.rosterGeneration;
-    it->second.seatedSince = localTimeSinceEpochInSec();
+    it->second.seatedSince = nowInSec();
 }
 
 // What a player who gets to a table is answered with

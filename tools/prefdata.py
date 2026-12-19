@@ -31,9 +31,8 @@ _PROTOS_LOCK = threading.Lock()
 
 
 def data_now() -> int:
-    """Local wall-clock seconds counted as UTC, as in common/time.hpp."""
-    now = time.time()
-    return int(now + time.localtime(now).tm_gmtoff)
+    """UTC seconds since the epoch, the clock of the data (common/time.hpp)."""
+    return int(time.time())
 
 
 def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:

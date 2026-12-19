@@ -1344,15 +1344,12 @@
     function formatDateTime(epochSec) {
       const d = new Date(Number(epochSec || 0) * 1000);
       const date = d.toLocaleDateString("en-US", {
-        timeZone: "UTC",
         month: "2-digit",
         day: "2-digit",
         year: "numeric"
       });
       const time = d.toLocaleTimeString("en-US", {
-        // Game timestamps are currently stored as local wall-clock seconds.
-        // Format them in UTC here to avoid applying the browser timezone twice.
-        timeZone: "UTC",
+        // Timestamps are UTC seconds: shown in the browser's time zone.
         hour: "2-digit",
         minute: "2-digit",
         hour12: true
@@ -1423,9 +1420,7 @@
 
     function formatSeasonDate(epochSec) {
       if (!epochSec) return "";
-      // Stored as local wall-clock seconds, like the game timestamps: format in UTC.
       return new Date(Number(epochSec) * 1000).toLocaleDateString("en-US", {
-        timeZone: "UTC",
         month: "short",
         day: "numeric",
         year: "numeric"
@@ -1445,9 +1440,8 @@
       return `${(tenths / 10).toFixed(1)} months`;
     }
 
-    // The game timestamps are local wall-clock seconds: the same clock for the present moment.
     function localNowSec() {
-      return Date.now() / 1000 - new Date().getTimezoneOffset() * 60;
+      return Date.now() / 1000;
     }
 
     // From the first game of the season to its last one and how long that is, e.g.,

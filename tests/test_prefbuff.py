@@ -16,7 +16,6 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -418,7 +417,7 @@ def test_suspension_and_subscription_changes(prefbuff):
 
     # Populate the finished-season cache before changing authorization.
     assert prefbuff('api/users', as_player=alice)[0] == 200
-    now = int(time.time()) + int(dt.datetime.now(ZoneInfo(prefbuff.tz)).utcoffset().total_seconds())
+    now = int(time.time())
     for until in (0, now + 3600):
         update('UPDATE users SET banned = 1, banned_until = ? WHERE player_id = ?', (until, alice))
         for path in ('api/me', 'api/users', 'api/seasons', f'api/users/{alice}/games', 'api/games/1'):
@@ -447,9 +446,8 @@ def test_suspension_and_subscription_changes(prefbuff):
 @pytest.mark.parametrize('prefbuff', ['Etc/GMT-8', 'Etc/GMT+8'], indirect=True)
 def test_temporary_suspension_uses_data_clock(prefbuff):
     alice, _, _ = prefbuff.ids
-    # Measure the wall clock in the server's explicit zone independently of its helper.
-    wall = dt.datetime.now(ZoneInfo(prefbuff.tz)).replace(tzinfo=dt.UTC)
-    now = int(wall.timestamp())
+    # The data clock is UTC seconds, the same in every time zone of the server.
+    now = int(dt.datetime.now(dt.UTC).timestamp())
     for delta, expected in ((600, 401), (-600, 200)):
         with sqlite3.connect(prefbuff.db) as conn:
             conn.execute('UPDATE users SET banned = 1, banned_until = ? WHERE player_id = ?',
