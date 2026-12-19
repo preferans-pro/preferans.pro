@@ -387,6 +387,7 @@ struct Table : std::enable_shared_from_this<Table> {
         offerPublishing = false;
         practiceOffer.reset();
         practiceRevealedPlayer.clear();
+        dealRecord = {};
         for (auto&& [_, p] : players) { p.clear(); }
     }
 
@@ -493,6 +494,14 @@ struct Table : std::enable_shared_from_this<Table> {
     std::vector<CardName> lastTrick;
     std::vector<PlayedCard> trick;
     std::vector<DealTrickEntry> trickHistory;
+    // What the recorded deal tells beyond the cards: the answers in their order and how the play ended
+    struct DealRecord {
+        std::vector<std::pair<Player::Id, std::string>> bids;
+        std::vector<std::pair<Player::Id, std::string>> whisting;
+        DealEnd end = DealEnd::DEAL_END_UNKNOWN; // an offer or a concession; the other ends are told at the end
+        Player::Id offerPlayerId;
+        int offerTricks{};
+    } dealRecord;
     std::vector<std::pair<Player::Id, Hand>> pendingDealHands;
     std::vector<CardName> pendingDealTalon;
     std::string trump;
@@ -588,6 +597,8 @@ struct Server {
 inline constexpr auto ToPlayerId = &Table::Players::value_type::first;
 inline constexpr auto ToPlayer = &Table::Players::value_type::second;
 inline constexpr auto TotalTricksPerDeal = 10;
+// The version of the server, written into every recorded deal: `main` sets it at the start (the tests leave it empty)
+inline auto dealServerVersion = std::string{};
 using SeatingPermutation = std::array<std::size_t, NumberOfPlayers>;
 inline constexpr auto ThreePlayerTablePermutations = std::array<SeatingPermutation, 6>{{
     {{0, 1, 2}},

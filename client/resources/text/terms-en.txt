@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 34 of 17 December 2026
+> Version 36 of 19 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -26,7 +26,7 @@ Play is for points only. Points, ratings, leagues and ladder places have no mone
 ## 5. Your data
 We store:
 - your name, your avatar, and your password and login tokens as one-way hashes;
-- your games (participants, deals, bids, cards played and scores), ratings, leagues and seasons;
+- your games (participants, deals, bids, cards played, offers and scores), ratings, leagues and seasons;
 - your friends, friend requests and subscription status;
 - your sessions (start, duration, app type and version) and account history (creation, previous names, changes of name, password and avatar, terms acceptance), but never your IP address;
 - administrator decisions about your account.

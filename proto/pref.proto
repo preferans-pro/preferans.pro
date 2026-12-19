@@ -735,6 +735,22 @@ message DealTrick {
   string winner_player_id = 2;
 }
 
+// How the play of a deal ended (unknown for the deals recorded before it was)
+enum DealEnd {
+  DEAL_END_UNKNOWN = 0;
+  DEAL_END_PLAYED = 1; // every card was played
+  DEAL_END_NOT_PLAYED = 2; // nobody whisted, or the defenders trusted a misère or a ten
+  DEAL_END_DOWN_THREE = 3; // the declarer went down three after taking the talon
+  DEAL_END_OFFER = 4; // an accepted offer settled the remaining tricks
+  DEAL_END_CONCESSION = 5; // a player of an all-pass deal conceded the remaining tricks
+}
+
+// One answer of a player, in the order they were given
+message DealAction {
+  string player_id = 1;
+  string choice = 2; // a bid, or a whist answer
+}
+
 message Deal {
   int32 id = 1;
   map<string /*player_id*/, StringSeries /* cards */> hands = 2;
@@ -746,6 +762,16 @@ message Deal {
   map<string /*player_id*/, DealPlayerScore> scores = 8;
   repeated string discarded_cards = 9;
   repeated DealTrick trick_history = 10;
+  // Recorded since 19 December 2026; absent from the deals before
+  string forehand_id = 11;
+  repeated string table_order = 12; // the players of the table, in the order they play
+  repeated DealAction bids = 13; // the auction, in order
+  repeated DealAction whisting = 14; // the whist answers, in order (a first defender asked again included)
+  map<string /*player_id*/, string /*Openly or Closed*/> how_to_play = 15;
+  DealEnd end = 16;
+  string offer_player_id = 17; // who made the accepted offer, or conceded an all-pass deal
+  int32 offer_tricks = 18; // the declarer's remaining tricks of the accepted offer
+  string server_version = 19; // the server that played the deal: its commit, as the lobby shows it
 }
 
 message Game {

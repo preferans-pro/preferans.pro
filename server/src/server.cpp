@@ -1369,6 +1369,41 @@ auto updateScoreSheetForDeal(Table& table, const bool isDownThreeTricks) -> Scor
 
 // The deal is scored and recorded. Returns whether the game is over with it, or nothing when the game is gone: a
 // player has left while the shared state was asked.
+// What the recorded deal tells beyond its cards and scores: the order of the answers, the open or closed play, how
+// the play ended, and the server that played it
+auto recordDealCourse(const Table& table, Deal& deal, const std::string_view declarerId, const bool isDownThreeTricks)
+    -> void
+{
+    deal.set_forehand_id(table.forehandId);
+    for (const auto& id : table.tableOrder) { deal.add_table_order(id); }
+    for (const auto& [id, bid] : table.dealRecord.bids) {
+        auto* action = deal.add_bids();
+        action->set_player_id(id);
+        action->set_choice(bid);
+    }
+    for (const auto& [id, choice] : table.dealRecord.whisting) {
+        auto* action = deal.add_whisting();
+        action->set_player_id(id);
+        action->set_choice(choice);
+    }
+    for (const auto& p : players(table)) {
+        if (not std::empty(p.howToPlayChoice)) { (*deal.mutable_how_to_play())[p.id] = p.howToPlayChoice; }
+    }
+    auto end = table.dealRecord.end;
+    if (isDownThreeTricks) {
+        end = DealEnd::DEAL_END_DOWN_THREE;
+    } else if (end == DealEnd::DEAL_END_UNKNOWN) {
+        const auto played = not std::empty(table.trickHistory) or not std::empty(table.trick);
+        end = std::empty(declarerId) or played ? DealEnd::DEAL_END_PLAYED : DealEnd::DEAL_END_NOT_PLAYED;
+    }
+    deal.set_end(end);
+    if (end == DealEnd::DEAL_END_OFFER or end == DealEnd::DEAL_END_CONCESSION) {
+        deal.set_offer_player_id(table.dealRecord.offerPlayerId);
+        deal.set_offer_tricks(table.dealRecord.offerTricks);
+    }
+    deal.set_server_version(dealServerVersion);
+}
+
 auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optional<bool>>
 {
     const auto gameId = table.gameId;
@@ -1450,7 +1485,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
         userGames.emplace_back(
             playerId, makeUserGame(table.gameId, table.gameDuration, totalPool, totalDump, totalWhists, totalMmr));
     }
-    const auto deal = makeDeal(
+    auto deal = makeDeal(
         table.dealId,
         table.pendingDealHands,
         table.pendingDealTalon,
@@ -1461,6 +1496,7 @@ auto dealFinished(Table& table, const bool isDownThreeTricks) -> task<std::optio
         tricks,
         playerDealScores,
         table.trickHistory);
+    recordDealCourse(table, deal, declarerId, isDownThreeTricks);
     PREF_DD(table.id, isGameOver, pools);
     const auto downThreePlayerId = isDownThreeTricks ? PlayerIdView{declarerId} : PlayerIdView{};
     if (practice) {
@@ -2144,6 +2180,7 @@ auto handleBidding(Table& table, const Message& msg) -> task<>
     auto& bid = *bidding->mutable_bid();
     const auto playerName = table.playerName(playerId);
     PREF_DD(table.id, playerName, playerId, bid);
+    table.dealRecord.bids.emplace_back(playerId, bid);
     table.player(playerId).bid = std::move(bid);
     const auto isDealOn = dealGuard(table);
     co_await forwardToAllExcept(table, msg, playerId);
@@ -2201,6 +2238,7 @@ auto handleDiscardTalon(Table& table, const Message& msg) -> task<>
         for (auto& p : getTwoPassers(table)) {
             p.get().whistingChoice = PREF_WHIST;
             passerIds.push_back(p.get().id);
+            table.dealRecord.whisting.emplace_back(p.get().id, PREF_WHIST);
         }
         for (const auto& id : passerIds) {
             co_await sendWhisting(table, id, PREF_WHIST);
@@ -2372,6 +2410,7 @@ auto handleWhisting(Table& table, const Message& msg) -> task<>
     const auto choice = whisting->choice();
     const auto playerName = table.playerName(playerId);
     PREF_DD(table.id, playerName, playerId, choice);
+    table.dealRecord.whisting.emplace_back(playerId, choice);
     table.player(playerId).whistingChoice += choice; // Pass + Whist, Pass + Pass, etc.
     const auto isDealOn = dealGuard(table);
     co_await forwardToAllExcept(table, msg, playerId);
@@ -2773,6 +2812,8 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         if (isPassGame) {
             const auto remainingTricks = TotalTricksPerDeal - sum(players(table) | rv::transform(&Player::tricksTaken));
             player.tricksTaken += remainingTricks;
+            table.dealRecord.end = DealEnd::DEAL_END_CONCESSION;
+            table.dealRecord.offerPlayerId = playerId;
             PREF_DD(table.id, playerId, remainingTricks, player.tricksTaken);
             // a concession needs no answer: the others are told of it, then of the settlement, as in practice
             co_await forwardToAllExcept(table, msg, playerId);
@@ -2814,6 +2855,9 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         table.player(table.tableOrder[seat]).tricksTaken += split[seat];
     }
     PREF_DD(table.id, requester.id, requester.offerTricks, split);
+    table.dealRecord.end = DealEnd::DEAL_END_OFFER;
+    table.dealRecord.offerPlayerId = requester.id;
+    table.dealRecord.offerTricks = requester.offerTricks;
     // settled: a late answer finds nothing to answer
     for (auto& p : players(table)) { p.offer = Offer::NO_OFFER; }
     table.pendingOfferId = 0;
@@ -3083,8 +3127,13 @@ struct PracticeOfferAnswer {
                                       : bot::defenderOfferIsAllowed(turn.play, split);
 }
 
-auto settlePracticeOffer(Table& table, const std::array<int, NumberOfPlayers> tricks) -> task<>
+// `proposal` is the accepted offer or the concession, which the recorded deal names
+auto settlePracticeOffer(Table& table, const std::array<int, NumberOfPlayers> tricks, const MakeOffer& proposal)
+    -> task<>
 {
+    table.dealRecord.end = table.passGame.now ? DealEnd::DEAL_END_CONCESSION : DealEnd::DEAL_END_OFFER;
+    table.dealRecord.offerPlayerId = proposal.player_id();
+    table.dealRecord.offerTricks = table.passGame.now ? 0 : proposal.tricks();
     const auto isDealOn = dealGuard(table);
     const auto gameId = table.gameId;
     table.practiceOffer.reset();
@@ -3307,7 +3356,7 @@ auto resolvePracticeOffer(
     broadcastPracticeOffer(table, offer);
     for (const auto& reply : replies) { broadcastPracticeOffer(table, reply); }
     if (tricks and not needsHumanReply) {
-        co_await settlePracticeOffer(table, *tricks);
+        co_await settlePracticeOffer(table, *tricks, offer);
     } else if (not tricks) {
         // A decline leaves the proposer on turn; its flag of this turn prevents a second offer before it plays.
         scheduleBotTurn(table);
@@ -3327,7 +3376,7 @@ auto concedeAllPass(Table& table, const MakeOffer& offer) -> task<>
     auto tricks = std::array<int, NumberOfPlayers>{};
     const auto seat = rng::find(table.tableOrder, offer.player_id()) - table.tableOrder.begin();
     tricks[static_cast<std::size_t>(seat)] = remaining;
-    co_return co_await settlePracticeOffer(table, tricks);
+    co_return co_await settlePracticeOffer(table, tricks, offer);
 }
 
 auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeOffer& offer) -> task<>
@@ -3368,7 +3417,8 @@ auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeO
         broadcastPracticeOffer(table, reply);
         if (table.practiceOffer->waiting.empty()) {
             const auto tricks = table.practiceOffer->tricks;
-            co_await settlePracticeOffer(table, tricks);
+            const auto request = table.practiceOffer->request;
+            co_await settlePracticeOffer(table, tricks, request);
         }
         co_return;
     }

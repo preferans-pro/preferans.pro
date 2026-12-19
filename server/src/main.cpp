@@ -208,6 +208,7 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
             PREF_I("configuration: {}", line);
             admin.configuration.push_back(std::move(line));
         };
+        dealServerVersion = std::string{ServerVersion};
         // the start of every run is in the data: a session still open from the run before ended by it at the latest
         server->shared.store.recordEvent(makeEvent(event_kind::ServerStart, {}, {}, {}, std::string{BuildType}));
         // What this run of the server works with: decided here, at startup, on the machine it runs on, not where it

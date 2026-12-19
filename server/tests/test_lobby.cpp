@@ -1912,6 +1912,20 @@ TEST_CASE("lobbies")
             REQUIRE(sum(deal.tricks() | rv::values) == 10);
             REQUIRE(std::size(deal.trick_history()) == 10);
             REQUIRE(deal.declarer_id() == declarer);
+            // every card was played; the six of spades has both defenders whist without being asked
+            CHECK(deal.end() == DealEnd::DEAL_END_PLAYED);
+            CHECK(toSet(deal.table_order()) == ids);
+            CHECK(ids.contains(PlayerId{deal.forehand_id()}));
+            CHECK(deal.bids_size() >= 3);
+            if (declarer.empty()) {
+                CHECK(deal.whisting().empty());
+            } else {
+                REQUIRE(deal.whisting_size() == 2);
+                for (const auto& whist : deal.whisting()) {
+                    CHECK(whist.player_id() != declarer);
+                    CHECK(whist.choice() == PREF_WHIST);
+                }
+            }
             for (const auto& id : ids) {
                 const auto& games = userByPlayerId(std::as_const(data), id)->get().games();
                 REQUIRE(std::size(games) == 1);
@@ -3866,9 +3880,18 @@ TEST_CASE("practice bots respond to the game 116 deal 20 ten offer", "[practice]
 {
     const auto defendingAce = GENERATE(false, true);
     CAPTURE(defendingAce);
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-offer-record-{}", ::getpid());
+    fs::create_directories(dir);
+    auto removeDir = ex::scope_guard{[&] noexcept {
+        auto error = std::error_code{};
+        fs::remove_all(dir, error);
+    }};
     auto test = TestServer{};
     test.server.dealPause = 10ms;
+    test.server.shared.store.path = dir / "game.db";
+    test.server.shared.saveDelay = 0ms;
     addUser(test.server.shared.store.data, "anna");
+    REQUIRE(storeGameData(test.server.shared.store.path, test.server.shared.store.data));
     auto& anna = test.auth("anna");
     const auto table = test.tableOf("anna");
     test.send(anna, makeFrom<StartPractice>(anna.id));
@@ -3950,6 +3973,18 @@ TEST_CASE("practice bots respond to the game 116 deal 20 ten offer", "[practice]
         CHECK(takenIn(anna, anna.id) == 10);
         CHECK(takenIn(anna, bots[0]) == 0);
         CHECK(takenIn(anna, bots[1]) == 0);
+        // the recorded deal says that an offer ended it, whose, for how many tricks, and that the bot played openly
+        test.run(test.server.shared.flush());
+        const auto game = loadGame(test.server.shared.store.path, table->gameId);
+        REQUIRE(game);
+        REQUIRE(game->deals_size() >= 1);
+        const auto& stored = game->deals(game->deals_size() - 1);
+        CHECK(stored.end() == DealEnd::DEAL_END_OFFER);
+        CHECK(stored.offer_player_id() == anna.id);
+        CHECK(stored.offer_tricks() == 10);
+        CHECK(stored.how_to_play().at(bots[0]) == PREF_OPENLY);
+        CHECK(stored.forehand_id() == anna.id);
+        CHECK(std::vector<PlayerId>{stored.table_order().begin(), stored.table_order().end()} == table->tableOrder);
     }
 }
 
@@ -14653,6 +14688,9 @@ TEST_CASE("declarer can go down three with or without discarded cards in a party
     for (const auto* name : {"anna", "boris", "clara"}) { addUser(data, name); }
     befriend(data, {"anna", "boris", "clara"});
     REQUIRE(storeGameData(test.server.shared.store.path, data));
+    // the version that the recorded deals name, which `main` sets
+    dealServerVersion = "test-version";
+    auto restoreVersion = ex::scope_guard{[&] noexcept { dealServerVersion.clear(); }};
 
     const auto clients = test.party({"anna", "boris", "clara"});
     auto& anna = *clients.front();
@@ -14704,6 +14742,18 @@ TEST_CASE("declarer can go down three with or without discarded cards in a party
         CHECK(deal.contract() == "6♣");
         CHECK(deal.declarer_id() == declarer);
         CHECK(deal.tricks().at(declarer) == 3);
+        CHECK(deal.end() == DealEnd::DEAL_END_DOWN_THREE);
+        CHECK(deal.server_version() == "test-version");
+        CHECK(deal.forehand_id() == declarer);
+        CHECK(deal.table_order_size() == 3);
+        REQUIRE(deal.bids_size() == 3);
+        CHECK(deal.bids(0).player_id() == declarer);
+        CHECK(deal.bids(0).choice() == "6♣");
+        CHECK(deal.bids(1).choice() == PREF_PASS);
+        CHECK(deal.bids(2).choice() == PREF_PASS);
+        CHECK(deal.whisting().empty());
+        CHECK(deal.how_to_play().empty());
+        CHECK(deal.offer_player_id().empty());
         CHECK(table->dealId == 2);
         CHECK(table->stage == GameStage::BIDDING);
     };
