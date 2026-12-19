@@ -894,6 +894,42 @@ public:
         return {};
     }
 
+    // The games of the player across all seasons or of practice, in the order they were started (`game_id`).
+    [[nodiscard]] auto readUserGames(const fs::path& path, const PlayerId& playerId, const UserGamesScope scope)
+        -> UserGames
+    {
+        auto result = UserGames{};
+        result.set_scope(scope);
+        const auto lock = std::scoped_lock{m_mutex};
+        if (std::empty(path) or not fs::exists(path)) { return result; }
+        try {
+            auto& conn = open(path);
+            auto& query
+                = scope == UserGamesScope::USER_GAMES_PRACTICE ? conn.readPracticeUserGames : conn.readSeasonUserGames;
+            query.tryReset();
+            query.bind(1, playerId);
+            query.bind(2, static_cast<std::int32_t>(GameType::PRACTICE_GAME));
+            while (query.executeStep()) {
+                auto& game = *result.add_games();
+                game.set_id(query.getColumn(0).getInt());
+                game.set_game_type(static_cast<GameType>(query.getColumn(1).getInt()));
+                game.set_timestamp(query.getColumn(2).getInt64());
+                game.set_duration(query.getColumn(3).getInt());
+                game.set_pool(query.getColumn(4).getInt());
+                game.set_dump(query.getColumn(5).getInt());
+                game.set_whists(query.getColumn(6).getInt());
+                game.set_mmr(query.getColumn(7).getInt());
+            }
+            query.tryReset(); // a statement left at a row would hold its view of the database
+            return result;
+        } catch (const std::exception& error) {
+            PREF_E("error: {}, {}", error.what(), PREF_V(path));
+        }
+        m_connection.reset();
+        result.clear_games();
+        return result;
+    }
+
     // Moves what the write-ahead log has into the database file and empties the log
     auto checkpoint(const fs::path& path) -> bool
     {
@@ -1143,6 +1179,14 @@ private:
             "ON CONFLICT (player_id) DO UPDATE SET version = excluded.version, image = excluded.image"};
         SQLite::Statement removeAvatar{db, "DELETE FROM avatars WHERE player_id = ?"};
         SQLite::Statement readAvatar{db, "SELECT version, image FROM avatars WHERE player_id = ?"};
+        SQLite::Statement readSeasonUserGames{
+            db,
+            "SELECT game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
+            "FROM user_games WHERE player_id = ? AND game_type != ? ORDER BY game_id"};
+        SQLite::Statement readPracticeUserGames{
+            db,
+            "SELECT game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
+            "FROM user_games WHERE player_id = ? AND game_type = ? ORDER BY game_id"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

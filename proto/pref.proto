@@ -699,8 +699,8 @@ message PingPong {
 enum GameType {
   UNKNOWN_GAME = 0;
   RANKED_GAME = 1;
-  // A game against bots (one or two of them): kept for Prefbuff only. It counts for no season, standings, league or
-  // award, and the players don't get it in `UserGames`.
+  // A game against bots (one or two of them): kept for the practice scoreboard and Prefbuff. It counts for no
+  // season, standings, league or award, and isn't sent in the current-season `UserGames` push.
   PRACTICE_GAME = 2;
 }
 
@@ -800,8 +800,20 @@ message GameData {
   int32 version = 100;
 }
 
+enum UserGamesScope {
+  USER_GAMES_CURRENT_SEASON = 0;
+  USER_GAMES_ALL_SEASONS = 1;
+  USER_GAMES_PRACTICE = 2;
+}
+
+message UserGamesRequest {
+  string player_id = 1;
+  UserGamesScope scope = 2;
+}
+
 message UserGames {
   repeated UserGame games = 1;
+  UserGamesScope scope = 2;
 }
 
 enum AnnouncementKind {

@@ -1052,6 +1052,9 @@ struct Scoreboard {
     r::Vector2 grabOffset{};
     bool moving{};
     r::Vector2 windowBoxPos{};
+    r::Vector2 scroll{};
+    std::optional<UserGamesScope> loadedScope;
+    std::optional<UserGamesScope> requestedScope;
     UserGames userGames;
     Table table;
     r::Rectangle windowBox{};
@@ -2609,6 +2612,7 @@ struct Context {
     std::unordered_map<PlayerId, int> ladderMmr;
     std::unordered_map<PlayerId, SeasonAwards> ladderAwards;
     int season{};
+    std::optional<bool> hasCurrentSeasonGames;
     TooltipRequest tooltip; // requested during a frame, drawn on top of everything at its end
     TooltipTiming tooltipTiming; // when the requested tooltip shows: once the mouse rests on what has it
     EMSCRIPTEN_WEBSOCKET_T ws{};
@@ -2968,6 +2972,8 @@ auto applyPendingTalonReveal() -> void;
 auto applyPendingLastTrickOrTalon() -> void;
 auto triggerLastTrickOrTalonReveal() -> void;
 auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
+
+[[nodiscard]] auto isTableShown() -> bool;
 
 [[nodiscard]] auto isPractice() -> bool
 { return ctx().partyKind == PartyKind::PRACTICE; }
@@ -5134,6 +5140,35 @@ auto sendLadderStandingsRequest() -> void
     sendMessage(ctx().ws, makeMessage(request));
 }
 
+auto updateScoreboardTable() -> void;
+
+[[nodiscard]] auto currentScoreboardScope() -> UserGamesScope
+{
+    if (not isTableShown()) {
+        return ctx().hasCurrentSeasonGames == false ? UserGamesScope::USER_GAMES_ALL_SEASONS
+                                                    : UserGamesScope::USER_GAMES_CURRENT_SEASON;
+    }
+    return isPractice() ? UserGamesScope::USER_GAMES_PRACTICE : UserGamesScope::USER_GAMES_CURRENT_SEASON;
+}
+
+auto sendUserGamesRequest() -> void
+{
+    if (not ctx().ws or not ctx().isLoggedIn) { return; }
+    auto& board = ctx().scoreboard;
+    const auto scope = currentScoreboardScope();
+    if (board.loadedScope != scope) {
+        board.userGames.Clear();
+        board.loadedScope.reset();
+        board.scroll = r::Vector2::Zero();
+        updateScoreboardTable();
+    }
+    board.requestedScope = scope;
+    auto request = UserGamesRequest{};
+    request.set_player_id(ctx().myPlayerId);
+    request.set_scope(scope);
+    sendMessage(ctx().ws, makeMessage(request));
+}
+
 auto sendSearchUsers(const std::string& query) -> void
 {
     auto request = SearchUsers{};
@@ -5549,8 +5584,6 @@ auto setParty(const auto& response) -> void
     ctx().startGameButton.isVisible = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY;
 }
 
-auto updateScoreboardTable() -> void;
-
 auto finishLogin(auto& response) -> void
 {
     if (isPractice() or response.kind() == PartyKind::PRACTICE) {
@@ -5570,6 +5603,8 @@ auto finishLogin(auto& response) -> void
     }
     ctx().lobbyAction = Context::LobbyAction::None;
     setParty(response);
+    ctx().scoreboard.requestedScope.reset();
+    ctx().hasCurrentSeasonGames.reset();
     // the scoreboard opens at once, with the games the client has (none after a logout) until `UserGames` comes
     updateScoreboardTable();
     ctx().friendsPanel.clear();
@@ -7611,6 +7646,7 @@ auto handleDealFinished(const Message& msg) -> void
             returnToLobby();
         }
     }
+    if (isPractice() and ctx().scoreboard.isVisible) { sendUserGamesRequest(); }
 }
 
 auto handlePartyMessage(const Message& msg) -> void
@@ -7757,7 +7793,19 @@ auto handleUserGames(const Message& msg) -> void
     auto userGames = makeMethod<UserGames>(msg);
     if (not userGames) { return; }
     PREF_D();
-    ctx().scoreboard.userGames = std::move(*userGames);
+    if (userGames->scope() == UserGamesScope::USER_GAMES_CURRENT_SEASON) {
+        ctx().hasCurrentSeasonGames = not userGames->games().empty();
+    }
+    auto& board = ctx().scoreboard;
+    const auto scope = currentScoreboardScope();
+    if (userGames->scope() != scope) {
+        if (board.isVisible and board.requestedScope != scope) { sendUserGamesRequest(); }
+        return;
+    }
+    if (board.loadedScope != scope) { board.scroll = r::Vector2::Zero(); }
+    board.userGames = std::move(*userGames);
+    board.loadedScope = scope;
+    board.requestedScope = scope;
     updateScoreboardTable();
 }
 
@@ -10938,6 +10986,10 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     ctx().scoreSheet.clear();
     // the games are of the player who logs out, not of the next one
     ctx().scoreboard.userGames.Clear();
+    ctx().scoreboard.loadedScope.reset();
+    ctx().scoreboard.requestedScope.reset();
+    ctx().hasCurrentSeasonGames.reset();
+    ctx().scoreboard.scroll = r::Vector2::Zero();
     ctx().scoreboard.isVisible = false;
     ctx().isGameStarted = false;
     teardownAudioEngine();
@@ -17129,7 +17181,21 @@ auto drawSettingsButton() -> void
 }
 
 auto drawScoreboardButton() -> void
-{ drawMenuButton(ctx().scoreboard, Scoreboard::ToolbarIndex, ScoreboardIcon, GameText::ToolbarScoreboard, false); }
+{
+    auto& board = ctx().scoreboard;
+    withGuiState(STATE_PRESSED, board.isVisible, [&] {
+        drawToolbarButton(
+            Scoreboard::ToolbarIndex,
+            ScoreboardIcon,
+            GameText::ToolbarScoreboard,
+            menuSound(board.isVisible),
+            [&] {
+                board.isVisible = not board.isVisible;
+                if (board.isVisible) { sendUserGamesRequest(); }
+            },
+            false);
+    });
+}
 
 inline constexpr auto ScoreSheetToolbarIndex = 3;
 
@@ -19844,13 +19910,32 @@ auto drawScoreSheet() -> void
     // drawDebugDot(a34, "a34");
 }
 
+[[nodiscard]] auto scoreboardTitle() -> std::string
+{
+    const auto base = ctx().localizeText(GameText::ScoreboardTitle);
+    const auto scope = ctx().scoreboard.loadedScope.value_or(currentScoreboardScope());
+    switch (scope) {
+    case UserGamesScope::USER_GAMES_CURRENT_SEASON:
+        return ctx().season > 0 ? fmt::format("{} — {} {}", base, ctx().localizeText(GameText::Season), ctx().season)
+                                : base;
+    case UserGamesScope::USER_GAMES_ALL_SEASONS:
+        return fmt::format("{} — {}", base, ctx().localizeText(GameText::AllSeasons));
+    case UserGamesScope::USER_GAMES_PRACTICE:
+        return fmt::format("{} — {}", base, ctx().localizeText(GameText::PracticeTitle));
+    case UserGamesScope_INT_MIN_SENTINEL_DO_NOT_USE_:
+    case UserGamesScope_INT_MAX_SENTINEL_DO_NOT_USE_: break;
+    }
+    return base;
+}
+
 auto drawScoreboard() -> void
 {
-    if (not ctx().scoreboard.isVisible or std::size(ctx().scoreboard.table) < 2) { return; }
+    if (not ctx().scoreboard.isVisible) { return; }
+    if (ctx().scoreboard.requestedScope != currentScoreboardScope()) { sendUserGamesRequest(); }
+    if (std::size(ctx().scoreboard.table) < 2) { return; }
     static constexpr auto maxVisibleRowCount = 10.f;
     static const auto cellSize = r::Vector2{VirtualW / 10.f, layout::ListRowH};
     static auto panelView = r::Rectangle{};
-    static auto panelScroll = r::Vector2{};
     const auto rowCount = std::max(2.f, static_cast<float>(std::size(ctx().scoreboard.table) - 2));
     const auto panel = cellSize
         * r::Vector2{static_cast<float>(std::size(ctx().scoreboard.table[0])), std::min(maxVisibleRowCount, rowCount)};
@@ -19868,12 +19953,12 @@ auto drawScoreboard() -> void
         scrollPanel.y,
         scrollPanel.width - cellSize.y,
         rowCount * cellSize.y - getGuiButtonBorderWidth()};
-    if (roundedWindowUi::drawChrome(WindowId::Scoreboard, windowBox, GameText::ScoreboardTitle, ScoreboardIcon)) {
+    if (roundedWindowUi::drawChrome(WindowId::Scoreboard, windowBox, scoreboardTitle(), ScoreboardIcon)) {
         ctx().scoreboard.isVisible = false;
         return;
     }
     withGuiFont(ctx().fontS, [&] {
-        roundedWindowUi::drawScrollPanel(scrollPanel, content, panelScroll, panelView);
+        roundedWindowUi::drawScrollPanel(scrollPanel, content, ctx().scoreboard.scroll, panelView);
 
         for (auto&& [j, row] : ctx().scoreboard.table | rv::enumerate) {
             for (auto&& [i, cell] : row | rv::enumerate) {
@@ -19915,7 +20000,7 @@ auto drawScoreboard() -> void
                 withGuiStyle(LABEL, TEXT_PADDING, GuiGetStyle(STATUSBAR, TEXT_PADDING), [&] {
                     withGuiStyle(LABEL, TEXT_COLOR_NORMAL, color, [&] {
                         const auto c = i == 4 and cell.starts_with('+') ? std::string{" "} + cell.substr(1) : cell;
-                        GuiLabel(r::Rectangle{cellPos + panelScroll, cellSize}, c.c_str());
+                        GuiLabel(r::Rectangle{cellPos + ctx().scoreboard.scroll, cellSize}, c.c_str());
                     });
                 });
             }

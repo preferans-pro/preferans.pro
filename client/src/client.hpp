@@ -623,6 +623,7 @@ enum class GameLang : std::size_t {
     PREF_X(RepeatPassword, "Type the password again.", "Введіть пароль ще раз.", "Введите пароль ещё раз.")            \
     PREF_X(SearchingForPlayers, "Searching for players...", "Пошук гравців...", "Поиск игроков...")                    \
     PREF_X(Season, "SEASON", "СЕЗОН", "СЕЗОН")                                                                         \
+    PREF_X(AllSeasons, "ALL SEASONS", "УСІ СЕЗОНИ", "ВСЕ СЕЗОНЫ")                                                      \
     PREF_X(SeasonLeague, "Season {}: {}, {} of {}", "Сезон {}: {}, {} з {}", "Сезон {}: {}, {} из {}")                \
     PREF_X(Unranked, "You are unranked: no games yet",                                                                 \
                      "Ви поза рейтингом: ще без ігор",                                                                 \

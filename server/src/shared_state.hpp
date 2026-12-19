@@ -1309,6 +1309,37 @@ struct SharedState {
         co_return store.currentSeasonGames(playerId);
     }
 
+    [[nodiscard]] auto userGamesByScope(const PlayerId playerId, const UserGamesScope scope) -> task<UserGames>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (scope == UserGamesScope::USER_GAMES_CURRENT_SEASON) { co_return store.currentSeasonGames(playerId); }
+        auto result = UserGames{};
+        result.set_scope(scope);
+        if (not store.findUser(playerId)) { co_return result; }
+        if (std::empty(store.path)) { co_return store.inMemoryUserGames(playerId, scope); }
+        for (;;) {
+            const auto writesBefore = writes;
+            const auto delta = store.pendingUserGameDelta(playerId, scope);
+            auto read = co_await runOn(writerEx, ex, [path = store.path, db = store.db, playerId, scope] {
+                return db->readUserGames(path, playerId, scope);
+            });
+            if (writes != writesBefore) { continue; }
+            auto byId = std::map<std::int32_t, UserGame>{};
+            if (not delta.userRemoved) {
+                for (auto& game : *read.mutable_games()) { byId.emplace(game.id(), std::move(game)); }
+            }
+            for (const auto& [gameId, game] : delta.games) {
+                if (game) {
+                    byId.insert_or_assign(gameId, *game);
+                } else {
+                    byId.erase(gameId);
+                }
+            }
+            for (auto& [_, game] : byId) { *result.add_games() = std::move(game); }
+            co_return result;
+        }
+    }
+
     [[nodiscard]] auto ladder(const std::vector<PlayerId>& playerIds) -> task<LadderData>
     {
         co_await exec::reschedule_coroutine_on(sch);

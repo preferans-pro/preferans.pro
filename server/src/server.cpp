@@ -3645,6 +3645,22 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
 }
 
+// The games of the requested scope (current season, all seasons or practice) for the SCOREBOARD window
+auto handleUserGamesRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeSessionMethod<UserGamesRequest>(session, msg, &UserGamesRequest::player_id);
+    if (not request) { co_return; }
+    const auto scope = request->scope();
+    if (scope != UserGamesScope::USER_GAMES_CURRENT_SEASON
+        and scope != UserGamesScope::USER_GAMES_ALL_SEASONS
+        and scope != UserGamesScope::USER_GAMES_PRACTICE) {
+        co_return;
+    }
+    const auto result = co_await server.shared.userGamesByScope(session.playerId, scope);
+    co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
 // The standings of the current season, of everyone (the LADDER window)
 auto handleLadderStandingsRequest(
     Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg) -> task<>
@@ -4982,6 +4998,7 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
+    if (method == "UserGamesRequest") { co_await handleUserGamesRequest(server, ch, session, *msg); co_return; }
     if (method == "LadderStandingsRequest") { co_await handleLadderStandingsRequest(server, ch, session, *msg); co_return; }
     if (method == "LadderVisibilityRequest") { co_await handleLadderVisibilityRequest(server, ch, session, *msg); co_return; }
     if (method == "SetLadderVisibility") { co_await handleSetLadderVisibility(server, ch, session, *msg); co_return; }

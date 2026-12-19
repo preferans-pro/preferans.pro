@@ -2216,6 +2216,70 @@ TEST_CASE("lobbies")
         test.send(anna, makeFrom<SpeechBubble>(anna.id));
         REQUIRE(std::size(boris.inbox) == size + 1);
     }
+
+    SECTION("scoreboard games follow the requested scope")
+    {
+        const auto dir = fs::temp_directory_path() / fmt::format("pref-test-scoreboard-{}", ::getpid());
+        fs::create_directories(dir);
+        auto _ = ex::scope_guard{[&] noexcept {
+            auto error = std::error_code{};
+            fs::remove_all(dir, error);
+        }};
+        auto shutdown = ex::scope_guard{
+            [&] noexcept { stdx::sync_wait(stdx::starts_on(test.pool.get_scheduler(), server.shutdown())); }};
+        auto& store = server.shared.store;
+        server.shared.saveDelay = 1h;
+        store.path = dir / "game.db";
+        REQUIRE(storeGameData(store.path, data));
+
+        const auto annaId = idOf("anna");
+        // Season 1 ranked games flushed to disk before season 2 starts.
+        store.gameId = 2;
+        store.recordUserGame(annaId, makeUserGame(1, 120, 10, 4, 20, 35));
+        store.recordUserGame(annaId, makeUserGame(2, 180, 12, 6, 30, -15));
+        REQUIRE(store.startSeason(1000).has_value());
+        // Season 2 ranked games (3 and 5) and practice game (4) flushed to disk.
+        store.gameId = 5;
+        store.recordUserGame(annaId, makeUserGame(3, 90, 8, 2, 10, 20));
+        auto practice1 = makeUserGame(4, GameType::PRACTICE_GAME, 1001);
+        practice1.set_mmr(14);
+        store.recordPracticeUserGame(annaId, practice1);
+        store.recordUserGame(annaId, makeUserGame(5, 75, 5, 1, 6, -9));
+        REQUIRE(store.flush());
+
+        // Unflushed pending changes: a third season-2 game (6), pending void of flushed game 5,
+        // an unrecorded odds game ID (7), and a second pending practice game (8).
+        store.gameId = 8;
+        store.recordUserGame(annaId, makeUserGame(6, 60, 4, 0, 8, 12));
+        REQUIRE(store.voidGame(5) == std::vector<PlayerId>{annaId});
+        auto practice2 = makeUserGame(8, GameType::PRACTICE_GAME, 1002);
+        practice2.set_mmr(-8);
+        store.recordPracticeUserGame(annaId, practice2);
+
+        auto& anna = test.auth("anna");
+        TestServer::drain(anna);
+        const auto requestScope = [&](const UserGamesScope scope) {
+            anna.inbox.clear();
+            auto req = makeFrom<UserGamesRequest>(anna.id);
+            req.set_scope(scope);
+            test.send(anna, req);
+            const auto replies = received<UserGames>(anna);
+            REQUIRE(std::size(replies) == 1);
+            return replies.front();
+        };
+
+        const auto currentSeason = requestScope(UserGamesScope::USER_GAMES_CURRENT_SEASON);
+        CHECK(currentSeason.scope() == UserGamesScope::USER_GAMES_CURRENT_SEASON);
+        CHECK(rng::equal(currentSeason.games() | rv::transform(&UserGame::id), std::array{3, 6}));
+
+        const auto allSeasons = requestScope(UserGamesScope::USER_GAMES_ALL_SEASONS);
+        CHECK(allSeasons.scope() == UserGamesScope::USER_GAMES_ALL_SEASONS);
+        CHECK(rng::equal(allSeasons.games() | rv::transform(&UserGame::id), std::array{1, 2, 3, 6}));
+
+        const auto practice = requestScope(UserGamesScope::USER_GAMES_PRACTICE);
+        CHECK(practice.scope() == UserGamesScope::USER_GAMES_PRACTICE);
+        CHECK(rng::equal(practice.games() | rv::transform(&UserGame::id), std::array{4, 8}));
+    }
 }
 
 TEST_CASE("unranked practice with two bots", "[practice]")

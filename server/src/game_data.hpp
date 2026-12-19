@@ -900,6 +900,11 @@ struct StoreWrite {
 
 using StoreWritePtr = std::shared_ptr<StoreWrite>;
 
+struct PendingUserGameDelta {
+    bool userRemoved{};
+    std::map<std::int32_t, std::optional<UserGame>> games;
+};
+
 // Writes the changes, all of them or none: for the writer thread, one write at a time
 inline auto writeStoreChanges(const fs::path& path, StoreDatabase& db, StoreWrite& write) -> bool
 {
@@ -1548,6 +1553,52 @@ struct GameStore {
             const auto& games = data.users(player->user).games();
             for (const auto g : player->games) { *result.add_games() = games.Get(g); }
         }
+        return result;
+    }
+
+    // Changes to `user_games` of `playerId` and `scope` that may not be on the disk yet (`writing` and
+    // `pendingChanges`).
+    [[nodiscard]] auto pendingUserGameDelta(const PlayerIdView playerId, const UserGamesScope scope) const
+        -> PendingUserGameDelta
+    {
+        auto delta = PendingUserGameDelta{};
+        const auto wantPractice = scope == UserGamesScope::USER_GAMES_PRACTICE;
+        const auto apply = [&](const std::vector<StoreChange>& changes) {
+            for (const auto& change : changes) {
+                if (const auto* removed = std::get_if<UserRemoved>(&change);
+                    removed != nullptr and removed->playerId == playerId) {
+                    delta.userRemoved = true;
+                    delta.games.clear();
+                } else if (
+                    const auto* gameChange = std::get_if<UserGameChange>(&change); gameChange != nullptr
+                    and gameChange->playerId == playerId
+                    and isPracticeGame(gameChange->game) == wantPractice) {
+                    delta.games.insert_or_assign(gameChange->game.id(), gameChange->game);
+                } else if (
+                    const auto* gameRemoved = std::get_if<UserGameRemoved>(&change);
+                    gameRemoved != nullptr and gameRemoved->playerId == playerId) {
+                    delta.games.insert_or_assign(gameRemoved->gameId, std::nullopt);
+                }
+            }
+        };
+        if (writing) { apply(writing->changes); }
+        apply(pendingChanges);
+        return delta;
+    }
+
+    // Fallback when running without a database path (`std::empty(path)`): read directly from in-memory `User.games`.
+    [[nodiscard]] auto inMemoryUserGames(const PlayerIdView playerId, const UserGamesScope scope) const -> UserGames
+    {
+        auto result = UserGames{};
+        result.set_scope(scope);
+        const auto user = findUser(playerId);
+        if (not user) { return result; }
+        const auto wantPractice = scope == UserGamesScope::USER_GAMES_PRACTICE;
+        auto byId = std::map<std::int32_t, UserGame>{};
+        for (const auto& game : data.users(*user).games()) {
+            if (isPracticeGame(game) == wantPractice) { byId.emplace(game.id(), game); }
+        }
+        for (auto& [_, game] : byId) { *result.add_games() = std::move(game); }
         return result;
     }
 
