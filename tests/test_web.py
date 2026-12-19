@@ -31,6 +31,7 @@ class Head(HTMLParser):
         super().__init__()
         self.lang = None
         self.title = ''
+        self.og_title = None
         self.description = None
         self.canonical = None
         self.alternates = {}
@@ -48,6 +49,8 @@ class Head(HTMLParser):
             self.h1 += 1
         elif tag == 'meta' and attrs.get('name') == 'description':
             self.description = attrs.get('content')
+        elif tag == 'meta' and attrs.get('property') == 'og:title':
+            self.og_title = attrs.get('content')
         elif tag == 'link' and attrs.get('rel') == 'canonical':
             self.canonical = attrs.get('href')
         elif tag == 'link' and attrs.get('rel') == 'alternate' and 'hreflang' in attrs:
@@ -103,6 +106,23 @@ def test_public_pages_use_the_shared_logo(web, page):
     assert 'href="/preferans-logo.css"' in html
     assert 'class="preferans-logo' in html
     assert f'class="preferans-logo-title">{wordmark}<' in html
+
+
+@pytest.mark.parametrize(('page', 'title'), [
+    ('en/index.html', 'PREFERANS · Play online for free with friends'),
+    ('ru/index.html', 'ПРЕФЕРАНС · Играть онлайн бесплатно с друзьями'),
+    ('ua/index.html', 'ПРЕФЕРАНС · Грати онлайн безкоштовно з друзями'),
+    ('en/rules/index.html', 'PREFERANS · Rules of Sochi preferans'),
+    ('ru/rules/index.html', 'ПРЕФЕРАНС · Правила сочинки'),
+    ('ua/rules/index.html', 'ПРЕФЕРАНС · Правила гри в сочинку'),
+    ('404.html', 'ПРЕФЕРАНС · Страница не найдена'),
+])
+def test_public_page_titles(web, page, title):
+    head = Head()
+    head.feed((web / page).read_text(encoding='utf-8'))
+    assert head.title == f'{title} | Preferans Pro'
+    if page != '404.html':
+        assert head.og_title == title
 
 
 def test_game_loading_screen_uses_the_shared_logo(project_dir):

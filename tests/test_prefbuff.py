@@ -95,8 +95,9 @@ def prefbuff(project_dir, cli_path, tmp_path, request):
     proc.wait(timeout=5)
 
 
-def test_shared_logo(prefbuff, project_dir):
+def test_page_title_and_shared_logo(prefbuff, project_dir):
     page = prefbuff('')[1]
+    assert '<title>PREFBUFF · Player statistics | Preferans Pro</title>' in page.decode()
     assert b'href="preferans-logo.css"' in page
     assert b'class="preferans-logo' in page
     assert b'class="preferans-logo-title">PREFERANS<' in page

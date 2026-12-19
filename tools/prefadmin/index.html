@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="favicon.ico" sizes="any" />
-  <title>PREFADMIN</title>
+  <title>PREFADMIN · Administration | Preferans Pro</title>
   <style nonce="{{NONCE}}">
 {{LOGO_CSS}}
     /* The colors of Prefbuff (tools/prefbuff/index.html), the Dracula scheme: keep them in sync */
@@ -848,12 +848,14 @@ function tableKind(table) {
 
 // ---- the layout ------------------------------------------------------------------------------------------------
 
+const ADMIN_TITLE = document.title;
 const BRAND = `<span class="preferans-logo" role="img" aria-label="Preferans Pro">
     <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
   </span>
   <span class="brand-sub">PREFADMIN</span>`;
 
 function renderLogin(message = "") {
+  document.title = ADMIN_TITLE;
   $("#root").innerHTML = `<div class="login">
     <div class="brand">${BRAND}</div>
     <form id="login-form" autocomplete="on">
@@ -1523,7 +1525,7 @@ function renderPage(force = false) {
   const page = PAGES[state.route.page];
   const title = state.route.page === "player" ? (state.cache[`api/players/${state.route.arg}`]?.profile?.player_name || "Player") : page.title;
   $("#title").textContent = title;
-  document.title = `${title} · PREFADMIN`;
+  document.title = state.route.page === "overview" ? ADMIN_TITLE : `PREFADMIN · ${title} | Preferans Pro`;
   $("#subtitle").innerHTML = state.route.page === "player" ? `<a href="#/players">← all players</a>` : "";
   charts.clear();
   hideTip();

@@ -138,9 +138,10 @@ def query(db, sql, *params):
         return conn.execute(sql, params).fetchall()
 
 
-def test_shared_logo(setup, project_dir):
+def test_page_title_and_shared_logo(setup, project_dir):
     client = setup.client()
     page = client.get('')[1]
+    assert '<title>PREFADMIN · Administration | Preferans Pro</title>' in page.decode()
     assert b'class="preferans-logo' in page
     assert b'class="preferans-logo-title">PREFERANS<' in page
     stylesheet = Path(project_dir) / 'client' / 'web' / 'preferans-logo.css'

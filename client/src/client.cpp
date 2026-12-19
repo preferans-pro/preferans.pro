@@ -2591,7 +2591,8 @@ struct Context {
     float offsetY = 0.f;
     int windowWidth = static_cast<int>(VirtualW);
     int windowHeight = static_cast<int>(VirtualH);
-    r::Window window{windowWidth, windowHeight, "Preferans"};
+    // Raylib sets document.title at startup: keep the localized title chosen by the page.
+    r::Window window{windowWidth, windowHeight, emscripten_get_window_title()};
     r::RenderTexture target{static_cast<int>(VirtualW), static_cast<int>(VirtualH)};
     r::AudioDevice audio;
     CardShineShader cardShineShader;
@@ -19050,6 +19051,10 @@ auto drawSettingsMenu() -> void
     if (langChoice != menu.langIdSelect) {
         playSound(UiSound::Select);
         loadLang(localizeText(langs[static_cast<std::size_t>(langChoice)], GameLang::English));
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+        EM_ASM({ window.prefSetPageTitle(UTF8ToString($0)); }, ctx().settingsMenu.loadedLang.c_str());
+#pragma GCC diagnostic pop
         updateScoreboardTable();
     }
     if (schemeChoice != menu.colorSchemeIdSelect) {

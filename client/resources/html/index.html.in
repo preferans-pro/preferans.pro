@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no"/>
-    <title>Преферанс — играть онлайн бесплатно (сочинка) | Preferans Pro</title>
+    <title>ПРЕФЕРАНС · Играть онлайн бесплатно | Preferans Pro</title>
     <meta name="description" content="Играйте в преферанс (сочинку) онлайн бесплатно и без скачивания: столы с друзьями на троих и четверых, подбор соперников, боты и рейтинг."/>
     <link rel="canonical" href="https://preferans.pro/"/>
     <link rel="alternate" hreflang="ru" href="https://preferans.pro/ru/"/>
@@ -15,7 +15,7 @@
     <meta property="og:locale" content="ru_RU"/>
     <meta property="og:locale:alternate" content="uk_UA"/>
     <meta property="og:locale:alternate" content="en_US"/>
-    <meta property="og:title" content="Преферанс — играть онлайн бесплатно (сочинка)"/>
+    <meta property="og:title" content="ПРЕФЕРАНС · Играть онлайн бесплатно"/>
     <meta property="og:description" content="Сочинка онлайн с друзьями, подбором или ботами и подробная статистика партий и сдач. Без скачивания."/>
     <meta property="og:url" content="https://preferans.pro/"/>
     <meta property="og:image" content="https://preferans.pro/og.png"/>
@@ -386,7 +386,7 @@
       // A link of the pages around the game (`#signup`) opens the sign-up, unless the player is logged in already (the
       // client decides)
       var signUp = linkParams.signup;
-      var loadingTexts = {
+      var loadingLanguages = {
         english: { loading: "Loading game...",
                    logoTitle: "PREFERANS", logoLabel: "Preferans Pro",
                    failed: "Loading failed. Check the browser console.",
@@ -401,7 +401,7 @@
                    overview: "Preferans online — about the game", overviewUrl: "/en/", overviewLang: "en",
                    rules: "Preferans rules", rulesUrl: "/en/rules/",
                    others: [["/ru/", "ru", "По-русски"], ["/ua/", "uk", "Українською"]],
-                   pageTitle: "Preferans — play free online card game | Preferans Pro" },
+                   pageTitle: "PREFERANS · Play online for free | Preferans Pro" },
         ukrainian: { loading: "Завантаження гри...",
                      logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                      failed: "Не вдалося завантажити. Перевірте консоль браузера.",
@@ -417,7 +417,7 @@
                      overview: "Преферанс онлайн — про гру", overviewUrl: "/ua/", overviewLang: "uk",
                      rules: "Правила преферансу", rulesUrl: "/ua/rules/",
                      others: [["/ru/", "ru", "По-русски"], ["/en/", "en", "In English"]],
-                     pageTitle: "Преферанс — грати онлайн безкоштовно (сочинка) | Preferans Pro" },
+                     pageTitle: "ПРЕФЕРАНС · Грати онлайн безкоштовно | Preferans Pro" },
         russian: { loading: "Загрузка игры...",
                    logoTitle: "ПРЕФЕРАНС", logoLabel: "Преферанс Про",
                    cardsLoading: "Загрузка карт...",
@@ -427,7 +427,15 @@
                    reload: "Перезагрузить", atlasDeck: "Атласная колода", pokerDeck: "Покерная колода",
                    pageTitle: defaultPageTitle, // the page is in Russian
                    failed: "Не удалось загрузить. Проверьте консоль браузера." },
-      }[language];
+      };
+      var loadingTexts = loadingLanguages[language];
+      var pageTitle = explicitLanguage ? loadingTexts.pageTitle : defaultPageTitle;
+      // The settings of the running game can change the language without reloading the page.
+      window.prefSetPageTitle = function (name) {
+        if (languages.indexOf(name) < 0) { return; }
+        pageTitle = loadingLanguages[name].pageTitle;
+        document.title = pageTitle;
+      };
       var languageCode = { english: "en", ukrainian: "uk", russian: "ru" }[language];
       // The page is in Russian unless the language was chosen (a link, the saved choice); what the loading screen
       // shows in the browser's language says so itself, which the logo's layout (`:lang`) goes by
@@ -478,7 +486,7 @@
       // before the friends and the pictures in it
       window.prefHideLoadingScreen = function () { hideLoadingScreen(); };
       function hideLoadingScreen() {
-        document.title = explicitLanguage ? loadingTexts.pageTitle : defaultPageTitle; // the window of the game has a title of its own
+        document.title = pageTitle;
         // Hidden, not removed: search engines read the page after its scripts have run, and the h1 and the text about
         // the game are in the loading screen
         document.body.classList.add("game-ready");

@@ -19,7 +19,17 @@ const run = new Function('window', 'document', 'history', 'localStorage', 'navig
     + `\nreturn {linkParams, language, explicitLanguage, signUp, languageCode,
         moduleArguments: ${argumentsExpression}};`);
 
-const RU_TITLE = 'RU TITLE';
+const RU_TITLE = 'ПРЕФЕРАНС · Играть онлайн бесплатно | Preferans Pro';
+const EN_TITLE = 'PREFERANS · Play online for free | Preferans Pro';
+const UK_TITLE = 'ПРЕФЕРАНС · Грати онлайн безкоштовно | Preferans Pro';
+const staticTitle = html.match(/<title>([^<]+)<\/title>/)?.[1];
+assert.equal(staticTitle, RU_TITLE);
+const client = fs.readFileSync('client/src/client.cpp', 'utf8');
+// Raylib writes the window title while constructing Context, before the first frame can restore it.
+assert.match(client, /r::Window window\{windowWidth, windowHeight, emscripten_get_window_title\(\)\}/);
+const titleBridge = client.match(/EM_ASM\(\{\s*(window\.prefSetPageTitle\(UTF8ToString\(\$0\)\);)\s*\},\s*ctx\(\)\.settingsMenu\.loadedLang\.c_str\(\)\);/);
+assert(titleBridge, 'the language settings must update the page title');
+const setClientTitle = new Function('window', 'UTF8ToString', '$0', titleBridge[1]);
 const DESCRIPTION = 'The description of the page';
 
 function load({url, storage = {}, languages = ['en-US']}) {
@@ -34,7 +44,7 @@ function load({url, storage = {}, languages = ['en-US']}) {
     const meta = {content: DESCRIPTION, attrs: {}, setAttribute(name, value) { this.attrs[name] = value; }};
     const metaQueries = [];
     const document = {
-        title: RU_TITLE,
+        title: staticTitle,
         documentElement: {lang: 'ru'},
         body: {classList: {added: [], add(name) { this.added.push(name); }}},
         getElementById: element,
@@ -66,6 +76,35 @@ const aboutUntouched = elements => {
 };
 
 const cases = {
+    'the game title survives initialization, the first frame and a reload in every language'() {
+        for (const [language, title] of [['english', EN_TITLE], ['ukrainian', UK_TITLE], ['russian', RU_TITLE]]) {
+            const first = load({url: `/#lang=${language}`});
+            assert.equal(first.document.title, title);
+            // InitWindow uses the current document title, not the old hard-coded "Preferans".
+            const windowTitle = first.document.title;
+            first.document.title = windowTitle;
+            assert.equal(first.document.title, title);
+            first.window.prefHideLoadingScreen();
+            assert.equal(first.document.title, title);
+            const reloaded = load({url: '/', storage: Object.fromEntries(first.saved)});
+            assert.equal(reloaded.document.title, title);
+            reloaded.window.prefHideLoadingScreen();
+            assert.equal(reloaded.document.title, title);
+        }
+    },
+    'changing the language in the running client updates the title'() {
+        const r = load({url: '/#lang=english'});
+        for (const [language, title] of [['ukrainian', UK_TITLE], ['russian', RU_TITLE], ['english', EN_TITLE]]) {
+            setClientTitle(r.window, value => value, language);
+            assert.equal(r.document.title, title);
+            r.window.prefHideLoadingScreen();
+            assert.equal(r.document.title, title);
+            const reloaded = load({url: '/', storage: {preferans_language: language}});
+            assert.equal(reloaded.document.title, title);
+        }
+        r.window.prefSetPageTitle('unknown');
+        assert.equal(r.document.title, EN_TITLE);
+    },
     'a link with the language and the sign-up in the fragment'() {
         const r = load({url: '/#lang=english&signup', languages: ['uk-UA']});
         assert.equal(r.language, 'english');
@@ -74,7 +113,7 @@ const cases = {
         assert.deepEqual(r.replaced, ['/']);
         assert.equal(r.saved.get('preferans_language'), 'english');
         assert.equal(r.document.documentElement.lang, 'en');
-        assert.match(r.document.title, /^Preferans — play free online card game/);
+        assert.equal(r.document.title, EN_TITLE);
     },
     'an older link with a query keeps what else is in it'() {
         const r = load({url: '/?lang=ukrainian&signup&ref=x'});
@@ -84,6 +123,7 @@ const cases = {
         assert.deepEqual(r.replaced, ['/?ref=x']);
         assert.equal(r.saved.get('preferans_language'), 'ukrainian');
         assert.equal(r.document.documentElement.lang, 'uk');
+        assert.equal(r.document.title, UK_TITLE);
     },
     'a link with the sign-up only'() {
         const r = load({url: '/#signup', languages: ['ru-RU']});
@@ -123,7 +163,10 @@ const cases = {
         assert.deepEqual(browser.document.body.classList.added, ['game-ready']);
         const chosen = load({url: '/#lang=english'});
         chosen.window.prefHideLoadingScreen();
-        assert.match(chosen.document.title, /^Preferans — play free online card game/);
+        assert.equal(chosen.document.title, EN_TITLE);
+        const ukrainian = load({url: '/', storage: {preferans_language: 'ukrainian'}});
+        ukrainian.window.prefHideLoadingScreen();
+        assert.equal(ukrainian.document.title, UK_TITLE);
         assert.deepEqual(chosen.document.body.classList.added, ['game-ready']);
     },
     'the address without a link is left alone'() {
