@@ -13275,6 +13275,261 @@ TEST_CASE("closed play rejects offers", "[lobby]")
     CHECK(received<MakeOffer>(byId(p2)).size() == p2Offers);
 }
 
+TEST_CASE("offers and counteroffers have their own turn clocks", "[lobby][offer][clock]")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    test.server.clockRules = TurnClockRules{};
+    const auto t = seatThreeFriends(test);
+    const auto table = t.table;
+    startOpenWhist(test, t);
+    auto& declarer = t.byId(t.fh);
+    auto& whister = t.byId(t.p1);
+    const auto lastClock = [&](Client& client) {
+        TestServer::drain(client);
+        const auto clocks = received<TurnClock>(client);
+        REQUIRE_FALSE(clocks.empty());
+        return clocks.back();
+    };
+    const auto elapse = [&](const std::chrono::seconds elapsed) {
+        std::ignore = onStrand(table, [&] {
+            table->turnClock.since -= elapsed;
+            return true;
+        });
+    };
+    const auto counter = [&](Client& client, const int tricks) {
+        auto reply = makeFrom<MakeOffer>(client.id);
+        reply.set_offer(Offer::OFFER_COUNTERED);
+        reply.set_proposal_id(table->pendingOfferId);
+        reply.set_tricks(tricks);
+        test.send(client, reply);
+    };
+
+    // The proposal spends only the proposer's elapsed time; waiting for its answer never spends their bonus.
+    elapse(61s);
+    test.send(declarer, makeProposal(t.fh, 7));
+    REQUIRE(lastClock(whister).player_id() == t.p1);
+    REQUIRE(lastClock(whister).turn_left_ms() == 60000);
+    REQUIRE(table->whoseTurnId() == t.fh);
+    const auto declarerBonus = lastClock(whister).bonus_left_ms().at(t.fh);
+    REQUIRE(declarerBonus <= 299000);
+    REQUIRE(declarerBonus > 298000);
+
+    SECTION("each counter gives the recipient the full turn without refilling bonus")
+    {
+        elapse(61s);
+        counter(whister, 6);
+        auto clock = lastClock(declarer);
+        CHECK(clock.player_id() == t.fh);
+        CHECK(clock.turn_left_ms() == 60000);
+        CHECK(clock.bonus_left_ms().at(t.fh) == declarerBonus);
+        CHECK(clock.bonus_left_ms().at(t.p1) <= 299000);
+        const auto whisterBonus = clock.bonus_left_ms().at(t.p1);
+        elapse(10s);
+        counter(declarer, 5);
+        clock = lastClock(whister);
+        CHECK(clock.player_id() == t.p1);
+        CHECK(clock.turn_left_ms() == 60000);
+        CHECK(clock.bonus_left_ms().at(t.fh) == declarerBonus);
+        CHECK(clock.bonus_left_ms().at(t.p1) == whisterBonus);
+        CHECK(table->whoseTurnId() == t.fh);
+    }
+
+    SECTION("declining an initial or counteroffer starts a full card-play turn")
+    {
+        const auto countered = GENERATE(false, true);
+        const auto block = GENERATE(false, true);
+        if (countered) { counter(whister, 6); }
+        elapse(10s);
+        auto& responder = countered ? declarer : whister;
+        auto decline = makeFrom<MakeOffer>(responder.id);
+        decline.set_offer(Offer::OFFER_DECLINED);
+        decline.set_proposal_id(table->pendingOfferId);
+        decline.set_decline_for_deal(block);
+        test.send(responder, decline);
+        const auto clock = lastClock(declarer);
+        CHECK(clock.player_id() == t.fh);
+        CHECK(clock.turn_left_ms() == 60000);
+        CHECK(clock.bonus_left_ms().at(t.fh) == declarerBonus);
+        CHECK(table->pendingOfferId == 0);
+        CHECK(table->whoseTurnId() == t.fh);
+        CHECK((countered ? table->defenderOffersBlocked : table->declarerOffersBlocked) == block);
+    }
+
+    SECTION("invalid replies and repeated initial offers do not reset the clock")
+    {
+        elapse(10s);
+        const auto serial = table->turnClock.serial;
+        const auto since = table->turnClock.since;
+        counter(whister, 7); // this count has already been proposed
+        counter(t.byId(t.p2), 6); // passive defender is not a responder
+        test.send(declarer, makeProposal(t.fh, 8));
+        auto stale = makeFrom<MakeOffer>(t.p1);
+        stale.set_offer(Offer::OFFER_COUNTERED);
+        stale.set_tricks(6);
+        stale.set_proposal_id(table->pendingOfferId + 1);
+        test.send(whister, stale);
+        CHECK(table->turnClock.serial == serial);
+        CHECK(table->turnClock.since == since);
+        CHECK(table->turnClock.playerId == t.p1);
+        CHECK(lastClock(declarer).bonus_left_ms().at(t.fh) == declarerBonus);
+    }
+
+    SECTION("reconnecting retains the reply timer instead of starting it again")
+    {
+        elapse(10s);
+        const auto serial = table->turnClock.serial;
+        const auto since = table->turnClock.since;
+        auto& back = test.auth(whister.name);
+        const auto clock = lastClock(back);
+        CHECK(clock.player_id() == t.p1);
+        CHECK(clock.running());
+        CHECK(clock.turn_left_ms() <= 50000);
+        CHECK(clock.turn_left_ms() > 49000);
+        CHECK(clock.bonus_left_ms().at(t.fh) == declarerBonus);
+        CHECK(table->turnClock.serial == serial);
+        CHECK(table->turnClock.since == since);
+    }
+
+    SECTION("a pause holds the reply timer and refuses counters without resetting it")
+    {
+        elapse(10s);
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(whister, pause);
+        const auto clock = lastClock(whister);
+        REQUIRE_FALSE(clock.running());
+        REQUIRE(clock.player_id() == t.p1);
+        const auto serial = table->turnClock.serial;
+        counter(whister, 6);
+        CHECK(table->turnClock.serial == serial);
+        CHECK(table->turnClock.playerId == t.p1);
+        CHECK(table->turnClock.turnLeft.count() == clock.turn_left_ms());
+        pause.set_pause(false);
+        pause.set_pause_id(table->pause.id);
+        test.send(whister, pause);
+        CHECK(lastClock(whister).running());
+        CHECK(lastClock(whister).turn_left_ms() <= clock.turn_left_ms());
+    }
+
+    SECTION("the responder, not the waiting proposer, loses on time")
+    {
+        // Shorten only the next reply turn, after setup and the initial proposal have completed.
+        std::ignore = onStrand(table, [&] {
+            table->clockRules.turn = 100ms;
+            table->turnClock.bonusLeft[t.fh] = 0ms;
+            return true;
+        });
+        counter(whister, 6);
+        REQUIRE(lastClock(declarer).player_id() == t.fh);
+        stdx::sync_wait(test.server.turnClocks.on_empty());
+        REQUIRE(table->stage == GameStage::UNKNOWN);
+        TestServer::drain(whister);
+        const auto lost = received<LostOnTime>(whister);
+        REQUIRE(lost.size() == 1);
+        CHECK(lost.back().player_id() == t.fh);
+    }
+}
+
+TEST_CASE("each unanswered offer responder gets a turn clock", "[lobby][offer][clock]")
+{
+    const auto outOfOrder = GENERATE(false, true);
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    test.server.clockRules = TurnClockRules{};
+    test.server.dealPause = 1s;
+    const auto t = seatThreeFriends(test);
+    const auto table = t.table;
+    startPlay(test, t, "10♠", PREF_WHIST, PREF_WHIST);
+    test.send(t.byId(t.fh), makeProposal(t.fh, 7));
+    const auto first = table->turnClock.playerId;
+    REQUIRE((first == t.p1 or first == t.p2));
+    const auto second = first == t.p1 ? t.p2 : t.p1;
+    std::ignore = onStrand(table, [&] {
+        table->turnClock.since -= 10s;
+        return true;
+    });
+    const auto serial = table->turnClock.serial;
+    const auto since = table->turnClock.since;
+    auto accept = makeFrom<MakeOffer>(outOfOrder ? second : first);
+    accept.set_offer(Offer::OFFER_ACCEPTED);
+    accept.set_proposal_id(table->pendingOfferId);
+    test.send(t.byId(PlayerId{accept.player_id()}), accept);
+    CHECK(table->turnClock.playerId == (outOfOrder ? first : second));
+    if (outOfOrder) {
+        CHECK(table->turnClock.serial == serial);
+        CHECK(table->turnClock.since == since);
+    } else {
+        const auto clocks = received<TurnClock>(t.byId(t.fh));
+        REQUIRE_FALSE(clocks.empty());
+        CHECK(clocks.back().turn_left_ms() == 60000);
+        CHECK(table->turnClock.serial != serial);
+    }
+    accept.set_player_id(outOfOrder ? first : second);
+    test.send(t.byId(PlayerId{accept.player_id()}), accept);
+    CHECK(table->turnClock.playerId.empty());
+    CHECK_FALSE(table->turnClock.isRunning());
+    const auto clocks = received<TurnClock>(t.byId(t.fh));
+    REQUIRE_FALSE(clocks.empty());
+    CHECK(clocks.back().player_id().empty());
+    CHECK_FALSE(clocks.back().running());
+}
+
+TEST_CASE("a counteroffer clocks the previous requester before other responders", "[lobby][offer][clock]")
+{
+    auto test = TestServer{};
+    const auto guard = shutdownAtExit(test);
+    test.server.clockRules = TurnClockRules{};
+    const auto t = seatThreeFriends(test);
+    const auto table = t.table;
+    startPlay(test, t, "10♠", PREF_WHIST, PREF_WHIST);
+    const auto requester = table->tableOrder.back();
+    giveTurn(test, *table, requester);
+    test.send(t.byId(requester), makeProposal(requester, 7));
+    const auto responder = table->turnClock.playerId;
+    REQUIRE(responder != requester);
+    auto counter = makeFrom<MakeOffer>(responder);
+    counter.set_offer(Offer::OFFER_COUNTERED);
+    counter.set_proposal_id(table->pendingOfferId);
+    counter.set_tricks(6);
+    test.send(t.byId(responder), counter);
+    REQUIRE(table->turnClock.playerId == requester);
+    const auto clocks = received<TurnClock>(t.byId(requester));
+    REQUIRE_FALSE(clocks.empty());
+    CHECK(clocks.back().turn_left_ms() == 60000);
+    std::ignore = onStrand(table, [&] {
+        table->turnClock.since -= 10s;
+        return true;
+    });
+    const auto serial = table->turnClock.serial;
+    const auto since = table->turnClock.since;
+    const auto other
+        = *rng::find_if(table->tableOrder, [&](const auto& id) { return id != requester and id != responder; });
+    // If both must answer, the other responder may accept first without disturbing the requester's fresh turn.
+    auto accept = makeFrom<MakeOffer>(other);
+    accept.set_offer(Offer::OFFER_ACCEPTED);
+    accept.set_proposal_id(table->pendingOfferId);
+    test.send(t.byId(other), accept);
+    CHECK(table->turnClock.serial == serial);
+    CHECK(table->turnClock.since == since);
+    CHECK(table->turnClock.playerId == requester);
+}
+
+TEST_CASE("offer replies do not enable disabled time control", "[lobby][offer][clock]")
+{
+    auto test = TestServer{};
+    const auto t = seatThreeFriends(test);
+    startOpenWhist(test, t);
+    test.send(t.byId(t.fh), makeProposal(t.fh, 7));
+    auto counter = makeFrom<MakeOffer>(t.p1);
+    counter.set_offer(Offer::OFFER_COUNTERED);
+    counter.set_proposal_id(t.table->pendingOfferId);
+    counter.set_tricks(6);
+    test.send(t.byId(t.p1), counter);
+    CHECK(t.table->turnClock.playerId.empty());
+    CHECK(received<TurnClock>(t.byId(t.fh)).empty());
+}
+
 TEST_CASE("a proposal is made on the requester's own turn", "[lobby][offer]")
 {
     auto test = TestServer{};

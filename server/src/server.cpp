@@ -805,12 +805,12 @@ auto waitTurnClock(TablePtr tablePtr, std::int32_t gameId, std::uint64_t serial)
 // A turn starts: the clock of the one who acts runs from the whole time of a turn, and is held at once while the game
 // is paused. Its wait ends the game when the time is over. Without a scope for it (no wait can outlive the step), the
 // clock is counted and shown, and nobody loses on time. A game without time control has no clock.
-auto startTurnClock(Table& table) -> void
+auto startTurnClock(Table& table, Player::Id playerId = {}) -> void
 {
     if (not table.clockRules.isOn() or table.kind == PartyKind::PRACTICE) { return; }
     stopTurnClock(table);
     auto& clock = table.turnClock;
-    clock.playerId = clockPlayerId(table);
+    clock.playerId = std::empty(playerId) ? clockPlayerId(table) : std::move(playerId);
     clock.turnLeft = table.clockRules.turn;
     clock.since = std::chrono::steady_clock::now();
     clock.isHeld = table.isPaused();
@@ -2499,6 +2499,30 @@ auto resetPassGameIfNeeded(Table& table) -> void
         or (requester.id != other.id and isActiveDefender(requester) and isActiveDefender(other));
 }
 
+// A proposal is a turn for each unanswered player: a counter goes back to the previous requester, otherwise in table
+// order. An answer from someone else must not refill the current responder's turn. The card-play turn stays unchanged.
+auto updateOfferReplyClock(Table& table, Player::Id preferred = {}) -> void
+{
+    const auto requester = rng::find_if(players(table), equalTo(Offer::OFFER_REQUESTED), &Player::offer);
+    if (requester == players(table).end()) { return; }
+    const auto unanswered = [&](const Player::Id& id) {
+        const auto& player = table.player(id);
+        return offerNeedsReply(*requester, player) and player.offer != Offer::OFFER_ACCEPTED;
+    };
+    if (not std::empty(table.turnClock.playerId) and unanswered(table.turnClock.playerId)) { return; }
+    if (not std::empty(preferred) and unanswered(preferred)) {
+        startTurnClock(table, std::move(preferred));
+        return;
+    }
+    for (const auto& id : table.tableOrder) {
+        if (not unanswered(id)) { continue; }
+        startTurnClock(table, id);
+        return;
+    }
+    stopTurnClock(table);
+    notifyTurnClock(table);
+}
+
 [[nodiscard]] auto hasBotOfferResponder(Table& table, const Player& requester) -> bool
 {
     return rng::any_of(players(table), [&](const Player& p) { return p.isBot and offerNeedsReply(requester, p); });
@@ -2623,6 +2647,8 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         reply.set_proposal_id(table.pendingOfferId);
         table.pendingOfferId = 0;
         table.offeredTricksMask = 0;
+        // Declining completes the reply turn; playing the next card gets a whole turn of its own.
+        startTurnClock(table);
         if (makeOffer->decline_for_deal()) {
             (requesterIsDeclarer ? table.declarerOffersBlocked : table.defenderOffersBlocked) = true;
             for (auto& p : players(table)) {
@@ -2643,6 +2669,10 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
             or (not isDeclarerOffer and not isActiveDefender(player))) {
             co_return refuse("invalid counteroffer");
         }
+        // Publishing may wait: the sender has acted, but nobody can answer until the proposal is published.
+        const auto previousRequesterId = findRequester()->id;
+        stopTurnClock(table);
+        notifyTurnClock(table);
         for (auto& p : players(table)) { p.offer = Offer::NO_OFFER; }
         player.offer = Offer::OFFER_REQUESTED;
         player.offerTricks = requestedTricks;
@@ -2683,6 +2713,7 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         replacement.set_offered_tricks_mask(table.offeredTricksMask);
         co_await forwardToAll(table, makeMessage(replacement));
         table.offerPublishing = false;
+        if (isDealOn()) { updateOfferReplyClock(table, previousRequesterId); }
         co_return;
     }
     if (offerRequest == Offer::OFFER_REQUESTED) {
@@ -2695,6 +2726,8 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         // Claim the turn's proposal before waiting for anything: a second request meanwhile is refused.
         player.offeredThisTurn = true;
         if (not isPassGame) {
+            stopTurnClock(table);
+            notifyTurnClock(table);
             player.offer = Offer::OFFER_REQUESTED;
             player.offerTricks = requestedTricks;
             table.pendingOfferId = ++table.nextOfferId;
@@ -2715,6 +2748,7 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
             if (isOfferBlocked()) {
                 table.offerPublishing = false;
                 table.pendingOfferId = 0;
+                startTurnClock(table);
                 refuse("blocked meanwhile");
                 co_return;
             }
@@ -2726,6 +2760,7 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
             if (isOfferBlocked()) {
                 table.offerPublishing = false;
                 table.pendingOfferId = 0;
+                startTurnClock(table);
                 refuse("blocked meanwhile");
                 co_return;
             }
@@ -2753,11 +2788,13 @@ auto handleMakeOffer(Table& table, const PlayerSession& session, const Message& 
         request.set_offered_tricks_mask(table.offeredTricksMask);
         co_await forwardToAll(table, makeMessage(request));
         table.offerPublishing = false;
+        if (isDealOn()) { updateOfferReplyClock(table); }
         co_return;
     }
     // OFFER_ACCEPTED, recorded before the others are told, so that the answers that follow count it
     const auto acceptedProposalId = table.pendingOfferId;
     player.offer = Offer::OFFER_ACCEPTED;
+    updateOfferReplyClock(table);
     auto reply = *makeOffer;
     reply.set_proposal_id(acceptedProposalId);
     co_await forwardToAllExcept(table, makeMessage(reply), playerId);

@@ -259,7 +259,8 @@ struct TurnClockRules {
 };
 
 // The clock of the turn of a game: it runs for the player who acts (see `clockPlayerId`), from the turn's start to the
-// next turn or the end of the deal. A pause holds it; the wait between the deals has none.
+// next turn or the end of the deal. Each offer reply is a separate turn, without changing the card-play turn.
+// A pause holds it; the wait between the deals has none.
 struct TurnClockState {
     Player::Id playerId; // whose clock runs (or is held by a pause), empty between the turns
     std::uint64_t serial{}; // of the turn: a new one for every turn and for every stop, so an old wait finds it changed
