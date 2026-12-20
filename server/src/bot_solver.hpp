@@ -263,6 +263,34 @@ private:
         return m_table[h & (TableSize - 1)];
     }
 
+    // The tricks the leader takes for sure by leading their top cards one after another: the top trumps, and the
+    // top cards of the other suits too when nobody else has a trump (or there is none)
+    [[nodiscard]] auto sureTricks(const SolverPosition& p) const -> int
+    {
+        const auto s = static_cast<std::size_t>(p.seat);
+        const auto mine = p.hands[s];
+        const auto others = (p.hands[0] | p.hands[1] | p.hands[2]) & ~mine;
+        const auto top = [&](const int suit) {
+            auto n = 0;
+            auto left = mine & suitCards(suit);
+            const auto theirs = others & suitCards(suit);
+            while (left != 0) {
+                const auto card = highest(left);
+                if ((theirs >> static_cast<unsigned>(card)) != 0) { break; } // one of theirs is above it
+                left &= ~bit(card);
+                ++n;
+            }
+            return n;
+        };
+        const auto trump = m_rules.trump;
+        if (trump != NoSuit and (others & suitCards(trump)) != 0) { return top(trump); }
+        auto n = trump != NoSuit ? count(mine & suitCards(trump)) : 0;
+        for (auto suit = 0; suit < 4; ++suit) {
+            if (suit != trump) { n += top(suit); }
+        }
+        return n;
+    }
+
     // The cards to try: the legal ones, one of each run of equivalent cards, the likely best first
     [[nodiscard]] auto moves(const SolverPosition& p, std::array<int, Tricks>& out) const -> int
     {
@@ -332,6 +360,20 @@ private:
         // The target takes between none and all of them, so a window outside of that is settled without a search
         if (beta <= 0) { return 0; }
         if (alpha >= tricksLeft) { return tricksLeft; }
+        // One who leads freely and holds the top cards takes a trick with each: at least so many for the target when
+        // it is the target's side that wants tricks, at most the rest when it is the side that keeps them from it
+        if (p.played == 0 and p.lead == NoSuit and not m_rules.allPass) {
+            const auto inTarget = ((m_rules.target >> static_cast<unsigned>(p.seat)) & 1U) != 0;
+            const auto maximizes = ((m_rules.maximizers >> static_cast<unsigned>(p.seat)) & 1U) != 0;
+            if (inTarget == maximizes) {
+                const auto sure = std::min(sureTricks(p), tricksLeft);
+                if (inTarget) {
+                    if (sure >= beta) { return sure; }
+                } else if (tricksLeft - sure <= alpha) {
+                    return tricksLeft - sure;
+                }
+            }
+        }
         Entry* entry = nullptr;
         auto [ka, kb] = std::pair<std::uint64_t, std::uint64_t>{};
         if (p.played == 0) {
