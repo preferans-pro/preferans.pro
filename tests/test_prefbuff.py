@@ -2152,3 +2152,166 @@ function makeHarness(apiImpl, initialState = {}) {
 """
     result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_game_mmr_trend_graph(project_dir):
+    """Per-game MMR trend graph tracks cumulative deal scores chronologically and snaps hover tooltips to deals."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+
+// Verify placement: right after the game heading <h2> and before the .deal list inside dealsSection.
+const sectionStart = html.indexOf('} else if (state.gameDetails && Array.isArray(state.gameDetails.deals)');
+assert(sectionStart >= 0, 'missing gameDetails deals section');
+const sectionChunk = html.slice(sectionStart, sectionStart + 1400);
+const h2Pos = sectionChunk.indexOf('<h2>');
+const panelPos = sectionChunk.indexOf('class="trend-panel game-trend-panel"');
+const dealPos = sectionChunk.indexOf('<div class="deal" data-deal-id="${deal.id}">');
+assert(h2Pos >= 0 && panelPos > h2Pos && dealPos > panelPos,
+  `expected h2 (${h2Pos}) < game-trend-panel (${panelPos}) < deal (${dealPos})`);
+
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'let lang = "en";',
+  'let lastTip = "";',
+  'const classes = new Set();',
+  'const statTooltipEl = {',
+  '  classList: {',
+  '    remove: (...cs) => cs.forEach(c => classes.delete(c)),',
+  '    add: c => classes.add(c),',
+  '  },',
+  '};',
+  'const showStatTooltip = (text) => { lastTip = text; };',
+  extractFn('L'),
+  extractFn('formatSignedInteger'),
+  extractFn('scoreClass'),
+  extractFn('buildTrendSvg'),
+  extractFn('buildMmrTrendSvg'),
+  extractFn('buildGameMmrTrendSvg'),
+  extractFn('trendEventMetrics'),
+  extractFn('showTrendTooltip'),
+  'return { buildTrendSvg, buildMmrTrendSvg, buildGameMmrTrendSvg, trendEventMetrics, showTrendTooltip,',
+  '  setLang: v => { lang = v; }, getTip: () => lastTip, getClasses: () => [...classes] };',
+].join('\n');
+
+const h = new Function(code)();
+
+// 1. Sorts deals ascending by id, accumulates MMR for selected player, handles missing score entries.
+const deals = [
+  { id: 4, scores: { alice: { mmr: 12 }, bob: { mmr: -12 } } },
+  { id: 1, scores: { alice: { mmr: -5 }, bob: { mmr: 5 } } },
+  { id: 3, scores: { bob: { mmr: 0 } } },
+  { id: 2, scores: { alice: { mmr: 10 }, bob: { mmr: -10 } } },
+];
+const gt = h.buildGameMmrTrendSvg(deals, 'alice', 600);
+assert.deepEqual(gt.dealIds, [1, 2, 3, 4]);
+assert.deepEqual(gt.deltas, [-5, 10, 0, 12]);
+assert.deepEqual(gt.cumulative, [-5, 5, 5, 17]);
+assert.equal(gt.end, 17);
+assert.equal(gt.hasPlayerScores, true);
+assert(gt.svg.includes('stroke="var(--red)"'), 'expected negative segment');
+assert(gt.svg.includes('stroke="var(--green)"'), 'expected positive segment');
+assert(gt.svg.includes('stroke="var(--orange)"'), 'expected zero crossing point');
+assert(gt.svg.includes('stroke-dasharray="4 3"'), 'expected dashed zero line');
+assert(gt.svg.includes('class="trend-label"'), 'expected value labels');
+assert(gt.svg.includes('class="trend-hover-line"'), 'expected hover line');
+
+// 2. Edge cases: empty, single deal, player absent, all-zero scores.
+const empty = h.buildGameMmrTrendSvg([], 'alice', 500);
+assert.deepEqual(empty.cumulative, []);
+assert.equal(empty.hasPlayerScores, false);
+assert.deepEqual(empty.dealIds, []);
+
+const noPlayer = h.buildGameMmrTrendSvg(deals, '', 500);
+assert.equal(noPlayer.hasPlayerScores, false);
+
+const absent = h.buildGameMmrTrendSvg(deals, 'carol', 500);
+assert.equal(absent.hasPlayerScores, false);
+assert.deepEqual(absent.cumulative, [0, 0, 0, 0]);
+
+const single = h.buildGameMmrTrendSvg([{ id: 7, scores: { alice: { mmr: 6 } } }], 'alice', 500);
+assert.deepEqual(single.cumulative, [6]);
+assert.equal(single.hasPlayerScores, true);
+
+const allZero = h.buildGameMmrTrendSvg([
+  { id: 1, scores: { alice: { mmr: 0 } } },
+  { id: 2, scores: { alice: { mmr: 0 } } },
+], 'alice', 500);
+assert.equal(allZero.hasPlayerScores, true);
+assert.deepEqual(allZero.cumulative, [0, 0]);
+
+// 3. Season games trend wrapper remains unchanged in behavior.
+const mt = h.buildMmrTrendSvg([{ id: 2, mmr: 8 }, { id: 1, mmr: -3 }], 560);
+assert.deepEqual(mt.cumulative, [-3, 5]);
+assert.equal(mt.end, 5);
+assert.equal(mt.width, 560);
+assert.equal(mt.height, 96);
+
+// 4. Hover tooltip snaps to deal for game graph (en/ua/ru) and interpolates for games graph.
+const makePanel = (dataset) => {
+  const attrs = {};
+  const hoverLine = {
+    style: { display: 'none' },
+    setAttribute: (k, v) => { attrs[k] = v; },
+  };
+  const svg = {
+    getBoundingClientRect: () => ({ left: 0, width: 600 }),
+    querySelector: () => hoverLine,
+  };
+  return {
+    dataset,
+    querySelector: () => svg,
+    _attrs: attrs,
+    _hoverLine: hoverLine,
+  };
+};
+
+const gamePanel = makePanel({
+  mmrValues: '-5,5,5,17',
+  dealIds: '1,2,3,4',
+  dealDeltas: '-5,10,0,12',
+  viewWidth: '600',
+  viewHeight: '96',
+  padX: '6',
+});
+// clientX=204 -> xInViewBox=204 -> ratio=(204-6)/588=0.3367 -> rawIndex=1.01 -> snaps to index 1 (deal 2)
+h.setLang('en');
+h.showTrendTooltip({ currentTarget: gamePanel, clientX: 204 });
+assert.equal(h.getTip(), 'Deal 2 · 5 MMR (+10)');
+assert.equal(gamePanel._hoverLine.style.display, 'block');
+assert.equal(gamePanel._attrs.x1, '202.00');
+assert.deepEqual(h.getClasses(), ['score-good']);
+
+h.setLang('ua');
+h.showTrendTooltip({ currentTarget: gamePanel, clientX: 6 });
+assert.equal(h.getTip(), 'Роздача 1 · Рейтинг: -5 (-5)');
+assert.deepEqual(h.getClasses(), ['score-bad']);
+
+h.setLang('ru');
+h.showTrendTooltip({ currentTarget: gamePanel, clientX: 398 });
+assert.equal(h.getTip(), 'Раздача 3 · Рейтинг: 5 (0)');
+
+// Season games graph still interpolates without dealIds.
+h.setLang('en');
+const seasonPanel = makePanel({
+  mmrValues: '0,10',
+  viewWidth: '600',
+  viewHeight: '96',
+  padX: '6',
+});
+h.showTrendTooltip({ currentTarget: seasonPanel, clientX: 300 });
+assert.equal(h.getTip(), '5 MMR');
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout

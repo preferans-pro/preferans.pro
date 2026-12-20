@@ -361,6 +361,7 @@
       display: none;
       pointer-events: none;
     }
+    .game-trend-panel { cursor: pointer; }
     .hand-stats {
       border: 0;
       border-radius: 0;
@@ -2811,14 +2812,13 @@
       </div>`;
     }
 
-    function buildMmrTrendSvg(games, width = 560) {
+    function buildTrendSvg(cumulative, width = 560) {
       const trendColor = (value) => {
         if (value > 0) return "var(--green)";
         if (value < 0) return "var(--red)";
         return "var(--orange)";
       };
-      const asc = [...games].sort((a, b) => Number(a.id) - Number(b.id));
-      if (asc.length === 0) {
+      if (cumulative.length === 0) {
         return {
           svg: `<svg class="trend-svg" viewBox="0 0 ${width} 96"><line class="trend-hover-line" x1="0" y1="0" x2="0" y2="96"></line></svg>`,
           cumulative: [],
@@ -2829,11 +2829,6 @@
           end: 0
         };
       }
-      let running = 0;
-      const cumulative = asc.map(g => {
-        running += Number(g.mmr || 0);
-        return running;
-      });
       const height = 96;
       const padX = 6;
       const padY = 8;
@@ -3015,6 +3010,47 @@
       };
     }
 
+    function buildMmrTrendSvg(games, width = 560) {
+      const asc = [...games].sort((a, b) => Number(a.id) - Number(b.id));
+      let running = 0;
+      const cumulative = asc.map(g => {
+        running += Number(g.mmr || 0);
+        return running;
+      });
+      return buildTrendSvg(cumulative, width);
+    }
+
+    function buildGameMmrTrendSvg(deals, playerId, width = 560) {
+      const asc = [...(Array.isArray(deals) ? deals : [])].sort((a, b) => Number(a.id) - Number(b.id));
+      if (asc.length === 0 || !playerId) {
+        return {
+          ...buildTrendSvg([], width),
+          dealIds: [],
+          deltas: [],
+          hasPlayerScores: false
+        };
+      }
+      let running = 0;
+      let hasPlayerScores = false;
+      const dealIds = [];
+      const deltas = [];
+      const cumulative = asc.map(deal => {
+        const scores = deal?.scores || {};
+        if (Object.hasOwn(scores, playerId)) hasPlayerScores = true;
+        const delta = Number(scores[playerId]?.mmr || 0);
+        running += delta;
+        dealIds.push(Number(deal.id));
+        deltas.push(delta);
+        return running;
+      });
+      return {
+        ...buildTrendSvg(cumulative, width),
+        dealIds,
+        deltas,
+        hasPlayerScores
+      };
+    }
+
     function profitabilityClass(text) {
       const match = String(text ?? "").match(/(-?\d+(?:\.\d+)?)\s*%/);
       if (!match) return "";
@@ -3101,15 +3137,14 @@
       });
     }
 
-    function showTrendTooltip(e) {
-      const panel = e.currentTarget;
+    function trendEventMetrics(panel, e) {
       const values = String(panel.dataset.mmrValues || "")
         .split(",")
         .filter(Boolean)
         .map(v => Number(v));
-      if (!values.length) return;
+      if (!values.length) return null;
       const svg = panel.querySelector(".trend-svg");
-      if (!svg) return;
+      if (!svg) return null;
       const padX = Number(panel.dataset.padX || 0);
       const viewWidth = Number(panel.dataset.viewWidth || 0);
       const viewHeight = Number(panel.dataset.viewHeight || 96);
@@ -3120,13 +3155,54 @@
       const clampedX = Math.min(Math.max(padX, xInViewBox), viewWidth - padX);
       const ratio = innerWidth > 0 ? (clampedX - padX) / innerWidth : 0;
       const rawIndex = ratio * Math.max(0, values.length - 1);
+      return { values, svg, padX, viewWidth, viewHeight, innerWidth, clampedX, rawIndex };
+    }
+
+    function showTrendTooltip(e) {
+      const panel = e.currentTarget;
+      const metrics = trendEventMetrics(panel, e);
+      if (!metrics) return;
+      const { values, svg, padX, viewHeight, innerWidth, clampedX, rawIndex } = metrics;
+      const dealIds = String(panel.dataset.dealIds || "")
+        .split(",")
+        .filter(Boolean)
+        .map(v => Number(v));
+      const dealDeltas = String(panel.dataset.dealDeltas || "")
+        .split(",")
+        .filter(Boolean)
+        .map(v => Number(v));
+      const hoverLine = svg.querySelector(".trend-hover-line");
+      if (dealIds.length > 0 && dealIds.length === values.length) {
+        const idx = Math.max(0, Math.min(values.length - 1, Math.round(rawIndex)));
+        const stepX = values.length > 1 ? innerWidth / (values.length - 1) : 0;
+        const hoverX = padX + idx * stepX;
+        if (hoverLine) {
+          hoverLine.setAttribute("x1", hoverX.toFixed(2));
+          hoverLine.setAttribute("x2", hoverX.toFixed(2));
+          hoverLine.setAttribute("y1", "0");
+          hoverLine.setAttribute("y2", String(viewHeight));
+          hoverLine.style.display = "block";
+        }
+        const total = values[idx];
+        const delta = Number.isFinite(dealDeltas[idx]) ? dealDeltas[idx] : 0;
+        const deltaText = formatSignedInteger(delta);
+        const dealId = dealIds[idx];
+        statTooltipEl?.classList.remove("score-good", "score-bad", "score-mid");
+        statTooltipEl?.classList.add(scoreClass(String(total)));
+        showStatTooltip(
+          L(`Deal ${dealId} · ${total} MMR (${deltaText})`,
+            `Роздача ${dealId} · Рейтинг: ${total} (${deltaText})`,
+            `Раздача ${dealId} · Рейтинг: ${total} (${deltaText})`),
+          e
+        );
+        return;
+      }
       const leftIndex = Math.max(0, Math.min(values.length - 1, Math.floor(rawIndex)));
       const rightIndex = Math.max(0, Math.min(values.length - 1, Math.ceil(rawIndex)));
       const segmentRatio = rightIndex === leftIndex ? 0 : (rawIndex - leftIndex) / (rightIndex - leftIndex);
       const hoveredValue = rightIndex === leftIndex
         ? values[leftIndex]
         : values[leftIndex] + (values[rightIndex] - values[leftIndex]) * segmentRatio;
-      const hoverLine = svg.querySelector(".trend-hover-line");
       if (hoverLine) {
         hoverLine.setAttribute("x1", clampedX.toFixed(2));
         hoverLine.setAttribute("x2", clampedX.toFixed(2));
@@ -3807,11 +3883,16 @@
         if (state.gameDetailsMessage) {
           dealsSection = `<div class="section"><div class="empty">${esc(state.gameDetailsMessage)}</div></div>`;
         } else if (state.gameDetails && Array.isArray(state.gameDetails.deals) && state.gameDetails.deals.length > 0) {
+          const gameTrend = buildGameMmrTrendSvg(state.gameDetails.deals, state.selectedUserId, trendWidth);
+          const showGameTrend = gameTrend.cumulative.length > 1 && gameTrend.hasPlayerScores;
           dealsSection = `
         <div class="section">
           <h2>${L("Game", "Гра", "Игра")} ${state.selectedGameDisplayId ?? state.gameDetails.id} • ${L("Deals", "Роздачі", "Раздачи")}: ${state.gameDetails.deals.length}</h2>
+          <div class="trend-panel game-trend-panel" ${showGameTrend ? "" : "hidden"} data-mmr-values="${gameTrend.cumulative.join(",")}" data-deal-ids="${gameTrend.dealIds.join(",")}" data-deal-deltas="${gameTrend.deltas.join(",")}" data-view-width="${gameTrend.width}" data-view-height="${gameTrend.height}" data-pad-x="${gameTrend.padX}">
+            ${gameTrend.svg}
+          </div>
           ${[...state.gameDetails.deals].sort((a, b) => Number(b.id) - Number(a.id)).map(deal => `
-            <div class="deal">
+            <div class="deal" data-deal-id="${deal.id}">
               <div class="deal-head">${L("Deal", "Роздача", "Раздача")} ${deal.id} • ${L("Declarer", "Розігрувач", "Разыгрывающий")}: ${esc(deal.declarer_name || deal.declarer_id || "-")} • ${L("Contract", "Контракт", "Контракт")}: ${bidHtml(deal.contract)}</div>
               <div class="deal-table-wrap">
               <table class="deals-table">
@@ -3904,6 +3985,20 @@
         el.addEventListener("mouseenter", showTrendTooltip);
         el.addEventListener("mousemove", showTrendTooltip);
         el.addEventListener("mouseleave", hideTrendTooltip);
+        if (el.dataset.dealIds) {
+          el.addEventListener("click", e => {
+            const metrics = trendEventMetrics(el, e);
+            if (!metrics) return;
+            const dealIds = String(el.dataset.dealIds || "")
+              .split(",")
+              .filter(Boolean)
+              .map(v => Number(v));
+            if (dealIds.length !== metrics.values.length || dealIds.length === 0) return;
+            const idx = Math.max(0, Math.min(dealIds.length - 1, Math.round(metrics.rawIndex)));
+            const dealEl = content.querySelector(`.deal[data-deal-id="${dealIds[idx]}"]`);
+            if (dealEl) dealEl.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        }
       });
       for (const [action, filter] of [
         ["filter-hands", "hands"],
