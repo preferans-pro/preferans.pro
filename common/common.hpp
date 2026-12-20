@@ -134,6 +134,33 @@ inline constexpr auto TermsNotAccepted = std::string_view{"terms of use not acce
 
 // The same limit in both alphabets, in characters rather than bytes of UTF-8.
 inline constexpr auto MaxPartyMessageLength = 256uz;
+inline constexpr auto MaxPartyHistory = 100uz;
+
+// The reactions to a party message, in the order of the panel they are picked from. To change them, edit this list
+// and put the picture of each one into `client/resources/emoji/` (`tools/emoji.py <emoji>...` makes
+// `<image>.png`). The emoji itself goes between the players, so the order and the pictures can change freely.
+struct PartyReactionEmoji {
+    std::string_view emoji;
+    std::string_view image; // `client/resources/emoji/<image>.png`
+};
+inline constexpr auto PartyReactionEmojis = std::array<PartyReactionEmoji, 7>{{
+    {"😭", "1f62d"},
+    {"❤️", "2764"},
+    {"🤡", "1f921"},
+    {"👍", "1f44d"},
+    {"💯", "1f4af"},
+    {"🤷‍♂️", "1f937-200d-2642"},
+    {"🔥", "1f525"},
+}};
+
+// Where the emoji is in the list, if it is a reaction.
+[[nodiscard]] constexpr auto partyReactionIndex(const std::string_view emoji) noexcept -> std::optional<std::size_t>
+{
+    for (auto i = 0uz; i < PartyReactionEmojis.size(); ++i) {
+        if (PartyReactionEmojis[i].emoji == emoji) { return i; }
+    }
+    return std::nullopt;
+}
 
 [[nodiscard]] constexpr auto isPartyMessageCharacter(const char32_t ch) noexcept -> bool
 {
@@ -573,6 +600,7 @@ PREF_DEFINE_METHOD_NAME(Avatars)
 PREF_DEFINE_METHOD_NAME(PlayerUpdated)
 PREF_DEFINE_METHOD_NAME(SpeechBubble)
 PREF_DEFINE_METHOD_NAME(PartyMessage)
+PREF_DEFINE_METHOD_NAME(PartyReaction)
 PREF_DEFINE_METHOD_NAME(TableOrder)
 PREF_DEFINE_METHOD_NAME(TrickFinished)
 PREF_DEFINE_METHOD_NAME(UserGames)

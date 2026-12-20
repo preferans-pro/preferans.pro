@@ -770,7 +770,7 @@ inline constexpr auto Comment = ::Color{98, 114, 164, 255}; // #6272a4
 inline constexpr auto Cyan = ::Color{139, 233, 253, 255}; // #8be9fd
 inline constexpr auto Green = ::Color{80, 250, 123, 255}; // #50fa7b
 inline constexpr auto Orange = ::Color{255, 184, 108, 255}; // #ffb86c
-inline constexpr auto Pink = ::Color{255, 121, 198, 255}; // #ff79c6
+[[maybe_unused]] inline constexpr auto Pink = ::Color{255, 121, 198, 255}; // #ff79c6
 inline constexpr auto Purple = ::Color{189, 147, 249, 255}; // #bd93f9
 inline constexpr auto Red = ::Color{255, 85, 85, 255}; // #ff5555
 [[maybe_unused]] inline constexpr auto Yellow = ::Color{241, 250, 140, 255}; // #f1fa8c
@@ -1382,6 +1382,7 @@ struct MarkdownLayout {
 };
 
 struct TextScroll {
+    static constexpr auto ClickSlop = 12.f;
     enum class Drag : std::uint8_t {
         None,
         Text, // the text itself, as on a touch screen
@@ -1438,15 +1439,61 @@ struct ChatWindow {
     TextScroll view;
     bool atBottom = true;
 
+    struct Reactor {
+        PlayerId id;
+        PlayerName name; // for the initial even after the player leaves
+    };
+    using Reactors = std::vector<Reactor>;
+    struct Reaction {
+        std::size_t emoji{}; // in `PartyReactionEmojis`
+        Reactors reactors;
+    };
+    struct HeartMotion {
+        float reveal{};
+        float proximity{};
+        bool enlarged{};
+    };
     struct Entry {
+        std::uint64_t messageId{};
         PlayerId sender;
         std::string name; // empty for our own messages
         std::optional<std::size_t> nameColor;
         std::string text;
         std::vector<std::string> lines;
+        std::vector<Reaction> reactions; // in the order they were first given
+        HeartMotion heart;
         float width{};
         float height{};
+
+        // Which reaction the player gave, if any: one at most.
+        [[nodiscard]] auto reactionOf(const PlayerId& id) const -> std::optional<std::size_t>
+        {
+            const auto it = rng::find_if(reactions, [&](const Reaction& reaction) {
+                return rng::contains(reaction.reactors, id, &Reactor::id);
+            });
+            return it != reactions.end() ? std::optional{it->emoji} : std::nullopt;
+        }
     };
+    // What a press in the history began on: the click counts only when it ends there too.
+    struct ReactionTarget {
+        enum class Part : std::uint8_t {
+            None,
+            Button, // opens the panel
+            Badge,
+            Panel,
+        };
+        std::uint64_t messageId{};
+        Part part = Part::None;
+        std::size_t emoji{}; // of a badge or of the panel
+        auto operator==(const ReactionTarget&) const -> bool = default;
+    };
+    ReactionTarget pressedReaction;
+    // The reactions to pick from, open for one message at a time.
+    struct ReactionPanel {
+        std::uint64_t messageId{}; // 0: closed
+        double openedAt{};
+    };
+    ReactionPanel reactionPanel;
     std::deque<Entry> history;
     std::array<PlayerId, MaxPlayers - 1> nameColorOwners;
     float height{};
@@ -1475,11 +1522,19 @@ struct ChatWindow {
         resetPhraseSelection();
     }
 
+    auto cancelPress() -> void
+    {
+        sendPressed = false;
+        view.drag = TextScroll::Drag::None;
+        pressedReaction = {};
+        reactionPanel = {};
+        for (auto& entry : history) { entry.heart = {}; }
+    }
+
     auto hide() -> void
     {
         isVisible = false;
-        sendPressed = false;
-        view.drag = TextScroll::Drag::None;
+        cancelPress();
     }
 
     auto reset() -> void
@@ -1491,7 +1546,8 @@ struct ChatWindow {
 
     auto refreshNameColors() -> void;
     [[nodiscard]] auto nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>;
-    auto append(const PlayerId& sender, std::string text) -> void;
+    auto append(std::uint64_t messageId, const PlayerId& sender, std::string text) -> void;
+    auto setReaction(std::uint64_t messageId, std::size_t emoji, bool active, const Player& player) -> void;
     auto layoutFor(float boxWidth) -> void;
 };
 
@@ -5532,6 +5588,17 @@ auto sendPartyMessage(const std::string& text) -> bool
     return sendMessage(ctx().ws, makeMessage(message));
 }
 
+auto sendPartyReaction(const std::uint64_t messageId, const std::size_t emoji, const bool active) -> void
+{
+    auto reaction = PartyReaction{};
+    reaction.set_player_id(ctx().myPlayerId);
+    reaction.set_table_id(ctx().chat.tableId);
+    reaction.set_message_id(messageId);
+    reaction.set_emoji(std::string{PartyReactionEmojis[emoji].emoji});
+    reaction.set_active(active);
+    sendMessage(ctx().ws, makeMessage(reaction));
+}
+
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
 {
     PREF_DD(toPlayerId, kind, data);
@@ -7755,7 +7822,7 @@ auto handlePartyMessage(const Message& msg) -> void
     const auto id = PlayerId{message->player_id()};
     if (not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
     const auto mine = id == ctx().myPlayerId;
-    messages.append(id, std::string{message->text()});
+    messages.append(message->message_id(), id, std::string{message->text()});
     if (mine) {
         messages.atBottom = true;
     } else {
@@ -7766,6 +7833,22 @@ auto handlePartyMessage(const Message& msg) -> void
                    and hasKeyboard(WindowId::Chat));
         playSound(UiSound::Send);
     }
+}
+
+auto handlePartyReaction(const Message& msg) -> void
+{
+    const auto reaction = makeMethod<PartyReaction>(msg);
+    auto& chat = ctx().chat;
+    if (not ctx().settingsMenu.textChat
+        or not reaction
+        or reaction->table_id() != chat.tableId
+        or reaction->message_id() == 0) {
+        return;
+    }
+    const auto emoji = partyReactionIndex(reaction->emoji());
+    const auto id = PlayerId{reaction->player_id()};
+    if (not emoji or not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
+    chat.setReaction(reaction->message_id(), *emoji, reaction->active(), ctx().player(id));
 }
 
 auto handleSpeechBubble(const Message& msg) -> void
@@ -8050,6 +8133,7 @@ auto updateWindowSize() -> void
     PREF_X(CancelPartyInvite) \
     PREF_X(PartyInviteReply) \
     PREF_X(PartyMessage) \
+    PREF_X(PartyReaction) \
     PREF_X(PartyState) \
     PREF_X(PingPong) \
     PREF_X(PlayCard) \
@@ -8146,11 +8230,12 @@ auto dispatchMessage(const Message& msg) -> void
         const auto state = makeMethod<PartyState>(msg);
         return state and state->kind() == PartyKind::PARTY and state->error().empty();
     }
-    static constexpr auto methods = std::array<std::string_view, 9>{
+    static constexpr auto methods = std::array<std::string_view, 10>{
         "CancelPartyInvite",
         "PartyInvite",
         "PartyInviteReply",
         "PartyMessage",
+        "PartyReaction",
         "PlayerConnectionChanged",
         "PlayerJoined",
         "PlayerLeft",
@@ -10548,10 +10633,9 @@ struct TextScrollResult {
         }
     }
     // the text pressed and released at about the same place: a click, not a drag, which opens a link under the mouse
-    static constexpr auto clickSlop = 12.f;
     const auto isTextClicked = view.drag == Drag::Text
         and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON)
-        and mousePos.Distance(view.pressPos) <= clickSlop;
+        and mousePos.Distance(view.pressPos) <= TextScroll::ClickSlop;
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { view.drag = Drag::None; }
     switch (view.drag) {
     case Drag::None: break;
@@ -14658,30 +14742,35 @@ struct PlayerCircleMarks {
     float forehandOutset{};
 };
 
-// The player's picture, or their initial until it comes or when they have no picture.
-auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest) -> void
+auto drawAvatarInitial(
+    const PlayerNameView name, const r::Rectangle& dest, const bool dim = false, const bool rim = true) -> void
 {
     const auto radius = dest.width * 0.5f;
     const auto center = r::Vector2{dest.x + radius, dest.y + radius};
-    // Match the faded pictures in the friends list without losing the turn ring.
-    const auto tint = [&](const r::Color color) { return player.disconnected ? r::Color{Fade(color, 0.5f)} : color; };
+    const auto tint = [&](const r::Color color) { return dim ? r::Color{Fade(color, 0.5f)} : color; };
+    smooth::fillCircle(center, radius, tint(getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
+    if (rim) { smooth::ring(center, radius - 1.f, radius, tint(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL))); }
+    const auto letter = std::string{name.substr(0, nextCharacter(name, 0))};
+    const auto fontSize = std::min(ctx().fontSizeM(), radius * 1.4f);
+    const auto letterSize = ctx().fontM.MeasureText(letter, fontSize, FontSpacing);
+    ctx().fontM.DrawText(
+        letter,
+        {center.x - letterSize.x * 0.5f, center.y - letterSize.y * 0.5f},
+        fontSize,
+        FontSpacing,
+        tint(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
+}
+
+// The player's picture, or their initial until it comes or when they have no picture.
+auto drawPlayerAvatar(const Player& player, const r::Rectangle& dest, const bool rim = true) -> void
+{
     if (const auto* picture = playerAvatarOf(player)) {
-        drawAvatar(*picture, dest, tint(WHITE));
+        drawAvatar(*picture, dest, player.disconnected ? Fade(WHITE, 0.5f) : WHITE);
     } else if (player.isBot) {
-        drawBotAvatar(center, radius);
+        const auto radius = dest.width * 0.5f;
+        drawBotAvatar({dest.x + radius, dest.y + radius}, radius);
     } else {
-        smooth::fillCircle(center, radius, tint(getGuiColor(TEXTBOX, BASE_COLOR_NORMAL)));
-        smooth::ring(center, radius - 1.f, radius, tint(getGuiColor(TEXTBOX, BORDER_COLOR_NORMAL)));
-        const auto name = std::string_view{player.name};
-        const auto letter = std::string{name.substr(0, nextCharacter(name, 0))};
-        const auto fontSize = std::min(ctx().fontSizeM(), radius * 1.4f);
-        const auto letterSize = ctx().fontM.MeasureText(letter, fontSize, FontSpacing);
-        ctx().fontM.DrawText(
-            letter,
-            {center.x - letterSize.x * 0.5f, center.y - letterSize.y * 0.5f},
-            fontSize,
-            FontSpacing,
-            tint(getGuiColor(TEXTBOX, TEXT_COLOR_NORMAL)));
+        drawAvatarInitial(player.name, dest, player.disconnected, rim);
     }
 }
 
@@ -17525,8 +17614,7 @@ auto setChatMode(const ChatWindow::Mode mode) -> void
     }
     chat.mode = mode;
     chat.resetPhraseSelection();
-    chat.view.drag = TextScroll::Drag::None;
-    chat.sendPressed = false;
+    chat.cancelPress();
 }
 
 auto updateChatMode() -> void
@@ -18560,8 +18648,66 @@ auto ChatWindow::placement() -> Placement&
     return active;
 }
 
+namespace partyReactionUi {
+
+// The button straddles the lower corner. Leave room beside even the widest message and below the last one.
+inline constexpr auto ButtonRadius = 20.f;
+inline constexpr auto ButtonOffset = 8.f;
+inline constexpr auto MessageGap = ButtonRadius - ButtonOffset;
+inline constexpr auto BadgeH = 36.f;
+inline constexpr auto AvatarSide = 30.f;
+inline constexpr auto AvatarStep = 21.f;
+inline constexpr auto BadgePad = (BadgeH - AvatarSide) * 0.5f;
+inline constexpr auto BadgeGap = 5.f;
+inline constexpr auto BadgeOutset = 6.f; // the row of badges is closer to the sides of the message than its text
+inline constexpr auto PanelCell = 60.f;
+inline constexpr auto PanelInset = 6.f;
+inline constexpr auto BadgeEmoji = 30.f;
+
+[[nodiscard]] auto badgeWidth(const ChatWindow::Reactors& reactors) -> float
+{ return BadgeH + AvatarSide + BadgePad + AvatarStep * static_cast<float>(reactors.size() - 1); }
+
+// The badges stand side by side in one row below the text, of the size at which four of them (a full party, each
+// with a reaction of their own) take the history of the chat window of its first width from side to side. A wider
+// window leaves them as they are; in a narrower one they get smaller to stay in one row. `place` gets each reaction
+// and its badge, from the left of the top of the row; the result is the width and height taken.
+auto flowBadges(
+    const std::vector<ChatWindow::Reaction>& reactions, const float maxWidth, const float defaultWidth, auto&& place)
+    -> r::Vector2
+{
+    if (reactions.empty()) { return {}; }
+    static constexpr auto fullRow = 4.f * (BadgeH + AvatarSide + BadgePad) + 3.f * BadgeGap;
+    auto natural = BadgeGap * static_cast<float>(reactions.size() - 1);
+    for (const auto& reaction : reactions) { natural += badgeWidth(reaction.reactors); }
+    // Players who have left keep their reactions, so there may be more than a party's.
+    const auto scale = std::min(defaultWidth / fullRow, maxWidth / std::max(fullRow, natural));
+    const auto height = BadgeH * scale;
+    auto x = 0.f;
+    for (const auto& reaction : reactions) {
+        const auto width = badgeWidth(reaction.reactors) * scale;
+        place(reaction, r::Rectangle{x, layout::ListRowGap, width, height});
+        x += width + BadgeGap * scale;
+    }
+    return {natural * scale, layout::ListRowGap + height};
+}
+
+} // namespace partyReactionUi
+
 [[nodiscard]] constexpr auto partyMessageTextWidth(const float boxWidth) noexcept -> float
-{ return std::max(120.f, boxWidth - TextBarSpace - 2.f * layout::PanelPad - 2.f * layout::Pad); }
+{
+    using namespace partyReactionUi;
+    return boxWidth - TextBarSpace - 4.f * layout::PanelPad - ButtonRadius - ButtonOffset;
+}
+
+// The text leaves room beside the message for the button at its corner. The row of reactions doesn't: four badges
+// take the history from side to side, and the button of such a message moves onto its corner.
+[[nodiscard]] constexpr auto partyBadgesWidth(const float textWidth) noexcept -> float
+{
+    using namespace partyReactionUi;
+    return textWidth + ButtonRadius + ButtonOffset + 2.f * BadgeOutset;
+}
+
+inline constexpr auto DefaultPartyBadgesWidth = partyBadgesWidth(partyMessageTextWidth(ChatWindow::TableW));
 
 auto layoutPartyMessageEntry(ChatWindow::Entry& entry, const float maxWidth) -> void
 {
@@ -18574,11 +18720,25 @@ auto layoutPartyMessageEntry(ChatWindow::Entry& entry, const float maxWidth) -> 
         entry.width = std::min(maxWidth, font.MeasureText(entry.name, size, FontSpacing).x);
         entry.height = size + layout::ListRowGap;
     }
+    auto lastWidth = 0.f;
     for (auto& line : wrapColoredText(font, size, {{entry.text, {}}}, maxWidth)) {
-        entry.width = std::max(entry.width, coloredLineWidth(font, size, line));
+        lastWidth = coloredLineWidth(font, size, line);
+        entry.width = std::max(entry.width, lastWidth);
         entry.lines.push_back(std::move(line.front().text));
     }
+        entry.width = std::max(entry.width, std::min(maxWidth, partyReactionUi::badgeWidth(reactors)));
+    // Our message has both checks in its lower right corner: beside the reactions, or else after the last line, in a
+    // reflows a message or moves a reaction.
+    const auto badges = partyReactionUi::flowBadges(
+        entry.reactions,
+        DefaultPartyBadgesWidth,
+        [](const auto&, const auto&) { });
+        entry.height += size + layout::ListRowGap;
+    } else if (badges.y == 0.f) {
+    }
     entry.width += 2.f * layout::PanelPad;
+    entry.width
+    entry.height += badges.y;
     entry.height += 2.f * layout::IconGap + static_cast<float>(entry.lines.size()) * (size + layout::ListRowGap);
 }
 
@@ -18614,17 +18774,22 @@ auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size
 }
 
 // Wrap to fit the current window width and keep the sender's name as it was when the message arrived.
-auto ChatWindow::append(const PlayerId& sender, std::string text) -> void
+auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, std::string text) -> void
 {
-    static constexpr auto kept = 100uz;
     if (layoutWidth <= 0.f) { layoutWidth = placement().windowBoxW; }
-    if (history.size() == kept) {
-        const auto removed = history.front().height + layout::IconGap;
+    // Messages may have been skipped while text chat was off. Match the server's reaction window even then.
+    while (history.size() >= MaxPartyHistory
+           or (not history.empty()
+               and messageId > history.front().messageId
+               and messageId - history.front().messageId >= MaxPartyHistory)) {
+        const auto removed = history.front().height + partyReactionUi::MessageGap;
         height -= removed;
         view.scroll = std::max(0.f, view.scroll - removed);
+        if (view.drag == TextScroll::Drag::Text) { view.grabY -= removed; }
         history.pop_front();
     }
     auto& entry = history.emplace_back();
+    entry.messageId = messageId;
     if (sender != ctx().myPlayerId) {
         entry.nameColor = nameColorFor(sender);
         entry.sender = sender;
@@ -18632,7 +18797,42 @@ auto ChatWindow::append(const PlayerId& sender, std::string text) -> void
     }
     entry.text = std::move(text);
     layoutPartyMessageEntry(entry, partyMessageTextWidth(layoutWidth));
-    height += entry.height + (history.size() > 1 ? layout::IconGap : 0.f);
+    height += entry.height + partyReactionUi::MessageGap;
+}
+
+// Only the server's echo changes a badge, even for our own reaction. A player has one reaction to a message, so a
+// new one takes the place of the earlier one.
+auto ChatWindow::setReaction(
+    const std::uint64_t messageId, const std::size_t emoji, const bool active, const Player& player) -> void
+{
+    auto top = 0.f;
+    for (auto& entry : history) {
+        if (entry.messageId != messageId) {
+            top += entry.height + partyReactionUi::MessageGap;
+            continue;
+        }
+        const auto current = entry.reactionOf(player.id);
+        if (active ? current == emoji : current != emoji) { return; }
+        for (auto& reaction : entry.reactions) {
+            std::erase_if(reaction.reactors, [&](const Reactor& reactor) { return reactor.id == player.id; });
+        }
+        std::erase_if(entry.reactions, [](const Reaction& reaction) { return reaction.reactors.empty(); });
+        if (active) {
+            auto reaction = rng::find(entry.reactions, emoji, &Reaction::emoji);
+            if (reaction == entry.reactions.end()) { reaction = entry.reactions.insert(reaction, Reaction{emoji, {}}); }
+            reaction->reactors.push_back({player.id, player.name});
+        }
+        const auto oldHeight = entry.height;
+        layoutPartyMessageEntry(entry, partyMessageTextWidth(layoutWidth));
+        const auto delta = entry.height - oldHeight;
+        height += delta;
+        // A badge on a message above the viewport must not move the message being read or dragged.
+        if (not atBottom and top + oldHeight <= view.scroll) {
+            view.scroll += delta;
+            if (view.drag == TextScroll::Drag::Text) { view.grabY += delta; }
+        }
+        return;
+    }
 }
 
 auto ChatWindow::layoutFor(const float boxWidth) -> void
@@ -18643,20 +18843,176 @@ auto ChatWindow::layoutFor(const float boxWidth) -> void
     height = 0.f;
     for (auto& entry : history) {
         layoutPartyMessageEntry(entry, maxWidth);
-        height += entry.height + layout::IconGap;
+        height += entry.height + partyReactionUi::MessageGap;
     }
-    if (not history.empty()) { height -= layout::IconGap; }
 }
+
+namespace partyReactionUi {
+
+auto drawHeart(const r::Vector2 center, const float size, const float alpha) -> void
+{
+    static const auto heart = std::string{HeartSign};
+    const auto half = size * 0.5f;
+    roundedWindowUi::label(
+        {center.x - half, center.y - half, size, size},
+        heart,
+        Fade(redColor(), alpha),
+        true,
+        ctx().fontM,
+        size / ctx().fontSizeM());
+}
+
+// The picture of a reaction is made for the pixels it takes on the screen, as the cards are (`scaledTexture`):
+// averaged down once and copied, which is sharper than a large texture squeezed as it is drawn.
+auto drawEmoji(const std::size_t emoji, const r::Vector2 center, const float size, const float alpha = 1.f) -> void
+{
+    static const auto paths = [] {
+        auto result = std::array<std::string, PartyReactionEmojis.size()>{};
+        for (auto i = 0uz; i < result.size(); ++i) {
+            result[i] = fmt::format("resources/emoji/{}.png", PartyReactionEmojis[i].image);
+        }
+        return result;
+    }();
+    // Whole sizes: a window made narrower step by step doesn't make a picture for every step.
+    const auto side = std::max(1.f, std::round(size));
+    const auto& texture = scaledTexture(paths[emoji], {side, side}, frameScale());
+    const auto half = side * 0.5f;
+    drawScaledTexture(texture, {center.x - half, center.y - half, side, side}, Fade(WHITE, alpha));
+}
+
+auto drawBadge(
+    const r::Rectangle& box,
+    const std::size_t emoji,
+    const ChatWindow::Reactors& reactors,
+    const Color background,
+    const bool selected,
+    const bool hovered) -> void
+{
+    // No border: our own reaction has a background of its own, and the badge under the pointer a lighter one.
+    const Color accent = contrastingInk(getGuiColor(BUTTON, BORDER_COLOR_FOCUSED), background, 2.5f);
+    const Color idle = isDraculaScheme()
+        ? (selected ? ColorLerp(dracula::Background, dracula::Purple, 0.85f) : Color{dracula::Background})
+        : ColorLerp(background, accent, selected ? 0.8f : 0.2f);
+    // Lighter by a step, or by two when one step happens to give the color of the message itself.
+    const auto lighter = [&](const float amount) { return Color{ColorLerp(idle, WHITE, amount)}; };
+    const auto isLike = [](const Color a, const Color b) {
+        return std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) < 90;
+    };
+    const Color fill = not hovered ? idle : isLike(lighter(0.16f), background) ? lighter(0.34f) : lighter(0.16f);
+    // A badge made smaller for a narrow message keeps its proportions.
+    const auto scale = box.height / BadgeH;
+    const auto side = AvatarSide * scale;
+    roundedWindowUi::surface(box, box.height * 0.5f, fill);
+    const auto centerY = box.y + box.height * 0.5f;
+    drawEmoji(emoji, {box.x + (BadgeH * 0.5f + 1.f) * scale, centerY}, BadgeEmoji * scale);
+    const auto step = reactors.size() > 1 ? AvatarStep * scale : 0.f;
+    auto avatar = r::Rectangle{box.x + box.height, box.y + BadgePad * scale, side, side};
+    for (const auto& reactor : reactors) {
+        if (const auto player = ctx().players.find(reactor.id); player != ctx().players.end()) {
+            drawPlayerAvatar(player->second, avatar, false);
+        } else if (
+            const auto cached = ctx().avatars.find(reactor.id);
+            cached != ctx().avatars.end() and cached->second.texture) {
+            drawAvatar(*cached->second.texture, avatar);
+        } else {
+            drawAvatarInitial(reactor.name, avatar, false, false);
+        }
+        avatar.x += step;
+    }
+}
+
+auto drawButton(ChatWindow::Entry& entry, const r::Vector2 center, const float distance, const bool hovered) -> void
+{
+    auto& motion = entry.heart;
+    const auto dt = std::min(GetFrameTime(), 0.05f);
+    const auto revealDuration = motion.enlarged ? 0.15f : 0.24f;
+    motion.reveal = std::clamp(motion.reveal + (hovered ? dt : -dt) / revealDuration, 0.f, 1.f);
+    if (motion.reveal == 0.f) {
+        motion = {};
+        return;
+    }
+    // Keep the approach gradual, but don't shrink again until the pointer clears the border.
+    if (hovered) {
+        constexpr auto approachRadius = 36.f;
+        const auto target = motion.enlarged
+            ? 1.f
+            : std::clamp((approachRadius - distance) / (approachRadius - ButtonRadius), 0.f, 1.f);
+        const auto responseTime = motion.enlarged ? 0.045f : 0.085f;
+        motion.proximity = std::lerp(motion.proximity, target, 1.f - std::exp(-dt / responseTime));
+    }
+    const auto alpha = motion.reveal * motion.reveal * (3.f - 2.f * motion.reveal);
+    drawHeart(center, std::lerp(14.f, std::lerp(36.f, 59.f, motion.proximity), alpha), alpha);
+}
+
+// The panel of a message: a row of the reactions, as wide as the history lets it be, below the message or, at the
+// bottom of the history, above it.
+struct PanelLayout {
+    r::Rectangle box;
+    float cell;
+
+    [[nodiscard]] auto cellAt(const std::size_t i) const -> r::Rectangle
+    { return {box.x + PanelInset + cell * static_cast<float>(i), box.y + PanelInset, cell, cell}; }
+};
+
+[[nodiscard]] auto panelLayout(const r::Rectangle& message, const bool mine, const r::Rectangle& frame) -> PanelLayout
+{
+    const auto count = static_cast<float>(PartyReactionEmojis.size());
+    const auto cell = std::min(PanelCell, (frame.width - 2.f * PanelInset) / count);
+    const auto size = r::Vector2{cell * count + 2.f * PanelInset, cell + 2.f * PanelInset};
+    // The middle of the first or last reaction is below the button.
+    const auto button = mine ? message.x + ButtonOffset : message.x + message.width - ButtonOffset;
+    const auto x = mine ? button - PanelInset - cell * 0.5f : button + PanelInset + cell * 0.5f - size.x;
+    auto y = message.y + message.height + MessageGap;
+    if (y + size.y > frame.y + frame.height) { y = message.y - MessageGap - size.y; }
+    return {
+        {std::clamp(x, frame.x, std::max(frame.x, frame.x + frame.width - size.x)),
+         std::clamp(y, frame.y, std::max(frame.y, frame.y + frame.height - size.y)),
+         size.x,
+         size.y},
+        cell};
+}
+
+// Returns the reaction that the pointer is over, if any.
+auto drawPanel(
+    const PanelLayout& panel,
+    const roundedWindowUi::Palette& palette,
+    const std::optional<std::size_t> mine,
+    const r::Vector2 mouse,
+    const bool enabled,
+    const float alpha) -> std::optional<std::size_t>
+{
+    const auto isDracula = isDraculaScheme();
+    const Color accent = contrastingInk(getGuiColor(BUTTON, BORDER_COLOR_FOCUSED), palette.title.fill, 2.5f);
+    const Color fill = isDracula ? Color{dracula::Background} : Color{palette.title.fill};
+    const Color border = isDracula ? Color{dracula::Comment} : ColorLerp(palette.title.fill, accent, 0.45f);
+    roundedWindowUi::surface(panel.box, panel.box.height * 0.5f, Fade(fill, alpha), Fade(border, alpha));
+    auto pointed = std::optional<std::size_t>{};
+    for (auto i = 0uz; i < PartyReactionEmojis.size(); ++i) {
+        const auto cell = panel.cellAt(i);
+        const auto center = r::Vector2{cell.x + cell.width * 0.5f, cell.y + cell.height * 0.5f};
+        const auto isPointed = enabled and mouse.CheckCollision(cell);
+        if (isPointed) { pointed = i; }
+        if (mine == i) {
+            const Color chosen = isDracula ? Color{dracula::Selection} : ColorLerp(fill, accent, 0.38f);
+            smooth::fillCircle(center, panel.cell * 0.5f - 1.f, Fade(chosen, alpha));
+        }
+        drawEmoji(i, center, panel.cell * (isPointed ? 0.92f : 0.72f), alpha);
+    }
+    return pointed;
+}
+
+} // namespace partyReactionUi
 
 auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const roundedWindowUi::Palette& palette) -> void
 {
     using namespace roundedWindowUi;
+    using namespace partyReactionUi;
     static constexpr auto id = WindowId::Chat;
     const auto lineH = ctx().fontSizeS() + layout::ListRowGap;
     const auto maxScroll = std::max(0.f, messages.height - frame.height);
     auto& view = messages.view;
     if (messages.atBottom) { view.scroll = maxScroll; }
-    std::ignore = scrollText(id, frame, frame, view, maxScroll, lineH);
+    const auto scroll = scrollText(id, frame, frame, view, maxScroll, lineH);
     messages.atBottom = view.scroll >= maxScroll - 1.f;
     if (hasKeyboard(id) and messages.atBottom) { messages.unread = false; }
     if (messages.history.empty()) {
@@ -18671,15 +19027,62 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
                                           contrastingInk(scheme.yellow, palette.title.fill),
                                           contrastingInk(accent, palette.title.fill)};
     const auto right = frame.x + frame.width - (maxScroll > 0.f ? TextBarSpace : 0.f);
-    auto y = frame.y + std::max(0.f, frame.height - messages.height) - view.scroll;
+    const auto mouse = r::Mouse::GetPosition();
+    const auto canReact = partyMessagesAvailable()
+        and ctx().isSessionReady
+        and lobbyActionAvailable()
+        and hovered(id, {frame.x, frame.y, right - frame.x, frame.height})
+        and view.drag != TextScroll::Drag::Thumb
+        and (view.drag != TextScroll::Drag::Text or mouse.Distance(view.pressPos) <= TextScroll::ClickSlop);
+    using Part = ChatWindow::ReactionTarget::Part;
+    const auto pressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
+    if (not canReact or pressed) { messages.pressedReaction = {}; }
+    // Call it only for what the pointer is over.
+    const auto clicked = [&](const ChatWindow::ReactionTarget target) {
+        if (pressed) { messages.pressedReaction = target; }
+        return scroll.isTextClicked and messages.pressedReaction == target;
+    };
+    const auto top = frame.y + std::max(0.f, frame.height - messages.height) - view.scroll;
+    const auto boundsOf = [&](const ChatWindow::Entry& entry, const float y) {
+        return r::Rectangle{entry.name.empty() ? right - entry.width : frame.x, y, entry.width, entry.height};
+    };
+
+    // The panel is over the messages, so find it before they take the pointer. It goes with its message and closes
+    // when the corner it opened at leaves the history.
+    auto& panel = messages.reactionPanel;
+    const ChatWindow::Entry* panelEntry = nullptr;
+    auto panelPlace = std::optional<PanelLayout>{};
+    if (panel.messageId != 0 and partyMessagesAvailable() and ctx().isSessionReady and lobbyActionAvailable()) {
+        auto y = top;
+        for (const auto& entry : messages.history) {
+            if (entry.messageId == panel.messageId) {
+                const auto bounds = boundsOf(entry, y);
+                const auto bottom = bounds.y + bounds.height;
+                if (bottom > frame.y and bottom <= frame.y + frame.height + 1.f) {
+                    panelEntry = &entry;
+                    panelPlace
+                        = panelLayout(bounds, entry.name.empty(), {frame.x, frame.y, right - frame.x, frame.height});
+                }
+                break;
+            }
+            y += entry.height + MessageGap;
+        }
+    }
+    if (not panelPlace) { panel = {}; }
+    const auto overPanel = panelPlace and mouse.CheckCollision(panelPlace->box);
+    auto pressedPanelButton = false;
+
+    auto y = top;
     beginClip(frame.x, frame.y, right - frame.x, frame.height);
-    for (const auto& entry : messages.history) {
-        if (y >= frame.y + frame.height) { break; }
+    for (auto& entry : messages.history) {
         const auto mine = entry.name.empty();
-        const auto x = mine ? right - entry.width : frame.x;
-        const auto bounds = r::Rectangle{x, y, entry.width, entry.height};
-        y += entry.height + layout::IconGap;
-        if (bounds.y + bounds.height <= frame.y) { continue; }
+        const auto bounds = boundsOf(entry, y);
+        const auto x = bounds.x;
+        y += entry.height + MessageGap;
+        if (y <= frame.y or bounds.y >= frame.y + frame.height) {
+            entry.heart = {};
+            continue;
+        }
         const auto fill = isDracula
             ? (mine ? r::Color{dracula::Comment} : r::Color{dracula::Selection})
             : (mine ? r::Color{ColorLerp(palette.background, accent, 0.3f)} : r::Color{palette.title.fill});
@@ -18687,6 +19090,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
         const auto ink
             = isDracula ? r::Color{dracula::Foreground} : contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
         auto row = r::Rectangle{bounds.x + PanelPad, bounds.y + layout::IconGap, bounds.width - 2.f * PanelPad, lineH};
+        const auto width = bounds.width - 2.f * PanelPad;
         if (not mine) {
             const auto nameInk = entry.nameColor ? nameInks[*entry.nameColor] : contrastingInk(accent, fill);
             label(row, entry.name, nameInk, false, ctx().fontS, 0.9f);
@@ -18696,8 +19100,73 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             label(row, line, ink);
             row.y += lineH;
         }
+        const auto enabled = canReact and entry.messageId != 0 and not overPanel;
+        const auto myReaction = entry.reactionOf(ctx().myPlayerId);
+        auto onBadge = false;
+        // as the message was laid out
+        const auto badgesWidth
+        flowBadges(
+            entry.reactions,
+            badgesWidth,
+            DefaultPartyBadgesWidth,
+            [&](const ChatWindow::Reaction& reaction, const r::Rectangle& place) {
+                const auto badge
+                    = r::Rectangle{row.x - BadgeOutset + place.x, row.y + place.y, place.width, place.height};
+                const auto pointsAt = enabled and mouse.CheckCollision(badge);
+                const auto selected = myReaction == reaction.emoji;
+                drawBadge(badge, reaction.emoji, reaction.reactors, fill, selected, pointsAt);
+                if (pointsAt) {
+                    onBadge = true;
+                    // Our own badge takes the reaction back; another one makes it ours.
+                    if (clicked({entry.messageId, Part::Badge, reaction.emoji})) {
+                        sendPartyReaction(entry.messageId, reaction.emoji, not selected);
+                    }
+                }
+            });
+        const auto corner = r::Vector2{mine ? x : x + entry.width, bounds.y + bounds.height};
+        // Beside the corner, or on it when the message leaves no room there.
+        const auto center = r::Vector2{
+            std::clamp(corner.x + (mine ? -ButtonOffset : ButtonOffset), frame.x + ButtonRadius, right - ButtonRadius),
+            corner.y - ButtonOffset};
+        // Enter at the corner, then keep the entire floating button clickable, including the part outside the message.
+        const auto onCorner = mouse.CheckCollision(bounds + 8.f) and mouse.Distance(corner) <= 32.f;
+        const auto distance = mouse.Distance(center);
+        const auto visible = entry.heart.reveal > 0.f;
+        const auto hasPanel = panelEntry == &entry;
+        const auto available = enabled and not onBadge;
+        const auto overHeart = available and (onCorner or (visible and distance <= ButtonRadius));
+        // A wider exit radius stabilizes the animation without enlarging the click target.
+        constexpr auto exitRadius = ButtonRadius + 12.f;
+        entry.heart.enlarged
+            = available and (entry.heart.enlarged ? distance <= exitRadius : overHeart and distance <= ButtonRadius);
+        if (overHeart or visible or hasPanel) {
+            if (overHeart) {
+                pressedPanelButton = pressedPanelButton or (pressed and hasPanel);
+                // The button of the open panel closes it.
+                if (clicked({entry.messageId, Part::Button})) {
+                    panel = hasPanel ? ChatWindow::ReactionPanel{}
+                                     : ChatWindow::ReactionPanel{entry.messageId, ctx().window.GetTime()};
+                }
+            }
+            drawButton(entry, center, distance, overHeart or entry.heart.enlarged or hasPanel);
+        }
     }
     EndScissorMode();
+
+    // Still the panel found above: one opened in this frame is drawn from the next.
+    if (panelEntry != nullptr and panel.messageId == panelEntry->messageId) {
+        const auto myReaction = panelEntry->reactionOf(ctx().myPlayerId);
+        const auto shown = easeOutCubic(static_cast<float>(ctx().window.GetTime() - panel.openedAt) / 0.12f);
+        const auto pointed = drawPanel(*panelPlace, palette, myReaction, mouse, canReact, shown);
+        if (pointed and clicked({panel.messageId, Part::Panel, *pointed})) {
+            // The reaction we already gave is taken back.
+            sendPartyReaction(panel.messageId, *pointed, myReaction != pointed);
+            panel = {};
+        } else if (pressed and not overPanel and not pressedPanelButton) {
+            panel = {}; // a press anywhere else
+        }
+    }
+    if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { messages.pressedReaction = {}; }
 }
 
 auto drawChatModes(ChatWindow& chat, const r::Rectangle& row) -> void
@@ -21607,7 +22076,12 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
      .rect = [] { return ctx().chat.placement().box(); },
      .close =
          [] {
-             ctx().chat.hide();
+             // Escape closes the reactions first.
+             if (auto& panel = ctx().chat.reactionPanel; panel.messageId != 0) {
+                 panel = {};
+             } else {
+                 ctx().chat.hide();
+             }
              return true;
          },
      .takesKeys = true,

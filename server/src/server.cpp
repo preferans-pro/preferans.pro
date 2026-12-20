@@ -1706,6 +1706,7 @@ auto takeSeat(
         Player{session.playerId, session.playerName, session.subscription, session.avatarVersion, session.id, ch});
     rosterChanged(table);
     it->second.seatGeneration = table.rosterGeneration;
+    it->second.partyMessageAtJoin = table.lastPartyMessageId;
     it->second.seatedSince = nowInSec();
 }
 
@@ -3962,11 +3963,36 @@ template<typename Method>
     return result;
 }
 
-auto handlePartyMessage(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
+auto handlePartyMessage(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
-    const auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
+    auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
     if (not message or message->table_id() != table.id or not isValidPartyMessage(message->text())) { co_return; }
-    co_await forwardToAll(table, msg);
+    message->set_message_id(++table.lastPartyMessageId);
+    co_await forwardToAll(table, makeMessage(*message));
+}
+
+auto handlePartyReaction(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
+{
+    const auto reaction = makeSessionMethod<PartyReaction>(session, msg, &PartyReaction::player_id);
+    if (not reaction or reaction->table_id() != table.id or not partyReactionIndex(reaction->emoji())) { co_return; }
+    const auto id = reaction->message_id();
+    if (id <= table.player(session.playerId).partyMessageAtJoin
+        or id > table.lastPartyMessageId
+        or table.lastPartyMessageId - id >= MaxPartyHistory) {
+        co_return;
+    }
+
+    // The seat's join boundary excludes late arrivals without retaining any message text or reaction history.
+    auto channels = std::vector<ChannelPtr>{};
+    for (const auto& player : players(table)) {
+        if (player.isBot or id <= player.partyMessageAtJoin) { continue; }
+        if (table.kind == PartyKind::PRACTICE) {
+            sendToPracticePlayer(table, player, msg.SerializeAsString());
+        } else {
+            channels.push_back(player.conn.ch);
+        }
+    }
+    if (not channels.empty()) { co_await sendToMany(channels, msg.SerializeAsString()); }
 }
 
 auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
@@ -4729,6 +4755,7 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
     }
     if (method == "Logout") { co_await handleLogout(table, session, msg); co_return false; }
     if (method == "PartyMessage") { co_await handlePartyMessage(table, session, msg); co_return false; }
+    if (method == "PartyReaction") { co_await handlePartyReaction(table, session, msg); co_return false; }
     if (method == "ReadyCheck") {
         if (table.kind == PartyKind::PRACTICE) { co_return false; }
         co_return co_await handleReadyCheck(table, session, msg);

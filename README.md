@@ -228,6 +228,7 @@ Bundled assets keep their original licenses and are **not** covered by AGPL.
 
 - **Cards**: atlas  - [CC0](client/resources/cards/atlas/LICENSE), poker - [Public Domain](client/resources/cards/poker/LICENSE), simple - [CC0](client/resources/cards/simple/LICENSE)
 - **Avatars**: [Public Domain](client/resources/avatars/LICENCE)
+- **Emoji**: [Noto Color Emoji (OFL)](client/resources/emoji/LICENSE)
 - **Fonts**: [DejaVu / Font Awesome Free (OFL)](client/resources/fonts/LICENSE)
 - **Shell**: [MIT](client/resources/html/LICENSE)
 - **Sounds**: [CC0 (Signature Sounds and Kenney)](client/resources/sounds/LICENSE)

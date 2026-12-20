@@ -78,6 +78,7 @@ struct Player {
     bool isBot{};
     bool joinAnnounced{}; // PlayerJoined has reached the existing seats
     std::uint64_t seatGeneration{}; // identifies this occupancy across reconnects
+    std::uint64_t partyMessageAtJoin{}; // messages up to this ID predate this seat
     bool reconnectSnapshotPending{}; // the new channel must get its hand from the reconnect snapshot
     bool subscription{}; // talks to the other players at the table who have one (voice chat)
     AvatarVersion avatarVersion{}; // of the picture of the player
@@ -415,6 +416,7 @@ struct Table : std::enable_shared_from_this<Table> {
     bool isClosed{};
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
     std::uint64_t rosterGeneration{};
+    std::uint64_t lastPartyMessageId{};
     std::optional<SteadyTimer> rosterTimer; // wakes ready requests waiting for join announcements
     std::optional<SteadyTimer> gameStartTimer; // wakes reconnects after startup has published the deal
     bool betweenDeals{}; // the previous deal was cleared, and the next has not been dealt

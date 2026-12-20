@@ -279,6 +279,113 @@ TEST_CASE("lobbies")
         CHECK(received<PartyMessage>(dmitri).empty());
     }
 
+    SECTION("party reactions refer to messages and their original recipients")
+    {
+        befriend(data, {"anna", "boris", "clara", "dmitri"});
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        auto& dmitri = test.auth("dmitri");
+        const auto tableId = authResponseOf(anna).table_id();
+        const auto otherTable = authResponseOf(dmitri).table_id();
+        test.join(anna, boris);
+
+        auto message = makeFrom<PartyMessage>(boris.id);
+        message.set_table_id(tableId);
+        message.set_text("the same text");
+        message.set_message_id(std::numeric_limits<std::uint64_t>::max());
+        test.send(boris, message);
+        test.send(boris, message);
+        const auto annaMessages = received<PartyMessage>(anna);
+        const auto borisMessages = received<PartyMessage>(boris);
+        REQUIRE(annaMessages.size() == 2);
+        REQUIRE(borisMessages.size() == 2);
+        const auto firstId = annaMessages[0].message_id();
+        const auto secondId = annaMessages[1].message_id();
+        REQUIRE(firstId != 0);
+        REQUIRE(secondId != 0);
+        CHECK(firstId != message.message_id());
+        CHECK(secondId != message.message_id());
+        REQUIRE(firstId != secondId);
+        for (auto i = 0uz; i < 2; ++i) {
+            CHECK(annaMessages[i].text() == message.text());
+            CHECK(annaMessages[i].player_id() == boris.id);
+            CHECK(annaMessages[i].table_id() == tableId);
+            CHECK(borisMessages[i].message_id() == annaMessages[i].message_id());
+        }
+
+        test.join(anna, clara); // Clara did not receive either message
+        CHECK(received<PartyMessage>(clara).empty());
+        auto reaction = makeFrom<PartyReaction>(boris.id);
+        reaction.set_table_id(tableId);
+        reaction.set_message_id(firstId);
+        const auto emoji = std::string{PartyReactionEmojis.front().emoji};
+        reaction.set_emoji(emoji);
+        reaction.set_active(true);
+        test.send(boris, reaction); // reacting to one's own message is allowed
+        reaction.set_active(false);
+        test.send(boris, reaction);
+        for (const auto* player : {&anna, &boris}) {
+            const auto inbox = received<PartyReaction>(*player);
+            REQUIRE(inbox.size() == 2);
+            for (auto i = 0uz; i < 2; ++i) {
+                CHECK(inbox[i].player_id() == boris.id);
+                CHECK(inbox[i].table_id() == tableId);
+                CHECK(inbox[i].message_id() == firstId);
+                CHECK(inbox[i].emoji() == emoji);
+                CHECK(inbox[i].active() == (i == 0));
+            }
+        }
+        CHECK(received<PartyReaction>(clara).empty());
+        CHECK(received<PartyReaction>(dmitri).empty());
+
+        reaction.set_active(true);
+        test.send(anna, reaction); // forged player
+        reaction.set_table_id(otherTable);
+        test.send(boris, reaction);
+        reaction.set_table_id(tableId);
+        reaction.clear_emoji();
+        test.send(boris, reaction);
+        reaction.set_emoji("🙂"); // not one of the reactions
+        test.send(boris, reaction);
+        reaction.set_emoji(emoji + emoji);
+        test.send(boris, reaction);
+        reaction.set_emoji(emoji);
+        reaction.set_player_id(clara.id);
+        test.send(clara, reaction); // late joiner cannot react to an old message
+        reaction.set_player_id(boris.id);
+        reaction.set_message_id(std::numeric_limits<std::uint64_t>::max());
+        test.send(boris, reaction); // unknown message
+        CHECK(received<PartyReaction>(anna).size() == 2);
+        CHECK(received<PartyReaction>(boris).size() == 2);
+        CHECK(received<PartyReaction>(clara).empty());
+        CHECK(received<PartyReaction>(dmitri).empty());
+
+        test.leaveParty(boris);
+        reaction.set_player_id(anna.id);
+        reaction.set_message_id(secondId);
+        const auto other = std::string{PartyReactionEmojis.back().emoji};
+        reaction.set_emoji(other); // any reaction of the list is relayed as it is
+        test.send(anna, reaction);
+        REQUIRE(received<PartyReaction>(anna).size() == 3);
+        CHECK(received<PartyReaction>(anna).back().emoji() == other);
+        CHECK(received<PartyReaction>(boris).size() == 2); // original recipient has left
+        CHECK(received<PartyReaction>(clara).empty()); // still not an original recipient
+
+        message.set_player_id(anna.id);
+        for (auto i = 1uz; i < MaxPartyHistory; ++i) { test.send(anna, message); } // only the oldest is evicted
+        reaction.set_message_id(firstId);
+        test.send(anna, reaction);
+        CHECK(received<PartyReaction>(anna).size() == 3);
+        reaction.set_message_id(secondId);
+        test.send(anna, reaction); // the next oldest is still in the 100-message history
+        REQUIRE(received<PartyReaction>(anna).size() == 4);
+        CHECK(received<PartyReaction>(anna).back().message_id() == secondId);
+        CHECK(received<PartyReaction>(boris).size() == 2);
+        CHECK(received<PartyReaction>(clara).empty());
+        CHECK(received<PartyReaction>(dmitri).empty());
+    }
+
     SECTION("a player who comes back to the lobby or a party gets the games of the season")
     {
         befriend(data, {"anna", "boris"});

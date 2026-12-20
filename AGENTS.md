@@ -251,6 +251,10 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   that changes what the server stores or shows to other players, what players make (names, avatars, messages), how
   players reach each other (friend requests, the search, invitations), or the buttons and menus the terms name
   updates all three files in the same change, with a new date at the top. Subscription features stay out of them.
+- **Reactions**: the emoji a party message can get are `PartyReactionEmojis` (`common/common.hpp`), in the order of
+  the panel; the server relays only those. Each has a picture in `client/resources/emoji/`, made by
+  `tools/emoji.py <emoji>...` from the Noto Color Emoji font (the game's fonts have no emoji). Changing the list
+  needs both builds.
 - **Protocol**: a new message type in `proto/pref.proto` needs `PREF_DEFINE_METHOD_NAME` (`common/common.hpp`), or it
   doesn't compile. Build the server before the client afterwards (see Build).
 - **Logs**: a log line about a table starts with its ID: `PREF_DI(table.id, playerId, bid)`, `PREF_I("{}, stage: {}",
