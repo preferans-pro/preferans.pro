@@ -392,18 +392,27 @@ inline auto arc(
         Corner{{rect.x + leftR, rect.y + rect.height - leftR}, leftR, 0.5f},
         Corner{{rect.x + leftR, rect.y + leftR}, leftR, 1.f}};
     auto points = std::vector<Vector2>{};
+    // Two corners that meet (a side of no length, as of a half round end) share a point: it goes in once, or the
+    // outline gets an edge of no length there, which has no direction to draw its soft edge along.
+    const auto isSame = [](const Vector2& a, const Vector2& b) {
+        return std::abs(a.x - b.x) < 0.01f and std::abs(a.y - b.y) < 0.01f;
+    };
+    const auto addPoint = [&](const Vector2& point) {
+        if (std::empty(points) or not isSame(points.back(), point)) { points.push_back(point); }
+    };
     for (const auto& [center, r, start] : corners) {
         if (r <= 0.f) {
-            points.push_back(center);
+            addPoint(center);
             continue;
         }
         const auto perCorner = std::clamp(static_cast<int>(std::ceil(r * std::numbers::pi_v<float> * 0.25f)), 3, 64);
         for (auto i = 0; i <= perCorner; ++i) {
             const auto angle
                 = std::numbers::pi_v<float> * (start + 0.5f * static_cast<float>(i) / static_cast<float>(perCorner));
-            points.push_back({center.x + std::cos(angle) * r, center.y + std::sin(angle) * r});
+            addPoint({center.x + std::cos(angle) * r, center.y + std::sin(angle) * r});
         }
     }
+    if (std::size(points) > 1 and isSame(points.back(), points.front())) { points.pop_back(); }
     return points;
 }
 
