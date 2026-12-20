@@ -3088,6 +3088,9 @@ struct PracticeOfferAnswer {
     std::vector<MakeOffer> replies;
     std::optional<PracticeTrickSplit> split;
     std::optional<PracticeTrickSplit> declinedProof;
+    // the bot that declined had no proof of what the best play gives it (no time, or too large a search): the offer
+    // may have been a fair one
+    bool unproved{};
 };
 
 [[nodiscard]] auto answerPracticeOffer(
@@ -3106,7 +3109,7 @@ struct PracticeOfferAnswer {
         const auto accepts = result and (not split or (*split)[declarer] == (*result)[declarer]);
         replies.push_back(practiceOfferMessage(
             turn.ids[static_cast<std::size_t>(turn.seat)], accepts ? Offer::OFFER_ACCEPTED : Offer::OFFER_DECLINED));
-        if (not accepts) { return {std::move(replies), std::nullopt, proof}; }
+        if (not accepts) { return {std::move(replies), std::nullopt, proof, not result and not proof}; }
         allExact = allExact and exact;
         if (not split or turn.seat == turn.declarer) { split = result; }
     }
@@ -3260,8 +3263,19 @@ auto resolvePracticeOffer(
             return std::pair{std::move(result), std::move(counter)};
         };
         auto [answerResult, counter] = co_await runOn(botWorkers().get_executor(), table.ex, answer);
-        auto& [answers, agreed, declinedProof] = answerResult;
+        auto& [answers, agreed, declinedProof, unproved] = answerResult;
         if (not isDealOn()) { co_return; }
+        if (unproved) {
+            // how often a slow machine makes a bot decline what it couldn't judge (the time of
+            // `exactPracticeOfferSplit`)
+            const auto& botId = answers.back().player_id();
+            PREF_I(
+                "{}, {}, gameId: {}, tricks: {}, a bot declined an offer it had no time to judge",
+                PREF_V(table.id),
+                PREF_V(botId),
+                table.gameId,
+                offer.tricks());
+        }
         // A reconnect sends the old position as a snapshot. Do not publish live offers or end that deal halfway
         // through it. Keep gameplay blocked until the last snapshot finishes, or the deal is gone.
         while (table.practiceBootstraps != 0) {
