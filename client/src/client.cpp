@@ -2294,8 +2294,19 @@ struct GameInput {
         PlayerId playerId;
         CardNameView card;
     };
+    struct PointerRelease {
+        r::Vector2 pos{};
+        bool blockedAtRelease{};
+    };
+    struct PendingPointerGesture {
+        r::Vector2 pressPos{};
+        bool blockedAtPress{}; // game action was blocked or a window covered the press point
+        std::optional<PointerRelease> release; // set when press+release both arrive before the next frame
+    };
     std::optional<CardPlay> cardPlay;
     std::optional<PlayerId> cardPress; // armed for this hand, not for the card originally pressed
+    std::optional<PendingPointerGesture> pendingPointerGesture;
+    std::optional<PointerRelease> pendingPointerRelease; // exact release spot for an already-armed gesture
     std::optional<std::vector<CardNameView>> downThree;
     std::optional<Offer> offerInFlight; // a proposal or a reply that echoes back to its sender
     bool offeredThisTurn{};
@@ -2813,6 +2824,7 @@ struct Context {
     Ping ping;
     std::string url;
     std::map<CardNameView, r::Vector2> cardPositions;
+    std::map<CardNameView, r::Rectangle> cardHitRects;
     std::vector<MovingCard> movingCards;
     std::vector<TalonTransferCard> talonTransfers;
     std::vector<CardNameView> talonTransferCards;
@@ -2870,6 +2882,7 @@ struct Context {
         // keep `ladderMenu.isVisible` visible
         miserCardsPanel.clear();
         cardPositions.clear();
+        cardHitRects.clear();
         movingCards.clear();
         talonTransfers.clear();
         talonTransferCards.clear();
@@ -3088,7 +3101,7 @@ auto teardownAudioEngine() -> void;
 [[nodiscard]] auto isTalonDiscardSelected(CardNameView name) -> bool;
 [[nodiscard]] auto sideHandGapY(int cardCount, int tricksTaken) -> float;
 auto removeCardsFromHand(Player& player, const std::vector<CardNameView>& cardNames) -> void;
-auto handleTalonCardClick(std::list<const Card*>& hand) -> void;
+auto handleTalonCardClick(std::list<const Card*>& hand, r::Vector2 pointerPos) -> void;
 auto applyPendingTalonReveal() -> void;
 auto applyPendingLastTrickOrTalon() -> void;
 auto triggerLastTrickOrTalonReveal() -> void;
@@ -7094,6 +7107,8 @@ auto handlePlayerTurn(const Message& msg) -> void
     if (not playerTurn) { return; }
     clearDecisionOdds();
     ctx().gameInput.cardPress.reset();
+    ctx().gameInput.pendingPointerGesture.reset();
+    ctx().gameInput.pendingPointerRelease.reset();
     ctx().turnActionSeen = false;
     ctx().turnPlayerId = playerTurn->player_id();
     const auto oldStage = ctx().stage;
@@ -9838,6 +9853,49 @@ auto callMobileInputField(
         if (entry.window == *topWindow and virtualPos->CheckCollision(entry.rect)) { return 2; }
     }
     return 0;
+}
+
+auto onPointerDown(const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> void
+{
+    ctx().gameInput.pendingPointerRelease.reset();
+    if (const auto virtualPos = cssToVirtualPos(cssX, cssY, canvasCssW, canvasCssH)) {
+        ctx().gameInput.pendingPointerGesture = GameInput::PendingPointerGesture{
+            .pressPos = *virtualPos,
+            .blockedAtPress = gameActionBlocked() or windowUnderMouse(*virtualPos).has_value(),
+            .release = std::nullopt,
+        };
+    } else {
+        ctx().gameInput.pendingPointerGesture.reset();
+    }
+}
+
+auto onPointerUp(const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> void
+{
+    const auto virtualPos = cssToVirtualPos(cssX, cssY, canvasCssW, canvasCssH);
+    if (not virtualPos) {
+        if (ctx().gameInput.pendingPointerGesture) {
+            ctx().gameInput.pendingPointerGesture.reset();
+        } else {
+            ctx().gameInput.pendingPointerRelease.reset();
+        }
+        return;
+    }
+    const auto release = GameInput::PointerRelease{
+        .pos = *virtualPos,
+        .blockedAtRelease = gameActionBlocked() or windowUnderMouse(*virtualPos).has_value(),
+    };
+    if (ctx().gameInput.pendingPointerGesture) {
+        ctx().gameInput.pendingPointerGesture->release = release;
+    } else {
+        ctx().gameInput.pendingPointerRelease = release;
+    }
+}
+
+auto onPointerCancel() -> void
+{
+    ctx().gameInput.cardPress.reset();
+    ctx().gameInput.pendingPointerGesture.reset();
+    ctx().gameInput.pendingPointerRelease.reset();
 }
 
 auto onMobileTextInput(
@@ -14176,18 +14234,33 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
         drawHandTurnAura(cardsRect);
     }
     const auto mousePos = r::Mouse::GetPosition();
+    static constexpr auto Offset = CardHeight / 10.f;
+    const auto shiftOffset = hasShift(shift, Positive) ? Offset : -Offset;
     const auto toPos = [&](const auto i, const float offset = 0.f) {
         return horizontal ? r::Vector2{pos.x + static_cast<float>(i) * cardGap, pos.y + offset}
                           : r::Vector2{pos.x + offset, pos.y + static_cast<float>(i) * cardGap};
     };
+    const auto cardRect = [&](const auto i, const bool raised) {
+        const auto rest = toPos(i);
+        if (not raised) { return r::Rectangle{rest.x, rest.y, CardWidth, CardHeight}; }
+        const auto shifted = toPos(i, shiftOffset);
+        const auto minX = std::min(rest.x, shifted.x);
+        const auto minY = std::min(rest.y, shifted.y);
+        const auto maxX = std::max(rest.x, shifted.x) + CardWidth;
+        const auto maxY = std::max(rest.y, shifted.y) + CardHeight;
+        return r::Rectangle{minX, minY, maxX - minX, maxY - minY};
+    };
     const auto hoveredIndex = std::invoke([&] {
         if (not sceneOwnsMouse()) { return -1; } // the mouse is over a window
-        auto reversed = rv::iota(0, std::ssize(player.hand)) | rv::reverse;
-        const auto it = rng::find_if(reversed, [&](const auto i) {
-            const auto card = toPos(i);
-            return mousePos.CheckCollision({card.x, card.y, CardWidth, CardHeight});
+        auto reversed = player.hand | rv::enumerate | rv::reverse;
+        const auto it = rng::find_if(reversed, [&](const auto& entry) {
+            const auto& [index, card] = entry;
+            const auto prevRect = ctx().cardHitRects.find(card->name);
+            const auto wasRaised = prevRect != ctx().cardHitRects.end()
+                and (prevRect->second.width > CardWidth or prevRect->second.height > CardHeight);
+            return mousePos.CheckCollision(cardRect(index, wasRaised));
         });
-        return it == rng::end(reversed) ? -1 : *it;
+        return it == rng::end(reversed) ? -1 : static_cast<int>(std::get<0>(*it));
     });
     const auto* odds = ((isMyHand and canShowTalonDiscardOdds()) or canShowPlayDecisionOdds(player))
         ? activeDecisionOdds()
@@ -14214,11 +14287,11 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
         const auto& pendingPlay = ctx().gameInput.cardPlay;
         const auto isPlayPending
             = pendingPlay and pendingPlay->playerId == player.id and pendingPlay->card == card->name;
-        static constexpr auto Offset = CardHeight / 10.f;
-        const auto offset
-            = (isHovered or isSelectedForTalon or isPlayPending) ? (hasShift(shift, Positive) ? Offset : -Offset) : 0.f;
+        const auto isRaised = isHovered or isSelectedForTalon or isPlayPending;
+        const auto offset = isRaised ? shiftOffset : 0.f;
         const auto cardPosition = toPos(i, offset);
         ctx().cardPositions[card->name] = cardPosition;
+        ctx().cardHitRects[card->name] = cardRect(i, isRaised);
         const auto shouldTintForPlayability = canInteract
             and isRightTurn
             and ctx().stage == GameStage::PLAYING
@@ -16676,52 +16749,47 @@ auto removeCardsFromHand(Player& player, const std::vector<CardNameView>& cardNa
         const auto it = rng::find_if(player.hand, [&](const Card* card) { return card->name == name; });
         if (it == player.hand.end()) { continue; }
         ctx().cardPositions.erase(name);
+        ctx().cardHitRects.erase(name);
         player.hand.erase(it);
         nextLastTrickOrTalon.push_back(name);
     }
     setLastTrickOrTalon(std::move(nextLastTrickOrTalon));
 }
 
-auto handleTalonCardClick(std::list<const Card*>& hand) -> void
+[[nodiscard]] auto cardUnderPointer(const std::list<const Card*>& hand, const r::Vector2 pointerPos) -> const Card*
 {
-    if (not r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { return; }
-    const auto mousePos = r::Mouse::GetPosition();
-    if (not sceneOwnsMouse()) { return; }
     const auto hit = [&](const Card* c) {
-        return r::Rectangle{ctx().cardPositions[c->name], c->faceTexture().GetSize()}.CheckCollision(mousePos);
-    };
-    const auto reversed = hand | rv::reverse;
-    if (const auto rit = rng::find_if(reversed, hit); rit != rng::cend(reversed)) {
-        const auto it = std::next(rit).base();
-        const auto cardName = (*it)->name;
-        if (const auto selectedIt = rng::find(ctx().discardedTalon, cardName);
-            selectedIt != rng::end(ctx().discardedTalon)) {
-            ctx().discardedTalon.erase(selectedIt);
-            if (std::size(ctx().discardedTalon) < 2 and not ctx().talonDiscardPopUp.isDownThreeTricks) {
-                ctx().talonDiscardPopUp.isVisible = false;
-            }
-            return;
+        if (const auto rect = ctx().cardHitRects.find(c->name); rect != ctx().cardHitRects.end()) {
+            return rect->second.CheckCollision(pointerPos);
         }
-        if (std::size(ctx().discardedTalon) >= 2) { return; }
-        ctx().discardedTalon.push_back(cardName);
-        if (std::size(ctx().discardedTalon) == 2) {
-            ctx().talonDiscardPopUp.isVisible = true;
-            ctx().talonDiscardPopUp.isDownThreeTricks = false;
-        }
-    }
-}
-
-[[nodiscard]] auto cardUnderPointer(const std::list<const Card*>& hand) -> const Card*
-{
-    const auto mousePos = r::Mouse::GetPosition();
-    const auto hit = [&](const Card* c) {
         const auto pos = ctx().cardPositions.find(c->name);
         return pos != ctx().cardPositions.end()
-            and r::Rectangle{pos->second, c->faceTexture().GetSize()}.CheckCollision(mousePos);
+            and r::Rectangle{pos->second, c->faceTexture().GetSize()}.CheckCollision(pointerPos);
     };
     const auto reversed = hand | rv::reverse;
     const auto it = rng::find_if(reversed, hit);
     return it == rng::cend(reversed) ? nullptr : *it;
+}
+
+auto handleTalonCardClick(std::list<const Card*>& hand, const r::Vector2 pointerPos) -> void
+{
+    const auto* card = cardUnderPointer(hand, pointerPos);
+    if (not card) { return; }
+    const auto cardName = card->name;
+    if (const auto selectedIt = rng::find(ctx().discardedTalon, cardName);
+        selectedIt != rng::end(ctx().discardedTalon)) {
+        ctx().discardedTalon.erase(selectedIt);
+        if (std::size(ctx().discardedTalon) < 2 and not ctx().talonDiscardPopUp.isDownThreeTricks) {
+            ctx().talonDiscardPopUp.isVisible = false;
+        }
+        return;
+    }
+    if (std::size(ctx().discardedTalon) >= 2) { return; }
+    ctx().discardedTalon.push_back(cardName);
+    if (std::size(ctx().discardedTalon) == 2) {
+        ctx().talonDiscardPopUp.isVisible = true;
+        ctx().talonDiscardPopUp.isDownThreeTricks = false;
+    }
 }
 
 // The code point of a UTF-8 character
@@ -22039,13 +22107,18 @@ auto drawVersion() -> void
 auto handleCardPointer() -> void
 {
     auto& press = ctx().gameInput.cardPress;
+    const auto pendingGesture = std::exchange(ctx().gameInput.pendingPointerGesture, std::nullopt);
+    const auto pendingRelease = std::exchange(ctx().gameInput.pendingPointerRelease, std::nullopt);
     const auto pressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
     const auto released = r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON);
-    if (pressed or not ctx().windows.isLeftGestureActive) { press.reset(); }
+    if (pressed or pendingGesture or not ctx().windows.isLeftGestureActive) { press.reset(); }
     if (not isTableShown() or not cardPackReady(isAtlasDeck()) or ctx().isGameFreezed or gameActionReleaseBlocked()) {
         press.reset();
         return;
     }
+    const auto canUseScenePoint = [&](const r::Vector2 pos, const bool blockedAtEvent) {
+        return not blockedAtEvent and not ctx().windows.isDragging and not windowUnderMouse(pos);
+    };
     if (ctx().stage == GameStage::PLAYING) {
         const auto& playerId = ctx().turnPlayerId;
         const auto canPlay = (isMyTurn() and not isSomeonePlayingOnMyBehalf()) or isMyTurnOnBehalfOfSomeone();
@@ -22058,27 +22131,65 @@ auto handleCardPointer() -> void
             return;
         }
         const auto& hand = ctx().player(playerId).hand;
-        if (pressed and sceneOwnsMouse() and cardUnderPointer(hand)) {
-            press = playerId;
-            ctx().windows.isCardGesture = true;
+        const auto tryPlayCard = [&](const Card& card) {
+            if (isCardPlayable(hand, card.name)) {
+                // The echo, not the click, removes the card and starts its motion. A pause may win the race.
+                sendPlayCard(playerId, card.name);
+            } else {
+                PREF_D("Can't play {}", PREF_V(card.name));
+            }
+        };
+        if (pendingGesture
+            and pendingGesture->release
+            and not pressed
+            and not released
+            and not ctx().windows.isLeftGestureActive) {
+            const auto& release = *pendingGesture->release;
+            if (canUseScenePoint(pendingGesture->pressPos, pendingGesture->blockedAtPress)
+                and canUseScenePoint(release.pos, release.blockedAtRelease)
+                and cardUnderPointer(hand, pendingGesture->pressPos)) {
+                if (const auto* card = cardUnderPointer(hand, release.pos)) { tryPlayCard(*card); }
+            }
+            return;
+        }
+        if (pressed and sceneOwnsMouse()) {
+            const auto pressPos = pendingGesture ? pendingGesture->pressPos : r::Mouse::GetPosition();
+            const auto blocked = pendingGesture and pendingGesture->blockedAtPress;
+            if (not blocked and not windowUnderMouse(pressPos) and cardUnderPointer(hand, pressPos)) {
+                press = playerId;
+                ctx().windows.isCardGesture = true;
+            }
         }
         // A drag can end on another card of the same hand; this gesture never clicks a non-card control.
-        if (released and std::exchange(press, std::nullopt) == playerId and mouseTargets(std::nullopt)) {
-            if (const auto* card = cardUnderPointer(hand)) {
-                if (isCardPlayable(hand, card->name)) {
-                    // The echo, not the click, removes the card and starts its motion. A pause may win the race.
-                    sendPlayCard(playerId, card->name);
-                } else {
-                    PREF_D("Can't play {}", PREF_V(card->name));
-                }
+        if (released and std::exchange(press, std::nullopt) == playerId) {
+            const auto releasePos = pendingRelease ? pendingRelease->pos : r::Mouse::GetPosition();
+            const auto canRelease = pendingRelease
+                ? (canUseScenePoint(pendingRelease->pos, pendingRelease->blockedAtRelease)
+                   and not ctx().windows.leftPressOwner)
+                : mouseTargets(std::nullopt);
+            if (canRelease) {
+                if (const auto* card = cardUnderPointer(hand, releasePos)) { tryPlayCard(*card); }
             }
         }
         return;
     }
     press.reset();
-    if (not pressed or not isMyTurn() or ctx().stage != GameStage::TALON_PICKING) { return; }
+    if (not isMyTurn() or ctx().stage != GameStage::TALON_PICKING) { return; }
     if (not std::empty(ctx().pendingTalonReveal) or isTalonTransferAnimating()) { return; }
-    handleTalonCardClick(ctx().myPlayer().hand);
+    if (pendingGesture and not pressed and not ctx().windows.isLeftGestureActive) {
+        if (canUseScenePoint(pendingGesture->pressPos, pendingGesture->blockedAtPress)) {
+            handleTalonCardClick(ctx().myPlayer().hand, pendingGesture->pressPos);
+        }
+        return;
+    }
+    if (pressed and sceneOwnsMouse()) {
+        const auto pressPos = pendingGesture ? pendingGesture->pressPos : r::Mouse::GetPosition();
+        const auto blocked = pendingGesture and pendingGesture->blockedAtPress;
+        if (not blocked and not windowUnderMouse(pressPos) and cardUnderPointer(ctx().myPlayer().hand, pressPos)) {
+            ctx().windows.isCardGesture = true;
+            handleTalonCardClick(ctx().myPlayer().hand, pressPos);
+        }
+    }
 }
 
 // How a window is moved by its title bar: what every movable window has (`moving`, `grabOffset`, `windowBoxPos`,
@@ -22671,6 +22782,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         handleCardPointer();
     } else {
         ctx().gameInput.cardPress.reset();
+        ctx().gameInput.pendingPointerGesture.reset();
+        ctx().gameInput.pendingPointerRelease.reset();
     }
 
     ctx().target.BeginMode();
@@ -22998,6 +23111,17 @@ extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_paste(const char* text) -> int
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_touch_text_field(
     const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> int
 { return pref::onTouchTextField(cssX, cssY, canvasCssW, canvasCssH); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_pointer_down(
+    const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> void
+{ pref::onPointerDown(cssX, cssY, canvasCssW, canvasCssH); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_pointer_up(
+    const float cssX, const float cssY, const float canvasCssW, const float canvasCssH) -> void
+{ pref::onPointerUp(cssX, cssY, canvasCssW, canvasCssH); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_pointer_cancel() -> void
+{ pref::onPointerCancel(); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE auto pref_on_text_input(
     const char* text, const int anchorUtf16, const int cursorUtf16, const int isComposing) -> void

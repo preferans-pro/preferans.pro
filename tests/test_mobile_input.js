@@ -51,6 +51,9 @@ function createHarness() {
     const mod = {
         calledRun: true,
         _pref_touch_text_field() {},
+        _pref_on_pointer_down() {},
+        _pref_on_pointer_up() {},
+        _pref_on_pointer_cancel() {},
         _pref_on_text_input() {},
         _pref_on_form_key() {},
         _pref_on_mobile_input_focus() {},
@@ -157,10 +160,10 @@ function createHarness() {
     const bridge = createMobileInput(win, doc, canvas, () => mod);
 
     const canvasFactory = new Function(
-        'document', 'MouseEvent', 'prefMobileInput', 'setTimeout', 'clearTimeout',
+        'document', 'MouseEvent', 'prefMobileInput', 'setTimeout', 'clearTimeout', 'Module',
         `return ${canvasExpr};`,
     );
-    canvasFactory(doc, FakeMouseEvent, bridge, () => 1, () => {});
+    canvasFactory(doc, FakeMouseEvent, bridge, () => 1, () => {}, mod);
 
     return {
         bridge,
@@ -185,6 +188,8 @@ const cases = {
         h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 1, clientX: 120, clientY: 300}]});
         h.canvas.dispatchEvent({type: 'touchend', changedTouches: [{identifier: 1, clientX: 122, clientY: 301}]});
         assert.deepEqual(h.calls, [
+            {name: 'pref_on_pointer_down', args: [120, 300, 400, 800]},
+            {name: 'pref_on_pointer_up', args: [122, 301, 400, 800]},
             {name: 'pref_touch_text_field', args: [122, 301, 400, 800]},
         ]);
 
@@ -423,6 +428,104 @@ const cases = {
         assert.equal(h.input.value, 'keepme');
         assert.deepEqual(h.input.focusCalls, [{preventScroll: true}]);
         assert.equal(h.calls.filter(c => c.name === 'pref_on_mobile_input_focus').length, 0);
+    },
+
+    'touch and native mouse report down and up while ignoring synthetic, secondary, and non-left events'() {
+        const h = createHarness();
+
+        // Touch reports down and up once each; synthetic mouse events emitted by onTouch must not re-enter hooks.
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 10, clientX: 50, clientY: 60}]});
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 11, clientX: 70, clientY: 80}]});
+        h.canvas.dispatchEvent({type: 'touchend', changedTouches: [{identifier: 11, clientX: 70, clientY: 80}]});
+        h.canvas.dispatchEvent({type: 'touchend', changedTouches: [{identifier: 10, clientX: 55, clientY: 62}]});
+        assert.deepEqual(
+            h.calls.filter(c => c.name.startsWith('pref_on_pointer_')),
+            [
+                {name: 'pref_on_pointer_down', args: [50, 60, 400, 800]},
+                {name: 'pref_on_pointer_up', args: [55, 62, 400, 800]},
+            ],
+        );
+
+        h.clearCalls();
+        // Right and middle clicks are ignored; native left mouse down/up report coordinates.
+        h.canvas.dispatchEvent({type: 'mousedown', button: 2, clientX: 10, clientY: 20});
+        h.canvas.dispatchEvent({type: 'mouseup', button: 2, clientX: 10, clientY: 20});
+        h.canvas.dispatchEvent({type: 'mousedown', button: 1, clientX: 10, clientY: 20});
+        h.canvas.dispatchEvent({type: 'mouseup', button: 1, clientX: 10, clientY: 20});
+        h.canvas.dispatchEvent({type: 'mousedown', button: 0, clientX: 15, clientY: 25});
+        h.canvas.dispatchEvent({type: 'mouseup', button: 0, clientX: 18, clientY: 29});
+        assert.deepEqual(
+            h.calls.filter(c => c.name.startsWith('pref_on_pointer_')),
+            [
+                {name: 'pref_on_pointer_down', args: [15, 25, 400, 800]},
+                {name: 'pref_on_pointer_up', args: [18, 29, 400, 800]},
+            ],
+        );
+    },
+
+    'touchcancel notifies cancel instead of up or tap and releases synthetic mouse off-canvas'() {
+        const h = createHarness();
+        h.setTouchReturn(1);
+
+        // Matching touchcancel
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 30, clientX: 120, clientY: 300}]});
+        h.canvas.dispatchedMouse.length = 0;
+        h.canvas.dispatchEvent({type: 'touchcancel', changedTouches: [{identifier: 30, clientX: 120, clientY: 300}]});
+        assert.deepEqual(h.calls, [
+            {name: 'pref_on_pointer_down', args: [120, 300, 400, 800]},
+            {name: 'pref_on_pointer_cancel', args: []},
+        ]);
+        assert.deepEqual(
+            h.canvas.dispatchedMouse.map(e => ({type: e.type, clientX: e.clientX, clientY: e.clientY, buttons: e.buttons})),
+            [
+                {type: 'mousemove', clientX: -1, clientY: -1, buttons: 0},
+                {type: 'mouseup', clientX: -1, clientY: -1, buttons: 0},
+            ],
+        );
+
+        // Fallback touchcancel when active touch is absent from changedTouches
+        h.clearCalls();
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 31, clientX: 80, clientY: 90}]});
+        h.canvas.dispatchedMouse.length = 0;
+        h.canvas.dispatchEvent({type: 'touchcancel', changedTouches: [{identifier: 99, clientX: 10, clientY: 10}]});
+        assert.deepEqual(h.calls, [
+            {name: 'pref_on_pointer_down', args: [80, 90, 400, 800]},
+            {name: 'pref_on_pointer_cancel', args: []},
+        ]);
+        assert.deepEqual(
+            h.canvas.dispatchedMouse.map(e => ({type: e.type, clientX: e.clientX, clientY: e.clientY, buttons: e.buttons})),
+            [
+                {type: 'mousemove', clientX: -1, clientY: -1, buttons: 0},
+                {type: 'mouseup', clientX: -1, clientY: -1, buttons: 0},
+            ],
+        );
+    },
+
+    'pointer coordinates account for canvas shift and ignore events before module run'() {
+        const h = createHarness();
+
+        h.canvas.style.transform = 'translateY(-40px)';
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 20, clientX: 50, clientY: 60}]});
+        h.canvas.dispatchEvent({type: 'touchend', changedTouches: [{identifier: 20, clientX: 52, clientY: 64}]});
+        h.canvas.dispatchEvent({type: 'mousedown', button: 0, clientX: 90, clientY: 100});
+        h.canvas.dispatchEvent({type: 'mouseup', button: 0, clientX: 95, clientY: 105});
+        assert.deepEqual(
+            h.calls.filter(c => c.name.startsWith('pref_on_pointer_')),
+            [
+                {name: 'pref_on_pointer_down', args: [50, 100, 400, 800]},
+                {name: 'pref_on_pointer_up', args: [52, 104, 400, 800]},
+                {name: 'pref_on_pointer_down', args: [90, 140, 400, 800]},
+                {name: 'pref_on_pointer_up', args: [95, 145, 400, 800]},
+            ],
+        );
+
+        h.clearCalls();
+        h.mod.calledRun = false;
+        h.canvas.dispatchEvent({type: 'touchstart', changedTouches: [{identifier: 21, clientX: 50, clientY: 60}]});
+        h.canvas.dispatchEvent({type: 'touchcancel', changedTouches: [{identifier: 21, clientX: 50, clientY: 60}]});
+        h.canvas.dispatchEvent({type: 'mousedown', button: 0, clientX: 90, clientY: 100});
+        h.canvas.dispatchEvent({type: 'mouseup', button: 0, clientX: 95, clientY: 105});
+        assert.deepEqual(h.calls.filter(c => c.name.startsWith('pref_on_pointer_')), []);
     },
 };
 

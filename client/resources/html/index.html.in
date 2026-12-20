@@ -990,31 +990,53 @@
           let touchStartX = 0;
           let touchStartY = 0;
           let touchMoved = false;
+          let emittingSyntheticMouse = false;
           const hoverClearDelayMs = 125;
           const tapMoveLimitPx = 12;
 
+          function callPointerHook(name, types, args) {
+            if (typeof Module === "undefined" || !Module || typeof Module.ccall !== "function"
+                || Module.calledRun === false) {
+              return;
+            }
+            if ("calledRun" in Module && typeof Module["_" + name] !== "function") { return; }
+            Module.ccall(name, null, types, args);
+          }
+
+          function notifyPointerPosition(name, clientX, clientY) {
+            const rect = canvas.getBoundingClientRect();
+            callPointerHook(name, ["number", "number", "number", "number"],
+              [clientX - rect.left, clientY - rect.top, rect.width, rect.height]);
+          }
+
+          function notifyPointerCancel() {
+            callPointerHook("pref_on_pointer_cancel", [], []);
+          }
+
+          function emitMouseAt(type, clientX, clientY, buttons) {
+            emittingSyntheticMouse = true;
+            try {
+              canvas.dispatchEvent(new MouseEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                clientX: clientX,
+                clientY: clientY,
+                button: 0,
+                buttons: buttons,
+              }));
+            } finally {
+              emittingSyntheticMouse = false;
+            }
+          }
+
           function emitMouse(type, touch) {
-            canvas.dispatchEvent(new MouseEvent(type, {
-              bubbles: true,
-              cancelable: true,
-              clientX: touch.clientX,
-              clientY: touch.clientY,
-              button: 0,
-              buttons: type === "mouseup" ? 0 : 1,
-            }));
+            emitMouseAt(type, touch.clientX, touch.clientY, type === "mouseup" ? 0 : 1);
           }
 
           function clearSyntheticHover() {
             hoverClearHandle = null;
             const rect = canvas.getBoundingClientRect();
-            canvas.dispatchEvent(new MouseEvent("mousemove", {
-              bubbles: true,
-              cancelable: true,
-              clientX: rect.left - 1,
-              clientY: rect.top - 1,
-              button: 0,
-              buttons: 0,
-            }));
+            emitMouseAt("mousemove", rect.left - 1, rect.top - 1, 0);
           }
 
           function scheduleHoverClear() {
@@ -1025,6 +1047,19 @@
           function activeTouch(touches) {
             if (activeTouchId === null) { return null; }
             return Array.from(touches).find(touch => touch.identifier === activeTouchId) ?? null;
+          }
+
+          function cancelActiveTouch() {
+            if (hoverClearHandle !== null) {
+              clearTimeout(hoverClearHandle);
+              hoverClearHandle = null;
+            }
+            notifyPointerCancel();
+            const rect = canvas.getBoundingClientRect();
+            emitMouseAt("mousemove", rect.left - 1, rect.top - 1, 0);
+            emitMouseAt("mouseup", rect.left - 1, rect.top - 1, 0);
+            activeTouchId = null;
+            touchMoved = false;
           }
 
           function onTouch(event) {
@@ -1043,9 +1078,19 @@
             const touch = activeTouch(event.changedTouches);
             if (!touch) {
               if (event.type === "touchcancel") {
-                activeTouchId = null;
-                touchMoved = false;
+                if (activeTouchId !== null) {
+                  cancelActiveTouch();
+                } else {
+                  activeTouchId = null;
+                  touchMoved = false;
+                }
               }
+              return;
+            }
+
+            if (event.type === "touchcancel") {
+              cancelActiveTouch();
+              event.preventDefault();
               return;
             }
 
@@ -1055,9 +1100,13 @@
             }
 
             emitMouse("mousemove", touch);
-            if (event.type === "touchstart") { emitMouse("mousedown", touch); }
-            if (event.type === "touchend" || event.type === "touchcancel") {
-              const wasTap = event.type === "touchend" && !touchMoved;
+            if (event.type === "touchstart") {
+              notifyPointerPosition("pref_on_pointer_down", touch.clientX, touch.clientY);
+              emitMouse("mousedown", touch);
+            }
+            if (event.type === "touchend") {
+              const wasTap = !touchMoved;
+              notifyPointerPosition("pref_on_pointer_up", touch.clientX, touch.clientY);
               emitMouse("mouseup", touch);
               scheduleHoverClear();
               activeTouchId = null;
@@ -1069,6 +1118,14 @@
             event.preventDefault();
           }
 
+          canvas.addEventListener("mousedown", function (event) {
+            if (emittingSyntheticMouse || event.button !== 0) { return; }
+            notifyPointerPosition("pref_on_pointer_down", event.clientX, event.clientY);
+          }, true);
+          canvas.addEventListener("mouseup", function (event) {
+            if (emittingSyntheticMouse || event.button !== 0) { return; }
+            notifyPointerPosition("pref_on_pointer_up", event.clientX, event.clientY);
+          }, true);
           for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
             canvas.addEventListener(type, onTouch, { passive: false });
           }
