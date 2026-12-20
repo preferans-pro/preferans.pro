@@ -39,7 +39,7 @@
   position: absolute;
   top: calc(-0.94cqw * var(--logo-scale) + var(--logo-y));
   left: calc(-0.79cqw * var(--logo-scale));
-  color: #f8f8f8;
+  color: #f8f8f2;
   font-size: calc(14.41cqw * var(--logo-scale));
   letter-spacing: var(--logo-title-tracking);
   text-shadow: calc(0.524cqw * var(--logo-scale)) calc(0.524cqw * var(--logo-scale)) rgb(189 147 249 / 45%);

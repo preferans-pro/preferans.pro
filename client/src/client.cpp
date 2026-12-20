@@ -761,6 +761,24 @@ auto drawRankAndSuitText(
 [[nodiscard]] auto getGuiColor(const int property) -> r::Color
 { return getGuiColor(DEFAULT, property); }
 
+namespace dracula {
+
+inline constexpr auto Background = ::Color{40, 42, 54, 255}; // #282a36
+inline constexpr auto Selection = ::Color{68, 71, 90, 255}; // #44475a (Current Line / Selection)
+inline constexpr auto Foreground = ::Color{248, 248, 242, 255}; // #f8f8f2
+inline constexpr auto Comment = ::Color{98, 114, 164, 255}; // #6272a4
+inline constexpr auto Cyan = ::Color{139, 233, 253, 255}; // #8be9fd
+inline constexpr auto Green = ::Color{80, 250, 123, 255}; // #50fa7b
+inline constexpr auto Orange = ::Color{255, 184, 108, 255}; // #ffb86c
+inline constexpr auto Pink = ::Color{255, 121, 198, 255}; // #ff79c6
+inline constexpr auto Purple = ::Color{189, 147, 249, 255}; // #bd93f9
+inline constexpr auto Red = ::Color{255, 85, 85, 255}; // #ff5555
+[[maybe_unused]] inline constexpr auto Yellow = ::Color{241, 250, 140, 255}; // #f1fa8c
+
+} // namespace dracula
+
+[[nodiscard]] auto isDraculaScheme() -> bool;
+
 // The relative luminance of a color and the contrast of two (as WCAG defines them)
 [[nodiscard]] auto luminance(const Color color) -> float
 {
@@ -788,6 +806,13 @@ auto drawRankAndSuitText(
 [[nodiscard]] auto contrastingInk(const Color preferred, const Color fill, const float minContrast = 4.5f) -> r::Color
 {
     const auto background = luminance(fill);
+    if (isDraculaScheme()) {
+        if (contrast(luminance(preferred), background) >= minContrast) { return preferred; }
+        return contrast(luminance(dracula::Foreground), background)
+                > contrast(luminance(dracula::Background), background)
+            ? dracula::Foreground
+            : dracula::Background;
+    }
     const auto fallback = contrast(1.f, background) > contrast(0.f, background) ? WHITE : BLACK;
     return readableTextToward(preferred, fallback, background, minContrast);
 }
@@ -796,6 +821,12 @@ auto drawRankAndSuitText(
 // text color of the scheme toward its normal one until it stands out from the background.
 [[nodiscard]] auto mutedTextColor(const int control, const r::Color under = getGuiColor(BACKGROUND_COLOR)) -> r::Color
 {
+    if (isDraculaScheme()) {
+        const auto bg = luminance(under);
+        if (bg <= luminance(dracula::Background) + 0.01f) { return dracula::Comment; }
+        if (bg <= luminance(dracula::Selection) + 0.02f) { return dracula::Purple; }
+        return contrastingInk(dracula::Comment, under, 3.0f);
+    }
     return readableTextToward(
         getGuiColor(control, TEXT_COLOR_DISABLED), getGuiColor(control, TEXT_COLOR_NORMAL), luminance(under));
 }
@@ -811,6 +842,7 @@ auto drawRankAndSuitText(
 
 [[nodiscard]] auto fieldHintColor(const Color ink, const Color under) -> Color
 {
+    if (isDraculaScheme()) { return mutedTextColor(TEXTBOX, under); }
     auto hint = readableTextToward(getGuiColor(TEXTBOX, TEXT_COLOR_DISABLED), ink, luminance(under));
     hint.a = 255;
     return hint;
@@ -2876,6 +2908,9 @@ struct Context {
     static auto ctx = Context{};
     return ctx;
 }
+
+[[nodiscard]] auto isDraculaScheme() -> bool
+{ return ctx().settingsMenu.loadedColorScheme == "dracula"; }
 
 // How many pixels of the frame a pixel of the virtual screen is
 [[nodiscard]] auto frameScale() -> float
@@ -8580,7 +8615,8 @@ auto drawGroup(const r::Rectangle& box, const std::string& title) -> void
     const auto titleW = std::min(static_cast<float>(GetTextWidth(title.c_str())) + 2.f, box.width - titleInset * 2.f);
     const auto titleBox = r::Rectangle{box.x + titleInset, box.y - titleH * 0.5f, titleW, titleH};
     r::Rectangle{titleBox.x - 4.f, titleBox.y, titleBox.width + 8.f, titleBox.height}.Draw(background);
-    const auto ink = disabled ? color : contrastingInk(color, background);
+    const auto ink
+        = disabled ? color : (isDraculaScheme() ? r::Color{dracula::Purple} : contrastingInk(color, background));
     GuiDrawText(title.c_str(), titleBox, TEXT_ALIGN_LEFT, ink);
 }
 
@@ -8785,9 +8821,16 @@ auto drawWelcomeScreen() -> float
     const auto proPos = r::Vector2{x + titleSize.x + proGap, y + titleFontSize * 0.14f};
     // The light scheme needs dark lettering, not the white wordmark on a pale blue fill.
     const auto isLight = ctx().settingsMenu.loadedColorScheme == "bluish";
-    const auto textColor = isLight ? getGuiColor(LABEL, TEXT_COLOR_NORMAL) : r::Color{248, 248, 248, 255};
-    const auto shadowTint = isLight ? getGuiColor(BORDER_COLOR_NORMAL) : r::Color{189, 147, 249, 255};
-    const auto proColor = isLight ? yellowColor() : r::Color{255, 184, 108, 255};
+    const auto isDracula = isDraculaScheme();
+    const auto textColor = isLight ? getGuiColor(LABEL, TEXT_COLOR_NORMAL)
+        : isDracula                ? r::Color{dracula::Foreground}
+                                   : r::Color{248, 248, 248, 255};
+    const auto shadowTint = isLight ? getGuiColor(BORDER_COLOR_NORMAL)
+        : isDracula                 ? r::Color{dracula::Purple}
+                                    : r::Color{189, 147, 249, 255};
+    const auto proColor = isLight ? yellowColor()
+        : isDracula               ? r::Color{dracula::Orange}
+                                  : r::Color{255, 184, 108, 255};
     static constexpr auto underlineThickness = 4.5f;
     static constexpr auto underlineOffsetY = 5.0f;
     static constexpr auto underlineAngle = 2.83f * std::numbers::pi_v<float> / 180.f;
@@ -9950,8 +9993,11 @@ auto drawInputField(
     const Color fill = isActive ? getGuiColor(TEXTBOX, BASE_COLOR_PRESSED) : r::Color{BLANK};
     const auto under = ColorAlphaBlend(getGuiColor(BACKGROUND_COLOR), fill, WHITE);
     const auto ink = fieldTextColor(getGuiColor(TEXTBOX, TEXT + state * 3), under);
-    roundedWindowUi::surface(
-        rect, radius, fill, getGuiColor(TEXTBOX, BORDER + state * 3), getStyle(TEXTBOX, BORDER_WIDTH));
+    const auto isDracula = isDraculaScheme();
+    const auto border
+        = isDracula and state == STATE_NORMAL ? r::Color{dracula::Comment} : getGuiColor(TEXTBOX, BORDER + state * 3);
+    const auto borderWidth = isDracula and isActive ? 2.f : getStyle(TEXTBOX, BORDER_WIDTH);
+    roundedWindowUi::surface(rect, radius, fill, border, borderWidth);
     const auto& text = field.text;
     // where every character starts in the text, and its end
     auto starts = std::vector<std::size_t>{};
@@ -10023,11 +10069,15 @@ auto drawInputField(
             const auto left
                 = pos.x + widthOf(first, selectedFirst) + (selectedFirst > first ? FontSpacing * 0.5f : 0.f);
             const auto right = pos.x + widthOf(first, selectedLast) + (selectedLast < last ? FontSpacing * 0.5f : 0.f);
-            auto selectionFill = contrastingInk(getGuiColor(TEXTBOX, BORDER_COLOR_PRESSED), under, 3.f);
+            auto selectionFill = isDraculaScheme()
+                ? r::Color{dracula::Selection}
+                : contrastingInk(getGuiColor(TEXTBOX, BORDER_COLOR_PRESSED), under, 3.f);
             selectionFill.a = 255;
+            const auto selectedInk
+                = isDraculaScheme() ? r::Color{dracula::Foreground} : r::Color{fieldTextColor(ink, selectionFill)};
             r::Rectangle{left, markY, right - left, markH}.Draw(selectionFill);
             drawRun(first, selectedFirst, ink);
-            drawRun(selectedFirst, selectedLast, fieldTextColor(ink, selectionFill));
+            drawRun(selectedFirst, selectedLast, selectedInk);
             drawRun(selectedLast, last, ink);
         } else {
             drawRun(first, last, ink);
@@ -11592,6 +11642,17 @@ auto drawProfileWindow() -> void
         if (isGameOn or state == STATE_DISABLED) { return draw(); }
         const auto offset = 3 * static_cast<int>(state);
         const auto isHeld = state == STATE_PRESSED;
+        if (isDraculaScheme()) {
+            const auto fill = state == STATE_NORMAL ? dracula::Background : dracula::Red;
+            const auto border = isHeld ? dracula::Foreground : dracula::Red;
+            const auto label = state == STATE_NORMAL ? dracula::Red : dracula::Background;
+            return withGuiStyles(
+                BUTTON,
+                {{BASE_COLOR_NORMAL + offset, ColorToInt(fill)},
+                 {BORDER_COLOR_NORMAL + offset, ColorToInt(border)},
+                 {TEXT_COLOR_NORMAL + offset, ColorToInt(label)}},
+                draw);
+        }
         const auto fill = actionButtonFill(redColor(), state == STATE_FOCUSED or isHeld, isHeld);
         const auto level = luminance(fill);
         const auto label = contrast(1.f, level) > contrast(0.f, level) ? WHITE : BLACK;
@@ -12090,13 +12151,18 @@ auto drawAwardsTooltip(const TooltipRequest& tooltip, const r::Vector2& mousePos
     const auto guideOffset = historySize.y + dividerGap * 2.f + dividerH;
     const auto pos = drawTooltipSurface({contentW, guideOffset + cellH}, mousePos);
     font.DrawText(tooltip.text, pos, size, FontSpacing, ink);
-    r::Rectangle{pos.x, pos.y + historySize.y + dividerGap, contentW, dividerH}.Draw(Fade(ink, 0.24f));
+    r::Rectangle{pos.x, pos.y + historySize.y + dividerGap, contentW, dividerH}.Draw(
+        isDraculaScheme() ? r::Color{dracula::Comment} : Fade(ink, 0.24f));
 
     const auto y = pos.y + guideOffset;
     auto x = pos.x + (contentW - guideW) * 0.5f;
     for (const auto& entry : entries) {
         if (entry.badge.league == tooltip.league) {
-            roundedWindowUi::surface({x, y, cellW, cellH}, 8.f, Fade(ink, 0.12f), Fade(ink, 0.65f), 2.f);
+            if (isDraculaScheme()) {
+                roundedWindowUi::surface({x, y, cellW, cellH}, 8.f, dracula::Background, dracula::Foreground, 2.f);
+            } else {
+                roundedWindowUi::surface({x, y, cellW, cellH}, 8.f, Fade(ink, 0.12f), Fade(ink, 0.65f), 2.f);
+            }
         }
         const auto centerX = x + cellW * 0.5f;
         drawLeagueBadge(font, entry.badge, centerX - entry.badge.size.x * 0.5f, y + cellPadY + badgeH * 0.5f);
@@ -14095,6 +14161,12 @@ auto drawCards(const r::Vector2& pos, Player& player, const Shift shift, const i
 [[nodiscard]] auto textColorOn(const r::Color fill) -> r::Color
 {
     const auto background = luminance(fill);
+    if (isDraculaScheme()) {
+        return contrast(luminance(dracula::Foreground), background)
+                > contrast(luminance(dracula::Background), background)
+            ? r::Color{dracula::Foreground}
+            : r::Color{dracula::Background};
+    }
     return contrast(1.f, background) > contrast(0.f, background) ? r::Color::White() : r::Color::Black();
 }
 
@@ -14248,7 +14320,8 @@ auto drawTimeBadge(
     smooth::fillRoundedRectangle(box, 1.f, bonusFill);
     const auto bonusTextColor = std::invoke([&] -> r::Color {
         if (look.isBonus) { return textColorOn(ColorAlphaBlend(getGuiColor(BACKGROUND_COLOR), bonusFill, WHITE)); }
-        if (hasNoBonus) { return contrastingInk(redColor(), bonusFill); }
+        if (hasNoBonus) { return isDraculaScheme() ? r::Color{dracula::Red} : contrastingInk(redColor(), bonusFill); }
+        if (isDraculaScheme()) { return look.isActing ? r::Color{dracula::Foreground} : r::Color{dracula::Purple}; }
         const auto dimmed = ColorAlphaBlend(bonusFill, Fade(neutralText, look.isActing ? 0.9f : 0.7f), WHITE);
         return readableTextToward(dimmed, neutralText, luminance(bonusFill));
     });
@@ -15126,7 +15199,9 @@ auto drawAction(const r::Rectangle& bounds, const std::string& text, const GuiSt
     offerUi::drawPanel(chooseCount ? rail.y + rail.height : controlsY + controlsH);
     if (chooseCount) {
         const auto railInk = offerUi::drawControl(rail, STATE_NORMAL, TOGGLE);
-        const auto muted = r::Color{ColorBrightness(getGuiColor(TOGGLE, TEXT_COLOR_DISABLED), -0.10f)};
+        const auto muted = isDraculaScheme()
+            ? r::Color{dracula::Comment}
+            : r::Color{ColorBrightness(getGuiColor(TOGGLE, TEXT_COLOR_DISABLED), -0.10f)};
         for (auto i = 0; i <= MaxOfferTricks; ++i) {
             const auto cell
                 = r::Rectangle{rail.x + static_cast<float>(i) * offerUi::SlotW, rail.y, offerUi::SlotW, rail.height};
@@ -15436,9 +15511,11 @@ struct DecisionHighlight {
     const auto normalText = getGuiColor(TEXT_COLOR_NORMAL);
     const auto normalRed = redColor();
     if (emphasis <= 0.f) { return {normalText, normalRed}; }
+    const auto isDracula = isDraculaScheme();
     const auto fill = bonusColor();
-    const auto pillInk = textColorOn(fill);
-    const auto pillRed = contrastingInk(normalRed, fill, 3.f);
+    const auto pillInk = isDracula ? r::Color::Black() : textColorOn(fill);
+    const auto pillRed = isDracula ? r::Color{readableTextToward(normalRed, BLACK, luminance(fill), 3.f)}
+                                   : contrastingInk(normalRed, fill, 3.f);
     const auto padX = textBounds.height * 0.35f;
     const auto padY = textBounds.height * 0.18f;
     const auto box = r::Rectangle{
@@ -15875,7 +15952,9 @@ auto drawOddsPill(
     const auto h = size.y + padY * 2.f;
     const auto rect = r::Rectangle{center.x - w * 0.5f, center.y - h * 0.5f, w, h};
     const auto baseFill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
-    const auto fill = best ? r::Color{ColorAlphaBlend(baseFill, Fade(greenColor(), 0.24f), WHITE)} : baseFill;
+    const auto fill = (best and not isDraculaScheme())
+        ? r::Color{ColorAlphaBlend(baseFill, Fade(greenColor(), 0.24f), WHITE)}
+        : baseFill;
     const auto border = best ? greenColor() : getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
     smooth::fillRoundedRectangle(rect, 0.45f, fill);
     smooth::strokeRoundedRectangle(rect, 0.45f, 2.f, border);
@@ -16072,7 +16151,7 @@ auto drawBiddingMenu() -> void
             const auto* opt = (odds and state != STATE_DISABLED) ? findDecisionOddsOption(*odds, bid) : nullptr;
             const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
             const auto baseFill = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
-            const auto fill = (opt and opt->best)
+            const auto fill = (opt and opt->best and not isDraculaScheme())
                 ? r::Color{ColorAlphaBlend(baseFill, Fade(greenColor(), 0.16f), WHITE)}
                 : baseFill;
             const auto border
@@ -16092,7 +16171,9 @@ auto drawBiddingMenu() -> void
             const auto textX = cell.x + (cell.width - textSize.x) * 0.5f;
             const auto textY = (opt or reserveOddsRow) ? cell.y + 8.f : cell.y + (cell.height - textSize.y) * 0.5f;
             if (isRedSuit(text)) {
-                const auto suitColor = state == STATE_DISABLED
+                const auto suitColor = isDraculaScheme()
+                    ? (state == STATE_DISABLED ? r::Color{dracula::Comment} : r::Color{dracula::Red})
+                    : state == STATE_DISABLED
                     ? contrastingInk(ColorAlphaBlend(fill, Fade(redColor(), 0.4f), WHITE), fill, 2.5f)
                     : contrastingInk(redColor(), fill, 3.f);
                 drawRankAndSuitText(text, ctx().fontM, bidFontSize, {textX, textY}, textColor, suitColor);
@@ -16171,8 +16252,9 @@ auto drawMenu(
         const auto borderColor
             = (opt and opt->best) ? greenColor() : getGuiColor(BUTTON, PREF_GUI_PROPERTY(BORDER, state));
         const auto baseBg = getGuiColor(BUTTON, PREF_GUI_PROPERTY(BASE, state));
-        const auto bgColor
-            = (opt and opt->best) ? r::Color{ColorAlphaBlend(baseBg, Fade(greenColor(), 0.16f), WHITE)} : baseBg;
+        const auto bgColor = (opt and opt->best and not isDraculaScheme())
+            ? r::Color{ColorAlphaBlend(baseBg, Fade(greenColor(), 0.16f), WHITE)}
+            : baseBg;
         const auto textColor = getGuiColor(BUTTON, PREF_GUI_PROPERTY(TEXT, state));
         drawRoundedButtonSurface(rect, bgColor, borderColor);
         const auto text = upperText(ctx().localizeText(buttonName));
@@ -16339,7 +16421,8 @@ auto drawWhistingOrMiserMenu() -> void
         const auto bottom = std::max(prefixPos.y + prefixSize.y, bidPos.y + bidSize.y);
         const auto highlight = drawDecisionHighlight({startX, top, totalW, bottom - top}, headerEmphasis);
         if (not std::empty(prefix)) {
-            const auto nameColor = ColorLerp(yellowColor(), textColorOn(bonusColor()), headerEmphasis);
+            const auto nameColor = ColorLerp(
+                yellowColor(), isDraculaScheme() ? r::Color::Black() : textColorOn(bonusColor()), headerEmphasis);
             font.DrawText(prefix, prefixPos, playerNameOrGameOverFontSize, FontSpacing, nameColor);
         }
         if (isRedSuit(bidText)) {
@@ -18579,12 +18662,14 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     if (messages.history.empty()) {
         label(frame, ctx().localizeText(GameText::NoMessages), mutedTextColor(LABEL), true);
     }
+    const auto isDracula = isDraculaScheme();
     const auto& scheme = currentSchemeAccents();
     const auto accent = getGuiColor(BUTTON, BORDER_COLOR_FOCUSED);
-    const auto nameInks = std::array{
-        contrastingInk(scheme.green, palette.title.fill),
-        contrastingInk(scheme.yellow, palette.title.fill),
-        contrastingInk(accent, palette.title.fill)};
+    const auto nameInks = isDracula ? std::array<r::Color, 3>{dracula::Green, dracula::Orange, dracula::Cyan}
+                                    : std::array<r::Color, 3>{
+                                          contrastingInk(scheme.green, palette.title.fill),
+                                          contrastingInk(scheme.yellow, palette.title.fill),
+                                          contrastingInk(accent, palette.title.fill)};
     const auto right = frame.x + frame.width - (maxScroll > 0.f ? TextBarSpace : 0.f);
     auto y = frame.y + std::max(0.f, frame.height - messages.height) - view.scroll;
     beginClip(frame.x, frame.y, right - frame.x, frame.height);
@@ -18595,9 +18680,12 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
         const auto bounds = r::Rectangle{x, y, entry.width, entry.height};
         y += entry.height + layout::IconGap;
         if (bounds.y + bounds.height <= frame.y) { continue; }
-        const auto fill = mine ? ColorLerp(palette.background, accent, 0.3f) : palette.title.fill;
+        const auto fill = isDracula
+            ? (mine ? r::Color{dracula::Comment} : r::Color{dracula::Selection})
+            : (mine ? r::Color{ColorLerp(palette.background, accent, 0.3f)} : r::Color{palette.title.fill});
         surface(bounds, 15.f, fill);
-        const auto ink = contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
+        const auto ink
+            = isDracula ? r::Color{dracula::Foreground} : contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
         auto row = r::Rectangle{bounds.x + PanelPad, bounds.y + layout::IconGap, bounds.width - 2.f * PanelPad, lineH};
         if (not mine) {
             const auto nameInk = entry.nameColor ? nameInks[*entry.nameColor] : contrastingInk(accent, fill);
@@ -20349,7 +20437,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         };
         // the rows end at `rowRight`: the view of the scroll panel is narrower than the window by its scroll bar
         const auto drawRow = [&](const Row& row, const float y, const r::Rectangle& clip, const float rowRight) {
-            const auto highlight = Fade(textColor, 0.1f);
+            const auto highlight = isDraculaScheme() ? r::Color{dracula::Selection} : Fade(textColor, 0.1f);
             if (row.isOwn) { DrawRectangleRec({left - pad * 0.5f, y, rowRight - left + pad, rowH}, highlight); }
             const auto centerY = y + rowH * 0.5f;
             // the place in the color of the league it would get if the season ended now (the badge after the name is
@@ -20420,7 +20508,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         auto y = topY + topH;
         if (not std::empty(footer)) {
             y += rowH * 0.25f;
-            DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+            DrawLineV({left, y}, {right, y}, isDraculaScheme() ? r::Color{dracula::Selection} : Fade(textColor, 0.4f));
             y += rowH * 0.25f;
             const auto own = board.players(0).league();
             ctx().fontS.DrawText(
@@ -20433,7 +20521,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         }
         // the player and the others at the table
         y += rowH * 0.25f;
-        DrawLineV({left, y}, {right, y}, Fade(textColor, 0.4f));
+        DrawLineV({left, y}, {right, y}, isDraculaScheme() ? r::Color{dracula::Selection} : Fade(textColor, 0.4f));
         y += rowH * 0.25f;
         drawCaption(tableCaption, y);
         y += captionH;
@@ -21249,20 +21337,25 @@ auto drawClocks() -> void
     // chip without the time of day
     auto gameLeft = contentX;
     auto gameHoverLeft = box.x;
+    const auto isDracula = isDraculaScheme();
     if (showsTime) {
-        const auto timeRight = drawClock(contentX, ClockIcon, Fade(textColor, 0.7f), timeText, textColor);
+        const auto timeIconColor = isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.7f)};
+        const auto timeRight = drawClock(contentX, ClockIcon, timeIconColor, timeText, textColor);
         if (hovers(box.x, showsGame ? timeRight + dividerGap : box.x + box.width)) {
             ctx().tooltip = ctx().localizeText(GameText::TimeOfDay);
         }
         if (not showsGame) { return; }
         const auto dividerX = timeRight + dividerGap;
-        r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(Fade(border, 0.8f));
+        const auto dividerColor = isDracula ? r::Color{dracula::Comment} : r::Color{Fade(border, 0.8f)};
+        r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(dividerColor);
         gameLeft = dividerX + dividerW + dividerGap;
         gameHoverLeft = dividerX;
     }
-    const auto gameColor = isPaused ? r::Color{Fade(textColor, 0.55f)} : textColor;
+    const auto gameColor
+        = isPaused ? (isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.55f)}) : textColor;
     // paused: the sign in the full ink of the chip, the time dimmed
-    const auto gameIconColor = isPaused ? textColor : r::Color{Fade(textColor, 0.7f)};
+    const auto gameIconColor
+        = isPaused ? textColor : (isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.7f)});
     std::ignore = drawClock(gameLeft, gameIcon, gameIconColor, gameText, gameColor);
     if (hovers(gameHoverLeft, box.x + box.width)) {
         ctx().tooltip = ctx().localizeText(isPaused ? GameText::GameTimePaused : GameText::GameTime);
@@ -21277,7 +21370,7 @@ auto drawVersion() -> void
         // not kept: the font takes other glyphs, in another texture, when the window changes (`rasterizeFonts`)
         fmt::format("v{}", ClientVersion),
         ctx().fontSizeS(),
-        Fade(getGuiColor(TEXT_COLOR_NORMAL), 0.75f),
+        isDraculaScheme() ? r::Color{dracula::Comment} : r::Color{Fade(getGuiColor(TEXT_COLOR_NORMAL), 0.75f)},
         ctx().fontS,
         FontSpacing};
     const auto size = versionText.MeasureEx();
