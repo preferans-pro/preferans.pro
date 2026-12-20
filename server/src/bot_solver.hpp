@@ -271,15 +271,19 @@ private:
         const auto allowed = legal(hand, p.lead, m_rules.trump);
         const auto inPlay = p.hands[0] | p.hands[1] | p.hands[2] | p.trick;
         auto n = 0;
+        // Only the mover's cards are walked: one starts a run when a card of another hand (or of the trick) lies
+        // between it and the mover's card above it in the suit
         for (auto suit = 0; suit < 4; ++suit) {
-            auto cards = inPlay & suitCards(suit);
-            auto previousMine = false;
-            while (cards != 0) {
-                const auto card = highest(cards);
-                cards &= ~bit(card);
-                const auto mine = (allowed & bit(card)) != 0;
-                if (mine and not previousMine) { out[static_cast<std::size_t>(n++)] = card; }
-                previousMine = mine;
+            auto mine = allowed & suitCards(suit);
+            const auto others = inPlay & suitCards(suit) & ~allowed;
+            auto previous = -1;
+            while (mine != 0) {
+                const auto card = highest(mine);
+                mine &= ~bit(card);
+                if (previous < 0 or (others & (bit(previous) - 1) & ~((bit(card) << 1U) - 1)) != 0) {
+                    out[static_cast<std::size_t>(n++)] = card;
+                }
+                previous = card;
             }
         }
         // the winning cards first, the cheapest of them; then the lowest of the others
