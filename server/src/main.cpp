@@ -535,6 +535,10 @@ auto runServer(const int argc, const char* const argv[], std::shared_ptr<LogRing
                 formatTime(server->clockRules.bonus),
                 server->clockRules.penalty));
         configure(adminPort ? fmt::format("admin API: on 127.0.0.1:{}", *adminPort) : "admin API: none (--admin-port)");
+        // The start is written now, not with the first change that comes, which may be hours later: Prefnotify tells it
+        // when it is in the data. (With a snapshot it was written above, and there may be nothing left to write.)
+        stdx::sync_wait(
+            stdx::schedule(server->shared.sch) | stdx::then([&shared = server->shared] { shared.store.save(); }));
 #ifdef PREF_SSL
         auto accept = acceptConnections(*server, std::move(ssl), std::move(acceptor));
 #else // PREF_SSL

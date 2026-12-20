@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Oleksandr Kozlov
 
 import asyncio
+import contextlib
 import importlib
 import os
 import pytest
@@ -559,6 +560,25 @@ def _start_server(server_path, db_path, port, *options):
         [str(server_path), '127.0.0.1', str(port), str(db_path), *options],
         env={**os.environ},
     )
+
+
+def test_start_is_written_without_other_changes(server_path, cli_path, tmp_path):
+    """Prefnotify tells the start of the server when it is in the data: it is there soon, though nobody comes"""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['alice'])
+    port = free_port()
+    proc = _start_server(server_path, db_path, port)
+    try:
+        wait_for_server('127.0.0.1', port)
+        starts = 0
+        deadline = time.monotonic() + 10
+        while not starts and time.monotonic() < deadline:
+            time.sleep(0.1)
+            with contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as db:
+                starts = db.execute("SELECT count(*) FROM events WHERE kind = 'server-start'").fetchone()[0]
+        assert starts == 1
+    finally:
+        _stop_server(proc)
 
 
 def _live_state_row_count(db_path):
