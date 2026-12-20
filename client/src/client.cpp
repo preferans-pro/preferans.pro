@@ -1047,11 +1047,15 @@ struct ScoreSheetMenu {
 
 struct Scoreboard {
     static constexpr auto ToolbarIndex = 3;
+    static constexpr auto FixedH = layout::HeaderH + 4.f * layout::ListRowH; // margins, headings and totals
+    static constexpr auto MinH = FixedH + 2.f * layout::ListRowH;
     using Table = std::vector<std::vector<std::string>>;
     float windowBoxW{};
+    float height{}; // fit the rows until the player resizes the window
     bool isVisible{};
     r::Vector2 grabOffset{};
     bool moving{};
+    bool resizing{};
     r::Vector2 windowBoxPos{};
     r::Vector2 scroll{};
     std::optional<UserGamesScope> loadedScope;
@@ -2259,8 +2263,8 @@ struct WindowStack {
     bool isLeftGestureActive{}; // includes the release frame
     bool isCardGesture{}; // its release must not activate another scene control
     std::optional<WindowId> keyboard; // the topmost open window that takes the keys (typing, Enter)
-    bool isDragging{}; // a window is moved by its title bar or resized by its corner: nothing gets the mouse
-    bool showsResizeCursor{}; // hovering or dragging a window's bottom-right resize corner
+    bool isDragging{}; // a window is moved or resized: nothing gets the mouse
+    std::optional<MouseCursor> resizeCursor; // hovering or dragging a window's resize grip
     bool isMouseActive{}; // a button or the wheel of the mouse is used in this frame
     bool areSceneKeysFree = true; // no open window takes a key: the lobby and the table get Enter and Escape
 };
@@ -18765,16 +18769,6 @@ auto drawChatWindow() -> void
         }
     }
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { chat.sendPressed = false; }
-
-    const auto gripRect = r::Rectangle{
-        boxRight - ChatWindow::ResizeGrip,
-        boxBottom - ChatWindow::ResizeGrip,
-        ChatWindow::ResizeGrip,
-        ChatWindow::ResizeGrip};
-    const auto gripActive = place.resizing or (ownsMouse(id) and r::Mouse::GetPosition().CheckCollision(gripRect));
-    const auto gripColor = gripActive ? getGuiColor(BUTTON, BORDER_COLOR_FOCUSED) : palette.line;
-    smooth::line({boxRight - 22.f, boxBottom - 8.f}, {boxRight - 8.f, boxBottom - 22.f}, 2.f, gripColor);
-    smooth::line({boxRight - 15.f, boxBottom - 8.f}, {boxRight - 8.f, boxBottom - 15.f}, 2.f, gripColor);
 }
 
 namespace settingsUi {
@@ -20167,22 +20161,22 @@ auto drawScoreSheet() -> void
 
 auto drawScoreboard() -> void
 {
-    if (not ctx().scoreboard.isVisible) { return; }
-    if (ctx().scoreboard.requestedScope != currentScoreboardScope()) { sendUserGamesRequest(); }
-    if (std::size(ctx().scoreboard.table) < 2) { return; }
-    static constexpr auto maxVisibleRowCount = 10.f;
+    auto& board = ctx().scoreboard;
+    if (not board.isVisible) { return; }
+    if (board.requestedScope != currentScoreboardScope()) { sendUserGamesRequest(); }
+    if (std::size(board.table) < 2) { return; }
+    static constexpr auto defaultMaxRows = 10.f;
     static const auto cellSize = r::Vector2{VirtualW / 10.f, layout::ListRowH};
     static auto panelView = r::Rectangle{};
-    const auto rowCount = std::max(2.f, static_cast<float>(std::size(ctx().scoreboard.table) - 2));
-    const auto panel = cellSize
-        * r::Vector2{static_cast<float>(std::size(ctx().scoreboard.table[0])), std::min(maxVisibleRowCount, rowCount)};
-    const auto windowBoxSize = panel + r::Vector2{cellSize.y * 2.f, roundedWindowUi::HeaderH + cellSize.y * 4.f};
-    if (r::Vector2::Zero() == ctx().scoreboard.windowBoxPos) {
-        ctx().scoreboard.windowBoxPos = layout::centered(windowBoxSize.x, windowBoxSize.y);
-    }
-    const auto windowBox = r::Rectangle{ctx().scoreboard.windowBoxPos, windowBoxSize};
-    ctx().scoreboard.windowBox = windowBox;
-    ctx().scoreboard.windowBoxW = windowBox.width;
+    const auto rowCount = std::max(2.f, static_cast<float>(std::size(board.table) - 2));
+    const auto height
+        = board.height > 0.f ? board.height : Scoreboard::FixedH + cellSize.y * std::min(defaultMaxRows, rowCount);
+    const auto panel
+        = r::Vector2{cellSize.x * static_cast<float>(std::size(board.table[0])), height - Scoreboard::FixedH};
+    board.windowBoxW = panel.x + cellSize.y * 2.f;
+    if (board.windowBox.width == 0.f) { board.windowBoxPos = layout::centered(board.windowBoxW, height); }
+    board.windowBox = r::Rectangle{board.windowBoxPos, {board.windowBoxW, height}};
+    const auto& windowBox = board.windowBox;
     const auto tableY = windowBox.y + roundedWindowUi::HeaderH + cellSize.y;
     const auto scrollPanel = r::Rectangle{{windowBox.x + cellSize.y, tableY + cellSize.y * 2.f}, panel};
     const auto content = r::Rectangle{
@@ -20191,13 +20185,13 @@ auto drawScoreboard() -> void
         scrollPanel.width - cellSize.y,
         rowCount * cellSize.y - getGuiButtonBorderWidth()};
     if (roundedWindowUi::drawChrome(WindowId::Scoreboard, windowBox, scoreboardTitle(), ScoreboardIcon)) {
-        ctx().scoreboard.isVisible = false;
+        board.isVisible = false;
         return;
     }
     withGuiFont(ctx().fontS, [&] {
-        roundedWindowUi::drawScrollPanel(scrollPanel, content, ctx().scoreboard.scroll, panelView);
+        roundedWindowUi::drawScrollPanel(scrollPanel, content, board.scroll, panelView);
 
-        for (auto&& [j, row] : ctx().scoreboard.table | rv::enumerate) {
+        for (auto&& [j, row] : board.table | rv::enumerate) {
             for (auto&& [i, cell] : row | rv::enumerate) {
                 const auto color = std::invoke([&] {
                     static constexpr auto GoodWinrate = 51;
@@ -20237,7 +20231,7 @@ auto drawScoreboard() -> void
                 withGuiStyle(LABEL, TEXT_PADDING, GuiGetStyle(STATUSBAR, TEXT_PADDING), [&] {
                     withGuiStyle(LABEL, TEXT_COLOR_NORMAL, color, [&] {
                         const auto c = i == 4 and cell.starts_with('+') ? std::string{" "} + cell.substr(1) : cell;
-                        GuiLabel(r::Rectangle{cellPos + ctx().scoreboard.scroll, cellSize}, c.c_str());
+                        GuiLabel(r::Rectangle{cellPos + board.scroll, cellSize}, c.c_str());
                     });
                 });
             }
@@ -21340,25 +21334,48 @@ struct WindowDrag {
 [[nodiscard]] auto titleBarRect(const WindowDrag& drag) -> r::Rectangle
 { return roundedWindowUi::titleDragRect(*drag.windowBoxPos, drag.windowBoxW, drag.hasBack); }
 
-// How a window is resized from its bottom-right corner
+// A fixed-width window is resized from the middle of its bottom edge, others from the bottom-right corner.
 struct WindowResize {
     bool* resizing{};
     r::Vector2* grabOffset{};
-    const r::Vector2* windowBoxPos{};
-    float* width{};
+    r::Rectangle box{};
+    float* width{}; // null for a window with a fixed width
     float* height{};
-    float handleSize{};
     r::Vector2 minSize{};
-    r::Vector2 maxSize{};
+    r::Vector2 maxSize{VirtualW - layout::Margin, VirtualH - layout::Margin};
+
+    [[nodiscard]] auto cursor() const -> MouseCursor
+    { return width ? MOUSE_CURSOR_RESIZE_NWSE : MOUSE_CURSOR_RESIZE_NS; }
 };
 
 [[nodiscard]] auto resizeHandleRect(const WindowResize& resize) -> r::Rectangle
 {
-    return {
-        resize.windowBoxPos->x + *resize.width - resize.handleSize,
-        resize.windowBoxPos->y + *resize.height - resize.handleSize,
-        resize.handleSize,
-        resize.handleSize};
+    const auto& box = resize.box;
+    const auto bottom = box.y + box.height;
+    if (not resize.width) {
+        constexpr auto gripW = 120.f;
+        return {box.x + (box.width - gripW) * 0.5f, bottom - layout::ListRowH, gripW, layout::ListRowH};
+    }
+    constexpr auto size = ChatWindow::ResizeGrip;
+    return {box.x + box.width - size, bottom - size, size, size};
+}
+
+auto drawResizeGrip(const WindowId id, const WindowResize& resize) -> void
+{
+    const auto grip = resizeHandleRect(resize);
+    const auto active = *resize.resizing or (ownsMouse(id) and r::Mouse::GetPosition().CheckCollision(grip));
+    const auto color = active ? getGuiColor(BUTTON, BORDER_COLOR_FOCUSED) : roundedWindowUi::currentPalette().line;
+    if (not resize.width) {
+        const auto x = grip.x + grip.width * 0.5f;
+        const auto y = grip.y + grip.height * 0.5f;
+        smooth::line({x - 30.f, y - 3.f}, {x + 30.f, y - 3.f}, 2.f, color);
+        smooth::line({x - 30.f, y + 3.f}, {x + 30.f, y + 3.f}, 2.f, color);
+        return;
+    }
+    const auto right = grip.x + grip.width;
+    const auto bottom = grip.y + grip.height;
+    smooth::line({right - 22.f, bottom - 8.f}, {right - 8.f, bottom - 22.f}, 2.f, color);
+    smooth::line({right - 15.f, bottom - 8.f}, {right - 8.f, bottom - 15.f}, 2.f, color);
 }
 
 // A window of the client, as the window stack sees it (see `windowTable`)
@@ -21381,7 +21398,7 @@ struct WindowEntry {
     bool takesKeys{};
     // It is moved by its title bar
     std::optional<WindowDrag> (*drag)() = nullptr;
-    // It is resized from its bottom-right corner
+    // It has a resize grip
     std::optional<WindowResize> (*resize)() = nullptr;
 };
 
@@ -21446,7 +21463,16 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              ctx().scoreboard.isVisible = false;
              return true;
          },
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().scoreboard); }},
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().scoreboard); },
+     .resize = []() -> std::optional<WindowResize> {
+         auto& board = ctx().scoreboard;
+         return WindowResize{
+             .resizing = &board.resizing,
+             .grabOffset = &board.grabOffset,
+             .box = board.windowBox,
+             .height = &board.height,
+             .minSize = {0.f, Scoreboard::MinH}};
+     }},
     {.id = WindowId::Ladder,
      .isOpen = [] { return ctx().isLoggedIn and ctx().ladderMenu.isVisible; },
      .draw =
@@ -21486,12 +21512,10 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
          return WindowResize{
              .resizing = &place.resizing,
              .grabOffset = &place.grabOffset,
-             .windowBoxPos = &place.windowBoxPos,
+             .box = place.box(),
              .width = &place.windowBoxW,
              .height = &place.height,
-             .handleSize = ChatWindow::ResizeGrip,
-             .minSize = {ChatWindow::MinW, ChatWindow::MinH},
-             .maxSize = {VirtualW - layout::Margin, VirtualH - layout::Margin}};
+             .minSize = {ChatWindow::MinW, ChatWindow::MinH}};
      }},
     {.id = WindowId::Settings,
      .isOpen = [] { return ctx().settingsMenu.isVisible; },
@@ -21727,12 +21751,11 @@ auto beginWindowFrame() -> void
             resize and mouse.CheckCollision(resizeHandleRect(*resize))) {
             *resize->resizing = true;
             *resize->grabOffset = r::Vector2{
-                mouse.x - (resize->windowBoxPos->x + *resize->width),
-                mouse.y - (resize->windowBoxPos->y + *resize->height)};
+                mouse.x - (resize->box.x + resize->box.width), mouse.y - (resize->box.y + resize->box.height)};
         }
     }
     auto isDragging = false;
-    auto isResizing = false;
+    stack.resizeCursor.reset();
     for (const auto& window : windowTable) {
         if (const auto drag = window.drag ? window.drag() : std::nullopt; drag and *drag->moving) {
             *drag->windowBoxPos = r::Vector2{mouse.x - drag->grabOffset->x, mouse.y - drag->grabOffset->y};
@@ -21740,30 +21763,26 @@ auto beginWindowFrame() -> void
             isDragging = true;
         }
         if (const auto resize = window.resize ? window.resize() : std::nullopt; resize and *resize->resizing) {
-            const auto maxW
-                = std::max(resize->minSize.x, std::min(resize->maxSize.x, VirtualW - resize->windowBoxPos->x));
-            const auto maxH
-                = std::max(resize->minSize.y, std::min(resize->maxSize.y, VirtualH - resize->windowBoxPos->y));
-            *resize->width
-                = std::clamp(mouse.x - resize->grabOffset->x - resize->windowBoxPos->x, resize->minSize.x, maxW);
-            *resize->height
-                = std::clamp(mouse.y - resize->grabOffset->y - resize->windowBoxPos->y, resize->minSize.y, maxH);
+            if (resize->width) {
+                const auto maxW = std::max(resize->minSize.x, std::min(resize->maxSize.x, VirtualW - resize->box.x));
+                *resize->width = std::clamp(mouse.x - resize->grabOffset->x - resize->box.x, resize->minSize.x, maxW);
+            }
+            const auto maxH = std::max(resize->minSize.y, std::min(resize->maxSize.y, VirtualH - resize->box.y));
+            *resize->height = std::clamp(mouse.y - resize->grabOffset->y - resize->box.y, resize->minSize.y, maxH);
             if (isReleased or not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { *resize->resizing = false; }
             isDragging = true;
-            isResizing = true;
+            stack.resizeCursor = resize->cursor();
         }
     }
     // the frame of the release too: what is under the mouse then isn't clicked
     stack.isDragging = wasDragging or isDragging;
-    auto hoversResize = false;
     if (not stack.isDragging and stack.hovered) {
         if (const auto& window = windowEntry(*stack.hovered); window.resize) {
             if (const auto resize = window.resize(); resize and mouse.CheckCollision(resizeHandleRect(*resize))) {
-                hoversResize = true;
+                stack.resizeCursor = resize->cursor();
             }
         }
     }
-    stack.showsResizeCursor = isResizing or hoversResize;
 
     stack.keyboard.reset();
     for (const auto id : stack.order | rv::reverse) {
@@ -21795,7 +21814,10 @@ auto drawWindows(const float reservedTop) -> void
         ctx().windows.rects[windowIndex(id)].clear();
         setGuiMouseTarget(ownsMouse(id));
         window.draw(reservedTop);
-        if (window.rect and window.isOpen()) { addWindowRect(id, window.rect()); }
+        if (window.rect and window.isOpen()) {
+            addWindowRect(id, window.rect());
+            if (const auto resize = window.resize ? window.resize() : std::nullopt) { drawResizeGrip(id, *resize); }
+        }
     }
     guiOwnsMouse = true;
     GuiUnlock();
@@ -21963,9 +21985,8 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         requestAvatars(); // of the players drawn in this frame
     }
     SetMouseCursor(
-        ctx().windows.showsResizeCursor               ? MOUSE_CURSOR_RESIZE_NWSE
-            : ctx().friendsPanel.pointsAtFriendAction ? MOUSE_CURSOR_POINTING_HAND
-                                                      : MOUSE_CURSOR_DEFAULT);
+        ctx().windows.resizeCursor.value_or(
+            ctx().friendsPanel.pointsAtFriendAction ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT));
     EndMode2D();
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
