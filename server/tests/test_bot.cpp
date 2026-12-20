@@ -2062,13 +2062,13 @@ TEST_CASE("a sample that can't keep to a claim is the closest one", "[bot]")
     k.claims.push_back({.seat = 1, .trump = 0, .atLeast = 9.5, .played = 0});
     const auto mean = [&] {
         auto rng = std::mt19937_64{7};
-        auto sum = 0.0;
+        auto totalStrength = 0.0;
         for (auto i = 0; i < 30; ++i) {
             const auto layout = sample(k, rng);
             REQUIRE(layout);
-            sum += strength((*layout)[1], 0);
+            totalStrength += strength((*layout)[1], 0);
         }
-        return sum / 30;
+        return totalStrength / 30;
     };
     tuning.claimClosest = 0.0;
     const auto last = mean();

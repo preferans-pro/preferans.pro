@@ -3469,6 +3469,17 @@ auto handlePracticeOffer(Table& table, const PlayerSession& session, const MakeO
     return hasRecipient;
 }
 
+// Whether only bots play the cards of an open contract: the declarer and every active defender (a human who passed
+// only watches the whister play their cards). Then nobody can err in anyone's favour, and what the best play gives is
+// what the deal comes to.
+[[nodiscard]] auto onlyBotsPlayOpenly(Table& table) -> bool
+{
+    if (table.passGame.now or not practicePlayIsOpen(table)) { return false; }
+    return rng::all_of(players(table), [](const Player& player) {
+        return player.isBot or std::empty(player.bid) or (player.bid == PREF_PASS and not isActiveDefender(player));
+    });
+}
+
 // What a bot's turn is asked for, as the table is when it is: the turn starts later, on the table's strand, and what
 // ran in between (a player who left, taking the bots with them) may have changed the table
 struct BotTurnAsked {
@@ -3476,6 +3487,7 @@ struct BotTurnAsked {
     std::int32_t gameId{};
     std::int32_t dealId{};
     bool mayOffer{};
+    bool amongBots{}; // `onlyBotsPlayOpenly`: the exact split is offered at once
 };
 
 auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn turn) -> task<>
@@ -3484,13 +3496,13 @@ auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn tur
     // decision has its time from when it is asked for (`bot::Turn::asked`), so a queue of them makes them quicker, not
     // later. The server's deal scope owns this operation until it is back on the table's strand.
     auto& table = *tablePtr;
-    const auto [serial, gameId, dealId, mayOffer] = asked;
+    const auto [serial, gameId, dealId, mayOffer, amongBots] = asked;
     // A turn asked for before the table changed is not the bot's to take anymore: it reads nothing of the table
     if (table.botTurnSerial != serial) { co_return; }
     const auto stage = turn.stage;
     const auto playerId = turn.ids[static_cast<std::size_t>(turn.toMove)];
     const auto& requesterId = turn.ids[static_cast<std::size_t>(turn.seat)];
-    const auto [message, tricks] = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer] {
+    const auto [message, tricks] = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer, amongBots] {
         auto split = std::optional<std::array<int, bot::Seats>>{};
         if (mayOffer and turn.contract.level == bot::AllPass) {
             // The bot concedes when it takes every remaining trick anyway: all of them go to it.
@@ -3501,7 +3513,11 @@ auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn tur
         } else if (mayOffer) {
             split = exactPracticeOfferSplit(turn, AutomaticOfferProof);
         }
-        if (split and turn.contract.level != bot::AllPass and not botOfferIsAllowed(turn, *split)) { split.reset(); }
+        // Against a human who plays, a bot offers only what nobody's play could better for it; among bots the best
+        // play is what would be played anyway
+        if (split and turn.contract.level != bot::AllPass and not amongBots and not botOfferIsAllowed(turn, *split)) {
+            split.reset();
+        }
         // The exact offer often makes choosing a card unnecessary. If it can no longer be sent, reschedule.
         return std::pair{split ? Message{} : bot::decideTurn(turn), split};
     });
@@ -3804,6 +3820,7 @@ auto scheduleBotTurn(Table& table) -> void
         .gameId = table.gameId,
         .dealId = table.dealId,
         .mayOffer = botCanMakePracticeOffer(table, table.player(state.ids[static_cast<std::size_t>(state.controller)])),
+        .amongBots = onlyBotsPlayOpenly(table),
     };
     table.dealScope->spawn(
         stdx::starts_on(table.sch, runBotTurn(table.shared_from_this(), asked, std::move(turn)))

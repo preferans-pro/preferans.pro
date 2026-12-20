@@ -3387,6 +3387,83 @@ TEST_CASE("practice bot doesn't offer what it could better", "[practice]")
     CHECK(table->trick.size() == 1); // the declarer led
 }
 
+TEST_CASE("practice bots settle an open deal that only they play at once", "[practice][offer]")
+{
+    auto test = TestServer{};
+    addUser(test.server.shared.store.data, "anna");
+    auto& anna = test.auth("anna");
+    const auto humanId = anna.id;
+    const auto table = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(humanId));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    const auto declarerId = *rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    const auto whisterId
+        = *rng::find_if(table->tableOrder, [&](const auto& id) { return id != humanId and id != declarerId; });
+    // The deal of "practice bot doesn't offer what it could better", with the human passing and the other bot
+    // whisting openly: the declarer takes eight against the best defence and ten against the worst. The human only
+    // watches, so the bots agree on eight before a card is played.
+    const auto dealId = table->dealId;
+    const auto prepare = [&]() -> task<> {
+        table->stage = GameStage::PLAYING;
+        table->tableOrder = {humanId, declarerId, whisterId};
+        table->whoseTurnPlayerId = declarerId;
+        table->forehandId = declarerId;
+        table->passGame.clear();
+        table->trump = PREF_SPADES;
+        table->trick.clear();
+        table->trickHistory.clear();
+        table->talon.clear();
+        table->talon.discardedCards = {"9_of_diamonds", "10_of_diamonds"};
+        table->isDeclarerFirstMiserTurn = false;
+        table->practiceOffer.reset();
+        clearOfferedThisTurn(*table);
+        table->practiceRevealedPlayer.clear();
+        auto& declarer = table->player(declarerId);
+        declarer.bid = PREF_SEVEN PREF_SPADE;
+        declarer.whistingChoice.clear();
+        declarer.howToPlayChoice.clear();
+        declarer.hand = {"7_of_diamonds", "8_of_diamonds"};
+        declarer.tricksTaken = 0;
+        auto& whister = table->player(whisterId);
+        whister.bid = PREF_PASS;
+        whister.whistingChoice = PREF_WHIST;
+        whister.howToPlayChoice = PREF_OPENLY;
+        whister.hand = {"ace_of_diamonds", "king_of_diamonds"};
+        whister.tricksTaken = 0;
+        auto& human = table->player(humanId);
+        human.bid = PREF_PASS;
+        human.whistingChoice = PREF_PASS;
+        human.howToPlayChoice.clear();
+        human.hand = {"queen_of_diamonds", "jack_of_diamonds"};
+        human.tricksTaken = 0;
+        for (const auto* rank : {"7", "8", "9", "10", "jack", "queen", "king", "ace"}) {
+            declarer.hand.insert(fmt::format("{}_of_spades", rank));
+            whister.hand.insert(fmt::format("{}_of_clubs", rank));
+            human.hand.insert(fmt::format("{}_of_hearts", rank));
+        }
+        co_return;
+    };
+    test.run(stdx::starts_on(table->sch, prepare()));
+    const auto before = received<MakeOffer>(anna).size();
+    auto pause = GamePauseRequest{};
+    pause.set_pause(true);
+    test.send(anna, pause);
+    pause.set_pause(false);
+    pause.set_pause_id(table->pause.id);
+    test.send(anna, pause);
+    test.run(test.server.deals.on_empty());
+    const auto offers = received<MakeOffer>(anna);
+    REQUIRE(offers.size() >= before + 2);
+    CHECK(offers[before].player_id() == declarerId);
+    CHECK(offers[before].offer() == Offer::OFFER_REQUESTED);
+    CHECK(offers[before].tricks() == 8);
+    CHECK(offers[before + 1].player_id() == whisterId);
+    CHECK(offers[before + 1].offer() == Offer::OFFER_ACCEPTED);
+    CHECK_FALSE(table->practiceOffer);
+    CHECK(table->dealId != dealId); // the deal is over, no card played
+}
+
 TEST_CASE("practice bot offers the exact open deal only on its turn", "[practice]")
 {
     const auto withFriend = GENERATE(false, true);
