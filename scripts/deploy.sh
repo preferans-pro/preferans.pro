@@ -1370,6 +1370,35 @@ verify_stack() {
     done
 }
 
+# A tab that reloads itself for the new release must get the new client, not the one in the cache of the browser: the
+# site this script writes says so for every file of the game. A site it only keeps (see plan_nginx) may not. A warning
+# at most, repeated at the end: the release is live.
+cache_warning=
+check_client_caching() {
+    local url out status header why=
+    for url in / /index.js /index.wasm; do
+        # A check that fails isn't a site that lets the client be cached: it is told as what it is, with what curl says
+        if ! out=$(curl -sS -I -m 20 --resolve "$domain:443:127.0.0.1" "https://$domain$url" 2>&1); then
+            why=${out##*$'\n'}
+            why=${why:-curl failed}
+        else
+            out=$(tr -d '\r' <<< "$out")
+            status=$(sed -n '1s/^HTTP[^ ]* \([0-9][0-9]*\).*/\1/p' <<< "$out")
+            [[ $status == 200 ]] || why="it answered ${status:-with no status}"
+        fi
+        if [[ -n $why ]]; then
+            cache_warning="Warning: it could not be checked whether https://$domain$url may be cached ($why). A tab that reloads for a new release must get the new client, not the one in the cache of the browser. The release is live."
+            log "$cache_warning"
+            return 0
+        fi
+        header=$(sed -n 's/^[Cc]ache-[Cc]ontrol: *//p' <<< "$out" | tail -n 1)
+        [[ $header == *no-cache* || $header == *no-store* ]] && continue
+        cache_warning="Warning: https://$domain$url is served with '${header:-no Cache-Control}' instead of 'Cache-Control: no-cache', so a tab that reloads for a new release may get the old client from the cache of the browser; add the header to the nginx site."
+        log "$cache_warning"
+        return 0
+    done
+}
+
 # The optional service, after everything else is up and checked: a warning at most.
 verify_optional() {
     local s=$OPTIONAL_SERVICE
@@ -1412,6 +1441,7 @@ activate() {
     done
     verify_stack
     verify_db || die "$db is missing or empty after the start."
+    check_client_caching
     verify_optional
     if (( ! routine )); then write_state 1 2; fi
 }
@@ -1760,6 +1790,7 @@ remote_main() {
     fi
     log "Deployed $release. Services: preferans-{server,prefbuff,prefadmin,prefnotify}; logs: journalctl -u 'preferans-*'."
     [[ -z $handoff_warning ]] || log "$handoff_warning"
+    [[ -z $cache_warning ]] || log "$cache_warning"
     [[ -z $provision_warning ]] || log "$provision_warning"
 }
 

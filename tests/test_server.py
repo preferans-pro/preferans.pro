@@ -1492,6 +1492,56 @@ async def test_live_state_copy_left_by_a_start_that_ended_early(server_path, cli
         assert stat.S_IMODE(kept_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize('headers, warned', [
+    ('Cache-Control: no-cache', None),
+    ('cache-control: no-cache, must-revalidate', None),
+    ('Cache-Control: no-store', None),
+    ('Cache-Control: max-age=3600', "'max-age=3600'"),
+    ('ETag: "1"', "'no Cache-Control'"),
+])
+def test_deploy_warns_of_a_site_that_lets_the_client_be_cached(project_dir, headers, warned):
+    """A tab that reloads itself for a new release must get the new client. The site scripts/deploy.sh writes tells
+    the browsers not to use what they have without asking; a site that it only keeps may not, and a deployment says
+    so (and goes on)"""
+    script = (
+        'source "$1"; domain=example.org; curl_headers=$2; '
+        'curl() { printf "%s\\r\\n" "HTTP/2 200" "$curl_headers" ""; }; '
+        'check_client_caching; echo "warning: $cache_warning"'
+    )
+    run = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh'), headers],
+        capture_output=True, text=True, check=True)
+    if warned is None:
+        assert run.stdout == 'warning: \n'
+        assert run.stderr == ''
+    else:
+        assert run.stdout.startswith(f'warning: Warning: https://example.org/ is served with {warned}')
+        assert "instead of 'Cache-Control: no-cache'" in run.stderr
+
+
+@pytest.mark.parametrize('curl, why', [
+    # curl fails, and says why on its last line
+    ('echo "curl: (7) Failed to connect to example.org port 443" >&2; return 7', 'curl: (7) Failed to connect'),
+    ('return 28', 'curl failed'),
+    # the site answers, but not with the file
+    ('printf "%s\\r\\n" "HTTP/2 404" "cache-control: no-cache" ""', 'it answered 404'),
+    ('printf "%s\\r\\n" "HTTP/1.1 502 Bad Gateway" ""', 'it answered 502'),
+    ('printf "%s\\r\\n" "nothing of HTTP" ""', 'it answered with no status'),
+])
+def test_deploy_tells_a_check_of_the_caching_that_failed(project_dir, curl, why):
+    """A check of the site that fails says nothing about its caching: it used to be told as a site that sends no
+    Cache-Control, with advice to change the nginx site. It is told as a check that could not be made, with the
+    reason."""
+    script = f'source "$1"; domain=example.org; curl() {{ {curl}; }}; check_client_caching; echo "warning: $cache_warning"'
+    run = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh')],
+        capture_output=True, text=True, check=True)
+    assert run.stdout.startswith(
+        'warning: Warning: it could not be checked whether https://example.org/ may be cached (' + why)
+    assert 'is served with' not in run.stdout + run.stderr
+    assert 'could not be checked' in run.stderr
+
+
 def _render_units_and_hook(project_dir, tmp_path):
     """What scripts/deploy.sh installs under sudo, as it writes it now: the units in a directory and the hook"""
     units = tmp_path / 'units'
