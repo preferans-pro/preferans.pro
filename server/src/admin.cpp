@@ -365,8 +365,17 @@ auto recordAdminEvent(
         makeEvent(kind, playerId, actor.id, {}, std::string{newValue}, number));
 }
 
+constexpr auto NotInEveryLanguage = "the text isn't in every language";
+
+// In characters, as the fields of Prefadmin count them: a letter of Cyrillic is two bytes
 [[nodiscard]] auto isTooLong(const std::string_view text, const std::size_t maxLength) -> bool
-{ return std::size(text) > maxLength; }
+{
+    const auto isCharacterStart = [](const char ch) { return (static_cast<unsigned char>(ch) & 0xC0U) != 0x80U; };
+    return static_cast<std::size_t>(rng::count_if(text, isCharacterStart)) > maxLength;
+}
+
+[[nodiscard]] auto isTooLong(const LocalizedText& text, const std::size_t maxLength) -> bool
+{ return isTooLong(text.en(), maxLength) or isTooLong(text.ua(), maxLength) or isTooLong(text.ru(), maxLength); }
 
 auto kick(Server& server, const Actor& actor, const Kick request) -> task<AdminResponse>
 {
@@ -668,13 +677,16 @@ auto announce(Server& server, const Actor& actor, const Announce request) -> tas
     if (isTooLong(request.text(), MaxAnnouncementLength)) {
         co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long");
     }
+    if (not isBlank(request.text()) and not isInEveryLanguage(request.text())) {
+        co_return failure(AdminError::ADMIN_BAD_REQUEST, NotInEveryLanguage);
+    }
     const auto minutes = request.minutes() > 0 ? request.minutes() : DefaultAnnouncementMinutes;
     if (minutes > MaxAnnouncementMinutes) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long a time"); }
     const auto until = nowInSec() + std::int64_t{minutes} * 60;
-    const auto announcement = co_await server.shared.announce(std::string{request.text()}, until, actor.id);
+    const auto announcement = co_await server.shared.announce(request.text(), until, actor.id);
     // the one there is is taken away from whoever has it, a new one is shown to everyone online
     const auto delivered = announcement ? co_await announceToAll(server, *announcement) : 0;
-    PREF_I("admin {}: announcement to {} players: {}", PREF_V(actor.name), delivered, request.text());
+    PREF_I("admin {}: announcement to {} players: {}", PREF_V(actor.name), delivered, request.text().en());
     auto result = AdminResponse{};
     result.set_detail(fmt::format("{} players", delivered));
     co_return result;
@@ -684,10 +696,13 @@ auto setMaintenance(Server& server, AdminContext& admin, const Actor& actor, con
     -> task<AdminResponse>
 {
     if (isTooLong(request.message(), MaxReasonLength)) { co_return failure(AdminError::ADMIN_BAD_REQUEST, "too long"); }
-    co_await server.shared.setMaintenance(request.on(), std::string{request.message()}, actor.id);
+    if (not isBlank(request.message()) and not isInEveryLanguage(request.message())) {
+        co_return failure(AdminError::ADMIN_BAD_REQUEST, NotInEveryLanguage);
+    }
+    co_await server.shared.setMaintenance(request.on(), request.message(), actor.id);
     // without the maintenance new games start: the server waits for no idle moment then
     if (not request.on()) { co_await setStopWhenIdle(admin, false); }
-    PREF_I("admin {}: maintenance: {}, {}", PREF_V(actor.name), request.on(), request.message());
+    PREF_I("admin {}: maintenance: {}, {}", PREF_V(actor.name), request.on(), request.message().en());
     co_return AdminResponse{};
 }
 

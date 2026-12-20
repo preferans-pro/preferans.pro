@@ -460,6 +460,7 @@ const state = {
     analytics: {},
     moderation: { kind: "", actor: "", player: "" },
     log: { level: "info", table: "", contains: "", follow: true, lines: [], last: 0 },
+    drafts: {},        // the texts being written to the players, by language: a page drawn anew keeps them
   },
   searchIndex: [],
 };
@@ -1085,7 +1086,7 @@ function renderBanners() {
   const live = state.live;
   const banners = [];
   if (!live) banners.push(`<div class="banner bad">⚠ <span class="text">The game server can't be reached${state.liveError ? ` (${esc(state.liveError)})` : ""}: the history is shown, nothing can be changed.</span></div>`);
-  if (live?.maintenance?.on) banners.push(`<div class="banner warn">🛠 <span class="text">Maintenance is on since ${ago(live.maintenance.since)}: only seated players and administrators get in, no game starts${live.maintenance.stop_when_idle ? ", and the server stops when the last game is over" : ""}.${live.maintenance.message ? ` Players are told: “${esc(live.maintenance.message)}”` : ""}</span><span class="spacer"></span><a class="btn small" href="#/server">Server</a></div>`);
+  if (live?.maintenance?.on) banners.push(`<div class="banner warn">🛠 <span class="text">Maintenance is on since ${ago(live.maintenance.since)}: only seated players and administrators get in, no game starts${live.maintenance.stop_when_idle ? ", and the server stops when the last game is over" : ""}.${live.maintenance.message?.en ? ` Players are told: “${esc(live.maintenance.message.en)}”` : ""}</span><span class="spacer"></span><a class="btn small" href="#/server">Server</a></div>`);
   if (live?.announcement) banners.push(`<div class="banner info">📣 <span class="text">Announced for ${fmtDuration(live.announcement.until - dataNow())} more: “${esc(live.announcement.text)}”</span></div>`);
   $("#banners").innerHTML = banners.join("");
 }
@@ -1573,6 +1574,17 @@ PAGES.seasons = {
   },
 };
 
+// What the players read in the language of their game: a field for each
+const LANGUAGES = [["en", "English"], ["ua", "Ukrainian"], ["ru", "Russian"]];
+function localizedFields(name, value, max, placeholders) {
+  const draft = state.ui.drafts[name] || value || {};
+  return LANGUAGES.map(([code, label]) => `<div class="field"><label for="${name}-${code}">${label}</label><textarea id="${name}-${code}" data-draft="${name}" data-language="${code}" maxlength="${max}" placeholder="${esc(placeholders[code])}">\n${esc(draft[code] || "")}</textarea></div>`).join("");
+}
+function localizedText(name) {
+  return Object.fromEntries(LANGUAGES.map(([code]) => [code, $(`#${name}-${code}`)?.value.trim() || ""]));
+}
+const isBlankText = (text) => LANGUAGES.every(([code]) => !text[code]);
+const missingLanguages = (text) => LANGUAGES.filter(([code]) => !text[code]).map(([, label]) => label);
 const MESSAGE_MARKDOWN_HINT = "Markdown: on a new line, use # title, ## heading, > note, or - bullet. Paste https:// links as-is.";
 
 PAGES.server = {
@@ -1586,7 +1598,9 @@ PAGES.server = {
     const t = (label, value, hint = "", cls = "") => `<div class="tile ${cls}"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
     const maintenance = live ? `<div class="section"><h2>Maintenance ${live.maintenance.on ? '<span class="badge away">on</span>' : '<span class="badge plain">off</span>'}</h2>
         <p class="soft" style="margin-top:0">While it is on, only the players who sit at a table and the administrators get in, nobody looks for a match and no game starts. The games that are on go on.</p>
-        <div class="field"><label for="maintenance-message">The message for the players who aren't let in</label><textarea id="maintenance-message" maxlength="500" placeholder="Back in ten minutes">\n${esc(live.maintenance.message)}</textarea><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
+        <p class="soft">The message for the players who aren't let in, each of whom sees it in the language of their game:</p>
+        ${localizedFields("maintenance", live.maintenance.message, 500, { en: "Back in ten minutes", ua: "Повернемося за десять хвилин", ru: "Вернёмся через десять минут" })}
+        <div class="field"><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
         <div class="row">${live.maintenance.on
           ? `<button class="btn good" data-act="maintenance-off">Turn it off</button><button class="btn" data-act="maintenance-on">Update the message</button>`
           : `<button class="btn warn" data-act="maintenance-on">Turn it on</button>`}
@@ -1595,10 +1609,12 @@ PAGES.server = {
           <button class="btn danger" data-act="stop-now">Stop now</button></div></div>` : "";
     const a = live?.announcement;
     const announce = live ? `<div class="section"><h2>Announcement ${a ? '<span class="badge game">shown</span>' : ""}</h2>
-        ${a ? `<div class="banner info"><span class="text">“${esc(a.text)}” — ${fmtDuration(a.until - dataNow())} left</span><span class="spacer"></span><button class="btn small" data-act="announce-clear">Take it away</button></div>` : ""}
-        <div class="field"><label for="announce-text">To everyone online, and to whoever logs in while it lasts</label><textarea id="announce-text" maxlength="1000" placeholder="The server restarts at 22:00 for an update."></textarea><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
+        ${a ? `<div class="banner info"><span class="text">“${esc(a.localized_text?.en || a.text)}” — ${fmtDuration(a.until - dataNow())} left</span><span class="spacer"></span><button class="btn small" data-act="announce-clear">Take it away</button></div>` : ""}
+        <p class="soft">To everyone online, and to whoever logs in while it lasts, each in the language of their game:</p>
+        ${localizedFields("announce", null, 1000, { en: "The server restarts at 22:00 for an update.", ua: "О 22:00 сервер перезапуститься для оновлення.", ru: "В 22:00 сервер перезапустится для обновления." })}
+        <div class="field"><div class="help">${esc(MESSAGE_MARKDOWN_HINT)}</div></div>
         <div class="row"><label class="soft">For <input id="announce-minutes" class="inline" type="number" min="1" max="10080" value="60" style="width:80px"> minutes</label><span class="spacer"></span><button class="btn primary" data-act="announce">Announce</button></div>
-        <div class="preview" style="margin-top:10px"><div class="title">ANNOUNCEMENT</div><div id="announce-preview" class="muted">What the players see</div></div></div>` : "";
+        <div class="preview" style="margin-top:10px"><div class="title">ANNOUNCEMENT</div>${announcePreviews()}</div></div>` : "";
     const status = live ? `<div class="section"><h2>Status <span class="badge online">running</span></h2>
         <div class="tiles">${t("Uptime", fmtDuration(live.uptime_sec), `since ${fmtDateTime(live.started)}`, "good")}${t("Memory", fmtBytes(live.process.rss_bytes))}
         ${t("CPU", fmtDuration((live.process.cpu_user_ms + live.process.cpu_system_ms) / 1000))}${t("Threads", live.process.threads, `${live.process.game_threads} game threads`)}
@@ -1764,6 +1780,14 @@ function announcementPreview(text) {
   }).join("");
 }
 
+// What the players see, in each language that is written
+function announcePreviews() {
+  const draft = state.ui.drafts.announce || {};
+  const html = LANGUAGES.filter(([code]) => draft[code]?.trim())
+    .map(([code, label]) => `<div class="muted">${label}</div><div>${announcementPreview(draft[code].trim())}</div>`).join("");
+  return `<div id="announce-preview" class="${html ? "" : "muted"}">${html || "What the players see"}</div>`;
+}
+
 document.addEventListener("input", (event) => {
   if (event.target.id === "search") { searchSelection = 0; renderSearch(); }
   if (event.target.id === "players-query") {
@@ -1774,11 +1798,10 @@ document.addEventListener("input", (event) => {
     input.focus();
     input.setSelectionRange(position, position);
   }
-  if (event.target.id === "announce-text") {
-    const preview = $("#announce-preview");
-    const html = announcementPreview(event.target.value.trim());
-    preview.innerHTML = html || "What the players see";
-    preview.className = html ? "" : "muted";
+  if (event.target.dataset.draft) {
+    const name = event.target.dataset.draft;
+    state.ui.drafts[name] = Object.fromEntries(LANGUAGES.map(([code]) => [code, $(`#${name}-${code}`).value]));
+    if (name === "announce") $("#announce-preview").outerHTML = announcePreviews();
   }
 });
 document.addEventListener("keydown", (event) => {
@@ -1898,16 +1921,31 @@ const CLICKS = {
     const values = await dialog({ title: `Close table #${el.dataset.table}`, what: "Everyone at it is kicked.", fields: [{ name: "reason", label: "What they are told (optional)", max: 500 }], ok: "Close", danger: true });
     if (values) await act("close_table", { table_id: Number(el.dataset.table), reason: values.reason }, "Table closed");
   },
-  async "maintenance-on"() { await act("set_maintenance", { on: true, message: $("#maintenance-message")?.value || "" }, "Maintenance on"); },
-  async "maintenance-off"() { await act("set_maintenance", { on: false, message: "" }, "Maintenance off"); },
+  async "maintenance-on"() {
+    // nothing written: the players are told of the maintenance without a message
+    const message = localizedText("maintenance");
+    const missing = missingLanguages(message);
+    if (!isBlankText(message) && missing.length) { toast(`Write the message in ${missing.join(" and ")} too`, "bad"); return; }
+    const draft = state.ui.drafts.maintenance;
+    delete state.ui.drafts.maintenance;
+    try {
+      await act("set_maintenance", { on: true, message }, "Maintenance on");
+    } catch (error) { state.ui.drafts.maintenance ??= draft; throw error; }
+  },
+  async "maintenance-off"() { await act("set_maintenance", { on: false }, "Maintenance off"); },
   async "stop-idle"() { if (await confirmDialog("Stop the server once no game is on?", "The games that are on finish, then the server stops. Turning the maintenance off calls it off.", "Stop when idle")) await act("stop", { when_idle: true }, "The server stops when idle"); },
   async "stop-now"() { if (await confirmDialog("Stop the server now?", "Every game that is on ends, and everyone is disconnected. Something has to start it again.", "Stop now", true, "STOP")) await act("stop", { when_idle: false }, "The server stops"); },
   async announce() {
-    const text = $("#announce-text").value.trim();
-    if (!text) { toast("Write the announcement first", "bad"); return; }
-    await act("announce", { text, minutes: Number($("#announce-minutes").value) || 60 }, "Announced");
+    const text = localizedText("announce");
+    const missing = missingLanguages(text);
+    if (missing.length) { toast(isBlankText(text) ? "Write the announcement first" : `Write the announcement in ${missing.join(" and ")} too`, "bad"); return; }
+    const draft = state.ui.drafts.announce;
+    delete state.ui.drafts.announce;
+    try {
+      await act("announce", { text, minutes: Number($("#announce-minutes").value) || 60 }, "Announced");
+    } catch (error) { state.ui.drafts.announce ??= draft; throw error; }
   },
-  async "announce-clear"() { await act("announce", { text: "", minutes: 0 }, "Announcement taken away"); },
+  async "announce-clear"() { await act("announce", {}, "Announcement taken away"); },
   async "start-season"() { if (await confirmDialog("Start a new season?", "The current one ends with its awards, and everyone begins from zero MMR. Pref-cli undoes it (remove --season, with the server stopped).", "Start the season")) await act("start_season", {}, "The new season has started"); },
   async backup() {
     try { const answer = await post("api/backup"); toast(`Backed up: ${answer.name}`, "ok"); await refreshAll(true); } catch (error) { toast(describeError(error), "bad"); }

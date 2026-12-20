@@ -2511,10 +2511,10 @@ TEST_CASE("unranked practice with two bots", "[practice]")
 
     test.send(anna, makeFrom<StartPractice>(idOf("boris")));
     REQUIRE(table->kind == PartyKind::PARTY);
-    test.run(shared.setMaintenance(true, "", anna.id));
+    test.run(shared.setMaintenance(true, {}, anna.id));
     test.send(anna, makeFrom<StartPractice>(anna.id));
     REQUIRE(received<PartyState>(anna).back().error() == UnderMaintenance);
-    test.run(shared.setMaintenance(false, "", anna.id));
+    test.run(shared.setMaintenance(false, {}, anna.id));
     const auto started = shared.counters.gamesStarted.load();
     const auto deals = shared.counters.deals.load();
 
@@ -12075,7 +12075,7 @@ TEST_CASE("four-player party capacity and restrictions")
         test.join(anna, boris);
         test.join(anna, vera);
         test.join(anna, dima);
-        test.run(test.server.shared.setMaintenance(true, "", anna.id));
+        test.run(test.server.shared.setMaintenance(true, {}, anna.id));
         test.send(anna, makeReadyCheck(anna.id, REQUESTED, 0, fourRoster));
         const auto round = table->readyRoundId;
         REQUIRE(round != 0);

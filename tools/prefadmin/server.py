@@ -761,7 +761,7 @@ class Config:
 
 
 def _fill(message: Any, params: dict[str, Any]) -> None:
-    """The fields of the message from JSON: by their types, enums by their names"""
+    """The fields of the message from JSON: by their types, enums by their names, a message by its own fields"""
     for name, value in params.items():
         desc = message.DESCRIPTOR.fields_by_name.get(name)
         if desc is None:
@@ -777,8 +777,12 @@ def _fill(message: Any, params: dict[str, Any]) -> None:
             setattr(message, name, int(value))
         elif desc.type == desc.TYPE_STRING:
             setattr(message, name, str(value))
+        elif desc.type == desc.TYPE_MESSAGE and isinstance(value, dict):
+            nested = getattr(message, name)
+            nested.SetInParent()
+            _fill(nested, value)
         else:
-            raise ValueError(f"field {name} isn't of a simple type")
+            raise ValueError(f"field {name} isn't of a type that can be filled")
 
 
 # What the errors of the admin API are, as HTTP

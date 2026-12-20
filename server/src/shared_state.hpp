@@ -165,7 +165,7 @@ struct ServerCountersData {
 struct MaintenanceData {
     bool on{};
     std::int64_t since{}; // the clock of the data
-    std::string message; // of the administrator, for the players who aren't let in
+    LocalizedText message; // of the administrator, for the players who aren't let in: blank when there is none
 };
 
 // What the shared state is, for the administrators, with the tables to ask what they are
@@ -482,27 +482,29 @@ struct SharedState {
     }
 
     // An administrator turns the maintenance on (with a message for the players who aren't let in) or off
-    auto setMaintenance(const bool on, std::string message, const PlayerIdView actorId) -> task<>
+    auto setMaintenance(const bool on, LocalizedText message, const PlayerIdView actorId) -> task<>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (on != maintenance.on) { maintenance.since = nowInSec(); }
         maintenance.on = on;
-        maintenance.message = on ? std::move(message) : std::string{};
-        store.recordEvent(makeEvent(event_kind::Maintenance, {}, actorId, {}, maintenance.message, on ? 1 : 0));
+        maintenance.message = on ? std::move(message) : LocalizedText{};
+        store.recordEvent(
+            makeEvent(event_kind::Maintenance, {}, actorId, {}, std::string{maintenance.message.en()}, on ? 1 : 0));
         store.save();
     }
 
     // An administrator announces the text to everyone, until a time (the clock of the data): the announcement, given
-    // the ID of its event, which the caller sends to the tables. An empty text takes the one there is away: then the
+    // the ID of its event, which the caller sends to the tables. A blank text takes the one there is away: then the
     // one that was, with an empty text, nothing when there was none.
-    [[nodiscard]] auto announce(std::string text, const std::int64_t until, const PlayerIdView actorId)
+    [[nodiscard]] auto announce(LocalizedText text, const std::int64_t until, const PlayerIdView actorId)
         -> task<std::optional<Announcement>>
     {
         co_await exec::reschedule_coroutine_on(sch);
-        if (std::empty(text)) {
+        if (isBlank(text)) {
             auto result = std::exchange(announcement, std::nullopt);
             if (result) {
                 result->clear_text();
+                result->clear_localized_text();
                 result->set_seconds_left(0);
                 store.recordEvent(makeEvent(event_kind::Announcement, {}, actorId, {}, {}, 0));
                 store.save();
@@ -510,8 +512,11 @@ struct SharedState {
             co_return result;
         }
         auto& result = announcement.emplace();
-        result.set_id(store.recordEvent(makeEvent(event_kind::Announcement, {}, actorId, {}, text, until)));
-        result.set_text(std::move(text));
+        result.set_id(
+            store.recordEvent(
+                makeEvent(event_kind::Announcement, {}, actorId, {}, std::string{text.en()}, until)));
+        result.set_text(text.en());
+        *result.mutable_localized_text() = std::move(text);
         result.set_until(until);
         result.set_kind(AnnouncementKind::ANNOUNCEMENT_ALL);
         result.set_seconds_left(static_cast<std::int32_t>(std::max<std::int64_t>(0, until - nowInSec())));
@@ -739,7 +744,7 @@ struct SharedState {
         state.set_is_last_write_ok(isLastWriteOk);
         stats.mutable_maintenance()->set_on(maintenance.on);
         stats.mutable_maintenance()->set_since(maintenance.since);
-        stats.mutable_maintenance()->set_message(maintenance.message);
+        *stats.mutable_maintenance()->mutable_message() = maintenance.message;
         if (announcement and announcement->until() > nowInSec()) { *stats.mutable_announcement() = *announcement; }
         co_return result;
     }

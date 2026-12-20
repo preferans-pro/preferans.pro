@@ -631,6 +631,13 @@ PREF_DEFINE_METHOD_NAME(SessionEnded)
 PREF_DEFINE_METHOD_NAME(DecisionOdds)
 PREF_DEFINE_METHOD_NAME(RequestDecisionOdds)
 
+// A text of the administrators that says nothing: there is none
+[[nodiscard]] inline auto isBlank(const LocalizedText& text) -> bool
+{ return std::empty(text.en()) and std::empty(text.ua()) and std::empty(text.ru()); }
+
+[[nodiscard]] inline auto isInEveryLanguage(const LocalizedText& text) -> bool
+{ return not std::empty(text.en()) and not std::empty(text.ua()) and not std::empty(text.ru()); }
+
 template<typename Method>
 [[nodiscard]] auto makeMessage(const Method& method) -> Message
 {

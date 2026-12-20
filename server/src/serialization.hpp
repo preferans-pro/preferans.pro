@@ -99,22 +99,30 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     return makeMessage(result).SerializeAsString();
 }
 
+// The message of the maintenance, if there is one: in every language, and in English for the older clients
+auto setMaintenanceText(auto& result, const LocalizedText& message) -> void
+{
+    if (isBlank(message)) { return; }
+    result.set_maintenance(message.en());
+    *result.mutable_maintenance_text() = message;
+}
+
 // The maintenance is on: a player who isn't seated isn't let in, told the message of the administrators
-[[nodiscard]] inline auto makeLoginMaintenance(std::string message) -> std::string
+[[nodiscard]] inline auto makeLoginMaintenance(const LocalizedText& message) -> std::string
 {
     auto result = LoginResponse{};
     result.set_stage(GameStage::UNKNOWN);
     result.set_error(std::string{Maintenance});
-    result.set_maintenance(std::move(message));
+    setMaintenanceText(result, message);
     return makeMessage(result).SerializeAsString();
 }
 
-[[nodiscard]] inline auto makeAuthMaintenance(std::string message) -> std::string
+[[nodiscard]] inline auto makeAuthMaintenance(const LocalizedText& message) -> std::string
 {
     auto result = AuthResponse{};
     result.set_stage(GameStage::UNKNOWN);
     result.set_error(std::string{Maintenance});
-    result.set_maintenance(std::move(message));
+    setMaintenanceText(result, message);
     return makeMessage(result).SerializeAsString();
 }
 
@@ -266,13 +274,13 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
 }
 
 // The player stays where they are
-[[nodiscard]] inline auto makePartyError(const TableId tableId, std::string error, std::string maintenance = {})
-    -> std::string
+[[nodiscard]] inline auto makePartyError(
+    const TableId tableId, std::string error, const LocalizedText& maintenance = {}) -> std::string
 {
     PREF_DD(tableId, error);
     auto result = PartyState{};
     result.set_error(std::move(error));
-    if (not std::empty(maintenance)) { result.set_maintenance(std::move(maintenance)); }
+    setMaintenanceText(result, maintenance);
     return makeMessage(result).SerializeAsString();
 }
 

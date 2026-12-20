@@ -161,16 +161,20 @@ message VoidGame { int32 game_id = 1; }
 // The current season is finished and the next one starts: with the maintenance on and no game on
 message StartSeason {}
 
-// Shown to everyone online and to whoever logs in for `minutes`; an empty text takes the one there is away
+// Shown to everyone online and to whoever logs in for `minutes`, in the language of each: the text is in all of them.
+// Without one, the announcement there is is taken away.
 message Announce {
-  string text = 1;
+  reserved 1; // the text, while it was in one language
   int32 minutes = 2;
+  LocalizedText text = 3;
 }
 
-// While it is on, a player who isn't seated (an administrator but) isn't logged in, and no game starts
+// While it is on, a player who isn't seated (an administrator but) isn't logged in, and no game starts. The message
+// is in every language, or there is none.
 message SetMaintenance {
   bool on = 1;
-  string message = 2;
+  reserved 2; // the message, while it was in one language
+  LocalizedText message = 3;
 }
 
 // The server stops: now, or once no game is on (`when_idle`, with the maintenance on)
@@ -282,8 +286,9 @@ message ProcessStats {
 message MaintenanceState {
   bool on = 1;
   int64 since = 2;
-  string message = 3;
+  reserved 3; // the message, while it was in one language
   bool stop_when_idle = 4;
+  LocalizedText message = 5;
 }
 
 enum TablePhaseInfo {

@@ -2611,6 +2611,8 @@ struct AnnouncementWindow {
     std::int64_t id{};
     MarkdownLayout message;
     MarkdownView view;
+    std::function<std::string()> makeText; // the text in the language of the player, when it is in all of them
+    GameLang textLang{}; // the one `message` is in
     AnnouncementKind kind = AnnouncementKind::ANNOUNCEMENT_ALL;
     GameText title = GameText::None; // overrides the title of `kind`, e.g. MAINTENANCE
     double visibleUntil{}; // of the clock of the window; 0: until the player closes it
@@ -2618,6 +2620,7 @@ struct AnnouncementWindow {
     r::Rectangle rect; // where it is, see `drawAnnouncementWindow`
 
     auto setText(std::string_view text) -> void;
+    auto setLocalizedText(std::function<std::string()> make) -> void;
 
     [[nodiscard]] auto isVisible() const -> bool
     { return not message.lines.empty(); }
@@ -5167,18 +5170,6 @@ auto failLogin(const GameText error, std::string detail = {}) -> void
     ctx().loginError = error;
     auto& window = ctx().announcementWindow;
     if (window.isLoginNotice) { window.clear(); }
-    if (error == GameText::ServerMaintenance) {
-        ctx().loginErrorDetail.clear();
-        if (not std::empty(detail)) {
-            window.clear();
-            window.setText(detail);
-            window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
-            window.title = GameText::MaintenanceTitle;
-            window.isLoginNotice = true;
-            if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
-        }
-        return;
-    }
     // Start the administrator's text on its own line so its first Markdown marker is recognized.
     if (not std::empty(detail)) {
         window.clear();
@@ -5189,6 +5180,32 @@ auto failLogin(const GameText error, std::string detail = {}) -> void
         if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
     }
     ctx().loginErrorDetail = std::move(detail);
+}
+
+// What the administrators have written, in the language of the player
+[[nodiscard]] auto localizeText(const LocalizedText& text) -> std::string
+{
+    switch (ctx().lang) {
+    case GameLang::Ukrainian: return std::string{text.ua()};
+    case GameLang::Russian: return std::string{text.ru()};
+    case GameLang::English:
+    case GameLang::Count: break;
+    }
+    return std::string{text.en()};
+}
+
+// The server lets nobody in now: the player is shown the message of the administrators, if there is one
+auto failLoginForMaintenance(const LocalizedText& message) -> void
+{
+    failLogin(GameText::ServerMaintenance);
+    if (isBlank(message)) { return; }
+    auto& window = ctx().announcementWindow;
+    window.clear();
+    window.setLocalizedText([message] { return localizeText(message); });
+    window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
+    window.title = GameText::MaintenanceTitle;
+    window.isLoginNotice = true;
+    if (window.isVisible()) { raiseWindow(WindowId::Announcement); }
 }
 
 // Until when a ban lasts (or that it is for good), and why: a line under the error of the login
@@ -5988,7 +6005,7 @@ auto handleLoginResponse(const Message& msg) -> void
         } else if (error == "banned") {
             failLogin(GameText::AccountSuspended, loginResponse->has_ban() ? banDetail(loginResponse->ban()) : "");
         } else if (error == "maintenance") {
-            failLogin(GameText::ServerMaintenance, std::string{loginResponse->maintenance()});
+            failLoginForMaintenance(loginResponse->maintenance_text());
         } else if (error == "server is full") {
             failLogin(GameText::ServerIsFull);
         } else if (error.ends_with("wrong password")) {
@@ -6042,7 +6059,11 @@ auto handleAnnouncement(const Message& msg) -> void
     }
     window.clear();
     window.id = announcement->id();
-    window.setText(announcement->text());
+    if (isForEveryone and announcement->has_localized_text()) {
+        window.setLocalizedText([text = announcement->localized_text()] { return localizeText(text); });
+    } else {
+        window.setText(announcement->text());
+    }
     window.kind = announcement->kind();
     window.isLoginNotice = false; // in a session
     window.visibleUntil
@@ -6513,7 +6534,7 @@ auto handleAuthResponse(const Message& msg) -> void
         }
         // nor is it of the player that the server lets nobody in for a while
         if (error == "maintenance") {
-            failLogin(GameText::ServerMaintenance, std::string{authResponse->maintenance()});
+            failLoginForMaintenance(authResponse->maintenance_text());
             return;
         }
         // a token that is no longer valid is not the player's mistake: they log in with the password
@@ -6674,12 +6695,14 @@ auto showPartyNotice(PartyNoticeText text, const GameText title = GameText::PART
 auto showFriendsNotice(PartyNoticeText text) -> void
 { showPartyNotice(std::move(text), GameText::FRIENDS); }
 
-auto showMaintenanceNotice(const std::string_view message) -> void
+auto showMaintenanceNotice(const LocalizedText& message) -> void
 {
     auto& window = ctx().announcementWindow;
     window.clear();
-    const auto notice = ctx().localizeText(GameText::NoGamesDuringMaintenance);
-    window.setText(std::empty(message) ? notice : fmt::format("{}\n{}", notice, message));
+    window.setLocalizedText([message] {
+        const auto notice = ctx().localizeText(GameText::NoGamesDuringMaintenance);
+        return isBlank(message) ? notice : fmt::format("{}\n{}", notice, localizeText(message));
+    });
     window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
     window.title = GameText::MaintenanceTitle;
     window.isLoginNotice = false;
@@ -7005,7 +7028,7 @@ auto handlePartyState(const Message& msg) -> void
     if (const auto& error = state->error(); not std::empty(error)) {
         PREF_DW(error);
         if (error == "server is under maintenance") {
-            showMaintenanceNotice(state->maintenance());
+            showMaintenanceNotice(state->maintenance_text());
             return;
         }
         if (action == Context::LobbyAction::AddBot) {
@@ -12197,6 +12220,15 @@ auto AnnouncementWindow::setText(const std::string_view text) -> void
 {
     message = layOutMarkdown(text, layout::WideW - 2.f * layout::Pad);
     view = {};
+    makeText = nullptr;
+}
+
+// The text follows the language of the player while it is shown
+auto AnnouncementWindow::setLocalizedText(std::function<std::string()> make) -> void
+{
+    setText(make());
+    makeText = std::move(make);
+    textLang = ctx().lang;
 }
 
 // The announcement, or the message, of the administrators. Keep OK in sight even when the text needs scrolling.
@@ -12214,6 +12246,7 @@ auto drawAnnouncementWindow() -> void
         window.clear();
         return;
     }
+    if (window.makeText and window.textLang != ctx().lang) { window.setLocalizedText(window.makeText); }
     // Enter is OK, Escape closes it as well (see `windowTable`)
     if (hasKeyboard(WindowId::Announcement)
         and withClickSound(r::Keyboard::IsKeyPressed(KEY_ENTER), UiSound::Confirm)) {

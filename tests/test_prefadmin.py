@@ -288,10 +288,19 @@ def test_actions_go_to_the_server(setup):
     assert client.act('create_user', player_name='Dmitri', password='a long password')[1]['error'] == 'ADMIN_NAME_TAKEN'
     assert client.act('set_flag', player_id=boris, flag='FLAG_SUBSCRIPTION', value=True)[0] == 200
     assert client.act('set_flag', player_id=boris, flag='NO_SUCH_FLAG', value=True)[0] == 400
-    assert client.act('announce', text='Hello', minutes=5)[0] == 200
-    assert client.get('api/live')[1]['result']['announcement']['text'] == 'Hello'
-    assert client.act('set_maintenance', on=True, message='back soon')[0] == 200
-    assert client.get('api/live')[1]['result']['maintenance']['on']
+    hello = {'en': 'Hello', 'ua': 'Привіт', 'ru': 'Привет'}
+    assert client.act('announce', text='Hello', minutes=5)[0] == 400
+    assert client.act('announce', text={'en': 'Hello'}, minutes=5)[0] == 400
+    assert client.act('announce', text={**hello, 'de': 'Hallo'}, minutes=5)[0] == 400
+    assert client.act('announce', text=hello, minutes=5)[0] == 200
+    assert client.get('api/live')[1]['result']['announcement']['localized_text'] == hello
+    assert client.act('announce')[0] == 200
+    assert client.get('api/live')[1]['result']['announcement'] is None
+    soon = {'en': 'back soon', 'ua': 'скоро повернемося', 'ru': 'скоро вернёмся'}
+    assert client.act('set_maintenance', on=True, message={'ru': 'скоро вернёмся'})[0] == 400
+    assert client.act('set_maintenance', on=True, message=soon)[0] == 200
+    maintenance = client.get('api/live')[1]['result']['maintenance']
+    assert maintenance['on'] and maintenance['message'] == soon
     assert client.act('start_season')[1]['error'] == 'ADMIN_NO_GAMES'
     assert wait_for(lambda: query(setup.db, "SELECT count(*) FROM users WHERE player_name = 'Dmitri'") == [(1,)])
     kinds = [event['kind'] for event in client.get('api/moderation')[1]['audit']]

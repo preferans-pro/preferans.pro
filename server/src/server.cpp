@@ -1597,7 +1597,7 @@ auto refuseGame(Table& table, const std::optional<Player::Id> only, const std::s
 {
     PREF_DI(table.id, reason);
     const auto maintenance
-        = reason == UnderMaintenance ? (co_await table.shared.maintenanceState()).message : std::string{};
+        = reason == UnderMaintenance ? (co_await table.shared.maintenanceState()).message : LocalizedText{};
     if (table.isClosed) { co_return; }
     // A server that is stopping tells nobody: the connections go with it, and the next server shows the players the
     // table as it is left here, with nobody ready
@@ -1885,9 +1885,9 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
     auto moved = co_await stdx::starts_on(sch, leaveTable(std::move(table), session, std::move(target)));
     if (not moved) {
         PREF_I("{}, {}, error: {}", PREF_V(session.tableId), PREF_V(session.playerId), moved.error());
-        auto maintenance
-            = moved.error() == UnderMaintenance ? (co_await server.shared.maintenanceState()).message : std::string{};
-        co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error()), std::move(maintenance)));
+        const auto maintenance = moved.error() == UnderMaintenance ? (co_await server.shared.maintenanceState()).message
+                                                                   : LocalizedText{};
+        co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error()), maintenance));
         co_return;
     }
     // the player as the store has them: an administrator may have renamed them since the connection logged in

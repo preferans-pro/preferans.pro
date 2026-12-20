@@ -504,8 +504,11 @@ of the game.
 - `prefadmin/server.py <db> --game-server 127.0.0.1:<admin-port>` (port 9091 by default; `-h` lists the options):
   the admin tool. It reads the database (version 6 at least) and changes anything only through the admin API; without
   the game server it shows the history and answers everything else with 503. An administrator logs in with their game
-  name and password. Every POST needs the header `X-Prefadmin: 1` and the page's `Origin`. Its content security policy
-  has a nonce, so the page can't use inline handlers; whatever players or administrators wrote goes through `esc()`.
+  name and password. An announcement and the message of the maintenance are written in all three languages of the game
+  (`LocalizedText`; the server refuses one that lacks a language), and the client shows the one it is in. The events
+  and the log have the English one. Every POST needs the header `X-Prefadmin: 1` and the page's `Origin`. Its content
+  security policy has a nonce, so the page can't use inline handlers; whatever players or administrators wrote goes
+  through `esc()`.
 - `prefnotify.py <db>` (`-h` lists the options): tells a Telegram chat what happens in the game, with the bot and the
   chat from the environment (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; its docstring has the setup).
   `scripts/deploy.sh` installs it as the optional service `preferans-prefnotify`, which runs only when

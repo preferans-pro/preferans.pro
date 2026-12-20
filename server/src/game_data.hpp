@@ -183,8 +183,10 @@ inline constexpr auto Message = std::string_view{"message"}; // new_value: the t
 inline constexpr auto GameVoided = std::string_view{"game-voided"}; // number: the game
 inline constexpr auto TableClosed = std::string_view{"table-closed"}; // number: the table
 inline constexpr auto SeasonStarted = std::string_view{"season-started"}; // number: the season
-inline constexpr auto Announcement = std::string_view{"announcement"}; // new_value: the text, number: until
-inline constexpr auto Maintenance = std::string_view{"maintenance"}; // new_value: the message, number: 1 on, 0 off
+// new_value: the text in English, number: until
+inline constexpr auto Announcement = std::string_view{"announcement"};
+// new_value: the message in English, number: 1 on, 0 off
+inline constexpr auto Maintenance = std::string_view{"maintenance"};
 inline constexpr auto Stop = std::string_view{"stop"}; // number: 1 when idle
 inline constexpr auto AdminLogin = std::string_view{"admin-login"};
 // by the server

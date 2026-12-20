@@ -1169,6 +1169,16 @@ TEST_CASE("the admin API on the strands")
     }
 }
 
+// A text of the administrators, told apart by its language
+[[nodiscard]] auto inEveryLanguage(const std::string_view text) -> LocalizedText
+{
+    auto result = LocalizedText{};
+    result.set_en(fmt::format("{} (en)", text));
+    result.set_ua(fmt::format("{} (ua)", text));
+    result.set_ru(fmt::format("{} (ru)", text));
+    return result;
+}
+
 TEST_CASE("the announcements and the maintenance of the admin API")
 {
     auto db = DatabaseTest{"maintenance"};
@@ -1193,7 +1203,9 @@ TEST_CASE("the announcements and the maintenance of the admin API")
     const auto maintenance = [&](const bool on, const std::string_view message) {
         return act([&](AdminRequest& r) {
                    r.mutable_set_maintenance()->set_on(on);
-                   r.mutable_set_maintenance()->set_message(std::string{message});
+                   if (not std::empty(message)) {
+                       *r.mutable_set_maintenance()->mutable_message() = inEveryLanguage(message);
+                   }
                })
             .error();
     };
@@ -1204,16 +1216,36 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         const auto players = test.party({"clara", "dmitri"});
         const auto announce = [&](const std::string_view text, const std::int32_t minutes) {
             return act([&](AdminRequest& r) {
-                r.mutable_announce()->set_text(std::string{text});
+                if (not std::empty(text)) { *r.mutable_announce()->mutable_text() = inEveryLanguage(text); }
                 r.mutable_announce()->set_minutes(minutes);
             });
         };
         REQUIRE(announce(std::string(MaxAnnouncementLength + 1, 'x'), 0).error() == AdminError::ADMIN_BAD_REQUEST);
+        // a letter of Cyrillic is a character of two bytes
+        auto letters = std::string{};
+        for (auto i = std::string_view{" (en)"}.size(); i < MaxAnnouncementLength; ++i) { letters += "ї"; }
+        REQUIRE(announce(letters, 0).error() == AdminError::ADMIN_OK);
+        REQUIRE(announce("", 0).error() == AdminError::ADMIN_OK);
+        // a text that isn't in every language is refused, whichever is missing
+        for (const auto missing : {0, 1, 2}) {
+            const auto response = act([&](AdminRequest& r) {
+                auto& text = *r.mutable_announce()->mutable_text();
+                text = inEveryLanguage("a restart at noon");
+                if (missing == 0) { text.clear_en(); }
+                if (missing == 1) { text.clear_ua(); }
+                if (missing == 2) { text.clear_ru(); }
+            });
+            REQUIRE(response.error() == AdminError::ADMIN_BAD_REQUEST);
+        }
+        for (auto* client : {&boris, players[0], players[1]}) { client->inbox.clear(); }
         REQUIRE(announce("a restart at noon", 30).error() == AdminError::ADMIN_OK);
         for (const auto* client : {&boris, players[0], players[1]}) {
             const auto got = received<Announcement>(*client);
             REQUIRE(std::size(got) == 1);
-            REQUIRE(got.front().text() == "a restart at noon");
+            REQUIRE(got.front().text() == "a restart at noon (en)"); // for the clients that know one language only
+            REQUIRE(got.front().localized_text().en() == "a restart at noon (en)");
+            REQUIRE(got.front().localized_text().ua() == "a restart at noon (ua)");
+            REQUIRE(got.front().localized_text().ru() == "a restart at noon (ru)");
             REQUIRE(got.front().kind() == AnnouncementKind::ANNOUNCEMENT_ALL);
             REQUIRE(got.front().seconds_left() > 29 * 60);
         }
@@ -1222,17 +1254,18 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         REQUIRE(received<Announcement>(elena).front().id() == id);
         auto stats = asAdmin(session);
         stats.mutable_stats();
-        REQUIRE(ask(test, admin, stats).stats().announcement().text() == "a restart at noon");
+        REQUIRE(ask(test, admin, stats).stats().announcement().localized_text().ua() == "a restart at noon (ua)");
         // taken away: whoever has it is told, whoever comes isn't
         REQUIRE(announce("", 0).error() == AdminError::ADMIN_OK);
         REQUIRE(received<Announcement>(boris).back().id() == id);
         REQUIRE(std::empty(received<Announcement>(boris).back().text()));
+        REQUIRE_FALSE(received<Announcement>(boris).back().has_localized_text());
         REQUIRE(std::empty(received<Announcement>(test.auth("fedor"))));
         REQUIRE_FALSE(ask(test, admin, stats).stats().has_announcement());
         db.written();
         REQUIRE(
             db.rows("SELECT new_value, number > 0 FROM events WHERE kind = 'announcement' ORDER BY id")
-            == std::vector<Row>{{"a restart at noon", "1"}, {"", "0"}});
+            == std::vector<Row>{{letters + " (en)", "1"}, {"", "0"}, {"a restart at noon (en)", "1"}, {"", "0"}});
     }
 
     SECTION("the maintenance: nobody new comes in, no game starts, the games on go on")
@@ -1242,18 +1275,26 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         const auto table = test.tableOf("boris");
         REQUIRE(table->phase() == TablePhase::Game);
         auto& elena = test.auth("elena");
+        // the message is in every language, or there is none
+        REQUIRE(
+            act([](AdminRequest& r) {
+                r.mutable_set_maintenance()->set_on(true);
+                r.mutable_set_maintenance()->mutable_message()->set_en("back at noon");
+            }).error()
+            == AdminError::ADMIN_BAD_REQUEST);
         REQUIRE(maintenance(true, "back at noon") == AdminError::ADMIN_OK);
         // a new login, with the password or a token, and a sign-up
         auto& fedor = test.connect("fedor");
         test.send(fedor, makeLoginRequest(fedor, "secret password"));
         REQUIRE(fedor.session.id == 0);
         REQUIRE(received<LoginResponse>(fedor).front().error() == Maintenance);
-        REQUIRE(received<LoginResponse>(fedor).front().maintenance() == "back at noon");
+        REQUIRE(received<LoginResponse>(fedor).front().maintenance_text().ru() == "back at noon (ru)");
+        REQUIRE(received<LoginResponse>(fedor).front().maintenance() == "back at noon (en)");
         REQUIRE(std::empty(userByPlayerId(data, idOf("fedor"))->get().auth_tokens())); // the token of the login goes
         auto& withToken = connectWithToken(test, "fedor");
         test.send(withToken, makeAuthRequest(withToken));
         REQUIRE(withToken.session.id == 0);
-        REQUIRE(received<AuthResponse>(withToken).front().maintenance() == "back at noon");
+        REQUIRE(received<AuthResponse>(withToken).front().maintenance_text().ru() == "back at noon (ru)");
         auto& newcomer = test.connect("greta");
         test.send(newcomer, makeSignUpRequest("greta", "a password"));
         REQUIRE(received<SignUpResponse>(newcomer).front().error() == SignUpError::SIGN_UP_MAINTENANCE);
@@ -1267,10 +1308,10 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         // nobody looks for a match, nobody asks whether the others are ready
         test.findMatch(elena);
         REQUIRE(received<PartyState>(elena).back().error() == UnderMaintenance);
-        REQUIRE(received<PartyState>(elena).back().maintenance() == "back at noon");
+        REQUIRE(received<PartyState>(elena).back().maintenance_text().ru() == "back at noon (ru)");
         test.send(elena, makeFrom<StartPractice>(elena.id));
         REQUIRE(received<PartyState>(elena).back().error() == UnderMaintenance);
-        REQUIRE(received<PartyState>(elena).back().maintenance() == "back at noon");
+        REQUIRE(received<PartyState>(elena).back().maintenance_text().ru() == "back at noon (ru)");
         REQUIRE(test.tableOf("elena")->kind == PartyKind::PARTY);
         // the game on goes on
         REQUIRE(table->phase() == TablePhase::Game);
@@ -1286,7 +1327,7 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         db.written();
         REQUIRE(
             db.rows("SELECT new_value, number FROM events WHERE kind = 'maintenance' ORDER BY id")
-            == std::vector<Row>{{"back at noon", "1"}, {"", "0"}});
+            == std::vector<Row>{{"back at noon (en)", "1"}, {"", "0"}});
     }
 
     SECTION("a ready check during the maintenance is told that no game starts")
@@ -1299,7 +1340,7 @@ TEST_CASE("the announcements and the maintenance of the admin API")
         for (const auto* client : players) {
             const auto state = received<PartyState>(*client).back();
             REQUIRE(state.error() == UnderMaintenance);
-            REQUIRE(state.maintenance() == "back at noon");
+            REQUIRE(state.maintenance_text().ru() == "back at noon (ru)");
             const auto checks = received<ReadyCheck>(*client);
             REQUIRE(checks.back().state() == ReadyCheckState::DECLINED);
             REQUIRE(checks.back().player_id() == client->id);
@@ -1310,6 +1351,7 @@ TEST_CASE("the announcements and the maintenance of the admin API")
             const auto state = received<PartyState>(*client).back();
             REQUIRE(state.error() == UnderMaintenance);
             REQUIRE(std::empty(state.maintenance()));
+            REQUIRE_FALSE(state.has_maintenance_text());
         }
         const auto table = test.tableOf("boris");
         REQUIRE(table->phase() == TablePhase::Seated);
