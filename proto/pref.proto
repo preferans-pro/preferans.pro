@@ -326,6 +326,7 @@ message Friend {
   // Plays a practice game against bots: invited to a party (which ends that game), never asked to let in
   bool in_practice = 9;
   bool can_spectate = 10; // online in a running practice game
+  reserved 11; // in_game: the messages of the friends come during a game too
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
@@ -727,12 +728,46 @@ message SpeechBubble {
 
 // Relayed to the current party, including the sender. A message sent while changing
 // tables belongs only to the table the sender saw when they wrote it.
+// The players of a table write to each other, in the lobby too. Those of a match are strangers: only once its game has
+// started. Who watches a game neither gets nor sends any.
 message PartyMessage {
+  reserved 5;
   string player_id = 1;
   string text = 2;
   uint64 table_id = 3;
   uint64 message_id = 4; // Assigned by the server, unique within the table.
-  string spectator_name = 5; // Assigned by the server for a viewer's message.
+}
+
+// From a player to one of their friends, wherever the two are: in the lobby, in a game or watching one. Nobody else gets
+// it, and the server keeps nothing of it. The player gets it back.
+message FriendMessage {
+  string player_id = 1;
+  string to_player_id = 2;
+  string text = 3; // as of a PartyMessage
+  uint64 message_id = 4; // set by the server, unique among all of them, those from before a restart too
+}
+
+message FriendTyping {
+  string player_id = 1;
+  string to_player_id = 2;
+  bool active = 3;
+}
+
+// The player has got, or read, a message that the friend has written to them
+message FriendReceipt {
+  string player_id = 1;
+  string to_player_id = 2;
+  uint64 message_id = 3;
+  bool read = 4;
+}
+
+// As PartyReaction, to a message of either of the two. The player gets it back.
+message FriendReaction {
+  string player_id = 1;
+  string to_player_id = 2;
+  uint64 message_id = 3;
+  bool active = 4;
+  string emoji = 5;
 }
 
 message PartyTyping {

@@ -58,7 +58,6 @@ struct Watch {
     ChannelPtr ch; // of the viewer
     std::atomic<bool> isOver{};
     // of the watched table's strand
-    std::uint64_t partyMessageAtJoin{}; // messages up to this ID are older than the viewer
     bool isLagging{}; // a message didn't fit in the channel
 };
 using WatchPtr = std::shared_ptr<Watch>;
@@ -535,8 +534,7 @@ struct SharedState {
         }
         auto& result = announcement.emplace();
         result.set_id(
-            store.recordEvent(
-                makeEvent(event_kind::Announcement, {}, actorId, {}, std::string{text.en()}, until)));
+            store.recordEvent(makeEvent(event_kind::Announcement, {}, actorId, {}, std::string{text.en()}, until)));
         result.set_text(text.en());
         *result.mutable_localized_text() = std::move(text);
         result.set_until(until);
@@ -975,6 +973,46 @@ struct SharedState {
         result.incoming = requestsOf(store.incomingFriendRequests(playerId));
         result.outgoing = requestsOf(user->get().friend_requests());
         co_return result;
+    }
+
+    // The player with that session writes to a friend: both may be in the lobby, in a game or watch one. The player
+    // gets the message too (at `ch`). It stays without a receipt when the friend is gone.
+    auto messageFriend(const TableId tableId, const SessionId sessionId, const ChannelPtr ch, FriendMessage message)
+        -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not writesToFriend(tableId, sessionId, message)) { co_return; }
+        message.set_message_id(++lastFriendMessageId);
+        const auto payload = makeMessage(message).SerializeAsString();
+        std::ignore = trySendToOne(ch, payload);
+        sendToSubscriber(message.to_player_id(), payload);
+    }
+
+    auto tellFriendOfTyping(const TableId tableId, const SessionId sessionId, const FriendTyping typing) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not writesToFriend(tableId, sessionId, typing)) { co_return; }
+        sendToSubscriber(typing.to_player_id(), makeMessage(typing).SerializeAsString());
+    }
+
+    // The player has got a message of the friend, or has read it
+    auto acknowledgeFriendMessage(const TableId tableId, const SessionId sessionId, const FriendReceipt receipt)
+        -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not writesToFriend(tableId, sessionId, receipt)) { co_return; }
+        sendToSubscriber(receipt.to_player_id(), makeMessage(receipt).SerializeAsString());
+    }
+
+    // The player reacts to a message of the two
+    auto reactToFriendMessage(
+        const TableId tableId, const SessionId sessionId, const ChannelPtr ch, const FriendReaction reaction) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (not writesToFriend(tableId, sessionId, reaction)) { co_return; }
+        const auto payload = makeMessage(reaction).SerializeAsString();
+        std::ignore = trySendToOne(ch, payload);
+        sendToSubscriber(reaction.to_player_id(), payload);
     }
 
     // The users the player looks for, to ask them to be friends: see `pref::searchUsers`
@@ -1730,6 +1768,10 @@ struct SharedState {
     // a new session or the leaving of the player ends it, see `setDisconnected`
     std::set<PlayerId, std::less<>> disconnectedPlayers;
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
+    // The clients keep what they have got when the server starts again: the IDs go on from the time, so that none of
+    // them comes twice
+    std::uint64_t lastFriendMessageId = static_cast<std::uint64_t>(
+        std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now()).time_since_epoch().count());
     // By the viewer. One that is over (`Watch::isOver`, set by the watched table too) stays until it is replaced or the
     // viewer's session changes.
     std::map<PlayerId, WatchPtr, std::less<>> watches;
@@ -1843,11 +1885,11 @@ private:
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
             if (party->inGame) { return error(GameIsOn); }
+            if (not party->hasSeatForPlayer()) { return error(PartyIsFull); }
             // nobody joins a player who watches a game
             if (rng::any_of(party->players, [&](const auto& id) { return isWatching(id); })) {
                 return error(PlayerIsBusy);
             }
-            if (not party->hasSeatForPlayer()) { return error(PartyIsFull); }
             auto moved = changeLobby(tableId, playerId, *partyId);
             notifyFriends(*lobby);
             notifyFriends(*lobbies->find(*partyId));
@@ -1966,6 +2008,25 @@ private:
 
     auto notifyPlayers(const std::initializer_list<PlayerIdView> playerIds) -> void
     { notifyPlayers(std::vector<PlayerIdView>(playerIds)); }
+
+    // To a player whose client shows the friends, without waiting
+    auto sendToSubscriber(const PlayerIdView playerId, const std::string& payload) const -> void
+    {
+        const auto it = friendSubscribers.find(playerId);
+        if (it != std::end(friendSubscribers)) { std::ignore = trySendToOne(it->second.lock(), payload); }
+    }
+
+    [[nodiscard]] auto areFriendsOfEachOther(const PlayerIdView playerId, const PlayerIdView friendId) const -> bool
+    { return areFriends(store, playerId, friendId) and areFriends(store, friendId, playerId); }
+
+    // Whether the player of the message holds the seat with that session and is a friend of whom it is to
+    [[nodiscard]] auto writesToFriend(const TableId tableId, const SessionId sessionId, const auto& message) const
+        -> bool
+    {
+        return holdsSeat(tableId, message.player_id(), sessionId)
+            and areFriendsOfEachOther(message.player_id(), message.to_player_id());
+    }
+
     [[nodiscard]] auto tableById(const TableId tableId) const -> TablePtr
     {
         const auto it = tables.find(tableId);

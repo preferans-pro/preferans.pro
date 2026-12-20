@@ -116,41 +116,33 @@ inline auto endAllSpectating(const Table& table) -> void
     updateSpectators(table);
 }
 
-// What a viewer is shown of a message
-struct SpectatorView {
-    Message message;
-    std::uint64_t reactedTo{}; // the message a reaction is for, zero for anything else
-};
-
-// What a viewer is shown of a message their friend is sent: nothing unless it is of the game or of what is written and
-// said at the table. Of those, what is the friend's own (their pauses, what a reconnection restores, the odds, the
-// voice chat) is taken out.
-[[nodiscard]] inline auto toSpectatorView(const std::string& payload) -> std::optional<SpectatorView>
+// What a viewer is shown of a message their friend is sent: nothing unless it is of the game or a phrase said at the
+// table. What the players write to each other is theirs alone. Of the rest, what is the friend's own (their pauses,
+// what a reconnection restores, the odds, the voice chat) is taken out.
+[[nodiscard]] inline auto toSpectatorView(const std::string& payload) -> std::optional<Message>
 {
     auto message = Message{};
     if (not message.ParseFromString(payload)) { return {}; }
     const auto method = std::string_view{message.method()};
-    static constexpr auto AsTheyAre
-        = std::to_array<std::string_view>({"Bidding",      "DealCards",   "DealFinished",  "DiscardTalon",
-                                           "Forehand",     "HowToPlay",   "Ladder",        "LostOnTime",
-                                           "MakeOffer",    "MiserCards",  "OpenTalon",     "OpenWhistPlay",
-                                           "PartyMessage", "PartyTyping", "PlayCard",      "PlayerConnectionChanged",
-                                           "PlayerLeft",   "PlayerTurn",  "PlayerUpdated", "ScoreSheetState",
-                                           "SpeechBubble", "TableOrder",  "TrickFinished", "TurnClock",
-                                           "Whisting"});
-    if (rng::contains(AsTheyAre, method)) { return SpectatorView{.message = std::move(message)}; }
-    if (method == "PartyReaction") {
-        const auto reaction = makeMethod<PartyReaction>(message);
-        if (not reaction) { return {}; }
-        const auto reactedTo = reaction->message_id();
-        return SpectatorView{.message = std::move(message), .reactedTo = reactedTo};
-    }
+    static constexpr auto AsTheyAre = std::to_array<std::string_view>({"Bidding",       "DealCards",
+                                                                       "DealFinished",  "DiscardTalon",
+                                                                       "Forehand",      "HowToPlay",
+                                                                       "Ladder",        "LostOnTime",
+                                                                       "MakeOffer",     "MiserCards",
+                                                                       "OpenTalon",     "OpenWhistPlay",
+                                                                       "PlayCard",      "PlayerConnectionChanged",
+                                                                       "PlayerLeft",    "PlayerTurn",
+                                                                       "PlayerUpdated", "ScoreSheetState",
+                                                                       "SpeechBubble",  "TableOrder",
+                                                                       "TrickFinished", "TurnClock",
+                                                                       "Whisting"});
+    if (rng::contains(AsTheyAre, method)) { return message; }
     if (method == "PartyState") {
         auto state = makeMethod<PartyState>(message);
         if (not state or not state->error().empty()) { return {}; }
         state->clear_decision_odds_enabled();
         for (auto& player : *state->mutable_players()) { player.clear_subscription(); }
-        return SpectatorView{.message = makeMessage(*state)};
+        return makeMessage(*state);
     }
     if (method == "GameState") {
         auto state = makeMethod<GameState>(message);
@@ -158,7 +150,7 @@ struct SpectatorView {
         state->clear_decision_odds_enabled();
         state->clear_offered_this_turn();
         state->clear_hand_revealed();
-        return SpectatorView{.message = makeMessage(*state)};
+        return makeMessage(*state);
     }
     if (method == "GamePauseState") {
         auto state = makeMethod<GamePauseState>(message);
@@ -166,7 +158,7 @@ struct SpectatorView {
         if (not state or not state->blocked_method().empty()) { return {}; }
         state->clear_pauses_left();
         state->clear_resume_after_ms();
-        return SpectatorView{.message = makeMessage(*state)};
+        return makeMessage(*state);
     }
     return {};
 }
@@ -218,10 +210,10 @@ struct SpectatorView {
 }
 
 // Every message of the table that a viewer is shown goes through here
-inline auto sendViewToSpectator(const Table& table, Watch& watch, const SpectatorView& view) -> void
+inline auto sendViewToSpectator(const Table& table, Watch& watch, const Message& view) -> void
 {
-    if (watch.isOver or (view.reactedTo != 0 and view.reactedTo <= watch.partyMessageAtJoin)) { return; }
-    const auto message = withoutHiddenCards(table, watch, view.message);
+    if (watch.isOver) { return; }
+    const auto message = withoutHiddenCards(table, watch, view);
     if (not message) { return; }
     trySendToSpectator(table, watch, makeSpectatorUpdate(table.id, *message));
 }

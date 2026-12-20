@@ -42,6 +42,8 @@ inline constexpr auto EnterFullScreenIcon = "";
 inline constexpr auto ExitFullScreenIcon = "";
 inline constexpr auto PartyMessagesIcon = "\uf086"; // comments
 inline constexpr auto SendMessageIcon = "\uf1d8"; // paper plane
+inline constexpr auto PartyIcon = "\uf0c0"; // users: the messages of the party in the chat
+inline constexpr auto PhrasesIcon = "\uf10d"; // quote-left
 inline constexpr auto ScoreboardIcon = "";
 inline constexpr auto LadderIcon = "";
 inline constexpr auto StatIcon = "";
@@ -605,12 +607,16 @@ enum class GameLang : std::size_t {
     PREF_X(ForehandMark, "Forehand", "Перша рука", "Первая рука")                                                      \
     PREF_X(Dealer, "dealer", "дилер", "дилер")                                                                         \
     PREF_X(YouAreDealer, "You're the dealer", "Ви дилер", "Вы дилер")                                                  \
-    PREF_X(PartyMessages, "CHAT", "ЧАТ", "ЧАТ")                                                                        \
     PREF_X(ToolbarPartyMessages, "Chat", "Чат", "Чат")                                                                 \
     PREF_X(PartyTypingOne, "{} is typing…", "{} друкує…", "{} печатает…")                                               \
     PREF_X(PartyTypingMany, "{} are typing…", "{} друкують…", "{} печатают…")                                          \
-    PREF_X(ChatMessages, "Messages", "Повідомлення", "Сообщения")                                                      \
-    PREF_X(ChatPhrases, "Phrases", "Фрази", "Фразы")                                                                  \
+    PREF_X(ChatParty, "Party", "Група", "Группа")                                                                      \
+    PREF_X(ChatTable, "Table", "Стіл", "Стол")                                                                         \
+    PREF_X(ChatTableTitle, "TABLE", "СТІЛ", "СТОЛ")                                                                    \
+    PREF_X(ChatPhrases, "Phrases", "Фрази", "Фразы")                                                                   \
+    PREF_X(ChatPhrasesTitle, "PHRASES", "ФРАЗИ", "ФРАЗЫ")                                                              \
+    PREF_X(NoFriendsOnline, "No friends online", "Немає друзів у мережі", "Нет друзей в сети")                         \
+    PREF_X(FriendIsOffline, "Your friend is offline", "Вашого друга немає в мережі", "Вашего друга нет в сети")        \
     PREF_X(NoMessages, "No messages yet", "Повідомлень ще немає", "Сообщений пока нет")                                 \
     PREF_X(MessageHint, "Write a message", "Напишіть повідомлення", "Напишите сообщение")                               \
     PREF_X(NoMatchingPhrases, "No matching phrases", "Фраз не знайдено", "Фразы не найдены")                            \

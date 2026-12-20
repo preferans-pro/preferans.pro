@@ -1913,8 +1913,8 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
     auto moved = co_await stdx::starts_on(sch, leaveTable(std::move(table), session, std::move(target)));
     if (not moved) {
         PREF_I("{}, {}, error: {}", PREF_V(session.tableId), PREF_V(session.playerId), moved.error());
-        const auto maintenance = moved.error() == UnderMaintenance ? (co_await server.shared.maintenanceState()).message
-                                                                   : LocalizedText{};
+        const auto maintenance
+            = moved.error() == UnderMaintenance ? (co_await server.shared.maintenanceState()).message : LocalizedText{};
         co_await sendToOne(ch, makePartyError(session.tableId, std::move(moved.error()), maintenance));
         co_return;
     }
@@ -4145,11 +4145,20 @@ template<typename Method>
     return result;
 }
 
+// The players of a party write to each other in the lobby too. Those of a match are strangers, who do it only once the
+// game has started, and still when they look at its results.
+[[nodiscard]] auto arePartyMessagesOpen(const Table& table) -> bool
+{ return table.kind != PartyKind::MATCH or table.isMatchPlayed; }
+
 auto handlePartyMessage(Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
-    if (not message or message->table_id() != table.id or not isValidPartyMessage(message->text())) { co_return; }
-    message->clear_spectator_name(); // only a viewer's message has one, set by the server
+    if (not message
+        or message->table_id() != table.id
+        or not arePartyMessagesOpen(table)
+        or not isValidPartyMessage(message->text())) {
+        co_return;
+    }
     message->set_message_id(++table.lastPartyMessageId);
     auto state = Table::PartyReceiptState{};
     state.author = session.playerId;
@@ -4171,7 +4180,7 @@ auto handlePartyMessage(Table& table, const PlayerSession& session, const Messag
 auto handlePartyTyping(const Table& table, const PlayerSession& session, const Message& msg) -> task<>
 {
     const auto typing = makeSessionMethod<PartyTyping>(session, msg, &PartyTyping::player_id);
-    if (not typing or typing->table_id() != table.id) { co_return; }
+    if (not typing or typing->table_id() != table.id or not arePartyMessagesOpen(table)) { co_return; }
     co_await forwardToAllExcept(table, msg, session.playerId);
 }
 
@@ -4351,7 +4360,6 @@ auto joinSpectators(const TablePtr tablePtr, const WatchPtr watch) -> task<>
         co_return;
     }
     PREF_I("{}, {}, watches: {}", PREF_V(table.id), PREF_V(watch->viewerId), PREF_V(watch->friendId));
-    watch->partyMessageAtJoin = table.lastPartyMessageId;
     table.spectators.insert_or_assign(watch->viewerId, watch);
     trySendToSpectator(table, *watch, makeSpectateState(table.id, watch->friendId));
     // the players learn who watches before the viewer is shown anything
@@ -4369,31 +4377,6 @@ auto leaveSpectators(const TablePtr tablePtr, const WatchPtr watch) -> task<>
     watch->isOver = true;
     if (not tablePtr->isFrozen) { updateSpectators(*tablePtr); }
     co_return;
-}
-
-// A viewer writes to the table they watch, as themselves: the players and the viewers get it
-auto messageFromSpectator(const TablePtr tablePtr, const WatchPtr watch, PartyMessage message) -> task<>
-{
-    auto& table = *tablePtr;
-    if (table.isFrozen) { co_return; }
-    const auto it = table.spectators.find(watch->viewerId);
-    if (it == std::end(table.spectators) or it->second != watch or watch->isOver) { co_return; }
-    message.set_message_id(++table.lastPartyMessageId);
-    message.set_spectator_name(watch->viewerName);
-    co_await forwardToAll(table, makeMessage(message));
-}
-
-// A message the player writes to the table they watch rather than to their own. Returns whether it is one.
-auto handleSpectatorMessage(Server& server, const PlayerSession& session, const Message& msg) -> task<bool>
-{
-    auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
-    if (not message or message->table_id() == session.tableId) { co_return false; }
-    auto [watch, table] = co_await server.shared.watching(session.playerId, session.id);
-    if (not watch or not table or message->table_id() != watch->tableId) { co_return false; }
-    if (not isValidPartyMessage(message->text())) { co_return true; }
-    const auto sch = table->sch;
-    co_await stdx::starts_on(sch, messageFromSpectator(std::move(table), std::move(watch), std::move(*message)));
-    co_return true;
 }
 
 // Starts to watch the game of a friend, or with neither of them named stops watching
@@ -4472,6 +4455,36 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     addRequests(*result.mutable_incoming(), friends.incoming);
     addRequests(*result.mutable_outgoing(), friends.outgoing);
     co_await sendToOne(ch, makeMessage(result).SerializeAsString());
+}
+
+auto handleFriendMessage(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    auto message = makeSessionMethod<FriendMessage>(session, msg, &FriendMessage::player_id);
+    if (not message or not isValidPartyMessage(message->text())) { co_return; }
+    co_await server.shared.messageFriend(session.tableId, session.id, ch, *std::move(message));
+}
+
+auto handleFriendTyping(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    auto typing = makeSessionMethod<FriendTyping>(session, msg, &FriendTyping::player_id);
+    if (not typing) { co_return; }
+    co_await server.shared.tellFriendOfTyping(session.tableId, session.id, *std::move(typing));
+}
+
+auto handleFriendReceipt(Server& server, const PlayerSession& session, const Message& msg) -> task<>
+{
+    auto receipt = makeSessionMethod<FriendReceipt>(session, msg, &FriendReceipt::player_id);
+    if (not receipt) { co_return; }
+    co_await server.shared.acknowledgeFriendMessage(session.tableId, session.id, *std::move(receipt));
+}
+
+auto handleFriendReaction(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    auto reaction = makeSessionMethod<FriendReaction>(session, msg, &FriendReaction::player_id);
+    if (not reaction or not partyReactionIndex(reaction->emoji())) { co_return; }
+    co_await server.shared.reactToFriendMessage(session.tableId, session.id, ch, *std::move(reaction));
 }
 
 // The games of the requested scope (current season, all seasons or practice) for the SCOREBOARD window
@@ -6176,9 +6189,12 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     if (method == "Log") { handleLog(session, *msg); co_return; }
     // Watching the game of a friend, and writing to its table
     if (method == "SpectateRequest") { co_await handleSpectateRequest(server, ch, session, *msg); co_return; }
-    if (method == "PartyMessage" and co_await handleSpectatorMessage(server, session, *msg)) { co_return; }
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
+    if (method == "FriendMessage") { co_await handleFriendMessage(server, ch, session, *msg); co_return; }
+    if (method == "FriendTyping") { co_await handleFriendTyping(server, session, *msg); co_return; }
+    if (method == "FriendReceipt") { co_await handleFriendReceipt(server, session, *msg); co_return; }
+    if (method == "FriendReaction") { co_await handleFriendReaction(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
     if (method == "UserGamesRequest") { co_await handleUserGamesRequest(server, ch, session, *msg); co_return; }
     if (method == "LadderStandingsRequest") { co_await handleLadderStandingsRequest(server, ch, session, *msg); co_return; }

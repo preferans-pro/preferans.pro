@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 47 of 23 December 2026
+> Version 50 of 23 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -36,8 +36,8 @@ Others see:
 - everyone: your name, rating, league and avatar in the lobby and at the table, and your place in the season ladder unless you turn off “Appear in ladder” in PROFILE → Privacy;
 - your party: your messages, phrases and reactions, when you are typing, and whether your messages were received and viewed. The server does not save messages;
 - anyone who knows your ID (shown in your profile): your name and avatar, and they can send you a friend request;
-- friends: whether you are online or when you last were, whether you are in a party or practicing, and your statistics and recorded games, practice included. Friends of the players you played with see those shared games too.
-- friends watching a practice game: a friend of a player can watch their practice game with the party’s messages and phrases, can write to the party, and sees that player’s hand, the played cards and the cards a bot has open, but no other player’s hand. The players see who is watching.
+- friends: whether you are online or when you last were, whether you are in a party or practicing, and your statistics and recorded games, practice included. What you write to a friend, in the lobby or during a game, goes only to that friend, who also sees when you are typing to them, your reactions, and whether their messages were received and viewed. The server does not save messages. Friends of the players you played with see those shared games too.
+- friends watching a practice game: a friend of a player can watch their practice game with the party’s phrases, but not its messages, and sees that player’s hand, the played cards and the cards a bot has open, but no other player’s hand. The players see who is watching.
 Your browser keeps your player ID, login token and settings in local storage and cookies; logging out removes the token.
 You can delete your account with DELETE ACCOUNT in SETTINGS → PROFILE. It is removed for good with your avatar, friends, results and history; games with others stay in their history without your account, and administrator decisions are kept so that they cannot be bypassed.
 

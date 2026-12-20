@@ -279,6 +279,39 @@ TEST_CASE("lobbies")
         CHECK(received<PartyMessage>(dmitri).empty());
     }
 
+    SECTION("the players of a match write to each other once its game has started")
+    {
+        const auto players = test.match({"anna", "boris", "clara"});
+        auto& anna = *players[0];
+        auto& boris = *players[1];
+        const auto table = test.tableOf("anna");
+        REQUIRE(table->kind == PartyKind::MATCH);
+        const auto write = [&](const std::string_view text) {
+            auto typing = makeFrom<PartyTyping>(anna.id);
+            typing.set_table_id(table->id);
+            typing.set_active(true);
+            test.send(anna, typing);
+            auto message = makeFrom<PartyMessage>(anna.id);
+            message.set_table_id(table->id);
+            message.set_text(text);
+            test.send(anna, message);
+        };
+        write("strangers wait");
+        for (const auto* player : players) {
+            CHECK(received<PartyMessage>(*player).empty());
+            CHECK(received<PartyTyping>(*player).empty());
+        }
+        for (auto* player : players) { test.send(*player, makeReadyCheck(player->id, ReadyCheckState::ACCEPTED)); }
+        test.run(server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        write("good luck");
+        for (const auto* player : players) {
+            REQUIRE(received<PartyMessage>(*player).size() == 1);
+            CHECK(received<PartyMessage>(*player).back().text() == "good luck");
+        }
+        CHECK(received<PartyTyping>(boris).size() == 1);
+    }
+
     SECTION("party typing and receipts stay within the original seats")
     {
         befriend(data, {"anna", "boris", "clara", "dmitri"});
@@ -667,6 +700,193 @@ TEST_CASE("lobbies")
         const auto size = std::size(dmitri.inbox);
         test.send(dmitri, makeFrom<FriendsRequest>(anna.id));
         REQUIRE(std::size(dmitri.inbox) == size);
+    }
+
+    SECTION("two friends write to each other")
+    {
+        befriend(data, {"anna", "boris"});
+        befriend(data, {"boris", "clara"}); // anna and clara don't know each other
+        userByPlayerId(data, idOf("elena"))->get().add_friends(idOf("anna")); // not on both sides
+        auto& anna = test.auth("anna");
+        auto& boris = test.auth("boris");
+        auto& clara = test.auth("clara");
+        auto& elena = test.auth("elena");
+        const auto everyone = {&anna, &boris, &clara, &elena};
+        for (auto* player : everyone) { test.send(*player, makeFrom<FriendsRequest>(player->id)); }
+        const auto write = [&](Client& client, const Client& to, const std::string_view text) {
+            auto message = makeFrom<FriendMessage>(client.id);
+            message.set_to_player_id(to.id);
+            message.set_text(text);
+            message.set_message_id(1); // the server gives it one
+            test.send(client, message);
+        };
+        // who has got how many of them
+        using Counts = std::map<std::string, std::size_t>;
+        const auto counts = [&]<typename Method>(std::type_identity<Method>) {
+            auto result = Counts{};
+            for (const auto* player : everyone) {
+                if (const auto count = received<Method>(*player).size(); count != 0) {
+                    result.emplace(player->name, count);
+                }
+            }
+            return result;
+        };
+        const auto messages = [&] { return counts(std::type_identity<FriendMessage>{}); };
+        const auto startPractice = [&](Client& client) {
+            test.send(client, makeFrom<StartPractice>(client.id));
+            test.run(server.deals.on_empty());
+            REQUIRE(test.tableOf(client.name)->phase() == TablePhase::Game);
+        };
+        const auto unfriend = [&](Client& client, const Client& other) {
+            auto remove = makeFrom<RemoveFriend>(client.id);
+            remove.set_friend_id(other.id);
+            test.send(client, remove);
+        };
+
+        SECTION("nobody else gets their messages")
+        {
+            write(clara, boris, "Привіт!");
+            CHECK(messages() == Counts{{"boris", 1}, {"clara", 1}});
+            write(boris, clara, "hello"); // anna, a friend of boris too, doesn't see half of a conversation
+            CHECK(messages() == Counts{{"boris", 2}, {"clara", 2}});
+            const auto first = received<FriendMessage>(boris).front();
+            const auto second = received<FriendMessage>(clara).back();
+            CHECK(first.player_id() == clara.id);
+            CHECK(first.to_player_id() == boris.id);
+            CHECK(first.text() == "Привіт!");
+            CHECK(second.player_id() == boris.id);
+            CHECK(second.to_player_id() == clara.id);
+            CHECK(first.message_id() > 1);
+            CHECK(second.message_id() > first.message_id());
+            CHECK(received<FriendMessage>(clara).front().message_id() == first.message_id());
+
+            write(clara, anna, "a stranger");
+            write(elena, anna, "not on both sides");
+            write(anna, elena, "not on both sides");
+            write(anna, anna, "to myself");
+            auto spoofed = makeFrom<FriendMessage>(boris.id);
+            spoofed.set_to_player_id(anna.id);
+            spoofed.set_text("spoofed");
+            test.send(clara, spoofed);
+            for (const auto* text : {"", "   ", "a\nb", "hello 🙂"}) { write(clara, boris, text); }
+            const auto longest = std::string(MaxPartyMessageLength, 'a');
+            write(clara, boris, longest + "b");
+            CHECK(messages() == Counts{{"boris", 2}, {"clara", 2}});
+            write(clara, boris, longest);
+            CHECK(messages() == Counts{{"boris", 3}, {"clara", 3}});
+            unfriend(clara, boris);
+            write(clara, boris, "a friend no more");
+            write(boris, clara, "a friend no more");
+            CHECK(messages() == Counts{{"boris", 3}, {"clara", 3}});
+        }
+
+        SECTION("in a party and looking for a match too")
+        {
+            test.join(anna, boris);
+            test.findMatch(clara);
+            write(boris, clara, "from the party");
+            write(clara, boris, "from the match");
+            CHECK(messages() == Counts{{"boris", 2}, {"clara", 2}});
+            CHECK(received<PartyMessage>(anna).empty());
+        }
+
+        SECTION("to and from a player in a game too")
+        {
+            startPractice(boris);
+            write(anna, boris, "to the game");
+            CHECK(messages() == Counts{{"anna", 1}, {"boris", 1}});
+            write(boris, anna, "from the game");
+            CHECK(messages() == Counts{{"anna", 2}, {"boris", 2}});
+            startPractice(anna);
+            write(anna, boris, "from another game");
+            CHECK(messages() == Counts{{"anna", 3}, {"boris", 3}});
+            test.leaveParty(boris);
+            write(anna, boris, "after the game");
+            CHECK(messages() == Counts{{"anna", 4}, {"boris", 4}});
+            test.send(boris, makeFrom<Logout>(boris.id));
+            write(anna, boris, "to nobody"); // the player sees it without a receipt
+            CHECK(messages() == Counts{{"anna", 5}, {"boris", 4}});
+        }
+
+        SECTION("the friend sees who writes")
+        {
+            const auto type = [&](Client& client, const PlayerIdView id, const Client& to, const bool isActive) {
+                auto typing = makeFrom<FriendTyping>(id);
+                typing.set_to_player_id(to.id);
+                typing.set_active(isActive);
+                test.send(client, typing);
+            };
+            const auto typings = [&] { return counts(std::type_identity<FriendTyping>{}); };
+            type(boris, boris.id, anna, true);
+            CHECK(typings() == Counts{{"anna", 1}});
+            CHECK(received<FriendTyping>(anna).back().player_id() == boris.id);
+            CHECK(received<FriendTyping>(anna).back().active());
+            type(boris, boris.id, anna, false);
+            CHECK_FALSE(received<FriendTyping>(anna).back().active());
+            type(clara, boris.id, anna, true); // spoofed
+            type(clara, clara.id, anna, true); // a stranger
+            CHECK(typings() == Counts{{"anna", 2}});
+            startPractice(boris);
+            type(anna, anna.id, boris, true);
+            type(boris, boris.id, anna, true);
+            CHECK(typings() == Counts{{"anna", 3}, {"boris", 1}});
+        }
+
+        SECTION("the author learns that the message has come and is read, also in a game")
+        {
+            const auto acknowledge = [&](Client& client, const PlayerIdView id, const Client& to, const bool isRead) {
+                auto receipt = makeFrom<FriendReceipt>(id);
+                receipt.set_to_player_id(to.id);
+                receipt.set_message_id(42);
+                receipt.set_read(isRead);
+                test.send(client, receipt);
+            };
+            const auto receipts = [&] { return counts(std::type_identity<FriendReceipt>{}); };
+            acknowledge(boris, boris.id, anna, false);
+            CHECK(receipts() == Counts{{"anna", 1}});
+            const auto receipt = received<FriendReceipt>(anna).back();
+            CHECK(receipt.player_id() == boris.id);
+            CHECK(receipt.message_id() == 42);
+            CHECK_FALSE(receipt.read());
+            acknowledge(clara, boris.id, anna, true); // spoofed
+            acknowledge(clara, clara.id, anna, true); // a stranger
+            CHECK(receipts() == Counts{{"anna", 1}});
+            startPractice(anna);
+            acknowledge(boris, boris.id, anna, true);
+            CHECK(receipts() == Counts{{"anna", 2}});
+            CHECK(received<FriendReceipt>(anna).back().read());
+        }
+
+        SECTION("both see a reaction, and nobody else does")
+        {
+            const auto emoji = std::string{PartyReactionEmojis.front().emoji};
+            const auto react
+                = [&](Client& client, const PlayerIdView id, const Client& to, const std::string_view with) {
+                      auto reaction = makeFrom<FriendReaction>(id);
+                      reaction.set_to_player_id(to.id);
+                      reaction.set_message_id(42);
+                      reaction.set_emoji(with);
+                      reaction.set_active(true);
+                      test.send(client, reaction);
+                  };
+            const auto reactions = [&] { return counts(std::type_identity<FriendReaction>{}); };
+            react(boris, boris.id, anna, emoji);
+            CHECK(reactions() == Counts{{"anna", 1}, {"boris", 1}});
+            const auto reaction = received<FriendReaction>(anna).back();
+            CHECK(reaction.player_id() == boris.id);
+            CHECK(reaction.message_id() == 42);
+            CHECK(reaction.emoji() == emoji);
+            CHECK(reaction.active());
+            react(boris, boris.id, anna, "🙂"); // not one of the reactions
+            react(clara, boris.id, anna, emoji); // spoofed
+            react(clara, clara.id, anna, emoji); // a stranger
+            CHECK(reactions() == Counts{{"anna", 1}, {"boris", 1}});
+            startPractice(anna); // from a game too
+            react(anna, anna.id, boris, emoji);
+            CHECK(reactions() == Counts{{"anna", 2}, {"boris", 2}});
+            react(boris, boris.id, anna, emoji);
+            CHECK(reactions() == Counts{{"anna", 3}, {"boris", 3}});
+        }
     }
 
     SECTION("a friend is invited to the party")
@@ -5985,10 +6205,10 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         REQUIRE(test.tableOf("anna") == table);
         REQUIRE(test.tableOf("boris") == table);
         REQUIRE(table->kind == PartyKind::PARTY);
-        CHECK(rng::to<std::vector>(table->players | rv::keys | rv::filter([](const auto& id) {
-                  return id.starts_with("bot-");
-              }))
-              == std::vector<PlayerId>{"bot-1"});
+        CHECK(
+            rng::to<std::vector>(
+                table->players | rv::keys | rv::filter([](const auto& id) { return id.starts_with("bot-"); }))
+            == std::vector<PlayerId>{"bot-1"});
         CHECK(table->players.size() == 3);
         CHECK(friendOfAnna().party_size() == 3);
         CHECK(friendOfAnna().party_bot_count() == 1);
@@ -6053,8 +6273,10 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         test.send(boris, makeFrom<AddBot>(boris.id));
         REQUIRE(borisTable->players.size() == 2);
 
-        SECTION("invited") { test.join(anna, boris); }
-        SECTION("having asked") { askAnna(); }
+        SECTION("invited")
+        { test.join(anna, boris); }
+        SECTION("having asked")
+        { askAnna(); }
         SECTION("with two bots each")
         {
             addBot();
@@ -15683,7 +15905,6 @@ TEST_CASE("a friend watches a practice game", "[practice][spectators]")
     const auto shutdown = shutdownAtExit(test);
     const auto audience = startWatchedPractice(test);
     auto& anna = *audience.anna;
-    auto& boris = *audience.boris;
     auto& clara = *audience.clara;
     const auto practice = audience.practice;
     const auto tableId = practice->id;
@@ -15742,6 +15963,23 @@ TEST_CASE("a friend watches a practice game", "[practice][spectators]")
     CHECK(received<DealCards>(clara).empty());
     CHECK(std::size(received<PartyState>(clara)) == claraStates);
 
+    SECTION("a friend in the lobby and who watches write to each other")
+    {
+        const auto write = [&](Client& client, const Client& to) {
+            auto message = makeFrom<FriendMessage>(client.id);
+            message.set_to_player_id(to.id);
+            message.set_text("hello");
+            test.send(client, message);
+        };
+        auto& dmitri = *audience.dmitri; // a friend of clara, in the lobby
+        for (auto* client : {&clara, &dmitri}) { test.send(*client, makeFrom<FriendsRequest>(client->id)); }
+        write(clara, dmitri);
+        write(dmitri, clara);
+        CHECK(std::size(received<FriendMessage>(clara)) == 2);
+        CHECK(std::size(received<FriendMessage>(dmitri)) == 2);
+        CHECK(received<FriendMessage>(anna).empty());
+    }
+
     SECTION("the viewer follows the game and can't take part in it")
     {
         const auto progress = practiceProgress(*practice);
@@ -15787,51 +16025,6 @@ TEST_CASE("a friend watches a practice game", "[practice][spectators]")
         CHECK(turns == serialized(received<PlayerTurn>(anna), annaTurns));
     }
 
-    SECTION("the viewer and the player write messages to each other")
-    {
-        const auto message = [&](const Player::IdView from, const std::string_view text) {
-            auto result = makeFrom<PartyMessage>(from);
-            result.set_table_id(tableId);
-            result.set_text(std::string{text});
-            return result;
-        };
-        const auto texts = [](const Client& client) {
-            const auto messages = received<PartyMessage>(client);
-            return messages
-                | rv::transform([](const PartyMessage& msg) { return std::string{msg.text()}; })
-                | rng::to_vector;
-        };
-        auto fromClara = message(clara.id, "from the viewer");
-        fromClara.set_spectator_name("Mallory");
-        test.send(clara, fromClara);
-        auto fromAnna = message(anna.id, "from the player");
-        fromAnna.set_spectator_name("Mallory");
-        test.send(anna, fromAnna);
-        // in the name of the player, and from a friend who isn't watching
-        test.send(clara, message(anna.id, "forged"));
-        test.send(boris, message(boris.id, "not watching"));
-        settle();
-
-        const auto toAnna = received<PartyMessage>(anna);
-        const auto view = watchedBy(clara, tableId);
-        const auto toClara = received<PartyMessage>(view);
-        const auto expected = std::vector<std::string>{"from the viewer", "from the player"};
-        CHECK(texts(anna) == expected);
-        CHECK(texts(view) == expected);
-        for (const auto* inbox : {&toAnna, &toClara}) {
-            REQUIRE(std::size(*inbox) == 2);
-            CHECK(inbox->front().player_id() == clara.id);
-            CHECK(inbox->front().spectator_name() == clara.name);
-            CHECK(inbox->front().table_id() == tableId);
-            CHECK(inbox->back().player_id() == anna.id);
-            CHECK(inbox->back().spectator_name().empty());
-        }
-        CHECK(toAnna.front().message_id() != toAnna.back().message_id());
-        CHECK(received<PartyMessage>(clara).empty());
-        CHECK(received<PartyMessage>(boris).empty());
-        CHECK(received<SpeechBubble>(anna).empty());
-    }
-
     SECTION("watching ends")
     {
         const auto ending = GENERATE(as<std::string>{}, "leave", "player left", "unfriended", "disconnected");
@@ -15866,17 +16059,11 @@ TEST_CASE("a friend watches a practice game", "[practice][spectators]")
         if (ending != "disconnected") { CHECK(received<SpectateState>(clara).back().error().empty()); }
 
         const auto updates = std::size(received<SpectatorUpdate>(clara));
-        const auto annaMessages = std::size(received<PartyMessage>(anna));
-        auto late = makeFrom<PartyMessage>(clara.id);
-        late.set_table_id(tableId);
-        late.set_text("too late");
-        test.send(clara, late);
         if (ending != "player left") {
             practiceMove(test, anna, *practice);
             settle();
         }
         CHECK(std::size(received<SpectatorUpdate>(clara)) == updates);
-        CHECK(std::size(received<PartyMessage>(anna)) == annaMessages);
     }
 }
 
@@ -16263,6 +16450,154 @@ TEST_CASE("a viewer sees no cards of the other human player", "[practice][specta
     }
 }
 
+TEST_CASE("who watches a game writes to the friends one by one", "[practice][spectators]")
+{
+    auto test = TestServer{};
+    const auto shutdown = shutdownAtExit(test);
+    const auto knowsBoris = GENERATE(false, true);
+    CAPTURE(knowsBoris);
+    const auto game = startMixedPractice(test, knowsBoris);
+    auto& data = test.server.shared.store.data;
+    addUser(data, "dmitri");
+    addUser(data, "elena");
+    befriend(data, {"anna", "dmitri"});
+    befriend(data, {"clara", "dmitri"});
+    befriend(data, {"anna", "elena"});
+    auto& anna = *game.anna;
+    auto& boris = *game.boris;
+    auto& clara = *game.clara;
+    auto& dmitri = test.auth("dmitri", true);
+    auto& elena = test.auth("elena", true); // a friend of anna's who stays in the lobby
+    const auto everyone = {&anna, &boris, &clara, &dmitri, &elena};
+    for (auto* client : everyone) { test.send(*client, makeFrom<FriendsRequest>(client->id)); }
+    const auto tableId = game.table->id;
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    using Counts = std::map<std::string, std::size_t>;
+    const auto counts = [&]<typename Method>(std::type_identity<Method>) {
+        auto result = Counts{};
+        for (const auto* client : everyone) {
+            if (const auto count = received<Method>(*client).size(); count != 0) {
+                result.emplace(client->name, count);
+            }
+        }
+        return result;
+    };
+    const auto write = [&](Client& client, const Client& to, const std::string_view text) {
+        auto message = makeFrom<FriendMessage>(client.id);
+        message.set_to_player_id(to.id);
+        message.set_text(text);
+        test.send(client, message);
+    };
+    const auto writeToTable = [&](Client& client, const std::string_view text) {
+        auto message = makeFrom<PartyMessage>(client.id);
+        message.set_table_id(tableId);
+        message.set_text(text);
+        test.send(client, message);
+        settle();
+    };
+    const auto messages = [&] { return counts(std::type_identity<FriendMessage>{}); };
+
+    spectate(test, clara, anna, tableId);
+    spectate(test, dmitri, anna, tableId);
+    settle();
+    REQUIRE(received<SpectatorList>(anna).back().viewers_size() == 2);
+
+    SECTION("the messages")
+    {
+        write(clara, anna, "from clara");
+        CHECK(messages() == Counts{{"anna", 1}, {"clara", 1}});
+        CHECK(received<FriendMessage>(anna).back().player_id() == clara.id);
+        CHECK(received<FriendMessage>(anna).back().text() == "from clara");
+        write(anna, clara, "to clara");
+        CHECK(messages() == Counts{{"anna", 2}, {"clara", 2}});
+        CHECK(received<FriendMessage>(clara).back().text() == "to clara");
+        // the other viewer has a conversation of their own
+        write(dmitri, anna, "from dmitri");
+        write(anna, dmitri, "to dmitri");
+        CHECK(messages() == Counts{{"anna", 4}, {"clara", 2}, {"dmitri", 2}});
+        write(clara, dmitri, "between the viewers");
+        CHECK(messages() == Counts{{"anna", 4}, {"clara", 3}, {"dmitri", 3}});
+        write(anna, elena, "to the lobby");
+        write(elena, anna, "from the lobby");
+        CHECK(messages() == Counts{{"anna", 6}, {"clara", 3}, {"dmitri", 3}, {"elena", 2}});
+        write(anna, boris, "between the players");
+        CHECK(messages() == Counts{{"anna", 7}, {"boris", 1}, {"clara", 3}, {"dmitri", 3}, {"elena", 2}});
+        // the other player only when they are friends
+        const auto before = messages();
+        write(clara, boris, "to the other player");
+        CHECK((messages() == before) != knowsBoris);
+        CHECK(counts(std::type_identity<PartyMessage>{}).empty());
+    }
+
+    SECTION("nobody who watches writes to the table, or gets what is written there")
+    {
+        writeToTable(clara, "to everyone");
+        CHECK(counts(std::type_identity<PartyMessage>{}).empty());
+        const auto updates = counts(std::type_identity<SpectatorUpdate>{});
+        writeToTable(anna, "from the watched one");
+        writeToTable(boris, "from the other one");
+        auto typing = makeFrom<PartyTyping>(anna.id);
+        typing.set_table_id(tableId);
+        typing.set_active(true);
+        test.send(anna, typing);
+        auto reaction = makeFrom<PartyReaction>(anna.id);
+        reaction.set_table_id(tableId);
+        reaction.set_message_id(received<PartyMessage>(anna).back().message_id());
+        reaction.set_emoji(std::string{PartyReactionEmojis.front().emoji});
+        reaction.set_active(true);
+        test.send(anna, reaction);
+        settle();
+        CHECK(counts(std::type_identity<PartyMessage>{}) == Counts{{"anna", 2}, {"boris", 2}});
+        CHECK(counts(std::type_identity<PartyTyping>{}) == Counts{{"boris", 1}});
+        CHECK(counts(std::type_identity<PartyReaction>{}) == Counts{{"anna", 1}, {"boris", 1}});
+        CHECK(counts(std::type_identity<SpectatorUpdate>{}) == updates);
+        // a phrase is said at the table
+        auto phrase = makeFrom<SpeechBubble>(anna.id);
+        phrase.set_text("phrase");
+        test.send(anna, phrase);
+        settle();
+        CHECK(received<SpeechBubble>(watchedBy(clara, tableId)).size() == 1);
+        CHECK(received<SpeechBubble>(watchedBy(dmitri, tableId)).size() == 1);
+    }
+
+    SECTION("who types, what is read and the reactions")
+    {
+        const auto type = [&](Client& client, const Client& to) {
+            auto typing = makeFrom<FriendTyping>(client.id);
+            typing.set_to_player_id(to.id);
+            typing.set_active(true);
+            test.send(client, typing);
+        };
+        type(clara, anna);
+        CHECK(counts(std::type_identity<FriendTyping>{}) == Counts{{"anna", 1}});
+        type(anna, dmitri);
+        CHECK(counts(std::type_identity<FriendTyping>{}) == Counts{{"anna", 1}, {"dmitri", 1}});
+        type(elena, anna);
+        CHECK(counts(std::type_identity<FriendTyping>{}) == Counts{{"anna", 2}, {"dmitri", 1}});
+
+        auto receipt = makeFrom<FriendReceipt>(anna.id);
+        receipt.set_to_player_id(clara.id);
+        receipt.set_message_id(42);
+        receipt.set_read(true);
+        test.send(anna, receipt);
+        CHECK(counts(std::type_identity<FriendReceipt>{}) == Counts{{"clara", 1}});
+
+        const auto react = [&](Client& client, const Client& to) {
+            auto reaction = makeFrom<FriendReaction>(client.id);
+            reaction.set_to_player_id(to.id);
+            reaction.set_message_id(42);
+            reaction.set_emoji(std::string{PartyReactionEmojis.front().emoji});
+            reaction.set_active(true);
+            test.send(client, reaction);
+        };
+        react(clara, anna);
+        CHECK(counts(std::type_identity<FriendReaction>{}) == Counts{{"anna", 1}, {"clara", 1}});
+        react(anna, clara);
+        CHECK(counts(std::type_identity<FriendReaction>{}) == Counts{{"anna", 2}, {"clara", 2}});
+    }
+}
+
 TEST_CASE("a viewer stops watching when unfriending the watched player", "[practice][spectators][spectator-hands]")
 {
     auto test = TestServer{};
@@ -16292,10 +16627,9 @@ TEST_CASE("a viewer stops watching when unfriending the watched player", "[pract
     CHECK(received<SpectateState>(clara).back().error().empty());
 
     const auto updates = std::size(received<SpectatorUpdate>(clara));
-    auto message = makeFrom<PartyMessage>(anna.id);
-    message.set_table_id(tableId);
-    message.set_text("still there?");
-    test.send(anna, message);
+    auto phrase = makeFrom<SpeechBubble>(anna.id);
+    phrase.set_text("still there?");
+    test.send(anna, phrase);
     test.run(test.server.deals.on_empty());
     CHECK(std::size(received<SpectatorUpdate>(clara)) == updates);
     requireRefused(test, clara, anna, tableId);

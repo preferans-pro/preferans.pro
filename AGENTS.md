@@ -386,6 +386,19 @@ The latest session of a player holds the seat, and their other connection is clo
 player whose connection is gone keeps the seat for `reconnectTimeout` (3 minutes), not counting time while the game
 is paused; after that the game ends for everyone.
 
+**Chat.** The players of a party write to each other in the lobby too; those of a match are strangers, and the server
+takes their `PartyMessage` only once the game has started (`arePartyMessagesOpen`; also after it, for the results). Who
+watches a game neither writes to its party nor gets its messages (`toSpectatorView`); the phrases they do get. A player
+also has a conversation with each friend: a `FriendMessage` goes to one mutual friend who is online and to nobody else
+(`SharedState::messageFriend`), wherever the two are: in the lobby, in a game (at one table too) or watching one. There
+is no conversation with all the friends: they may be strangers to each other, and would see half of what is said. Both
+kinds have typing, receipts and reactions (`FriendTyping`, `FriendReceipt`, `FriendReaction`). The server only relays
+those of the friends and keeps nothing of them. The client keeps the conversations with the friends
+(`ChatWindow::friends`) until the player logs out, apart from the one of the party, which goes with the table. The
+window has one row of what it can show (`drawConversations`): the messages of the party ("Table" in a game), the phrases
+in a game, and the friends, who turn pages when they don't fit; those who watch the player's game come first among them,
+and for who watches one the watched friend.
+
 **Policies.** Voice signals are relayed only between two players who both have a subscription (`handleAudioSignal`).
 Every login is a session (`logins`) and every change of an account or of the server is an event (`events`); the
 server writes them and never reads them, and no IP address is kept. The rules for names and passwords are in

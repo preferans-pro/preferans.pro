@@ -1417,7 +1417,13 @@ struct ChatWindow {
     static constexpr auto TypingIdle = 3.0;
     static constexpr auto TypingExpiry = 5.0; // also clear a peer whose stop never arrived
 
-    enum class Mode { Party, Table };
+    // The window shows one of the conversations: of the party (in a game named after the table), or with a friend,
+    // which only the two of them see. In a game it has the phrases too.
+    enum class Mode { Party, Phrases, Friend };
+    struct Destination {
+        Mode mode = Mode::Party;
+        PlayerId friendId; // of `Mode::Friend`
+    };
     enum class Receipt { None, Delivered, Read };
 
     struct Placement {
@@ -1438,16 +1444,17 @@ struct ChatWindow {
     std::uint64_t tableId{};
     bool isVisible{};
     Mode mode = Mode::Party;
+    PlayerId friendId; // whom `Mode::Friend` shows
     // Each destination has its own draft so changing modes cannot send a draft to the wrong place.
     TextField partyInput;
     TextField tableInput;
+    TextField friendInput; // to `friendId`: the drafts to the other friends are in their conversations
+    std::size_t conversationPage{}; // of the friends, when they don't fit in the row
+    bool revealsConversation{}; // the page is the one of the conversation that is shown
     double typingUntil{};
     double refreshTypingAt{};
-    std::map<PlayerId, double> typingPeers; // expires at
+    Destination typingTo; // who is told of `typingUntil`
     bool sendPressed{};
-    bool unread{};
-    TextScroll view;
-    bool atBottom = true;
 
     struct Reactor {
         PlayerId id;
@@ -1499,17 +1506,51 @@ struct ChatWindow {
         std::size_t emoji{}; // of a badge or of the panel
         auto operator==(const ReactionTarget&) const -> bool = default;
     };
-    ReactionTarget pressedReaction;
     // The reactions to pick from, open for one message at a time.
     struct ReactionPanel {
         std::uint64_t messageId{}; // 0: closed
         double openedAt{};
     };
-    ReactionPanel reactionPanel;
-    std::deque<Entry> history;
-    std::array<PlayerId, MaxPlayers - 1> nameColorOwners;
-    float height{};
-    float layoutWidth{};
+    struct TypingPeer {
+        PlayerName name;
+        double expiresAt{};
+    };
+    // The messages of a conversation, and how they are shown
+    struct History {
+        std::deque<Entry> entries;
+        std::map<PlayerId, TypingPeer> typingPeers;
+        bool unread{};
+        TextScroll view;
+        bool atBottom = true;
+        ReactionTarget pressedReaction;
+        ReactionPanel reactionPanel;
+        std::array<PlayerId, MaxPlayers - 1> nameColorOwners;
+        float height{};
+        float layoutWidth{};
+
+        auto cancelPress() -> void
+        {
+            view.drag = TextScroll::Drag::None;
+            pressedReaction = {};
+            reactionPanel = {};
+            for (auto& entry : entries) { entry.heart = {}; }
+        }
+
+        auto refreshNameColors() -> void;
+        [[nodiscard]] auto nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>;
+        auto append(
+            std::uint64_t messageId, std::uint64_t firstKept, const PlayerId& sender, PlayerName name, std::string text)
+            -> void;
+        auto setReaction(std::uint64_t messageId, std::size_t emoji, bool active, const Reactor& reactor) -> void;
+        auto setReceipt(std::uint64_t messageId, bool isRead) -> void;
+        auto layoutFor(float boxWidth) -> void;
+    };
+    struct Conversation {
+        History history;
+        std::string draft;
+    };
+    History party;
+    std::map<PlayerId, Conversation> friends; // kept until the player logs out
 
     struct TableMessage {
         std::string text;
@@ -1537,10 +1578,42 @@ struct ChatWindow {
     auto cancelPress() -> void
     {
         sendPressed = false;
-        view.drag = TextScroll::Drag::None;
-        pressedReaction = {};
-        reactionPanel = {};
-        for (auto& entry : history) { entry.heart = {}; }
+        party.cancelPress();
+        for (auto& conversation : friends | rv::values) { conversation.history.cancelPress(); }
+    }
+
+    [[nodiscard]] auto inputOf(const Mode of) -> TextField&
+    { return of == Mode::Party ? partyInput : of == Mode::Phrases ? tableInput : friendInput; }
+
+    [[nodiscard]] auto shownHistory() -> History&
+    { return mode == Mode::Friend ? friends[friendId].history : party; }
+
+    auto selectFriend(const PlayerId& id) -> void
+    {
+        if (id == friendId) { return; }
+        if (not friendId.empty()) { friends[friendId].draft = friendInput.text; }
+        friendId = id;
+        friendInput.set(friends[friendId].draft);
+    }
+
+    auto clearTypingPeers() -> void
+    {
+        party.typingPeers.clear();
+        for (auto& conversation : friends | rv::values) { conversation.history.typingPeers.clear(); }
+    }
+
+    // The player has turned the text chat off
+    auto clearUnread() -> void
+    {
+        party.unread = false;
+        partyInput.wipe();
+        friendInput.wipe();
+        for (auto& conversation : friends | rv::values) {
+            conversation.history.unread = false;
+            conversation.draft.clear();
+        }
+        clearTypingPeers();
+        clearTableMessages();
     }
 
     auto hide() -> void
@@ -1556,11 +1629,27 @@ struct ChatWindow {
         tableSendAfter = sendAfter;
     }
 
-    auto refreshNameColors() -> void;
-    [[nodiscard]] auto nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>;
-    auto append(std::uint64_t messageId, const PlayerId& sender, PlayerName name, std::string text) -> void;
-    auto setReaction(std::uint64_t messageId, std::size_t emoji, bool active, const Player& player) -> void;
-    auto layoutFor(float boxWidth) -> void;
+    // What is of the table goes with it. The conversations with the friends aren't, and a window that shows one stays.
+    auto resetTable() -> void
+    {
+        auto next = ChatWindow{};
+        next.tableSendAfter = tableSendAfter;
+        next.friends = std::move(friends);
+        next.friendId = std::move(friendId);
+        next.friendInput = std::move(friendInput);
+        if (typingTo.mode == Mode::Friend) {
+            next.typingUntil = typingUntil;
+            next.refreshTypingAt = refreshTypingAt;
+            next.typingTo = std::move(typingTo);
+        }
+        if (mode == Mode::Friend) {
+            next.isVisible = isVisible;
+            next.mode = mode;
+            next.lobby = lobby;
+            next.revealsConversation = true;
+        }
+        *this = std::move(next);
+    }
 };
 
 // The server has asked a user who hasn't accepted the terms of use to accept them before they are logged in, and has
@@ -3202,20 +3291,65 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
     return spectators.entries;
 }
 
-[[nodiscard]] auto isTableSpectator(const PlayerId& playerId) -> bool
-{ return rng::contains(tableSpectators(), playerId, &Spectators::Entry::id); }
-
+// The players of a party write to each other in the lobby too. Those of a match are strangers: they do it only once its
+// game has started. Who watches a game gets none of it, and writes to the friends one by one (`friendsInChat`).
 [[nodiscard]] auto partyMessagesAvailable() -> bool
 {
     return ctx().isLoggedIn
         and ctx().settingsMenu.textChat
         and ctx().chat.tableId != 0
-        and (hasOtherHuman() or isSpectating() or not std::empty(tableSpectators()));
+        and (ctx().isGameStarted or ctx().partyKind == PartyKind::PARTY)
+        and not isSpectating()
+        and hasOtherHuman();
 }
 
-// Who watches only writes messages: the players react to them and see who types and who has read what
-[[nodiscard]] auto partyReactionsAvailable() -> bool
-{ return partyMessagesAvailable() and not isSpectating(); }
+// The player has a conversation with each friend, in the lobby and in a game
+[[nodiscard]] auto friendMessagesOffered() -> bool
+{ return ctx().isLoggedIn and ctx().settingsMenu.textChat; }
+
+[[nodiscard]] auto findFriend(const PlayerId& id) -> const FriendEntry*
+{
+    const auto& friends = ctx().friendsPanel.friends;
+    const auto it = rng::find(friends, id, &FriendEntry::id);
+    return it != std::end(friends) ? &*it : nullptr;
+}
+
+// The friends whose conversations the chat shows: who is online, who has written or got something, and the one shown.
+// Those who watch the player's game come first, or for who watches one the watched friend.
+[[nodiscard]] auto friendsInChat() -> std::vector<const FriendEntry*>
+{
+    auto result = std::vector<const FriendEntry*>{};
+    if (not friendMessagesOffered()) { return result; }
+    const auto& chat = ctx().chat;
+    for (const auto& f : ctx().friendsPanel.friends) {
+        const auto it = chat.friends.find(f.id);
+        const auto hasMessages = it != std::end(chat.friends) and not it->second.history.entries.empty();
+        const auto isShown = chat.isVisible and chat.mode == ChatWindow::Mode::Friend and chat.friendId == f.id;
+        if (f.isOnline() or hasMessages or isShown) { result.push_back(&f); }
+    }
+    rng::stable_partition(result, [](const FriendEntry* f) {
+        return isSpectating() ? f->id == ctx().spectating.friendId
+                              : rng::contains(tableSpectators(), f->id, &Spectators::Entry::id);
+    });
+    return result;
+}
+
+[[nodiscard]] auto isUnread(const FriendEntry& f) -> bool
+{
+    const auto it = ctx().chat.friends.find(f.id);
+    return it != std::end(ctx().chat.friends) and it->second.history.unread;
+}
+
+[[nodiscard]] auto canWriteTo(const FriendEntry* f) -> bool
+{ return friendMessagesOffered() and f != nullptr and f->isOnline(); }
+
+// Whether the messages come with the rest: the reactions, who types and who has read what
+[[nodiscard]] auto reactionsAvailable(const ChatWindow::Mode mode) -> bool
+{
+    if (mode != ChatWindow::Mode::Friend) { return partyMessagesAvailable(); }
+    const auto* const f = findFriend(ctx().chat.friendId);
+    return canWriteTo(f);
+}
 
 [[nodiscard]] auto isDecisionOddsActive() -> bool
 {
@@ -5863,10 +5997,20 @@ auto sendSpeechBubble(const std::string& text) -> bool
 
 auto sendPartyMessage(const std::string& text) -> bool
 {
-    if (not partyMessagesAvailable() or ctx().spectating.hasEnded) { return false; }
+    if (not partyMessagesAvailable()) { return false; }
     auto message = PartyMessage{};
     message.set_player_id(ctx().myPlayerId);
     message.set_table_id(ctx().chat.tableId);
+    message.set_text(text);
+    return sendMessage(ctx().ws, makeMessage(message));
+}
+
+auto sendFriendMessage(const std::string& text) -> bool
+{
+    if (not canWriteTo(findFriend(ctx().chat.friendId))) { return false; }
+    auto message = FriendMessage{};
+    message.set_player_id(ctx().myPlayerId);
+    message.set_to_player_id(ctx().chat.friendId);
     message.set_text(text);
     return sendMessage(ctx().ws, makeMessage(message));
 }
@@ -5876,8 +6020,15 @@ auto sendPartyMessage(const std::string& text) -> bool
     return EM_ASM_INT({ return !document.hidden && document.hasFocus() ? 1 : 0; }) != 0;
 }
 
-auto sendPartyTyping(const bool active) -> bool
+auto sendTyping(const ChatWindow::Destination& to, const bool active) -> bool
 {
+    if (to.mode == ChatWindow::Mode::Friend) {
+        auto typing = FriendTyping{};
+        typing.set_player_id(ctx().myPlayerId);
+        typing.set_to_player_id(to.friendId);
+        typing.set_active(active);
+        return sendMessage(ctx().ws, makeMessage(typing));
+    }
     auto typing = PartyTyping{};
     typing.set_player_id(ctx().myPlayerId);
     typing.set_table_id(ctx().chat.tableId);
@@ -5885,54 +6036,73 @@ auto sendPartyTyping(const bool active) -> bool
     return sendMessage(ctx().ws, makeMessage(typing));
 }
 
-auto stopPartyTyping() -> void
+auto stopTyping() -> void
 {
     auto& chat = ctx().chat;
     if (chat.typingUntil == 0.0) { return; }
     chat.typingUntil = 0.0;
-    if (ctx().isSessionReady and ctx().ws) { sendPartyTyping(false); }
+    if (ctx().isSessionReady and ctx().ws) { sendTyping(chat.typingTo, false); }
 }
 
 // Only an edit starts or refreshes the indicator. A draft can stay in the composer indefinitely.
-auto notePartyEdit(const double now) -> void
+auto noteEdit(const double now) -> void
 {
     auto& chat = ctx().chat;
-    if (not partyReactionsAvailable()
+    const auto isFriendAway = chat.mode == ChatWindow::Mode::Friend and not canWriteTo(findFriend(chat.friendId));
+    if (isFriendAway
+        or not reactionsAvailable(chat.mode)
         or not ctx().isSessionReady
         or not lobbyActionAvailable()
-        or not isValidPartyMessage(chat.partyInput.text)
+        or not isValidPartyMessage(chat.inputOf(chat.mode).text)
         or not pageFocused()) {
-        stopPartyTyping();
+        stopTyping();
         return;
     }
     if (chat.typingUntil == 0.0 or now >= chat.refreshTypingAt) {
-        if (not sendPartyTyping(true)) { return; }
+        auto to = ChatWindow::Destination{.mode = chat.mode, .friendId = chat.friendId};
+        if (not sendTyping(to, true)) { return; }
+        chat.typingTo = std::move(to);
         chat.refreshTypingAt = now + ChatWindow::TypingRefresh;
     }
     chat.typingUntil = now + ChatWindow::TypingIdle;
 }
 
-auto sendPartyReceipt(ChatWindow::Entry& entry, const bool read) -> void
+auto sendReceipt(const ChatWindow::Mode mode, ChatWindow::Entry& entry, const bool read) -> void
 {
-    auto receipt = PartyReceipt{};
-    receipt.set_player_id(ctx().myPlayerId);
-    receipt.set_table_id(ctx().chat.tableId);
-    receipt.set_message_id(entry.messageId);
-    receipt.set_read(read);
-    if (sendMessage(ctx().ws, makeMessage(receipt))) {
+    const auto send = [&](auto receipt) {
+        receipt.set_player_id(ctx().myPlayerId);
+        receipt.set_message_id(entry.messageId);
+        receipt.set_read(read);
+        return sendMessage(ctx().ws, makeMessage(receipt));
+    };
+    auto toFriend = FriendReceipt{};
+    toFriend.set_to_player_id(entry.sender);
+    auto toParty = PartyReceipt{};
+    toParty.set_table_id(ctx().chat.tableId);
+    if (mode == ChatWindow::Mode::Friend ? send(std::move(toFriend)) : send(std::move(toParty))) {
         entry.receipt = read ? ChatWindow::Receipt::Read : ChatWindow::Receipt::Delivered;
     }
 }
 
-auto sendPartyReaction(const std::uint64_t messageId, const std::size_t emoji, const bool active) -> void
+auto sendReaction(
+    const ChatWindow::Mode mode, const std::uint64_t messageId, const std::size_t emoji, const bool active) -> void
 {
-    auto reaction = PartyReaction{};
-    reaction.set_player_id(ctx().myPlayerId);
-    reaction.set_table_id(ctx().chat.tableId);
-    reaction.set_message_id(messageId);
-    reaction.set_emoji(std::string{PartyReactionEmojis[emoji].emoji});
-    reaction.set_active(active);
-    sendMessage(ctx().ws, makeMessage(reaction));
+    const auto send = [&](auto reaction) {
+        reaction.set_player_id(ctx().myPlayerId);
+        reaction.set_message_id(messageId);
+        reaction.set_emoji(std::string{PartyReactionEmojis[emoji].emoji});
+        reaction.set_active(active);
+        sendMessage(ctx().ws, makeMessage(reaction));
+    };
+    if (mode == ChatWindow::Mode::Friend) {
+        auto toFriend = FriendReaction{};
+        toFriend.set_to_player_id(ctx().chat.friendId);
+        send(std::move(toFriend));
+        return;
+    }
+    auto toParty = PartyReaction{};
+    toParty.set_table_id(ctx().chat.tableId);
+    send(std::move(toParty));
 }
 
 auto sendAudioSignal(const std::string& toPlayerId, const std::string& kind, const std::string& data) -> void
@@ -6028,7 +6198,7 @@ auto setPlayerConnection(Player& player, const auto& state) -> void
 auto setParty(const auto& response) -> void
 {
     if (ctx().chat.tableId != response.table_id()) {
-        ctx().chat.reset();
+        ctx().chat.resetTable();
         ctx().chat.tableId = response.table_id();
     }
     ctx().players.clear();
@@ -6051,7 +6221,7 @@ auto setParty(const auto& response) -> void
         }
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
-    ctx().chat.refreshNameColors();
+    ctx().chat.party.refreshNameColors();
     ctx().partyKind = response.kind();
     if (not isPractice()) { ctx().spectators = {}; }
     ctx().isDecisionOddsEnabled = false;
@@ -6726,7 +6896,7 @@ auto handlePlayerConnectionChanged(const Message& msg) -> void
     if (not change) { return; }
     if (const auto it = ctx().players.find(PlayerId{change->player_id()}); it != ctx().players.end()) {
         setPlayerConnection(it->second, *change);
-        if (it->second.disconnected) { ctx().chat.typingPeers.erase(it->first); }
+        if (it->second.disconnected) { ctx().chat.party.typingPeers.erase(it->first); }
     }
 }
 
@@ -6763,7 +6933,7 @@ auto handlePlayerJoined(const Message& msg) -> void
     } else {
         ctx().players.insert_or_assign(std::move(playerId), std::move(player));
     }
-    ctx().chat.refreshNameColors();
+    ctx().chat.party.refreshNameColors();
     if (not ctx().isGameStarted and ctx().partyKind == PartyKind::PARTY) {
         ctx().readyCheckPopUp.isVisible = false;
         resetReadyCheck();
@@ -6773,15 +6943,6 @@ auto handlePlayerJoined(const Message& msg) -> void
         ctx().startGameButton.isVisible = true;
     }
     syncAudioPeers();
-}
-
-// Nobody is left to write to
-auto closeUnavailablePartyMessages() -> void
-{
-    if (hasOtherHuman() or isSpectating() or not std::empty(tableSpectators())) { return; }
-    auto& chat = ctx().chat;
-    if (chat.mode == ChatWindow::Mode::Party) { chat.hide(); }
-    chat.partyInput.wipe();
 }
 
 auto handlePlayerLeft(const Message& msg) -> void
@@ -6795,7 +6956,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     // The one who left a game is told so too (with what it costs them), and their next table tells them the rest
     if (playerId == ctx().myPlayerId) {
         ctx().sound.withoutTableSounds();
-        ctx().chat.reset();
+        ctx().chat.resetTable();
         if (isPractice()) { return; }
         ctx().gameOverWindow
             = {.isVisible = true,
@@ -6808,7 +6969,7 @@ auto handlePlayerLeft(const Message& msg) -> void
         return;
     }
     // Keep all three seats for the results, but only a departure before DealFinished is an abandonment.
-    ctx().chat.typingPeers.erase(playerId);
+    ctx().chat.party.typingPeers.erase(playerId);
     const auto keepsSeatForResults = ctx().isGameStarted and ctx().players.contains(playerId);
     if (keepsSeatForResults and not ctx().isGameOver) {
         ctx().gameOverWindow
@@ -6834,7 +6995,7 @@ auto handlePlayerLeft(const Message& msg) -> void
         ctx().players.erase(playerId);
         std::erase(ctx().tableOrder, playerId);
     }
-    closeUnavailablePartyMessages();
+    if (not hasOtherHuman()) { ctx().chat.partyInput.wipe(); } // nobody is left to write to
     // ask again when enough players remain
     ctx().startGameButton.isVisible
         = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY and not ctx().isGameStarted;
@@ -7472,8 +7633,8 @@ auto handleSpectatorList(const Message& msg) -> void
     for (const auto& viewer : list->viewers()) {
         spectators.entries.push_back({.id = PlayerId{viewer.player_id()}, .name = PlayerName{viewer.player_name()}});
     }
+    ctx().chat.revealsConversation = true; // they come first in the row (`friendsInChat`), which moves the others
     PREF_D("tableId: {}, spectators: {}", spectators.tableId, std::size(spectators.entries));
-    closeUnavailablePartyMessages();
 }
 
 // While the player watches a friend, their own party isn't on the screen: what the server tells about it is kept for
@@ -8470,6 +8631,19 @@ auto handleDealFinished(const Message& msg) -> void
     if (isPractice() and ctx().scoreboard.isVisible) { sendUserGamesRequest(); }
 }
 
+// A message has come: it is read at once when the player looks at the end of its conversation
+auto noteUnread(ChatWindow::History& history) -> void
+{
+    auto& chat = ctx().chat;
+    history.unread = history.unread
+        or not(chat.isVisible
+               and chat.mode != ChatWindow::Mode::Phrases
+               and &chat.shownHistory() == &history
+               and history.atBottom
+               and hasKeyboard(WindowId::Chat)
+               and pageFocused());
+}
+
 auto handlePartyMessage(const Message& msg) -> void
 {
     const auto message = makeMethod<PartyMessage>(msg);
@@ -8479,32 +8653,61 @@ auto handlePartyMessage(const Message& msg) -> void
         or messages.tableId == 0
         or message->table_id() != messages.tableId
         or message->message_id() == 0
-        or (not messages.history.empty() and message->message_id() <= messages.history.back().messageId)
+        or (not messages.party.entries.empty() and message->message_id() <= messages.party.entries.back().messageId)
         or not isValidPartyMessage(message->text())) {
         return;
     }
     const auto id = PlayerId{message->player_id()};
     const auto mine = id == ctx().myPlayerId;
-    // Someone who watches isn't among the players, and may be gone already: the server tells their name.
-    auto name = PlayerName{message->spectator_name()};
-    if (not mine and std::empty(name)) {
+    auto name = PlayerName{};
+    if (not mine) {
         if (not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
         name = ctx().player(id).name;
     }
-    messages.append(message->message_id(), id, std::move(name), std::string{message->text()});
+    // Messages may have been skipped while text chat was off. Match the server's reaction window even then.
+    const auto firstKept = std::max<std::uint64_t>(message->message_id(), MaxPartyHistory) - MaxPartyHistory + 1;
+    messages.party.append(message->message_id(), firstKept, id, std::move(name), std::string{message->text()});
     if (mine) {
-        messages.atBottom = true;
+        messages.party.atBottom = true;
     } else {
-        messages.typingPeers.erase(id);
-        if (partyReactionsAvailable()) { sendPartyReceipt(messages.history.back(), false); }
-        messages.unread = messages.unread
-            or not(messages.isVisible
-                   and messages.mode == ChatWindow::Mode::Party
-                   and messages.atBottom
-                   and hasKeyboard(WindowId::Chat)
-                   and pageFocused());
-        playSound(UiSound::Send);
+        messages.party.typingPeers.erase(id);
+        if (partyMessagesAvailable()) { sendReceipt(ChatWindow::Mode::Party, messages.party.entries.back(), false); }
+        noteUnread(messages.party);
+        // one of who looks at the results of a match still, while the player has left them
+        if (partyMessagesAvailable()) { playSound(UiSound::Send); }
     }
+}
+
+auto handleFriendMessage(const Message& msg) -> void
+{
+    const auto message = makeMethod<FriendMessage>(msg);
+    if (not ctx().isLoggedIn
+        or not ctx().settingsMenu.textChat
+        or not message
+        or message->message_id() == 0
+        or not isValidPartyMessage(message->text())) {
+        return;
+    }
+    const auto from = PlayerId{message->player_id()};
+    const auto mine = from == ctx().myPlayerId;
+    const auto friendId = mine ? PlayerId{message->to_player_id()} : from;
+    const auto* const f = findFriend(friendId);
+    if (f == nullptr) { return; } // a friend no more
+    auto& history = ctx().chat.friends[friendId].history;
+    history.append(
+        message->message_id(),
+        0, // the IDs are of all the players: they don't tell how old a message is
+        from,
+        mine ? PlayerName{} : f->name,
+        std::string{message->text()});
+    if (mine) {
+        history.atBottom = true;
+        return;
+    }
+    history.typingPeers.erase(from);
+    sendReceipt(ChatWindow::Mode::Friend, history.entries.back(), false);
+    noteUnread(history);
+    if (friendMessagesOffered()) { playSound(UiSound::Send); }
 }
 
 auto handlePartyTyping(const Message& msg) -> void
@@ -8515,9 +8718,25 @@ auto handlePartyTyping(const Message& msg) -> void
     const auto id = PlayerId{typing->player_id()};
     if (id == ctx().myPlayerId or not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
     if (typing->active() and not ctx().player(id).disconnected) {
-        chat.typingPeers[id] = ctx().window.GetTime() + ChatWindow::TypingExpiry;
+        chat.party.typingPeers[id]
+            = {.name = ctx().player(id).name, .expiresAt = ctx().window.GetTime() + ChatWindow::TypingExpiry};
     } else {
-        chat.typingPeers.erase(id);
+        chat.party.typingPeers.erase(id);
+    }
+}
+
+auto handleFriendTyping(const Message& msg) -> void
+{
+    const auto typing = makeMethod<FriendTyping>(msg);
+    if (not typing or not friendMessagesOffered()) { return; }
+    const auto id = PlayerId{typing->player_id()};
+    const auto* const f = findFriend(id);
+    if (f == nullptr) { return; }
+    auto& peers = ctx().chat.friends[id].history.typingPeers;
+    if (typing->active()) {
+        peers[id] = {.name = f->name, .expiresAt = ctx().window.GetTime() + ChatWindow::TypingExpiry};
+    } else {
+        peers.erase(id);
     }
 }
 
@@ -8526,11 +8745,17 @@ auto handlePartyReceipt(const Message& msg) -> void
     const auto receipt = makeMethod<PartyReceipt>(msg);
     auto& chat = ctx().chat;
     if (not receipt or receipt->table_id() != chat.tableId or receipt->player_id() != ctx().myPlayerId) { return; }
-    const auto entry = rng::find(chat.history, receipt->message_id(), &ChatWindow::Entry::messageId);
-    if (entry == chat.history.end() or not entry->name.empty() or entry->receipt == ChatWindow::Receipt::Read) {
-        return;
+    chat.party.setReceipt(receipt->message_id(), receipt->read());
+}
+
+auto handleFriendReceipt(const Message& msg) -> void
+{
+    const auto receipt = makeMethod<FriendReceipt>(msg);
+    if (not receipt) { return; }
+    auto& friends = ctx().chat.friends;
+    if (const auto it = friends.find(PlayerId{receipt->player_id()}); it != std::end(friends)) {
+        it->second.history.setReceipt(receipt->message_id(), receipt->read());
     }
-    entry->receipt = receipt->read() ? ChatWindow::Receipt::Read : ChatWindow::Receipt::Delivered;
 }
 
 auto handlePartyReaction(const Message& msg) -> void
@@ -8546,7 +8771,27 @@ auto handlePartyReaction(const Message& msg) -> void
     const auto emoji = partyReactionIndex(reaction->emoji());
     const auto id = PlayerId{reaction->player_id()};
     if (not emoji or not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
-    chat.setReaction(reaction->message_id(), *emoji, reaction->active(), ctx().player(id));
+    chat.party.setReaction(
+        reaction->message_id(), *emoji, reaction->active(), {.id = id, .name = ctx().player(id).name});
+}
+
+auto handleFriendReaction(const Message& msg) -> void
+{
+    const auto reaction = makeMethod<FriendReaction>(msg);
+    if (not ctx().settingsMenu.textChat or not reaction) { return; }
+    const auto emoji = partyReactionIndex(reaction->emoji());
+    const auto from = PlayerId{reaction->player_id()};
+    const auto mine = from == ctx().myPlayerId;
+    const auto friendId = mine ? PlayerId{reaction->to_player_id()} : from;
+    const auto* const f = findFriend(friendId);
+    auto& friends = ctx().chat.friends;
+    const auto it = friends.find(friendId);
+    if (not emoji or f == nullptr or it == std::end(friends)) { return; }
+    it->second.history.setReaction(
+        reaction->message_id(),
+        *emoji,
+        reaction->active(),
+        {.id = from, .name = mine ? ctx().myPlayer().name : f->name});
 }
 
 auto handleSpeechBubble(const Message& msg) -> void
@@ -8816,7 +9061,11 @@ auto updateWindowSize() -> void
     PREF_X(Forehand) \
     PREF_X(FriendRequestResponse) \
     PREF_X(Friends) \
+    PREF_X(FriendMessage) \
+    PREF_X(FriendReaction) \
+    PREF_X(FriendReceipt) \
     PREF_X(FriendsRequest) \
+    PREF_X(FriendTyping) \
     PREF_X(GamePauseState) \
     PREF_X(GameState) \
     PREF_X(HowToPlay) \
@@ -9107,8 +9356,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     ctx().ws = 0;
     if (ctx().isReloading) { return EM_TRUE; }
     ctx().isSessionReady = false;
-    stopPartyTyping();
-    ctx().chat.typingPeers.clear();
+    stopTyping();
+    ctx().chat.clearTypingPeers();
     teardownAudioEngine();
     ctx().lobbyAction = Context::LobbyAction::None;
     ctx().practiceReplay = {};
@@ -14266,8 +14515,9 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto showsRemoval = not isInViewerParty and not isPending;
                 if (showsRemoval) { drawRemoveFriendButton(secondButton, rowFill, f.id, now, isHovered); }
                 // Left of the removal, whose place stays free while an invitation waits: the eye never moves.
-                // Only who has no party watches.
-                const auto canSpectate = f.canSpectate and isOnline and isSoloParty and not isInViewerParty;
+                // Only who has no party watches, not even one with bots.
+                const auto canSpectate
+                    = f.canSpectate and isOnline and isSoloParty and ctx().livePartySize() == 1 and not isInViewerParty;
                 const auto hasEyeSlot = canSpectate or panel.spectateMotion.contains(f.id);
                 const auto eyeButton = r::Rectangle{secondButton.x - buttonGap - buttonS, button.y, buttonS, buttonS};
                 const auto eye = canSpectate ? std::optional{eyeButton} : std::nullopt;
@@ -14287,9 +14537,8 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     const auto friendMax = f.partyBotCount > 0 ? MinPlayers : MaxPlayers;
                     // the second bot of the friend gives up its place
                     const auto canJoin = f.partySize < static_cast<int>(friendMax) or f.partyBotCount > 1;
-                    const auto canSend = isReachable
-                        and action.kind == newKind
-                        and (asksToJoin ? isSolo and canJoin : canInvite);
+                    const auto canSend
+                        = isReachable and action.kind == newKind and (asksToJoin ? isSolo and canJoin : canInvite);
                     const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
                     const auto rowArea = r::Rectangle{bounds.x, rowTop, rowHitRight - bounds.x, rowH};
                     const auto removal = showsRemoval ? std::optional{secondButton} : std::nullopt;
@@ -17602,6 +17851,8 @@ inline constexpr auto ToolbarIconCodepoints = codepoints(
     ExitFullScreenIcon,
     PartyMessagesIcon,
     SendMessageIcon,
+    PartyIcon,
+    PhrasesIcon,
     ScoreboardIcon,
     LadderIcon,
     StatIcon,
@@ -18292,10 +18543,10 @@ inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
 { return tableMessagesOffered() and not isDealer(ctx().myPlayerId); }
 
 [[nodiscard]] auto chatButtonVisible() -> bool
-{ return partyMessagesAvailable() or tableMessagesOffered(); }
+{ return partyMessagesAvailable() or tableMessagesOffered() or friendMessagesOffered(); }
 
 [[nodiscard]] auto isChatShown() -> bool
-{ return ctx().chat.isVisible and (partyMessagesAvailable() or tableMessagesAvailable()); }
+{ return ctx().chat.isVisible and (partyMessagesAvailable() or tableMessagesAvailable() or friendMessagesOffered()); }
 
 [[nodiscard]] auto communicationButtons() -> int
 { return (voiceAvailable() ? VoiceToolbarButtons : 0) + (chatButtonVisible() ? 1 : 0); }
@@ -18530,38 +18781,89 @@ inline constexpr auto ScoreSheetToolbarIndex = 3;
 auto drawScoreSheetButton() -> void
 { drawMenuButton(ctx().scoreSheet, ScoreSheetToolbarIndex, ScoreSheetIcon, GameText::ToolbarScoreSheet); }
 
-auto setChatMode(const ChatWindow::Mode mode) -> void
+auto showChat(const ChatWindow::Destination& to) -> void
 {
+    using enum ChatWindow::Mode;
     auto& chat = ctx().chat;
-    if (chat.mode == mode) { return; }
+    chat.revealsConversation = true;
+    if (chat.mode == to.mode and (to.mode != Friend or chat.friendId == to.friendId)) { return; }
+    stopTyping();
     auto& keys = ctx().keyInputs;
-    const auto& oldInput = chat.mode == ChatWindow::Mode::Party ? chat.partyInput : chat.tableInput;
+    const auto& oldInput = chat.inputOf(chat.mode);
     // In particular, Enter queued for the old composer must not send through the new one.
     if (keys.wasFocused == &oldInput or keys.pendingTouch.field == &oldInput) {
         clearKeyInputQueue(keys.queue);
         keys.pendingTouch = {};
     }
-    chat.mode = mode;
+    chat.mode = to.mode;
+    if (to.mode == Friend) {
+        chat.selectFriend(to.friendId);
+        chat.shownHistory().atBottom = true;
+    }
     chat.resetPhraseSelection();
     chat.cancelPress();
+}
+
+// What the window opens with: what is unread, else for who watches a game the watched friend, the friend whose
+// conversation was shown the last time, the messages of the party
+[[nodiscard]] auto firstChat() -> std::optional<ChatWindow::Destination>
+{
+    using enum ChatWindow::Mode;
+    using Destination = ChatWindow::Destination;
+    const auto& chat = ctx().chat;
+    const auto party = Destination{.mode = Party, .friendId = {}};
+    const auto isPartyAvailable = partyMessagesAvailable();
+    const auto friends = friendsInChat();
+    const auto with = [&](const auto& isWanted) -> std::optional<Destination> {
+        const auto it = rng::find_if(friends, isWanted);
+        if (it == std::end(friends)) { return {}; }
+        return Destination{.mode = Friend, .friendId = (*it)->id};
+    };
+    if (isPartyAvailable and chat.party.unread) { return party; }
+    if (auto unread = with([](const FriendEntry* f) { return isUnread(*f); })) { return unread; }
+    if (isSpectating()) {
+        if (auto watched = with([](const FriendEntry* f) { return f->id == ctx().spectating.friendId; })) {
+            return watched;
+        }
+    }
+    if (chat.mode == Friend) {
+        if (auto last = with([&](const FriendEntry* f) { return f->id == chat.friendId; })) { return last; }
+    }
+    if (isPartyAvailable) { return party; }
+    if (tableMessagesAvailable()) { return Destination{.mode = Phrases, .friendId = {}}; }
+    return with([](const FriendEntry* f) { return f->isOnline(); });
 }
 
 auto updateChatMode() -> void
 {
     auto& chat = ctx().chat;
     const auto now = ctx().window.GetTime();
-    std::erase_if(chat.typingPeers, [&](const auto& peer) {
-        return peer.second <= now or not ctx().isLivePlayer(peer.first) or ctx().player(peer.first).disconnected;
+    std::erase_if(chat.party.typingPeers, [&](const auto& peer) {
+        return peer.second.expiresAt <= now
+            or not ctx().isLivePlayer(peer.first)
+            or ctx().player(peer.first).disconnected;
     });
+    for (auto& conversation : chat.friends | rv::values) {
+        // who is gone can't tell anymore that they don't type
+        std::erase_if(conversation.history.typingPeers, [&](const auto& peer) {
+            return peer.second.expiresAt <= now or not canWriteTo(findFriend(peer.first));
+        });
+    }
     if (not chat.isVisible) { return; }
-    const auto party = partyMessagesAvailable();
-    const auto table = tableMessagesAvailable();
-    if (not party and not table) {
+    const auto isShown = std::invoke([&] {
+        switch (chat.mode) {
+        case ChatWindow::Mode::Party: return partyMessagesAvailable();
+        case ChatWindow::Mode::Phrases: return tableMessagesAvailable();
+        // what the friend wrote before they left stays to be read
+        case ChatWindow::Mode::Friend: return friendMessagesOffered() and findFriend(chat.friendId) != nullptr;
+        }
+        std::unreachable();
+    });
+    if (isShown) { return; }
+    if (const auto to = firstChat()) {
+        showChat(*to);
+    } else {
         chat.hide();
-    } else if (chat.mode == ChatWindow::Mode::Table and not table) {
-        setChatMode(ChatWindow::Mode::Party);
-    } else if (chat.mode == ChatWindow::Mode::Party and not party) {
-        setChatMode(ChatWindow::Mode::Table);
     }
 }
 
@@ -18569,13 +18871,15 @@ auto drawChatButton() -> void
 {
     if (not chatButtonVisible()) { return; }
     auto& chat = ctx().chat;
-    const auto party = partyMessagesAvailable();
-    const auto enabled = party or tableMessagesAvailable();
+    const auto to = firstChat();
+    const auto enabled = to.has_value() or isChatShown();
     const auto index = communicationButtons();
     const auto tooltip = enabled
         ? ctx().localizeText(GameText::ToolbarPartyMessages)
         : fmt::format(
-              "{}\n{}", ctx().localizeText(GameText::ToolbarPartyMessages), ctx().localizeText(GameText::YouAreDealer));
+              "{}\n{}",
+              ctx().localizeText(GameText::ToolbarPartyMessages),
+              ctx().localizeText(tableMessagesOffered() ? GameText::YouAreDealer : GameText::NoFriendsOnline));
     withGuiState(enabled ? STATE_PRESSED : STATE_DISABLED, chat.isVisible or not enabled, [&] {
         drawToolbarButton(
             index,
@@ -18585,17 +18889,19 @@ auto drawChatButton() -> void
             [&] {
                 if (chat.isVisible) {
                     chat.hide();
-                } else {
-                    setChatMode(party ? ChatWindow::Mode::Party : ChatWindow::Mode::Table);
+                } else if (to) {
+                    showChat(*to);
                     chat.isVisible = true;
-                    chat.atBottom = true;
+                    chat.shownHistory().atBottom = true;
                     chat.resetPhraseSelection();
                 }
             },
             false,
             false);
     });
-    if (party and chat.unread) {
+    const auto hasUnread = (partyMessagesAvailable() and chat.party.unread)
+        or rng::any_of(friendsInChat(), [](const FriendEntry* f) { return isUnread(*f); });
+    if (enabled and hasUnread) {
         const auto button = toolbarButtonRect(index, false, false);
         const auto dot = r::Vector2{button.x + button.width - 8.f, button.y + 8.f};
         smooth::fillCircle(dot, 13.f, getGuiColor(BACKGROUND_COLOR));
@@ -19129,6 +19435,9 @@ auto panelSurface(const r::Rectangle& box, const Palette& palette) -> void
     return {left, pos.y, closeRect(pos, width).x - left, HeaderH};
 }
 
+auto drawHeaderLine(const r::Rectangle& box, const Palette& palette) -> void
+{ r::Rectangle{box.x + Pad, box.y + HeaderH - 1.f, box.width - Pad * 2.f, 2.f}.Draw(palette.title.border); }
+
 auto paintChrome(const r::Rectangle& box, const Palette& palette) -> void
 {
     surface({box.x - 6.f, box.y + 6.f, box.width + 12.f, box.height + 12.f}, 26.f, {0, 0, 0, 36});
@@ -19138,8 +19447,7 @@ auto paintChrome(const r::Rectangle& box, const Palette& palette) -> void
     surface({box.x, box.y, box.width, HeaderH}, radius, palette.title.fill);
     r::Rectangle{box.x, box.y + HeaderH - radius, box.width, radius}.Draw(palette.title.fill);
     strokeInsetRoundedRectangle(box, radius, 1.5f, palette.line);
-    const auto headerLine = r::Rectangle{box.x + Pad, box.y + HeaderH - 1.f, box.width - Pad * 2.f, 2.f};
-    headerLine.Draw(palette.title.border);
+    drawHeaderLine(box, palette);
 }
 
 auto paintCloseMark(const r::Rectangle& box, const float halfSize, const float thickness, const Color color) -> void
@@ -19775,7 +20083,7 @@ auto layoutPartyMessageEntry(ChatWindow::Entry& entry, const float maxWidth) -> 
     entry.height += 2.f * layout::IconGap + static_cast<float>(entry.lines.size()) * (size + layout::ListRowGap);
 }
 
-auto ChatWindow::refreshNameColors() -> void
+auto ChatWindow::History::refreshNameColors() -> void
 {
     // The full party counts, including the sitting-out dealer.
     for (const auto& [id, player] : ctx().players) {
@@ -19783,16 +20091,15 @@ auto ChatWindow::refreshNameColors() -> void
     }
 }
 
-auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>
+auto ChatWindow::History::nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>
 {
     auto owner = rng::find(nameColorOwners, sender);
     if (owner != nameColorOwners.end()) { return static_cast<std::size_t>(owner - nameColorOwners.begin()); }
 
     // A departure makes a slot available again without recoloring the speaker's old messages.
-    const auto canReuse
-        = [](const PlayerId& id) { return id.empty() or not(ctx().isLivePlayer(id) or isTableSpectator(id)); };
-    const auto previous = std::ranges::find(history.rbegin(), history.rend(), sender, &Entry::sender);
-    auto color = previous == history.rend() ? std::nullopt : previous->nameColor;
+    const auto canReuse = [](const PlayerId& id) { return id.empty() or not ctx().isLivePlayer(id); };
+    const auto previous = std::ranges::find(entries.rbegin(), entries.rend(), sender, &Entry::sender);
+    auto color = previous == entries.rend() ? std::nullopt : previous->nameColor;
     if (not color or not canReuse(nameColorOwners[*color])) {
         owner = rng::find(nameColorOwners, PlayerId{});
         if (owner == nameColorOwners.end()) { owner = rng::find_if(nameColorOwners, canReuse); }
@@ -19801,31 +20108,32 @@ auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size
     }
     nameColorOwners[*color] = sender;
     // A returning speaker may need a new slot. Keep their messages consistent without changing departed senders.
-    for (auto& entry : history) {
+    for (auto& entry : entries) {
         if (entry.sender == sender) { entry.nameColor = color; }
     }
     return color;
 }
 
-// Wrap to fit the current window width and keep the sender's name as it was when the message arrived.
-auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, PlayerName name, std::string text)
-    -> void
+// Wrap to fit the current window width and keep the sender's name as it was when the message arrived (`name`, empty
+// for our own). The messages before `firstKept` go.
+auto ChatWindow::History::append(
+    const std::uint64_t messageId,
+    const std::uint64_t firstKept,
+    const PlayerId& sender,
+    PlayerName name,
+    std::string text) -> void
 {
-    if (layoutWidth <= 0.f) { layoutWidth = placement().windowBoxW; }
-    // Messages may have been skipped while text chat was off. Match the server's reaction window even then.
-    while (history.size() >= MaxPartyHistory
-           or (not history.empty()
-               and messageId > history.front().messageId
-               and messageId - history.front().messageId >= MaxPartyHistory)) {
-        const auto removed = history.front().height + partyReactionUi::MessageGap;
+    if (layoutWidth <= 0.f) { layoutWidth = ctx().chat.placement().windowBoxW; }
+    while (entries.size() >= MaxPartyHistory or (not entries.empty() and entries.front().messageId < firstKept)) {
+        const auto removed = entries.front().height + partyReactionUi::MessageGap;
         height -= removed;
         view.scroll = std::max(0.f, view.scroll - removed);
         if (view.drag == TextScroll::Drag::Text) { view.grabY -= removed; }
-        history.pop_front();
+        entries.pop_front();
     }
-    auto& entry = history.emplace_back();
+    auto& entry = entries.emplace_back();
     entry.messageId = messageId;
-    if (sender != ctx().myPlayerId) {
+    if (not name.empty()) {
         entry.nameColor = nameColorFor(sender);
         entry.sender = sender;
         entry.name = std::move(name);
@@ -19837,25 +20145,25 @@ auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, P
 
 // Only the server's echo changes a badge, even for our own reaction. A player has one reaction to a message, so a
 // new one takes the place of the earlier one.
-auto ChatWindow::setReaction(
-    const std::uint64_t messageId, const std::size_t emoji, const bool active, const Player& player) -> void
+auto ChatWindow::History::setReaction(
+    const std::uint64_t messageId, const std::size_t emoji, const bool active, const Reactor& reactor) -> void
 {
     auto top = 0.f;
-    for (auto& entry : history) {
+    for (auto& entry : entries) {
         if (entry.messageId != messageId) {
             top += entry.height + partyReactionUi::MessageGap;
             continue;
         }
-        const auto current = entry.reactionOf(player.id);
+        const auto current = entry.reactionOf(reactor.id);
         if (active ? current == emoji : current != emoji) { return; }
         for (auto& reaction : entry.reactions) {
-            std::erase_if(reaction.reactors, [&](const Reactor& reactor) { return reactor.id == player.id; });
+            std::erase_if(reaction.reactors, [&](const Reactor& other) { return other.id == reactor.id; });
         }
         std::erase_if(entry.reactions, [](const Reaction& reaction) { return reaction.reactors.empty(); });
         if (active) {
             auto reaction = rng::find(entry.reactions, emoji, &Reaction::emoji);
             if (reaction == entry.reactions.end()) { reaction = entry.reactions.insert(reaction, Reaction{emoji, {}}); }
-            reaction->reactors.push_back({player.id, player.name});
+            reaction->reactors.push_back(reactor);
         }
         const auto oldHeight = entry.height;
         layoutPartyMessageEntry(entry, partyMessageTextWidth(layoutWidth));
@@ -19870,13 +20178,21 @@ auto ChatWindow::setReaction(
     }
 }
 
-auto ChatWindow::layoutFor(const float boxWidth) -> void
+// Of our own message: it has come to one of the others, or all of them have read it
+auto ChatWindow::History::setReceipt(const std::uint64_t messageId, const bool isRead) -> void
+{
+    const auto entry = rng::find(entries, messageId, &Entry::messageId);
+    if (entry == entries.end() or not entry->name.empty() or entry->receipt == Receipt::Read) { return; }
+    entry->receipt = isRead ? Receipt::Read : Receipt::Delivered;
+}
+
+auto ChatWindow::History::layoutFor(const float boxWidth) -> void
 {
     if (std::abs(layoutWidth - boxWidth) <= 0.5f) { return; }
     layoutWidth = boxWidth;
     const auto maxWidth = partyMessageTextWidth(boxWidth);
     height = 0.f;
-    for (auto& entry : history) {
+    for (auto& entry : entries) {
         layoutPartyMessageEntry(entry, maxWidth);
         height += entry.height + partyReactionUi::MessageGap;
     }
@@ -20079,11 +20395,13 @@ auto drawPanel(
     return true;
 }
 
-auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const roundedWindowUi::Palette& palette) -> void
+auto drawChatHistory(ChatWindow& chat, const r::Rectangle& frame, const roundedWindowUi::Palette& palette) -> void
 {
     using namespace roundedWindowUi;
     using namespace partyReactionUi;
     static constexpr auto id = WindowId::Chat;
+    auto& messages = chat.shownHistory();
+    const auto withReactions = reactionsAvailable(chat.mode);
     const auto lineH = ctx().fontSizeS() + layout::ListRowGap;
     const auto maxScroll = std::max(0.f, messages.height - frame.height);
     auto& view = messages.view;
@@ -20092,7 +20410,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     messages.atBottom = view.scroll >= maxScroll - 1.f;
     const auto viewing = hasKeyboard(id) and pageFocused();
     if (viewing and messages.atBottom) { messages.unread = false; }
-    if (messages.history.empty()) {
+    if (messages.entries.empty()) {
         label(frame, ctx().localizeText(GameText::NoMessages), mutedTextColor(LABEL), true);
     }
     const auto isDracula = isDraculaScheme();
@@ -20105,7 +20423,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
                                           contrastingInk(accent, palette.title.fill)};
     const auto right = frame.x + frame.width - (maxScroll > 0.f ? TextBarSpace : 0.f);
     const auto mouse = r::Mouse::GetPosition();
-    const auto canReact = partyReactionsAvailable()
+    const auto canReact = withReactions
         and ctx().isSessionReady
         and lobbyActionAvailable()
         and hovered(id, {frame.x, frame.y, right - frame.x, frame.height})
@@ -20129,9 +20447,9 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     auto& panel = messages.reactionPanel;
     const ChatWindow::Entry* panelEntry = nullptr;
     auto panelPlace = std::optional<PanelLayout>{};
-    if (panel.messageId != 0 and partyReactionsAvailable() and ctx().isSessionReady and lobbyActionAvailable()) {
+    if (panel.messageId != 0 and withReactions and ctx().isSessionReady and lobbyActionAvailable()) {
         auto y = top;
-        for (const auto& entry : messages.history) {
+        for (const auto& entry : messages.entries) {
             if (entry.messageId == panel.messageId) {
                 const auto bounds = boundsOf(entry, y);
                 const auto bottom = bounds.y + bounds.height;
@@ -20151,7 +20469,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
 
     auto y = top;
     beginClip(frame.x, frame.y, right - frame.x, frame.height);
-    for (auto& entry : messages.history) {
+    for (auto& entry : messages.entries) {
         const auto mine = entry.name.empty();
         const auto bounds = boundsOf(entry, y);
         const auto x = bounds.x;
@@ -20164,7 +20482,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             ? (mine ? r::Color{dracula::Comment} : r::Color{dracula::Selection})
             : (mine ? r::Color{ColorLerp(palette.background, accent, 0.3f)} : r::Color{palette.title.fill});
         surface(bounds, 15.f, fill);
-        if (mine and not isSpectating()) { drawReceipt(entry.receipt, bounds, fill); }
+        if (mine) { drawReceipt(entry.receipt, bounds, fill); }
         const auto ink
             = isDracula ? r::Color{dracula::Foreground} : contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
         const auto width = bounds.width - 2.f * PanelPad;
@@ -20178,17 +20496,17 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             label(row, line, ink);
             if (not mine
                 and viewing
-                and partyReactionsAvailable()
+                and withReactions
                 and entry.receipt != ChatWindow::Receipt::Read
                 and ctx().isSessionReady
                 and lobbyActionAvailable()
                 and partyLineVisible(row, frame)) {
-                sendPartyReceipt(entry, true);
+                sendReceipt(chat.mode, entry, true);
             }
             row.y += lineH;
         }
         if (entry.receiptRow) { row.y += lineH; }
-        const auto enabled = canReact and entry.messageId != 0 and not overPanel;
+        const auto enabled = canReact and not overPanel;
         const auto myReaction = entry.reactionOf(ctx().myPlayerId);
         auto onBadge = false;
         // as the message was laid out
@@ -20208,7 +20526,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
                     onBadge = true;
                     // Our own badge takes the reaction back; another one makes it ours.
                     if (clicked({entry.messageId, Part::Badge, reaction.emoji})) {
-                        sendPartyReaction(entry.messageId, reaction.emoji, not selected);
+                        sendReaction(chat.mode, entry.messageId, reaction.emoji, not selected);
                     }
                 }
             });
@@ -20249,7 +20567,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
         const auto pointed = drawPanel(*panelPlace, palette, myReaction, mouse, canReact, shown);
         if (pointed and clicked({panel.messageId, Part::Panel, *pointed})) {
             // The reaction we already gave is taken back.
-            sendPartyReaction(panel.messageId, *pointed, myReaction != pointed);
+            sendReaction(chat.mode, panel.messageId, *pointed, myReaction != pointed);
             panel = {};
         } else if (pressed and not overPanel and not pressedPanelButton) {
             panel = {}; // a press anywhere else
@@ -20258,44 +20576,142 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { messages.pressedReaction = {}; }
 }
 
-auto drawChatModes(ChatWindow& chat, const r::Rectangle& row) -> void
+// What the window can show: the messages of the party and the phrases, each with its sign, and the conversations with
+// the friends (`friendsInChat`). When the friends don't fit in the row, its last button turns their page.
+auto drawConversations(ChatWindow& chat, const r::Rectangle& row, const Color background) -> void
 {
     using namespace roundedWindowUi;
     using Mode = ChatWindow::Mode;
     static constexpr auto id = WindowId::Chat;
-    static constexpr auto tabGap = layout::IconGap;
-    const auto tabW = (row.width - tabGap) * 0.5f;
-    const auto partyBox = r::Rectangle{row.x, row.y, tabW, row.height};
-    const auto tableBox = r::Rectangle{row.x + tabW + tabGap, row.y, tabW, row.height};
-    const auto partyEnabled = partyMessagesAvailable();
-    const auto tableEnabled = tableMessagesAvailable();
-    const auto partyHovered = hovered(id, partyBox);
-    const auto tableHovered = hovered(id, tableBox);
-    if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
-        const auto mode = partyEnabled and partyHovered ? Mode::Party
-            : tableEnabled and tableHovered             ? Mode::Table
-                                                        : chat.mode;
-        if (mode != chat.mode) {
-            setChatMode(mode);
+    static constexpr auto gap = layout::IconGap;
+    static constexpr auto ringW = 3.f;
+    // The ring goes around the avatar, where it is seen with any picture, and covers its edge: nothing shows between
+    // them
+    static constexpr auto avatarInset = ringW - 0.5f;
+    const auto cellAt = [&](const float x, const std::size_t i) {
+        return r::Rectangle{x + static_cast<float>(i) * (row.height + gap), row.y, row.height, row.height};
+    };
+    const auto inner = [](const r::Rectangle& box) {
+        return r::Rectangle{
+            box.x + avatarInset, box.y + avatarInset, box.width - 2.f * avatarInset, box.height - 2.f * avatarInset};
+    };
+    const auto centerOf
+        = [](const r::Rectangle& box) { return r::Vector2{box.x + box.width * 0.5f, box.y + box.height * 0.5f}; };
+    // of a cell without a picture; returns the color for what is on it
+    const auto drawDisk = [&](const r::Rectangle& box, const GuiState state) {
+        const auto paint = controlPaint(BUTTON, state);
+        smooth::fillCircle(centerOf(box), inner(box).width * 0.5f, paint.fill);
+        return paint.text;
+    };
+    // In some schemes what is pressed has a dark text on a bright fill
+    const auto shownPaint = controlPaint(BUTTON, STATE_PRESSED);
+    const auto isTextSeen = contrast(luminance(shownPaint.text), luminance(background)) >= 3.f;
+    const auto shownInk = isTextSeen ? shownPaint.text : shownPaint.fill;
+    const auto idleInk = controlPaint(BUTTON, STATE_NORMAL).border;
+    // The ring, whose color tells the one that is shown and the one that the mouse points at (`idle` is the color of
+    // the others), and the dot of what is unread
+    const auto drawMarks = [&](const r::Rectangle& box, const bool isActive, const Color idle, const bool isMarked) {
+        ctx().keyInputs.keepKeyboardRects.push_back({id, box});
+        const auto radius = box.width * 0.5f;
+        const auto ink = isActive ? shownInk : hovered(id, box) ? controlPaint(BUTTON, STATE_FOCUSED).border : idle;
+        smooth::ring(centerOf(box), radius - ringW, radius, ink);
+        if (isMarked) {
+            const auto dot = r::Vector2{box.x + box.width - 7.f, box.y + 7.f};
+            smooth::fillCircle(dot, 9.f, background);
+            smooth::fillCircle(dot, 7.f, greenColor());
+        }
+    };
+    const auto isPressed = r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON);
+    auto pressed = std::optional<ChatWindow::Destination>{};
+    auto signs = 0uz; // the cells before the friends
+    const auto drawSign = [&](const Mode mode, const char* icon, const GameText name, const bool isMarked) {
+        const auto box = cellAt(row.x, signs++);
+        const auto isEnabled = mode == Mode::Party or tableMessagesAvailable();
+        const auto isActive = chat.mode == mode;
+        const auto pointsAt = hovered(id, box);
+        const auto state = not isEnabled ? STATE_DISABLED : isActive ? STATE_PRESSED : pointerState(pointsAt);
+        label(box, icon, drawDisk(box, state), true, ctx().fontAwesome, 0.38f);
+        if (pointsAt) {
+            ctx().tooltip = isEnabled
+                ? ctx().localizeText(name)
+                : fmt::format("{}\n{}", ctx().localizeText(name), ctx().localizeText(GameText::YouAreDealer));
+        }
+        drawMarks(box, isActive, isEnabled ? idleInk : Fade(idleInk, 0.5f), isMarked and not isActive);
+        if (pointsAt and isPressed and isEnabled and not isActive) { pressed = {.mode = mode, .friendId = {}}; }
+    };
+    if (partyMessagesAvailable()) {
+        drawSign(Mode::Party, PartyIcon, isTableShown() ? GameText::ChatTable : GameText::ChatParty, chat.party.unread);
+    }
+    if (tableMessagesOffered()) { drawSign(Mode::Phrases, PhrasesIcon, GameText::ChatPhrases, false); }
+
+    const auto friends = friendsInChat();
+    auto friendsX = row.x;
+    if (signs != 0) {
+        friendsX = cellAt(row.x, signs).x + gap;
+        if (not friends.empty()) {
+            const auto x = friendsX - gap;
+            smooth::line({x, row.y + 8.f}, {x, row.y + row.height - 8.f}, 2.f, Fade(idleInk, 0.5f));
+        }
+    }
+    const auto isShown = [&](const FriendEntry* f) { return chat.mode == Mode::Friend and chat.friendId == f->id; };
+    const auto room = row.x + row.width - friendsX;
+    const auto fit = std::max(2uz, static_cast<std::size_t>((room + gap) / (row.height + gap)));
+    const auto hasPages = std::size(friends) > fit;
+    const auto perPage = hasPages ? fit - 1 : fit;
+    const auto pages = std::max(1uz, (std::size(friends) + perPage - 1) / perPage);
+    if (std::exchange(chat.revealsConversation, false)) {
+        const auto shown = rng::find_if(friends, isShown);
+        if (shown != std::end(friends)) {
+            chat.conversationPage = static_cast<std::size_t>(shown - std::begin(friends)) / perPage;
+        }
+    }
+    chat.conversationPage = std::min(chat.conversationPage, pages - 1);
+    const auto first = chat.conversationPage * perPage;
+    for (auto i = first; i < std::min(first + perPage, std::size(friends)); ++i) {
+        const auto* const f = friends[i];
+        const auto box = cellAt(friendsX, i - first);
+        const auto isActive = isShown(f);
+        const auto pointsAt = hovered(id, box);
+        const auto avatar = inner(box);
+        const auto isAway = not canWriteTo(f);
+        auto ringInk = idleInk;
+        if (const auto* const picture = avatarOf(f->id, f->avatarVersion)) {
+            drawAvatar(*picture, avatar, isAway ? Fade(WHITE, 0.5f) : WHITE);
+            ringInk = BLANK; // a picture has a ring only when it is shown or pointed at
+        } else {
+            drawAvatarInitial(f->name, avatar, isAway, false);
+            if (isAway) { ringInk = Fade(idleInk, 0.5f); }
+        }
+        if (pointsAt) {
+            ctx().tooltip = isAway ? fmt::format("{}\n{}", f->name, ctx().localizeText(GameText::FriendIsOffline))
+                                   : std::string{f->name};
+        }
+        drawMarks(box, isActive, ringInk, isUnread(*f) and not isActive);
+        if (pointsAt and isPressed and not isActive) { pressed = {.mode = Mode::Friend, .friendId = f->id}; }
+    }
+    if (hasPages) {
+        const auto box = cellAt(friendsX, perPage);
+        auto isMarked = false;
+        for (auto i = 0uz; i < std::size(friends); ++i) {
+            isMarked = isMarked or (i / perPage != chat.conversationPage and isUnread(*friends[i]));
+        }
+        const auto pointsAt = hovered(id, box);
+        const auto ink = drawDisk(box, pointerState(pointsAt));
+        const auto tip = r::Vector2{box.x + box.width * 0.6f, box.y + box.height * 0.5f};
+        const auto arm = box.width * 0.18f;
+        smooth::line({tip.x - arm, tip.y - arm}, tip, 3.f, ink);
+        smooth::line({tip.x - arm, tip.y + arm}, tip, 3.f, ink);
+        drawMarks(box, false, idleInk, isMarked);
+        if (pointsAt and isPressed) {
+            chat.conversationPage = (chat.conversationPage + 1) % pages;
             playSound(UiSound::Select);
         }
     }
-    if (not tableEnabled and tableHovered) { ctx().tooltip = ctx().localizeText(GameText::YouAreDealer); }
-    const auto draw
-        = [&](const Mode mode, const r::Rectangle& box, const GameText title, const bool enabled, const bool pointsAt) {
-              if (enabled) { ctx().keyInputs.keepKeyboardRects.push_back({id, box}); }
-              const auto active = chat.mode == mode;
-              const auto state = not enabled ? STATE_DISABLED : active ? STATE_PRESSED : pointerState(pointsAt);
-              const auto paint = controlPaint(BUTTON, state);
-              surface(box, 10.f, paint.fill, paint.border);
-              const auto inner = r::Rectangle{box.x + PanelPad, box.y, box.width - 2.f * PanelPad, box.height};
-              label(inner, ctx().localizeText(title), paint.text, true);
-              if (mode == Mode::Party and enabled and chat.unread and not active) {
-                  smooth::fillCircle({box.x + box.width - tabGap, box.y + tabGap}, 4.f, greenColor());
-              }
-          };
-    draw(Mode::Party, partyBox, GameText::ChatMessages, partyEnabled, partyHovered);
-    draw(Mode::Table, tableBox, GameText::ChatPhrases, tableEnabled, tableHovered);
+    if (pressed) {
+        showChat(*pressed);
+        chat.revealsConversation = false; // it is on the page
+        playSound(UiSound::Select);
+    }
 }
 
 [[nodiscard]] auto drawChatPhrases(ChatWindow& chat, const r::Rectangle& frame, const bool edited) -> std::string
@@ -20332,16 +20748,20 @@ auto drawChatModes(ChatWindow& chat, const r::Rectangle& row) -> void
         : std::string{};
 }
 
-[[nodiscard]] auto chatTitle(const ChatWindow& chat) -> std::string
+[[nodiscard]] auto chatTitle(ChatWindow& chat) -> std::string
 {
-    if (chat.mode != ChatWindow::Mode::Party or chat.typingPeers.empty()) {
-        return ctx().localizeText(GameText::PartyMessages);
+    const auto& peers = chat.shownHistory().typingPeers;
+    if (chat.mode == ChatWindow::Mode::Phrases) { return ctx().localizeText(GameText::ChatPhrasesTitle); }
+    if (peers.empty()) {
+        const auto* const f = chat.mode == ChatWindow::Mode::Friend ? findFriend(chat.friendId) : nullptr;
+        if (f != nullptr) { return std::string{f->name}; }
+        return ctx().localizeText(isTableShown() ? GameText::ChatTableTitle : GameText::PARTY);
     }
-    const auto text = chat.typingPeers.size() == 1 ? GameText::PartyTypingOne : GameText::PartyTypingMany;
+    const auto text = peers.size() == 1 ? GameText::PartyTypingOne : GameText::PartyTypingMany;
     auto names = std::string{};
-    for (const auto& id : chat.typingPeers | rv::keys) {
+    for (const auto& peer : peers | rv::values) {
         if (not names.empty()) { names += ", "; }
-        names += ctx().player(id).name;
+        names += peer.name;
     }
     return fmt::format(fmt::runtime(ctx().localizeText(text)), names);
 }
@@ -20363,16 +20783,20 @@ auto drawChatWindow() -> void
 
     const auto x = box.x + PanelPad;
     const auto width = box.width - 2.f * PanelPad;
-    const auto hasModes = tableMessagesOffered();
-    const auto gap = hasModes ? layout::IconGap : Gap;
-    auto contentY = box.y + HeaderH + (hasModes ? gap : PanelPad);
-    if (hasModes) {
-        drawChatModes(chat, {x, contentY, width, layout::CompactH});
-        contentY += layout::CompactH + gap;
-    }
+    static constexpr auto gap = layout::IconGap;
+    const auto row = r::Rectangle{x, box.y + HeaderH + gap, width, layout::CompactH};
+    const auto contentY = row.y + row.height + gap;
+    // The messages scroll under the row: with the color of the history it would seem to cut them in half
+    const auto top = box.y + HeaderH;
+    const auto fill = ColorLerp(palette.background, palette.title.fill, 0.5f);
+    r::Rectangle{box.x + 1.5f, top, box.width - 3.f, contentY - top}.Draw(fill); // within the border
+    drawHeaderLine(box, palette);
+    drawConversations(chat, row, fill);
 
-    const auto tableMode = chat.mode == ChatWindow::Mode::Table;
-    auto& input = tableMode ? chat.tableInput : chat.partyInput;
+    const auto tableMode = chat.mode == ChatWindow::Mode::Phrases;
+    const auto friendMode = chat.mode == ChatWindow::Mode::Friend;
+    const auto* const shownFriend = friendMode ? findFriend(chat.friendId) : nullptr;
+    auto& input = chat.inputOf(chat.mode);
     const auto partyCharacters = [](const std::string_view before, const std::string_view after, const char32_t ch) {
         const auto count = [](const std::string_view s) {
             return s.size() - static_cast<std::size_t>(std::ranges::count_if(s, isUtf8Continuation));
@@ -20391,8 +20815,8 @@ auto drawChatWindow() -> void
     if (tableMode) {
         phrase = drawChatPhrases(chat, frame, edit.isChanged);
     } else {
-        chat.layoutFor(box.width);
-        drawPartyHistory(chat, frame, palette);
+        chat.shownHistory().layoutFor(box.width);
+        drawChatHistory(chat, frame, palette);
     }
 
     drawInputField(
@@ -20409,15 +20833,16 @@ auto drawChatWindow() -> void
     const auto now = ctx().window.GetTime();
     const auto cooldown = tableMode ? static_cast<int>(std::ceil(std::max(0.0, chat.tableSendAfter - now))) : 0;
     const auto& text = phrase.empty() ? input.text : phrase;
-    const auto canSend = tableMode ? tableMessagesAvailable() and ctx().ws != 0 and cooldown == 0 and not text.empty()
-                                   : partyMessagesAvailable()
-            and not ctx().spectating.hasEnded
-            and ctx().isSessionReady
-            and lobbyActionAvailable()
-            and isValidPartyMessage(text);
+    const auto isAnyoneThere = friendMode ? canWriteTo(shownFriend) : partyMessagesAvailable();
+    const auto canSend = tableMode
+        ? tableMessagesAvailable() and ctx().ws != 0 and cooldown == 0 and not text.empty()
+        : isAnyoneThere and ctx().isSessionReady and lobbyActionAvailable() and isValidPartyMessage(text);
     const auto sendHovered = hovered(id, button);
     if (sendHovered) {
-        ctx().tooltip = ctx().localizeText(phrase.empty() ? GameText::SendMessage : GameText::SendPhrase);
+        ctx().tooltip = ctx().localizeText(
+            friendMode and not isAnyoneThere ? GameText::FriendIsOffline
+                : phrase.empty()             ? GameText::SendMessage
+                                             : GameText::SendPhrase);
     }
     ctx().keyInputs.keepKeyboardRects.push_back({id, button});
     if (r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) { chat.sendPressed = canSend and sendHovered; }
@@ -20432,7 +20857,9 @@ auto drawChatWindow() -> void
         });
     });
     if (canSend and ((clicked and chat.sendPressed) or edit.formKey == KeyInput::Kind::Enter)) {
-        const auto sent = tableMode ? sendSpeechBubble(text) : sendPartyMessage(text);
+        const auto sent = tableMode ? sendSpeechBubble(text)
+            : friendMode            ? sendFriendMessage(text)
+                                    : sendPartyMessage(text);
         if (sent) {
             if (tableMode) {
                 chat.tableMessages.insert_or_assign(ctx().myPlayerId, ChatWindow::TableMessage{text});
@@ -20443,7 +20870,7 @@ auto drawChatWindow() -> void
             input.wipe();
         }
     }
-    if (not tableMode and edit.isChanged) { notePartyEdit(now); }
+    if (not tableMode and edit.isChanged) { noteEdit(now); }
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { chat.sendPressed = false; }
 }
 
@@ -20654,10 +21081,7 @@ auto drawSettingsMenu() -> void
         } else {
             saveToLocalStorage(TextChatStorageKey, "false");
             ctx().chat.hide();
-            ctx().chat.unread = false;
-            ctx().chat.typingPeers.clear();
-            ctx().chat.partyInput.wipe();
-            ctx().chat.clearTableMessages();
+            ctx().chat.clearUnread();
         }
     }
     if (showVoiceChat) {
@@ -23246,7 +23670,7 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
      .close =
          [] {
              // Escape closes the reactions first.
-             if (auto& panel = ctx().chat.reactionPanel; panel.messageId != 0) {
+             if (auto& panel = ctx().chat.shownHistory().reactionPanel; panel.messageId != 0) {
                  panel = {};
              } else {
                  ctx().chat.hide();
@@ -23868,12 +24292,12 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         }
     }
     if (not firstFrame) { loadNextCards(); }
-    // The party composer may have been cleared, hidden or replaced, or another window may have taken its keys.
-    const auto& chat = ctx().chat;
+    // The composer may have been cleared, hidden or replaced, or another window may have taken its keys.
+    auto& chat = ctx().chat;
+    const auto& input = chat.inputOf(chat.typingTo.mode);
     if (chat.typingUntil != 0.0
-        and (ctx().window.GetTime() >= chat.typingUntil or ctx().keyInputs.focused != &chat.partyInput
-             or chat.partyInput.text.empty() or not chat.isVisible or not lobbyActionAvailable() or not pageFocused())) {
-        stopPartyTyping();
+        and (ctx().window.GetTime() >= chat.typingUntil or ctx().keyInputs.focused != &input or input.text.empty() or not chat.isVisible or not lobbyActionAvailable() or not pageFocused())) {
+        stopTyping();
     }
     endKeyInputFrame();
 }
@@ -24133,7 +24557,7 @@ int main(const int argc, const char* const argv[])
     emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, true, resize);
     // A background tab may get no more frames until it is visible again.
     const auto stopTyping = [](int, const auto*, void*) {
-        pref::stopPartyTyping();
+        pref::stopTyping();
         return EM_FALSE;
     };
     emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, false, stopTyping);
