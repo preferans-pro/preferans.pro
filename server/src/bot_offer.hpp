@@ -5,35 +5,6 @@
 
 namespace pref::bot {
 
-// A declarer normally offers only a made contract. A clean sweep of the remaining tricks in the
-// declarer's favor is still worth offering even when the contract was already lost.
-[[nodiscard]] inline auto declarerOfferIsAllowed(const Play& play, const std::array<int, Seats>& tricks) -> bool
-{
-    const auto declarer = static_cast<std::size_t>(play.stakes.declarer);
-    const auto future = tricks[declarer];
-    const auto level = play.stakes.contract.level;
-    // In misère, no further tricks is both the goal and the exception if the bot was already caught.
-    if (level == Miser) { return future == 0; }
-    return play.taken[declarer] + future >= level or future == Tricks - play.position.trickNo;
-}
-
-// A defender normally offers when the defense meets its goal (catching misère, breaking 10, or making the whist
-// obligation). A clean sweep of all remaining tricks is still worth offering even if the whist obligation was lost.
-[[nodiscard]] inline auto defenderOfferIsAllowed(const Play& play, const std::array<int, Seats>& tricks) -> bool
-{
-    const auto declarer = static_cast<std::size_t>(play.stakes.declarer);
-    const auto remaining = Tricks - play.position.trickNo;
-    const auto declarerFuture = tricks[declarer];
-    const auto declarerTotal = play.taken[declarer] + declarerFuture;
-    const auto level = play.stakes.contract.level;
-    if (level == Miser) { return declarerTotal > 0; }
-    if (level == 10) { return declarerTotal < 10; }
-    const auto defendersFuture = remaining - declarerFuture;
-    const auto defendersTotal
-        = play.taken[(declarer + 1) % Seats] + play.taken[(declarer + 2) % Seats] + defendersFuture;
-    return defendersTotal >= twoWhistersNeed(level) or defendersFuture == remaining;
-}
-
 namespace detail {
 
 // Whether a leader of an empty trick takes every remaining trick whatever anyone plays, the leader's own choice of
@@ -71,6 +42,113 @@ namespace detail {
 }
 
 } // namespace detail
+
+// Prove that no legal continuation in any hard-knowledge world improves the proposed declarer count.
+// Everyone cooperates to improve it, so this is stronger than an optimal-play guarantee. Bidding claims
+// and position.hands are deliberately ignored. Enumeration and search share the same node budget.
+[[nodiscard]] inline auto offerHasNoUpside(
+    const Play& play, const int proposed, const Budget& budget = {}, const std::uint64_t nodeLimit = 1'000'000) -> bool
+{
+    const auto& p = play.position;
+    const auto& k = play.knowledge;
+    const auto declarer = play.stakes.declarer;
+    const auto trump = play.stakes.contract.trump;
+    const auto level = play.stakes.contract.level;
+    if (declarer < 0
+        or declarer >= Seats
+        or play.seat < 0
+        or play.seat >= Seats
+        or p.seat < 0
+        or p.seat >= Seats
+        or (level != Miser and (level < 6 or level > 10))
+        or trump < NoSuit
+        or trump >= 4
+        or p.trickNo < 0
+        or p.trickNo >= Tricks
+        or p.played < 0
+        or p.played >= Seats
+        or count(p.trick) != p.played
+        or proposed < 0
+        or proposed > Tricks - p.trickNo
+        or k.restSize < 0) {
+        return false;
+    }
+    if (p.played == 0) {
+        if (p.lead != NoSuit or p.best != -1 or p.winner != -1) { return false; }
+    } else {
+        if (p.lead < 0
+            or p.lead >= 4
+            or p.best < 0
+            or p.best >= 32
+            or p.winner < 0
+            or p.winner >= Seats
+            or (p.trick & bit(p.best)) == 0
+            or (p.trick & suitCards(p.lead)) == 0) {
+            return false;
+        }
+        auto winnerPlayed = false;
+        for (auto i = 1; i <= p.played; ++i) { winnerPlayed |= (p.seat + Seats - i) % Seats == p.winner; }
+        if (not winnerPlayed) { return false; }
+        for (auto cards = p.trick & ~bit(p.best); cards != 0; cards &= cards - 1) {
+            if (beats(lowest(cards), p.best, p.lead, trump)) { return false; }
+        }
+    }
+    auto seen = p.trick | k.unknown;
+    if ((p.trick & k.unknown) != 0) { return false; }
+    auto needs = std::array<int, 4>{};
+    auto missing = k.restSize;
+    needs[Rest] = k.restSize;
+    for (auto s = 0; s < Seats; ++s) {
+        auto played = false;
+        for (auto i = 1; i <= p.played; ++i) { played |= (p.seat + Seats - i) % Seats == s; }
+        const auto index = static_cast<std::size_t>(s);
+        const auto size = Tricks - p.trickNo - static_cast<int>(played);
+        if (k.sizes[index] != size or count(k.known[index]) > size or (seen & k.known[index]) != 0) { return false; }
+        seen |= k.known[index];
+        needs[index] = size - count(k.known[index]);
+        missing += needs[index];
+    }
+    if (count(k.unknown) != missing) { return false; }
+
+    const auto wantsMore = (play.seat == declarer) != (level == Miser);
+    auto rules = SolverRules{};
+    rules.trump = trump;
+    rules.target = 1U << static_cast<unsigned>(declarer);
+    rules.maximizers = wantsMore ? 7U : 0U;
+    auto& solver = thisThreadSolver();
+    solver.reset(rules);
+    const auto result = solver.runChecked(
+        nodeLimit,
+        [&] { return detail::isStopped(budget); },
+        [&] {
+            constexpr auto MaxWorlds = 128;
+            auto worlds = 0;
+            auto position = p;
+            position.hands = k.known;
+            const auto visit = [&](auto&& self, const Cards unknown) -> bool {
+                solver.checkCancelled();
+                if (unknown == 0) {
+                    if (std::ranges::any_of(needs, [](const int n) { return n != 0; })) { return true; }
+                    if (++worlds > MaxWorlds) { return false; }
+                    return wantsMore ? solver.valueAtMost(position, proposed) : solver.valueAtLeast(position, proposed);
+                }
+                const auto card = lowest(unknown);
+                const auto mask = bit(card);
+                for (auto s = 0uz; s < needs.size(); ++s) {
+                    if (needs[s] == 0 or (k.excluded[s] & mask) != 0) { continue; }
+                    --needs[s];
+                    if (s != Rest) { position.hands[s] |= mask; }
+                    const auto proved = self(self, unknown & ~mask);
+                    if (s != Rest) { position.hands[s] &= ~mask; }
+                    ++needs[s];
+                    if (not proved) { return false; }
+                }
+                return true;
+            };
+            return visit(visit, k.unknown) and worlds != 0 and not detail::isStopped(budget);
+        });
+    return result.value_or(false);
+}
 
 // In an all-pass deal there are no trumps, so a hand that wins the trick it is to play to, and then leads every
 // remaining trick with each of its cards higher than every card of its suit that it has not seen (the hands of the

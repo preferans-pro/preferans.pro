@@ -1736,29 +1736,6 @@ TEST_CASE("a bot proves a long unbeatable suit without searching every play", "[
     CHECK(forcedRemainingTricks(play) != std::array{8, 0, 0});
 }
 
-TEST_CASE("bot declarer offers require a made contract or a sweep of the remaining tricks", "[bot]")
-{
-    auto play = Play{};
-    play.stakes.declarer = 1;
-    play.stakes.contract.level = 7;
-    play.position.trickNo = 7;
-    play.taken = {1, 5, 1};
-    CHECK(declarerOfferIsAllowed(play, {1, 2, 0})); // exactly seven
-    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1})); // six, with defenders still taking tricks
-
-    play.stakes.contract.level = 9;
-    CHECK(declarerOfferIsAllowed(play, {0, 3, 0})); // eight, but all remaining tricks go to the bot
-    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 2, 0}));
-
-    play.stakes.contract.level = Miser;
-    play.taken = {4, 0, 3};
-    CHECK(declarerOfferIsAllowed(play, {1, 0, 2}));
-    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1}));
-    play.taken = {4, 1, 2};
-    CHECK(declarerOfferIsAllowed(play, {1, 0, 2})); // already caught, but all remaining tricks go to defenders
-    CHECK_FALSE(declarerOfferIsAllowed(play, {1, 1, 1}));
-}
-
 TEST_CASE("a bot concedes an all-pass deal only when no card of its hand can be overtaken", "[bot]")
 {
     // The bot (seat 0) leads an empty trick of an all-pass deal; what it doesn't hold and hasn't seen out is unknown.
@@ -2080,6 +2057,85 @@ TEST_CASE("a late all-pass card mixes the rollout of independent players", "[bot
     CHECK((off >= 0 and (hand & bit(off)) != 0));
 }
 
+TEST_CASE("bot offer upside proof covers cooperative play and hard knowledge", "[bot]")
+{
+    auto play = Play{};
+    play.stakes.contract.level = 7;
+    play.stakes.declarer = 0;
+    play.position.trickNo = 8;
+    play.knowledge.sizes = {2, 2, 2};
+    play.knowledge.known
+        = {cards({"ace_of_spades", "7_of_clubs"}),
+           cards({"king_of_spades", "8_of_hearts"}),
+           cards({"ace_of_clubs", "7_of_hearts"})};
+    const auto optimal = optimalRemainingTricks(play);
+    REQUIRE(optimal);
+    REQUIRE((*optimal)[0] == 1);
+    CHECK_FALSE(offerHasNoUpside(play, 1)); // defenders can cooperate to give declarer both
+    CHECK(offerHasNoUpside(play, 2));
+    play.position.hands = {~Cards{}, ~Cards{}, ~Cards{}};
+    CHECK_FALSE(offerHasNoUpside(play, 1));
+    CHECK_FALSE(offerHasNoUpside(play, 2, {}, 0));
+    auto budget = Budget{};
+    budget.deadline = std::chrono::steady_clock::time_point::min();
+    CHECK_FALSE(offerHasNoUpside(play, 2, budget));
+    auto serial = std::atomic<std::uint64_t>{2};
+    budget = {};
+    budget.serial = &serial;
+    budget.expected = 1;
+    CHECK_FALSE(offerHasNoUpside(play, 2, budget));
+    play.seat = 1;
+    CHECK_FALSE(offerHasNoUpside(play, 2));
+    CHECK(offerHasNoUpside(play, 0));
+    play.stakes.contract.level = Miser;
+    CHECK_FALSE(offerHasNoUpside(play, 1));
+    CHECK(offerHasNoUpside(play, 2));
+    play.seat = 0;
+    CHECK_FALSE(offerHasNoUpside(play, 2));
+    CHECK(offerHasNoUpside(play, 0));
+    play.stakes.contract.level = 7;
+
+    // Two compatible hidden worlds, one with upside and one without: TT bounds must not leak.
+    play.position.trickNo = 9;
+    play.knowledge.sizes = {1, 1, 1};
+    play.knowledge.known = {bit(6), bit(5), 0};
+    play.knowledge.unknown = bit(7) | bit(8);
+    play.knowledge.restSize = 1;
+    CHECK_FALSE(offerHasNoUpside(play, 0));
+    play.knowledge.excluded[2] = bit(8);
+    CHECK(offerHasNoUpside(play, 0));
+    play.knowledge.excluded[2] = bit(7);
+    CHECK_FALSE(offerHasNoUpside(play, 0));
+    play.knowledge.excluded[Rest] = bit(7) | bit(8);
+    CHECK_FALSE(offerHasNoUpside(play, 1)); // no valid world
+
+    // A partial trick, won by the declarer, reverses the preference for each side in misère.
+    play.knowledge = {};
+    play.position = {};
+    play.position.trickNo = 9;
+    play.position.seat = 1;
+    play.position.played = 1;
+    play.position.lead = 0;
+    play.position.best = 7;
+    play.position.winner = 0;
+    play.position.trick = bit(7);
+    play.knowledge.sizes = {0, 1, 1};
+    play.knowledge.known = {0, bit(6), bit(5)};
+    CHECK(offerHasNoUpside(play, 1));
+    CHECK_FALSE(offerHasNoUpside(play, 0));
+    play.seat = 1;
+    CHECK(offerHasNoUpside(play, 1));
+    CHECK(offerHasNoUpside(play, 0));
+    play.stakes.contract.level = Miser;
+    CHECK_FALSE(offerHasNoUpside(play, 0));
+    CHECK(offerHasNoUpside(play, 1));
+    play.seat = 0;
+    CHECK(offerHasNoUpside(play, 1));
+    CHECK(offerHasNoUpside(play, 0));
+    play.position.winner = 1; // the winner cannot be a seat yet to play
+    CHECK_FALSE(offerHasNoUpside(play, 1));
+}
+
 TEST_CASE("bot low card tie keeps the chosen suit and exact score", "[bot]")
 {
     const auto restore = TuningScope{};
@@ -2159,36 +2215,6 @@ TEST_CASE("a bot solves a partially played trick", "[bot]")
     CHECK(optimalRemainingTricks(play) == std::array{1, 0, 0});
     play.stakes.contract.level = Miser;
     CHECK(optimalRemainingTricks(play) == std::array{1, 0, 0});
-}
-
-TEST_CASE("bot defender offers require meeting the defense goal or sweeping the remainder", "[bot]")
-{
-    auto play = Play{};
-    play.stakes.declarer = 0;
-    play.stakes.contract.level = 7;
-    play.position.trickNo = 7;
-    play.taken = {6, 1, 0};
-    CHECK(defenderOfferIsAllowed(play, {2, 1, 0})); // 1 + 1 == 2, whist obligation met
-
-    play.taken = {7, 0, 0};
-    CHECK(defenderOfferIsAllowed(play, {1, 1, 1})); // 2 tricks meet the whist obligation
-    CHECK_FALSE(defenderOfferIsAllowed(play, {2, 1, 0})); // 1 < 2 and not a sweep
-
-    play.position.trickNo = 8;
-    CHECK(defenderOfferIsAllowed(play, {0, 2, 0})); // clean sweep of all remaining tricks
-
-    play.stakes.contract.level = 10;
-    play.position.trickNo = 7;
-    play.taken = {7, 0, 0};
-    CHECK(defenderOfferIsAllowed(play, {2, 1, 0})); // breaks ten
-    CHECK_FALSE(defenderOfferIsAllowed(play, {3, 0, 0})); // ten is made
-
-    play.stakes.contract.level = Miser;
-    play.taken = {0, 4, 3};
-    CHECK_FALSE(defenderOfferIsAllowed(play, {0, 2, 1})); // clean misère
-    CHECK(defenderOfferIsAllowed(play, {1, 1, 1})); // catches declarer
-    play.taken = {1, 3, 3};
-    CHECK(defenderOfferIsAllowed(play, {0, 2, 1})); // already caught
 }
 
 TEST_CASE("a defending bot proves exact remaining tricks across hidden declarer cards", "[bot]")

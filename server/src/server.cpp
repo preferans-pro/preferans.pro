@@ -3121,10 +3121,13 @@ struct PracticeOfferAnswer {
     return {std::move(replies), split, std::nullopt};
 }
 
+// A bot offers (or counters) only a split it can't better: however everyone plays, even its opponents helping it, its
+// side takes no more tricks (`offerHasNoUpside`; fewer for the declarer of a misère)
 [[nodiscard]] auto botOfferIsAllowed(const bot::Turn& turn, const PracticeTrickSplit& split) -> bool
 {
-    return turn.seat == turn.declarer ? bot::declarerOfferIsAllowed(turn.play, split)
-                                      : bot::defenderOfferIsAllowed(turn.play, split);
+    auto budget = bot::Budget{};
+    budget.deadline = std::chrono::steady_clock::now() + AutomaticOfferProof;
+    return bot::offerHasNoUpside(turn.play, split[static_cast<std::size_t>(turn.declarer)], budget);
 }
 
 // `proposal` is the accepted offer or the concession, which the recorded deal names
