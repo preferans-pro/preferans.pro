@@ -204,6 +204,7 @@ inline constexpr auto PrintError = [](const std::string_view func, const std::ex
         std::rethrow_exception(eptr);
     } catch (const sys::system_error& error) {
         if (const auto code = error.code(); code == net::experimental::error::channel_cancelled
+            or code == net::experimental::error::channel_closed
             or code == web::error::closed
             or code == net::error::operation_aborted) {
             PREF_D("[{}] {}", func, code.message());

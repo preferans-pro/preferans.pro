@@ -7,6 +7,7 @@
 # program is built of, not the one its build directory was configured at; the file is written only when the version
 # changes, so that nothing is rebuilt otherwise.
 set(commit "unknown")
+set(PREF_BUILD "")
 find_package(Git QUIET)
 if(GIT_FOUND)
     execute_process(
@@ -29,6 +30,7 @@ if(GIT_FOUND)
         if(NOT changes STREQUAL "")
             string(APPEND commit "-dirty")
         endif()
+        set(PREF_BUILD "${commit}")
     endif()
 endif()
 if(VERSION)

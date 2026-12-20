@@ -15485,4 +15485,85 @@ TEST_CASE("practice pause limits", "[practice]")
     }
 }
 
+TEST_CASE("outdated client build reload handshake")
+{
+    auto test = TestServer{};
+    test.server.buildId = "newbuild";
+    addUser(test.server.shared.store.data, "anna").set_password(hashPassword("secret"));
+    const auto token = bytes2hex(generateToken());
+    test.run(test.server.shared.addAuthToken(idOf("anna"), hashToken(hex2bytes(token))));
+
+    const auto makeClient = [&] {
+        auto& client = test.connect("anna");
+        client.authToken = token;
+        return &client;
+    };
+
+    SECTION("outdated AuthRequest gets reload without seating or counting refused login")
+    {
+        auto& client = *makeClient();
+        auto req = makeAuthRequest(client);
+        req.mutable_client()->set_kind(ClientKind::CLIENT_WEB);
+        req.mutable_client()->set_build("oldbuild");
+        test.send(client, req);
+
+        const auto responses = received<AuthResponse>(client);
+        REQUIRE(std::size(responses) == 1);
+        CHECK(responses.front().reload());
+        CHECK(responses.front().server_build() == "newbuild");
+        CHECK(client.session.id == 0);
+        CHECK(test.server.shared.counters.refusedLogins.load() == 0);
+        CHECK_FALSE(test.tableOf("anna"));
+    }
+
+    SECTION("client that already reloaded for server build is seated")
+    {
+        auto& client = *makeClient();
+        auto req = makeAuthRequest(client);
+        req.mutable_client()->set_kind(ClientKind::CLIENT_WEB);
+        req.mutable_client()->set_build("oldbuild");
+        req.mutable_client()->set_reloaded_for("newbuild");
+        test.send(client, req);
+
+        const auto responses = received<AuthResponse>(client);
+        REQUIRE(std::size(responses) == 1);
+        CHECK_FALSE(responses.front().reload());
+        CHECK(responses.front().server_build() == "newbuild");
+        CHECK(client.session.id != 0);
+        CHECK(test.tableOf("anna"));
+    }
+
+    SECTION("matching or empty build is seated with server build")
+    {
+        for (const auto build : {std::string_view{"newbuild"}, std::string_view{}}) {
+            auto& client = *makeClient();
+            auto req = makeAuthRequest(client);
+            req.mutable_client()->set_kind(ClientKind::CLIENT_WEB);
+            if (not std::empty(build)) { req.mutable_client()->set_build(build); }
+            test.send(client, req);
+
+            const auto responses = received<AuthResponse>(client);
+            REQUIRE(std::size(responses) == 1);
+            CHECK_FALSE(responses.front().reload());
+            CHECK(responses.front().server_build() == "newbuild");
+            CHECK(client.session.id != 0);
+        }
+    }
+
+    SECTION("outdated LoginRequest still logs in and returns server build")
+    {
+        auto& client = test.connect("anna");
+        auto req = makeLoginRequest(client, "secret");
+        req.mutable_client()->set_kind(ClientKind::CLIENT_WEB);
+        req.mutable_client()->set_build("oldbuild");
+        test.send(client, req);
+
+        const auto responses = received<LoginResponse>(client);
+        REQUIRE(std::size(responses) == 1);
+        CHECK(std::empty(responses.front().error()));
+        CHECK(responses.front().server_build() == "newbuild");
+        CHECK(client.session.id != 0);
+    }
+}
+
 } // namespace pref

@@ -493,6 +493,57 @@
         updateCardWait();
       }
 
+      var ReloadBuildKey = "preferans_reloaded_for";
+      var ReloadWaitMs = 5000;
+      window.prefCanReload = function () {
+        try {
+          if (!window.sessionStorage) { return false; }
+          var key = "__preferans_reload_probe__";
+          window.sessionStorage.setItem(key, "1");
+          window.sessionStorage.removeItem(key);
+          return true;
+        } catch (error) {
+          return false;
+        }
+      };
+      window.prefReloadedFor = function () {
+        try {
+          if (!window.sessionStorage) { return ""; }
+          return window.sessionStorage.getItem(ReloadBuildKey) || "";
+        } catch (error) {
+          return "";
+        }
+      };
+      window.prefReloadForBuild = function (build) {
+        if (!build || !window.prefCanReload()) { return false; }
+        try {
+          if (window.sessionStorage.getItem(ReloadBuildKey) === build) { return false; }
+          window.sessionStorage.setItem(ReloadBuildKey, build);
+        } catch (error) {
+          return false;
+        }
+        // The page is asked for anew first, so that the reload doesn't take it from the cache. A request that hangs
+        // holds the reload for ReloadWaitMs at most: the game shows "Updating the game…" and takes nothing until then
+        var reloaded = false;
+        var reloadNow = function () {
+          if (reloaded) { return; }
+          reloaded = true;
+          window.location.reload();
+        };
+        if (typeof window.fetch !== "function") {
+          reloadNow();
+          return true;
+        }
+        if (typeof window.setTimeout === "function") { window.setTimeout(reloadNow, ReloadWaitMs); }
+        try {
+          Promise.resolve(window.fetch(window.location.pathname || "/", { cache: "reload" }))
+            .then(reloadNow, reloadNow);
+        } catch (error) {
+          reloadNow();
+        }
+        return true;
+      };
+
       applyLoadingLanguage();
 
       // Fetch decks outside the startup run dependencies. Only the client can show or dismiss the table wait. A deck

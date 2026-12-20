@@ -13,6 +13,7 @@
 #include "game_data.hpp"
 #include "send_msg.hpp"
 #include "serialization.hpp"
+#include "server_version.hpp"
 #include "transport.hpp"
 
 #include <boost/asio/as_tuple.hpp>
@@ -1734,6 +1735,14 @@ auto startMatchReadyCheck(Table& table) -> task<>
 // table already comes back with this connection. It is the table that tells: the connections of a player get here
 // in any order, and the latest session keeps the seat. Returns the session of the connection, an empty one when it
 // isn't let in. A player who logs in is new or comes back; one who comes from another table is new.
+[[nodiscard]] auto shouldReloadClient(const std::string_view serverBuild, const ClientInfo& client) -> bool
+{
+    return not std::empty(serverBuild)
+        and not std::empty(client.build())
+        and client.build() != serverBuild
+        and client.reloaded_for() != serverBuild;
+}
+
 auto joinTable(
     const TablePtr tablePtr,
     const ChannelPtr ch,
@@ -1742,7 +1751,8 @@ auto joinTable(
     const bool subscription,
     const AvatarVersion avatarVersion,
     const PlayerSession::Id sessionId,
-    JoinedAs joinedAs) -> task<PlayerSession>
+    JoinedAs joinedAs,
+    const std::string serverBuild = {}) -> task<PlayerSession>
 {
     auto& table = *tablePtr;
     auto session = PlayerSession{};
@@ -1798,17 +1808,17 @@ auto joinTable(
         auto payload = std::string{};
         if (auto* loggedIn = std::get_if<LoggedIn>(&joinedAs)) {
             payload = makeLoginResponse(
-                table.id, table.stage, table.kind, playerId, std::move(loggedIn->authToken), idents);
+                table.id, table.stage, table.kind, playerId, std::move(loggedIn->authToken), idents, serverBuild);
         } else {
-            payload = makeAuthResponse(table.id, table.stage, table.kind, session.playerName, idents);
+            payload = makeAuthResponse(table.id, table.stage, table.kind, session.playerName, idents, serverBuild);
         }
         sendToPracticePlayer(table, player, std::move(payload));
     } else if (changedTable != nullptr) {
         co_await sendPartyStateToOne(table, ch);
     } else if (auto* loggedIn = std::get_if<LoggedIn>(&joinedAs)) {
-        co_await sendLoginResponse(table, ch, playerId, std::move(loggedIn->authToken));
+        co_await sendLoginResponse(table, ch, playerId, std::move(loggedIn->authToken), serverBuild);
     } else {
-        co_await sendAuthResponse(table, ch, playerId, session.playerName);
+        co_await sendAuthResponse(table, ch, playerId, session.playerName, serverBuild);
     }
     if (not isNew) {
         co_await reconnectPlayer(table, ch, playerId, session, sessionId, practiceBootstrap);
@@ -1892,7 +1902,8 @@ auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, Player
             seat->subscription,
             seat->avatarVersion,
             seat->sessionId,
-            LoggedIn{.authToken = std::move(authToken)}));
+            LoggedIn{.authToken = std::move(authToken)},
+            server.buildId));
 }
 
 auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
@@ -1987,6 +1998,11 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
 {
     const auto authRequest = makeMethod<AuthRequest>(msg);
     if (not authRequest) { co_return PlayerSession{}; }
+    if (shouldReloadClient(server.buildId, authRequest->client())) {
+        PREF_I("reload requested: client build {}, server build {}", authRequest->client().build(), server.buildId);
+        co_await sendToOne(ch, makeAuthReload(server.buildId));
+        co_return PlayerSession{};
+    }
     const auto& playerId = authRequest->player_id();
     auto& shared = server.shared;
     auto user = co_await shared.authenticate(playerId, toServerAuthToken(authRequest->auth_token()));
@@ -2032,7 +2048,8 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
             seat->subscription,
             seat->avatarVersion,
             seat->sessionId,
-            Authenticated{}));
+            Authenticated{},
+            server.buildId));
 }
 
 // A message acts on the table of the connection it came from: one that names a player of another table is dropped
@@ -4967,6 +4984,7 @@ auto launchSession(Server& server, Stream ws) -> task<>
     auto chn = std::shared_ptr<Channel>{};
     auto sch = co_await stdx::get_scheduler();
     auto ssn = PlayerSession{};
+    auto stopRequested = false;
     co_await (
 #ifdef PREF_SSL
         ws.next_layer().async_handshake(net::ssl::stream_base::server, netx::use_sender)
@@ -4988,8 +5006,9 @@ auto launchSession(Server& server, Stream ws) -> task<>
                         return dispatchMessage(server, chn, ssn, makeMessage(buf.data().data(), buf.size()));
                     })
                   | stdx::then([&] { return ssn.id == 0; })
-                  | stdx::upon_stopped([] {
+                  | stdx::upon_stopped([&] {
                         PREF_D("[launchSession] Stream canceled");
+                        stopRequested = true;
                         return true;
                     })
                   | stdx::upon_error([](const std::exception_ptr& error) {
@@ -4997,11 +5016,19 @@ auto launchSession(Server& server, Stream ws) -> task<>
                         return true;
                     }));
           })
-        | stdx::upon_stopped([] { PREF_D("[launchSession] stopped"); })
+        | stdx::upon_stopped([&] {
+              stopRequested = true;
+              PREF_D("[launchSession] stopped");
+          })
         | stdx::let_value([&] {
               if (chn) {
-                  assert(chn->is_open());
-                  scp.request_stop();
+                  // When ending normally without a session, close the channel so payloadSender flushes queued replies
+                  // (e.g. AuthResponse with reload=true) before exiting.
+                  if (stopRequested) {
+                      scp.request_stop();
+                  } else {
+                      chn->close();
+                  }
               }
               return unstoppable(connectionClosed(server, ssn));
           })
@@ -5093,7 +5120,8 @@ Server::Server(
     GameStore gameStore,
     net::any_io_executor passwordCheckerExecutor,
     net::any_io_executor writerExecutor)
-    : ex{std::move(executor)}
+    : buildId{ServerBuild}
+    , ex{std::move(executor)}
     , passwordCheckerEx{passwordCheckerExecutor ? std::move(passwordCheckerExecutor) : ex}
     , shared{ex, std::move(gameStore), writerExecutor ? std::move(writerExecutor) : ex}
 {
@@ -5298,6 +5326,7 @@ struct LoginKind {
     std::string kind; // password, token, sign-up
     std::string client; // web, native, unknown
     std::string clientVersion;
+    std::string clientBuild; // empty when the client doesn't tell it
 };
 
 [[nodiscard]] auto clientVersionOf(const ClientInfo& client) -> std::string
@@ -5306,6 +5335,15 @@ struct LoginKind {
     const auto isPrintable = rng::all_of(version, [](const char c) { return c >= ' ' and c <= '~'; });
     if (std::empty(version) or std::size(version) > MaxClientVersionLength or not isPrintable) { return "unknown"; }
     return std::string{version};
+}
+
+// the build as the client tells it, for the log
+[[nodiscard]] auto clientBuildOf(const ClientInfo& client) -> std::string
+{
+    const auto& build = client.build();
+    const auto isPrintable = rng::all_of(build, [](const char c) { return c >= ' ' and c <= '~'; });
+    if (std::size(build) > MaxClientVersionLength or not isPrintable) { return "unknown"; }
+    return std::string{build};
 }
 
 [[nodiscard]] auto clientKindName(const ClientKind kind) -> std::string
@@ -5320,7 +5358,11 @@ struct LoginKind {
 {
     const auto make = [](std::string kind, const ClientInfo& client) {
         return LoginKind{
-            .kind = std::move(kind), .client = clientKindName(client.kind()), .clientVersion = clientVersionOf(client)};
+            .kind = std::move(kind),
+            .client = clientKindName(client.kind()),
+            .clientVersion = clientVersionOf(client),
+            .clientBuild = clientBuildOf(client),
+        };
     };
     const auto& method = msg.method();
     if (method == "LoginRequest") {
@@ -5330,7 +5372,7 @@ struct LoginKind {
     } else if (method == "SignUpRequest") {
         if (const auto request = makeMethod<SignUpRequest>(msg)) { return make("sign-up", request->client()); }
     }
-    return {.kind = "unknown", .client = "unknown", .clientVersion = "unknown"};
+    return {.kind = "unknown", .client = "unknown", .clientVersion = "unknown", .clientBuild = {}};
 }
 
 [[nodiscard]] auto isLoginMethod(const std::string_view method) -> bool
@@ -5367,7 +5409,13 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     const auto before = session;
     co_await routeMessage(server, ch, session, *msg);
     const auto isLogin = isLoginMethod(msg->method()) and session.id != 0;
-    if (isLoginMethod(msg->method()) and session.id == 0) { ++server.shared.counters.refusedLogins; }
+    const auto isReload = msg->method() == "AuthRequest" and session.id == 0 and [&]
+    {
+        const auto auth = makeMethod<AuthRequest>(*msg);
+        return auth and shouldReloadClient(server.buildId, auth->client());
+    }
+    ();
+    if (isLoginMethod(msg->method()) and session.id == 0 and not isReload) { ++server.shared.counters.refusedLogins; }
     const auto isOver = session.id != before.id or isOwnLogout(*msg, before);
     if (not isLogin and not isOver) {
         session.login = before.login;
@@ -5376,7 +5424,19 @@ auto dispatchMessage(Server& server, const ChannelPtr& ch, PlayerSession& sessio
     if (before.login.id != 0) { co_await endLogin(server, before); }
     session.login = {};
     if (not isLogin) { co_return; }
-    auto [kind, client, clientVersion] = loginKindOf(*msg);
+    auto [kind, client, clientVersion, clientBuild] = loginKindOf(*msg);
+    // A client of another build that is seated all the same: one that can't load itself anew (it doesn't tell its
+    // build then), one that has done so and got the client it had (the cache of the browser), or one that does so
+    // now, logged in (a login with the password, a sign-up). What the server sends, it may not understand.
+    if (not std::empty(server.buildId) and clientBuild != server.buildId) {
+        PREF_I(
+            "{}, seated with a client of another build: {}, client build: {}, server build: {}, login: {}",
+            PREF_V(session.tableId),
+            PREF_V(session.playerId),
+            std::empty(clientBuild) ? "not told" : clientBuild,
+            server.buildId,
+            kind);
+    }
     auto& counters = server.shared.counters;
     ++(kind == "password" ? counters.loginsPassword : kind == "token" ? counters.loginsToken : counters.signUps);
     const auto id = co_await server.shared.startLogin(

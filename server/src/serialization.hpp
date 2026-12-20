@@ -43,7 +43,8 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const PartyKind kind,
     const PlayerIdView playerId,
     std::string authToken,
-    const PlayersIdentsView players) -> std::string
+    const PlayersIdentsView players,
+    const std::string_view serverBuild = {}) -> std::string
 {
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(players), PREF_V(playerId));
     auto result = LoginResponse{};
@@ -52,6 +53,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_kind(kind);
     result.set_player_id(playerId);
     result.set_auth_token(std::move(authToken));
+    if (not std::empty(serverBuild)) { result.set_server_build(serverBuild); }
     for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
@@ -188,7 +190,8 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     const GameStage stage,
     const PartyKind kind,
     const PlayerNameView playerName,
-    const PlayersIdentsView players) -> std::string
+    const PlayersIdentsView players,
+    const std::string_view serverBuild = {}) -> std::string
 {
     PREF_D("{}, stage: {}, {}, {}", PREF_V(tableId), GameStage_Name(stage), PREF_V(playerName), PREF_V(players));
     auto result = AuthResponse{};
@@ -196,6 +199,7 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
     result.set_stage(stage);
     result.set_kind(kind);
     result.set_player_name(playerName);
+    if (not std::empty(serverBuild)) { result.set_server_build(serverBuild); }
     for (const auto& [id, name, subscription, avatarVersion, disconnected, reconnectLeft, bot] : players) {
         auto* p = result.add_players();
         p->set_player_id(id);
@@ -206,6 +210,16 @@ auto moveVectorToRepeated(std::vector<T>& input, MutRepeatedField& output) -> vo
         p->set_bot(bot);
         if (reconnectLeft) { p->set_reconnect_left_sec(*reconnectLeft); }
     }
+    return makeMessage(result).SerializeAsString();
+}
+
+// The client is running an older build and can reload: tell it to reload without seating it
+[[nodiscard]] inline auto makeAuthReload(const std::string_view serverBuild) -> std::string
+{
+    auto result = AuthResponse{};
+    result.set_stage(GameStage::UNKNOWN);
+    result.set_server_build(serverBuild);
+    result.set_reload(true);
     return makeMessage(result).SerializeAsString();
 }
 

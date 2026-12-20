@@ -9,5 +9,7 @@ namespace pref {
 
 // the commit the server is built of (cmake/git_version.cmake)
 inline constexpr auto ServerVersion = std::string_view{"@PREF_VERSION@"};
+// bare commit (with -dirty), empty when unknown; matched against ClientBuild for auto-reload
+inline constexpr auto ServerBuild = std::string_view{"@PREF_BUILD@"};
 
 } // namespace pref

@@ -32,6 +32,8 @@ enum ClientKind {
 message ClientInfo {
   ClientKind kind = 1;
   string version = 2; // of the client: printable ASCII, at most `MaxClientVersionLength` characters are kept
+  string build = 3; // bare build ID, sent only when the tab can reload (working sessionStorage)
+  string reloaded_for = 4; // server build this tab already reloaded for, if any
 }
 
 message LoginRequest {
@@ -63,6 +65,7 @@ message LoginResponse {
    // the administrators, if any
    string maintenance = 9;
    uint64 table_id = 10;
+   string server_build = 11; // bare build ID of the server (empty when unknown)
 }
 
 message AuthRequest {
@@ -82,6 +85,8 @@ message AuthResponse {
   BanNotice ban = 7; // as in LoginResponse: the token stays, for when the ban ends
   string maintenance = 8; // as in LoginResponse
   uint64 table_id = 9;
+  string server_build = 10; // bare build ID of the server (empty when unknown)
+  bool reload = 11; // player is not logged in; reload for `server_build` and come back
 }
 
 // A new user: the name is 3 to 10 letters and single spaces between them, the password 10 to 26 letters. Answered

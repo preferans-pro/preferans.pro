@@ -146,12 +146,22 @@ inline auto forwardToAllExcept(const Table& table, const Message& msg, const Pla
 { return sendToAllExcept(table, msg.SerializeAsString(), excludedId); }
 
 inline auto sendLoginResponse(
-    const Table& table, const ChannelPtr& ch, const Player::IdView playerId, std::string authToken) -> task<>
+    const Table& table,
+    const ChannelPtr& ch,
+    const Player::IdView playerId,
+    std::string authToken,
+    const std::string_view serverBuild = {}) -> task<>
 {
     co_await sendToOne(
         ch,
         makeLoginResponse(
-            table.id, table.stage, table.kind, playerId, std::move(authToken), playersIdents(table, playerId)));
+            table.id,
+            table.stage,
+            table.kind,
+            playerId,
+            std::move(authToken),
+            playersIdents(table, playerId),
+            serverBuild));
 }
 
 // A player who isn't let in learns nothing about the tables
@@ -162,11 +172,15 @@ inline auto sendSignUpError(const ChannelPtr& ch, const SignUpError error) -> ta
 { co_await sendToOne(ch, makeSignUpResponse(error)); }
 
 inline auto sendAuthResponse(
-    const Table& table, const ChannelPtr& ch, const Player::IdView playerId, const Player::NameView playerName)
-    -> task<>
+    const Table& table,
+    const ChannelPtr& ch,
+    const Player::IdView playerId,
+    const Player::NameView playerName,
+    const std::string_view serverBuild = {}) -> task<>
 {
     co_await sendToOne(
-        ch, makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table, playerId)));
+        ch,
+        makeAuthResponse(table.id, table.stage, table.kind, playerName, playersIdents(table, playerId), serverBuild));
 }
 
 // To a player who has come from another table

@@ -495,3 +495,51 @@ async def test_four_player_party_deal(server_proc):
         assert sorted(len(c) for c in dealt.values()) == [0, 10, 10, 10]
         cards = [card for hand in dealt.values() for card in hand]
         assert len(set(cards)) == 30
+
+
+@pytest.mark.asyncio
+async def test_server_build_and_reload(server_proc):
+    port = server_proc
+    ws_login = await open_client(port, 'Player0')
+    try:
+        login_msg = await recv_until(ws_login, lambda m: m.method == 'LoginResponse', timeout=5)
+        login = pref_pb2.LoginResponse.FromString(login_msg.payload)
+        assert login.server_build
+        player_id = login.player_id
+        token = login.auth_token
+    finally:
+        await ws_login.close(code=1000)
+
+    ws_outdated = await connect(f'ws://127.0.0.1:{port}')
+    try:
+        req = pref_pb2.AuthRequest(
+            player_id=player_id,
+            auth_token=token,
+            client=pref_pb2.ClientInfo(kind=pref_pb2.ClientKind.CLIENT_WEB, build='different-build'),
+        )
+        await send_message(ws_outdated, 'AuthRequest', req)
+        auth_msg = await recv_until(ws_outdated, lambda m: m.method == 'AuthResponse', timeout=5)
+        auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+        assert auth.reload is True
+        assert auth.server_build == login.server_build
+    finally:
+        await ws_outdated.close(code=1000)
+
+    ws_reloaded = await connect(f'ws://127.0.0.1:{port}')
+    try:
+        req = pref_pb2.AuthRequest(
+            player_id=player_id,
+            auth_token=token,
+            client=pref_pb2.ClientInfo(
+                kind=pref_pb2.ClientKind.CLIENT_WEB,
+                build='different-build',
+                reloaded_for=login.server_build,
+            ),
+        )
+        await send_message(ws_reloaded, 'AuthRequest', req)
+        auth_msg = await recv_until(ws_reloaded, lambda m: m.method == 'AuthResponse', timeout=5)
+        auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+        assert auth.reload is False
+        assert auth.server_build == login.server_build
+    finally:
+        await ws_reloaded.close(code=1000)

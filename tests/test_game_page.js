@@ -32,9 +32,10 @@ assert(titleBridge, 'the language settings must update the page title');
 const setClientTitle = new Function('window', 'UTF8ToString', '$0', titleBridge[1]);
 const DESCRIPTION = 'The description of the page';
 
-function load({url, storage = {}, languages = ['en-US']}) {
+function load({url, storage = {}, session = {}, languages = ['en-US'], fetch = undefined}) {
     const parsed = new URL(url, 'https://preferans.pro');
     const replaced = [];
+    let reloads = 0;
     const elements = {};
     const element = id => (elements[id] ??= {
         id, lang: undefined, textContent: 'ru:' + id, href: '', hreflang: '', attrs: {},
@@ -55,14 +56,27 @@ function load({url, storage = {}, languages = ['en-US']}) {
         getItem: key => (saved.has(key) ? saved.get(key) : null),
         setItem: (key, value) => { saved.set(key, value); },
     };
-    const window = {location: {hash: parsed.hash, search: parsed.search, pathname: parsed.pathname}};
+    const sessionMap = session instanceof Map ? session : (session && typeof session === 'object' && !('getItem' in session) ? new Map(Object.entries(session)) : null);
+    const sessionStorage = sessionMap ? {
+        getItem: key => (sessionMap.has(key) ? sessionMap.get(key) : null),
+        setItem: (key, value) => { sessionMap.set(key, value); },
+        removeItem: key => { sessionMap.delete(key); },
+    } : session;
+    // the timers the script has set: a test runs them by hand
+    const timers = [];
+    const window = {
+        location: {hash: parsed.hash, search: parsed.search, pathname: parsed.pathname, reload() { reloads++; }},
+        sessionStorage,
+        fetch,
+        setTimeout(run, delay) { timers.push({run, delay}); return timers.length; },
+    };
     const history = {replaceState: (_state, _title, address) => replaced.push(address)};
     const result = run(window, document, history, localStorage, {languages});
     // Whatever the script did to the description, by any way it could
     assert.equal(meta.content, DESCRIPTION, url);
     assert.deepEqual(meta.attrs, {}, url);
     assert.deepEqual(metaQueries.filter(selector => /description/.test(selector)), [], url);
-    return {...result, replaced, saved, elements, document, window};
+    return {...result, replaced, saved, sessionMap, elements, document, window, timers, getReloads: () => reloads};
 }
 
 const aboutUntouched = elements => {
@@ -210,20 +224,116 @@ const cases = {
         assert.equal(r.document.title, RU_TITLE);
         aboutUntouched(r.elements);
     },
+    'reload records build and triggers reload once per build'() {
+        const r = load({url: '/'});
+        assert.equal(r.window.prefCanReload(), true);
+        assert.equal(r.window.prefReloadedFor(), '');
+        assert.equal(r.window.prefReloadForBuild('abc1234'), true);
+        assert.equal(r.window.prefReloadedFor(), 'abc1234');
+        assert.equal(r.getReloads(), 1);
+        assert.equal(r.window.prefReloadForBuild('abc1234'), false);
+        assert.equal(r.getReloads(), 1);
+        assert.equal(r.window.prefReloadForBuild('def5678'), true);
+        assert.equal(r.window.prefReloadedFor(), 'def5678');
+        assert.equal(r.getReloads(), 2);
+    },
+    'empty build ID does not reload'() {
+        const r = load({url: '/'});
+        assert.equal(r.window.prefReloadForBuild(''), false);
+        assert.equal(r.window.prefReloadForBuild(null), false);
+        assert.equal(r.window.prefReloadedFor(), '');
+        assert.equal(r.getReloads(), 0);
+    },
+    'missing or throwing sessionStorage disables auto-reload'() {
+        const missing = load({url: '/', session: null});
+        assert.equal(missing.window.prefCanReload(), false);
+        assert.equal(missing.window.prefReloadedFor(), '');
+        assert.equal(missing.window.prefReloadForBuild('abc1234'), false);
+        assert.equal(missing.getReloads(), 0);
+
+        const throwing = load({
+            url: '/',
+            session: {
+                getItem() { throw new Error('blocked'); },
+                setItem() { throw new Error('blocked'); },
+                removeItem() { throw new Error('blocked'); },
+            },
+        });
+        assert.equal(throwing.window.prefCanReload(), false);
+        assert.equal(throwing.window.prefReloadedFor(), '');
+        assert.equal(throwing.window.prefReloadForBuild('abc1234'), false);
+        assert.equal(throwing.getReloads(), 0);
+    },
+    'reload revalidates page via fetch before reloading'() {
+        const calls = [];
+        let resolveFetch;
+        const ok = load({
+            url: '/',
+            fetch: (url, opts) => {
+                calls.push({url, opts});
+                return new Promise(resolve => { resolveFetch = resolve; });
+            },
+        });
+        assert.equal(ok.window.prefReloadForBuild('abc1234'), true);
+        assert.deepEqual(calls, [{url: '/', opts: {cache: 'reload'}}]);
+        assert.equal(ok.getReloads(), 0);
+        resolveFetch();
+        return Promise.resolve().then(() => Promise.resolve()).then(() => {
+            assert.equal(ok.getReloads(), 1);
+        });
+    },
+    'a request for the page that hangs holds the reload for a few seconds at most'() {
+        // the answer never comes: the game shows "Updating the game…" and takes nothing until the page reloads
+        const hung = load({url: '/', fetch: () => new Promise(() => {})});
+        assert.equal(hung.window.prefReloadForBuild('abc1234'), true);
+        assert.equal(hung.getReloads(), 0);
+        assert.equal(hung.timers.length, 1);
+        assert.ok(hung.timers[0].delay > 0 && hung.timers[0].delay <= 10000, hung.timers[0].delay);
+        hung.timers[0].run();
+        assert.equal(hung.getReloads(), 1);
+
+        // and the page reloads once, whichever comes first
+        let resolveFetch;
+        const both = load({url: '/', fetch: () => new Promise(resolve => { resolveFetch = resolve; })});
+        assert.equal(both.window.prefReloadForBuild('abc1234'), true);
+        resolveFetch();
+        return Promise.resolve().then(() => Promise.resolve()).then(() => {
+            assert.equal(both.getReloads(), 1);
+            both.timers[0].run();
+            assert.equal(both.getReloads(), 1);
+
+            // a request that can't even be made doesn't keep the page from reloading
+            const thrown = load({url: '/', fetch: () => { throw new Error('blocked'); }});
+            assert.equal(thrown.window.prefReloadForBuild('abc1234'), true);
+            assert.equal(thrown.getReloads(), 1);
+        });
+    },
+    'reload still proceeds when fetch rejects'() {
+        const err = load({
+            url: '/',
+            fetch: () => Promise.reject(new Error('offline')),
+        });
+        assert.equal(err.window.prefReloadForBuild('abc1234'), true);
+        return Promise.resolve().then(() => Promise.resolve()).then(() => {
+            assert.equal(err.getReloads(), 1);
+        });
+    },
 };
 
-let failed = 0;
-for (const [name, test] of Object.entries(cases)) {
-    try {
-        test();
-        console.log(`ok - ${name}`);
-    } catch (error) {
-        failed++;
-        console.log(`not ok - ${name}\n${error.stack}`);
+(async () => {
+    let failed = 0;
+    for (const [name, test] of Object.entries(cases)) {
+        try {
+            await test();
+            console.log(`ok - ${name}`);
+        } catch (error) {
+            failed++;
+            console.log(`not ok - ${name}\n${error.stack}`);
+        }
     }
-}
-if (failed) {
-    console.log(`${failed} of ${Object.keys(cases).length} failed`);
-    process.exit(1);
-}
-console.log(`${Object.keys(cases).length} passed`);
+    if (failed) {
+        console.log(`${failed} of ${Object.keys(cases).length} failed`);
+        process.exit(1);
+    }
+    console.log(`${Object.keys(cases).length} passed`);
+})();

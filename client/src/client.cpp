@@ -2736,6 +2736,16 @@ struct Context {
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
     std::optional<double> reconnectingSince; // set while retrying a dropped connection or initial token auth
     bool isReconnectScheduled{};
+    bool isReloading{};
+    double reloadingSince{};
+    // The page said that it could be loaded anew for another build of the server, and then couldn't
+    // (`handleAuthResponse`): the client doesn't tell its build anymore, and is seated as it is
+    bool isReloadImpossible{};
+    // The build of a server that this client, of another build, is seated at: the one the player is to be told
+    // about, and the one they were told about (`showOutdatedClientNotice`)
+    std::string outdatedServerBuild;
+    std::string outdatedNoticeBuild;
+    bool authAcceptsTerms{}; // what the latest AuthRequest said about the terms of use, to ask the same again
     double pendingSince{}; // when the login or the sign-up was asked for
     AnnouncementWindow announcementWindow;
     GameText loginError = GameText::None; // why the login didn't work out, shown in its window
@@ -3029,7 +3039,7 @@ auto raiseWindow(const WindowId id) -> void
 }
 
 [[nodiscard]] auto isConnectionOverlayShown() -> bool
-{ return ctx().reconnectingSince.has_value(); }
+{ return ctx().isReloading or ctx().reconnectingSince.has_value(); }
 
 // A left click stays with the window or scene where it began. The pointer must still be over that surface.
 [[nodiscard]] auto mouseTargets(const std::optional<WindowId> id) -> bool
@@ -4899,6 +4909,7 @@ auto drawTalonDiscards() -> void
 
 auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 {
+    if (ctx().isReloading) { return false; }
     if (ws == 0) {
         PREF_W("error: ws is not open");
         return false;
@@ -4923,6 +4934,57 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     return {};
 }
 
+[[nodiscard]] auto canReloadForUpdate() -> bool
+{
+#ifdef __EMSCRIPTEN__
+    // clang-format off
+    return EM_ASM_INT({ return window.prefCanReload && window.prefCanReload() ? 1 : 0; }) != 0;
+    // clang-format on
+#else
+    return false;
+#endif
+}
+
+[[nodiscard]] auto reloadedForBuild() -> std::string
+{
+#ifdef __EMSCRIPTEN__
+    // clang-format off
+    auto* value = static_cast<char*>(EM_ASM_PTR({
+        var build = window.prefReloadedFor ? window.prefReloadedFor() : "";
+        return stringToNewUTF8(build);
+    }));
+    // clang-format on
+    auto result = std::string{value ? value : ""};
+    std::free(value);
+    return result;
+#else
+    return {};
+#endif
+}
+
+[[nodiscard]] auto requestReloadForBuild(const std::string_view serverBuild) -> bool
+{
+    if (std::empty(ClientBuild) or std::empty(serverBuild) or serverBuild == ClientBuild) { return false; }
+#ifdef __EMSCRIPTEN__
+    const auto build = std::string{serverBuild};
+    // clang-format off
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdollar-in-identifier-extension"
+    const auto triggered = EM_ASM_INT({
+        return window.prefReloadForBuild && window.prefReloadForBuild(UTF8ToString($0)) ? 1 : 0;
+    }, build.c_str()) != 0;
+#pragma GCC diagnostic pop
+    // clang-format on
+    if (triggered) {
+        ctx().isReloading = true;
+        ctx().reloadingSince = ctx().window.GetTime();
+        ctx().reconnectingSince.reset();
+        return true;
+    }
+#endif
+    return false;
+}
+
 // What this client is, told with every login: the server keeps it with the session of the player
 [[nodiscard]] auto makeClientInfo() -> ClientInfo
 {
@@ -4933,6 +4995,14 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     result.set_kind(ClientKind::CLIENT_NATIVE);
 #endif // __EMSCRIPTEN__
     result.set_version(std::string{ClientVersion});
+    // A client tells its build only when it can load itself anew for another one: the server asks a client of
+    // another build for that, and doesn't seat it
+    if (not std::empty(ClientBuild) and not ctx().isReloadImpossible and canReloadForUpdate()) {
+        result.set_build(std::string{ClientBuild});
+        if (auto reloaded = reloadedForBuild(); not std::empty(reloaded)) {
+            result.set_reloaded_for(std::move(reloaded));
+        }
+    }
     return result;
 }
 
@@ -5171,6 +5241,7 @@ auto scheduleReconnect(std::chrono::milliseconds delay) -> void;
 
 auto sendAuthRequest(const bool acceptTerms = false) -> void
 {
+    ctx().authAcceptsTerms = acceptTerms;
     auto request = makeAuthRequest(ctx().myPlayerId, ctx().authToken);
     request.set_accept_terms(acceptTerms);
     if (not sendMessage(ctx().ws, makeMessage(request))
@@ -5815,6 +5886,38 @@ auto setParty(const auto& response) -> void
     ctx().startGameButton.isVisible = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY;
 }
 
+// The server is of another build than this client, which is seated all the same: the page couldn't load itself anew
+// (`isReloadImpossible`), or did and was given the client it had (the cache of the browser). The player is told to
+// do it, until they have closed the notice. Once for a build: a notice that the player has closed doesn't come back
+// with every reconnect.
+auto noteOutdatedClient(const std::string_view serverBuild) -> void
+{
+    const auto isOutdated = not std::empty(ClientBuild) and not std::empty(serverBuild) and serverBuild != ClientBuild;
+    if (not isOutdated or ctx().outdatedNoticeBuild == serverBuild) {
+        ctx().outdatedServerBuild.clear();
+        return;
+    }
+    if (ctx().outdatedServerBuild != serverBuild) {
+        PREF_W(
+            "the client isn't of the build of the server: client build {}, server build {}", ClientBuild, serverBuild);
+    }
+    ctx().outdatedServerBuild = std::string{serverBuild};
+}
+
+// The notice is shown in the window of the announcements, when that is free: what the administrators announce comes
+// right after a login and takes the window (the notice used to be gone for good then), and the notice comes once the
+// player has closed that. Called with every frame (`drawAnnouncementWindow`).
+auto showOutdatedClientNotice() -> void
+{
+    auto& window = ctx().announcementWindow;
+    if (std::empty(ctx().outdatedServerBuild) or not ctx().isLoggedIn or window.isVisible()) { return; }
+    window.clear();
+    window.setText(ctx().localizeText(GameText::ReloadThePageForUpdate));
+    window.kind = AnnouncementKind::ANNOUNCEMENT_MESSAGE;
+    window.title = GameText::GameUpdatedTitle;
+    window.isLoginNotice = false;
+}
+
 auto finishLogin(auto& response) -> void
 {
     if (isPractice() or response.kind() == PartyKind::PRACTICE) {
@@ -5908,7 +6011,11 @@ auto handleLoginResponse(const Message& msg) -> void
     if (const auto credential = std::exchange(ctx().credentialToRemember, std::nullopt)) {
         storePasswordCredential(credential->first, credential->second);
     }
+    if (not std::empty(loginResponse->server_build()) and requestReloadForBuild(loginResponse->server_build())) {
+        return;
+    }
     finishLogin(*loginResponse);
+    noteOutdatedClient(loginResponse->server_build());
 }
 
 auto forgetSession(const char* reason, bool keepsToken = false) -> void;
@@ -5948,6 +6055,10 @@ auto dismissAnnouncement() -> void
     auto& window = ctx().announcementWindow;
     if (window.kind == AnnouncementKind::ANNOUNCEMENT_ALL) {
         saveToLocalStorage(DismissedAnnouncementKey, std::to_string(window.id));
+    }
+    // the notice of a server of another build (`showOutdatedClientNotice`): the player is told
+    if (window.title == GameText::GameUpdatedTitle) {
+        ctx().outdatedNoticeBuild = std::exchange(ctx().outdatedServerBuild, {});
     }
     window.clear();
 }
@@ -6362,6 +6473,29 @@ auto handleAuthResponse(const Message& msg) -> void
 {
     const auto authResponse = makeMethod<AuthResponse>(msg);
     if (not authResponse) { return; }
+    if ((authResponse->reload() or not std::empty(authResponse->server_build()))
+        and requestReloadForBuild(authResponse->server_build())) {
+        return;
+    }
+    if (authResponse->reload()) {
+        // The server seats no client of another build that says it can load itself anew, and this one has just
+        // found that it can't: the storage of the page, which keeps it from doing so twice for a build, has stopped
+        // working. It asks again as a client that can't, and is seated as it is. (It used to tell that the server is
+        // unavailable, which it isn't; that is left for a server that refuses even so.)
+        if (std::exchange(ctx().isReloadImpossible, true)) {
+            PREF_W(
+                "the server asks once more for a reload that isn't possible: server build {}",
+                authResponse->server_build());
+            ctx().isLoginInProgress = false;
+            failLogin(GameText::ServerIsUnavailable);
+            return;
+        }
+        PREF_W(
+            "the page can't be loaded anew for the server build {}: asking again as it is",
+            authResponse->server_build());
+        sendAuthRequest(ctx().authAcceptsTerms);
+        return;
+    }
     // the token is right, the terms of use aren't accepted yet: as with the password (`handleLoginResponse`)
     if (authResponse->terms_required()) {
         PREF_DI(authResponse->error());
@@ -6405,6 +6539,7 @@ auto handleAuthResponse(const Message& msg) -> void
     ctx().loginError = GameText::None;
     ctx().loginNotice = GameText::None;
     finishLogin(*authResponse);
+    noteOutdatedClient(authResponse->server_build());
 }
 
 auto handlePlayerConnectionChanged(const Message& msg) -> void
@@ -8477,6 +8612,7 @@ auto onWsMessage(
     -> EM_BOOL
 {
     assert(event);
+    if (ctx().isReloading) { return EM_TRUE; }
     if (auto msg = makeMessage(*event)) {
         if (isPractice()
             and ctx().lobbyAction != Context::LobbyAction::LeavePractice
@@ -8510,6 +8646,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     PREF_I("wasClean: {}, code: {}, reason: {}", e->wasClean, getCloseReason(e->code), e->reason);
     emscripten_websocket_delete(ctx().ws);
     ctx().ws = 0;
+    if (ctx().isReloading) { return EM_TRUE; }
     ctx().isSessionReady = false;
     stopPartyTyping();
     ctx().chat.typingPeers.clear();
@@ -12072,7 +12209,11 @@ auto AnnouncementWindow::setText(const std::string_view text) -> void
 auto drawAnnouncementWindow() -> void
 {
     auto& window = ctx().announcementWindow;
-    if (not window.isVisible()) { return; }
+    if (not window.isVisible()) {
+        // the window is free: for the notice that waits for it, if one does
+        showOutdatedClientNotice();
+        return;
+    }
     // an announcement ends with the session, a notice of the login with the login
     if (not window.isShownNow(ctx().isLoggedIn)
         or (window.visibleUntil > 0.0 and ctx().window.GetTime() >= window.visibleUntil)) {
@@ -22758,12 +22899,13 @@ auto setGuiMouseTarget(const bool ownsPointer) -> void
 
 auto drawConnectionOverlay() -> void
 {
-    if (not ctx().reconnectingSince) { return; }
-    const auto elapsed = std::max(0.0, ctx().window.GetTime() - *ctx().reconnectingSince);
+    const auto since = ctx().isReloading ? std::optional{ctx().reloadingSince} : ctx().reconnectingSince;
+    if (not since) { return; }
+    const auto elapsed = std::max(0.0, ctx().window.GetTime() - *since);
     const auto alpha = static_cast<float>(std::min(1.0, elapsed / 0.2));
     r::Rectangle{0.f, 0.f, VirtualW, VirtualH}.Draw(Fade(getGuiColor(BACKGROUND_COLOR), 0.55f * alpha));
 
-    const auto text = ctx().localizeText(GameText::Reconnecting);
+    const auto text = ctx().localizeText(ctx().isReloading ? GameText::UpdatingTheGame : GameText::Reconnecting);
     const auto& font = ctx().fontM;
     const auto size = ctx().fontSizeM();
     const auto textExtent = font.MeasureText(text, size, FontSpacing);

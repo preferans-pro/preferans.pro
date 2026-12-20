@@ -616,6 +616,13 @@ enum class GameLang : std::size_t {
     PREF_X(PlayerAbandonedTheGame, "{} abandoned the game.", "{} покинув(ла) гру.", "{} покинул(а) игру.")                                \
     PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
     PREF_X(Reconnecting, "Reconnecting…", "Перепідключення…", "Переподключение…")                                       \
+    PREF_X(UpdatingTheGame, "Updating the game…", "Оновлення гри…", "Обновление игры…")                                \
+    PREF_X(GameUpdatedTitle, "UPDATE", "ОНОВЛЕННЯ", "ОБНОВЛЕНИЕ")                                                      \
+    PREF_X(                                                                                                            \
+        ReloadThePageForUpdate,                                                                                        \
+        "The game has been updated. Reload the page to get the new version.",                                          \
+        "Гру оновлено. Перезавантажте сторінку, щоб отримати нову версію.",                                            \
+        "Игра обновлена. Перезагрузите страницу, чтобы получить новую версию.")                                        \
     PREF_X(                                                                                                            \
         ConnectingCountdown,                                                                                           \
         "Connecting… ({}:{:02})",                                                                                      \

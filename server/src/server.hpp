@@ -573,6 +573,7 @@ struct Server {
     auto shutdown() -> task<>;
 
     // the clock of the data, and the steady one for how long it has run
+    std::string buildId; // bare commit (with -dirty), empty when unknown
     std::int64_t started = nowInSec();
     std::chrono::steady_clock::time_point startedSteady = std::chrono::steady_clock::now();
     std::atomic<std::int32_t> openConnections{}; // of the game, logged in or not

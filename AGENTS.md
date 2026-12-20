@@ -131,6 +131,14 @@ browser objects.
   Python is separate and still uses the system `protoc`: pytest's `tests/conftest.py` calls it directly, and the web
   tools' `load_protos` (`tools/prefdata.py`) calls it when there is no deployed bundle
   (`PREFERANS_PROTOBUF_BUNDLE`).
+- Both programs also get a bare commit build ID (`ServerBuild` / `ClientBuild`, with `-dirty` for uncommitted changes)
+  stamped by `cmake/git_version.cmake`. An outdated client that can reload (`sessionStorage` works) is told to reload
+  without being seated; an empty build ID disables auto-reload. The page asks for itself anew before it reloads, for
+  5 seconds at most (`ReloadWaitMs`). A client that is told to reload and finds that it can't asks again without its
+  build and is seated as it is (`isReloadImpossible`). A client seated with another build than the server's (that
+  one, or one that reloaded and got the client it had from the cache of the browser) is an info line of the server
+  ("seated with a client of another build") and a notice to the player to reload the page
+  (`showOutdatedClientNotice`).
 - The client links protobuf-lite and absl by path, and its target doesn't build them: in a new client build directory,
   build `--target docopt fmt libprotobuf-lite raylib spdlog` first, as `build.sh` does.
 - A Debug configure of the server fails without `ccache`, `clang-format`, Catch2 and the other programs it looks for.

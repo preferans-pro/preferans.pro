@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 41 of 22 December 2026
+> Version 43 of 22 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -41,7 +41,7 @@ You can delete your account with DELETE ACCOUNT in SETTINGS → PROFILE. It is r
 
 ## 6. Moderation and service
 For breaches or to protect the game, we may warn a player, change a name, remove an avatar, suspend or close an account, disconnect a player, reset a password, and remove unfair games and results. We decide in good faith and record every decision.
-We may change the game, reset ratings at new seasons, pause it for maintenance, or suspend or end the service at any time. Some features require a subscription under its own terms.
+We may change the game, reset ratings at new seasons, pause it for maintenance, or suspend or end the service at any time. When the game is updated, open browser tabs may reload automatically so that ongoing parties and games can continue. Some features require a subscription under its own terms.
 
 ## 7. Disclaimer
 The game is provided “as is”, without warranties: we cannot guarantee availability, freedom from bugs, accurate scoring or against data loss. We are not responsible for what other players write, upload or do. To the extent permitted by law, we are not liable for any loss or damage from using or being unable to use the game.

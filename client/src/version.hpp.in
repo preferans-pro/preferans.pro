@@ -10,5 +10,7 @@
 namespace pref {
 
 inline constexpr auto ClientVersion = "@PREF_VERSION@"sv;
+// bare commit (with -dirty), empty when unknown; matched against ServerBuild for auto-reload
+inline constexpr auto ClientBuild = "@PREF_BUILD@"sv;
 
 } // namespace pref
