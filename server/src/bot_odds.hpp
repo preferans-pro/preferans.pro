@@ -189,7 +189,9 @@ inline auto markBestOptions(DecisionOdds& odds, const std::vector<double>& expec
     const auto claims = bidClaims(turn.bids, turn.seat);
 
     // The trial of the talon (`Tuning::talonAuction`) values the plain bids after this loop, with the rest of the time
-    const auto isTrial = tuning.talonAuction != 0.0 and not legalPlain.empty();
+    const auto isTrial = tuning.talonAuction != 0.0
+        and not legalPlain.empty()
+        and not(tuning.talonAuction == 2.0 and turn.minBid == PREF_SEVEN);
     const auto budget = makeBudget(turn, isTrial ? 400ms : 1000ms);
 
     auto knowledge = Knowledge{};

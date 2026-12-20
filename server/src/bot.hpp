@@ -152,8 +152,16 @@ struct Tuning {
     // A defender reads the other defender's public answer: a whist claims a hand of at least the strength a whister
     // needs less this margin, a pass or a half-whist at most that strength plus it (0: nothing is read, as on `main`)
     double partnerWhistClaims = 0.0;
-    // The trials of the talon (`bot_talon.hpp`), off by default: the bots decide as they did when these are 0.
-    double talonAuction = 0.0; // 1: a bid is worth the best action after the talon, averaged over the talons
+    // The talon (`bot_talon.hpp`). A bid is worth the best action after the talon, averaged over the talons: 2 in an
+    // auction that starts at six (+0.30 a deal there at the speed of the server; after an all-pass deal it lost), 1 in
+    // every auction, 0 never (a bid is then worth its best contract over all the talons at once).
+    double talonAuction = 2.0;
+    // What a bid valued after the talon must be worth more than the pass. Below zero, as the pass is overvalued: a
+    // deal that another seat then declares counts as nothing in it and costs about 5 whists, and the last seat to
+    // speak expects about 6 too many of an all-pass deal (+0.17 a deal at the speed of the server with -6; from -2 to
+    // -8 alike). The smallest that keeps the gain: with -6 a noisy valuation at times made a bid the bot itself held 8
+    // to 12 whists worse than the pass
+    double talonBidMargin = -3.0;
     double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
     double talonOuter = 12.0; // the talons drawn for a bid (at most `MaxTalonGroups`)
     double talonInner = 6.0; // the hidden deals each finalist is valued on, in each talon (at most `MaxTalonInner`)

@@ -21,7 +21,8 @@
 // `minInner` deals (an auction counts whole groups only): the options are never valued on different deals. The helper
 // answers `nullopt` when it has too little to say, and its callers keep their own estimate then.
 //
-// Nothing here runs unless a trial of `Tuning` asks for it (`talonAuction`, `talonDeclare`).
+// The bids of an auction that starts at six are valued here (`Tuning::talonAuction`); the declaration is only when
+// `Tuning::talonDeclare` asks for it.
 #pragma once
 
 #include "bot.hpp"

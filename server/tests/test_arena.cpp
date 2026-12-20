@@ -1337,6 +1337,7 @@ namespace {
         {"declarerHalfWhist", &Tuning::declarerHalfWhist},
         {"miserExact", &Tuning::miserExact},
         {"talonAuction", &Tuning::talonAuction},
+        {"talonBidMargin", &Tuning::talonBidMargin},
         {"talonDeclare", &Tuning::talonDeclare},
         {"talonOuter", &Tuning::talonOuter},
         {"talonInner", &Tuning::talonInner},

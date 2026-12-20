@@ -3866,9 +3866,9 @@ TEST_CASE("default bidding uses the down-three floor against a worse all-pass", 
     CHECK(bidding.bid() == PREF_SEVEN PREF_SPADE);
 }
 
-TEST_CASE("the talon trials are off until asked for, and decide as the helper values", "[bot][talon]")
+TEST_CASE("the talon values the bids of an auction from six, and decides as the helper values", "[bot][talon]")
 {
-    CHECK(Tuning{}.talonAuction == 0.0);
+    CHECK(Tuning{}.talonAuction == 2.0);
     CHECK(Tuning{}.talonDeclare == 0.0);
     const auto findOption = [](const DecisionOdds& odds, const std::string_view key) -> const DecisionOddsOption* {
         for (const auto& opt : odds.options()) {
@@ -3911,12 +3911,29 @@ TEST_CASE("the talon trials are off until asked for, and decide as the helper va
         CHECK(as<Bidding>(decision(nonForehand)).bid() == PREF_SEVEN);
     }
 
+    SECTION("an auction that starts at seven is decided without the talon, unless every auction is asked for")
+    {
+        for (const auto hand : {strong, weak}) {
+            auto turn = biddingTurn(hand);
+            turn.minBid = PREF_SEVEN;
+            turn.samples = 4;
+            const auto scope = TuningScope{};
+            tuning.talonAuction = 0.0;
+            const auto without = decideTurn(turn).SerializeAsString();
+            const auto oddsWithout = evaluateDecisionOdds(turn).SerializeAsString();
+            tuning.talonAuction = 2.0;
+            CHECK(decideTurn(turn).SerializeAsString() == without);
+            CHECK(evaluateDecisionOdds(turn).SerializeAsString() == oddsWithout);
+        }
+    }
+
     SECTION("the odds of the bids keep their options and percentages, and their best option is the bot's")
     {
         auto turn = biddingTurn(strong);
         turn.samples = 4;
-        const auto before = evaluateDecisionOdds(turn);
         const auto scope = TuningScope{};
+        tuning.talonAuction = 0.0;
+        const auto before = evaluateDecisionOdds(turn);
         tuning.talonAuction = 1.0;
         const auto trial = evaluateDecisionOdds(turn);
         REQUIRE(trial.options_size() == before.options_size());

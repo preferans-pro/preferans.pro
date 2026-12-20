@@ -566,7 +566,10 @@ struct Turn {
             const auto opening = tuning.openingPass != 0.0 and not someoneBid and not othersPassed;
             const auto contested = tuning.contestedPass != 0.0 ? contestedPass(turn.bids, turn.seat, turn.forehand)
                                                                : std::optional<ContestedPass>{};
-            const auto isTrial = tuning.talonAuction != 0.0 and next >= 0;
+            // 2: only in an auction that starts at six (after an all-pass deal the trial lost)
+            const auto isTrial = tuning.talonAuction != 0.0
+                and next >= 0
+                and not(tuning.talonAuction == 2.0 and turn.minBid == PREF_SEVEN);
             auto forecastBudget = talonBudget;
             if (isTrial and not turn.samples) {
                 forecastBudget.deadline = turn.asked + (talonBudget.deadline - turn.asked) * 2 / 5;
@@ -609,7 +612,7 @@ struct Turn {
                           : allPassChance * allPassValue;
             const auto planned = isTrial ? planAuction(turn, {next}, talonBudget) : std::optional<TalonEstimate>{};
             auto best = passValue;
-            if (planned and planned->steps.front() > best) {
+            if (planned and planned->steps.front() > best + tuning.talonBidMargin) {
                 best = planned->steps.front();
                 choice = BidOrder[static_cast<std::size_t>(next)];
             }
