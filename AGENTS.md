@@ -18,7 +18,8 @@ played in the browser and written in C++26.
 - The client is WebAssembly built with Emscripten (raylib, raylib-cpp and raygui, immediate mode, drawn at a virtual
   2560×1440). It runs in the browser only: there is no native build, so don't build, verify or fix one
   (`CLIENT_NATIVE` in the protocol is a leftover).
-- The server is a native binary on Boost.Asio/Beast and stdexec, built against installed packages (`find_package`).
+- The server is a native binary on Boost.Asio/Beast and stdexec. Its dependencies are found with `find_package`;
+  Protobuf and Abseil are always the versions pinned in `common/deps`, never the system's (see Build).
 - They exchange protobuf messages over a WebSocket, each wrapped in a `Message { method, payload }` envelope
   (`proto/pref.proto`; protobuf-lite in the client) whose method is the type name of the payload.
 - Voice chat is WebRTC between the browsers. The server relays JSON `AudioSignal` messages: `offer`, `answer` and
@@ -37,10 +38,10 @@ played in the browser and written in C++26.
 | `client/resources/` | packed into `index.data` except the cards (resized: the atlas and poker decks, the small cards of the last trick) and the sounds of the game, which load separately; `html/index.html.in` is the page, `text/` has the terms and the phrases |
 | `client/web/` | the static pages around the game (landing pages, rules, sitemap), copied next to it |
 | `client/deps/` | browser-only submodules: raylib, raylib-cpp, raygui and FreeType |
-| `common/deps/` | shared client/server dependency sources and Abseil for static builds |
+| `common/deps/` | shared client/server dependency sources, Protobuf and Abseil among them |
 | `server/deps/` | server-only static dependency sources: Botan, SQLiteCpp and OpenSSL |
 | `common/` | shared by both: `common.hpp` (rules, constants, the envelope), `logger.hpp` |
-| `proto/` | `pref.proto` (the game), `admin.proto` (the admin API: server and tests only), the generated code |
+| `proto/` | `pref.proto` (the game), `admin.proto` (the admin API: server and tests only) |
 | `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `prefnotify.py` (Telegram), `indexnow.py` |
 | `tests/` | the pytest tests |
 
@@ -94,6 +95,15 @@ browser objects.
   Successful dependency builds log to `build/<dependency>.log` inside the cache entry; failures print the log.
   Set `CMAKE_BUILD_PARALLEL_LEVEL` to limit parallel jobs, and remove the cache to rebuild it after a toolchain
   update. The build host still needs static C/C++ runtimes and, for Debug and Bench, static Catch2.
+- A dynamic server configure (`--dynamic`, ASan and TSan included) runs `scripts/protobuf-deps.sh` itself. It builds
+  only the pinned Abseil, Protobuf and native `protoc`, as static libraries and a tool, into
+  `.cache/static-deps/protobuf-<key>`. The normal flavor is uninstrumented; ASan and TSan each get a separate cache
+  entry built with their own instrumentation, to match the server. ASan generates the C++ code with its own pinned
+  `protoc`; TSan builds the normal flavor too and uses that `protoc`, since an instrumented generator doesn't run on
+  every kernel. The server links the libraries statically and resolves its other dependencies from the system as
+  before; no system Protobuf, `protoc` or Abseil is needed to build it. The two submodules, with their nested ones,
+  must be initialized, clean and at their pinned commits. The first configure of a flavor takes longer; later ones
+  reuse its cache. A static server takes the same pinned libraries and `protoc` from its base static dependencies.
 - Check static binaries with `file`, `ldd` and `readelf`: neither `PT_INTERP` nor `DT_NEEDED` should be present.
   Pytest's WebSocket fixtures use `ws`; test `wss` separately with TLS credentials on loopback. Static binaries
   still use system timezone data.
@@ -105,12 +115,22 @@ browser objects.
   `build.sh` configures the client again with its arguments. In the main checkout, `build-dbg-client` is set up for
   `ws://192.168.2.194:8080` and `build-client` for the deployment (`wss://preferans.pro:8080`), so build single targets
   there; `build.sh` without arguments would make `build-dbg-client` a client of `ws://0.0.0.0:8080`.
-- The server build generates the C++ protobuf code (`proto/*.pb.{h,cc}`, ignored by git), which the client compiles
-  too. Build the server before the client after changing `pref.proto`, and before configuring a new client build
-  directory: until the code exists, CMake stops with "Cannot find source file".
-- Dynamic server builds use the system `protoc` to generate that code, and `pref.pb.h` requires the same protobuf
-  version at compile time (`PROTOBUF_VERSION`), so `common/deps/protobuf` must stay at the version of the system
-  protobuf. Static server builds use their pinned native `protoc` from that submodule instead.
+- The server and the client each generate their own C++ protobuf code into `<build>/generated/proto/`, so neither
+  needs the other built first, to be configured, built or regenerated after a `.proto` change:
+  - The server generates `{pref,admin}.pb.{h,cc}` with the pinned native `protoc` in every mode, the
+    sanitizer builds included.
+  - The client generates `pref.pb.{h,cc}` with a native `protoc` matching `common/deps/protobuf`, which
+    `scripts/host-protoc.sh` finds in `.cache/static-deps/` or builds there at configure time (from a worktree, it also
+    looks in the main checkout's cache, and builds into that one). Building it needs the Abseil and Protobuf
+    submodules initialized, clean and at their pinned commits. `-DPREF_PROTOC=<path>` names another matching `protoc`.
+    The version of the system protobuf doesn't matter to the client.
+
+  Both put that directory before the source tree in their include paths, so a `proto/*.pb.h` that an older build left
+  in the source tree (they generated it there; git ignores it) is not picked up (`tests/test_build.py`).
+
+  Python is separate and still uses the system `protoc`: pytest's `tests/conftest.py` calls it directly, and the web
+  tools' `load_protos` (`tools/prefdata.py`) calls it when there is no deployed bundle
+  (`PREFERANS_PROTOBUF_BUNDLE`).
 - The client links protobuf-lite and absl by path, and its target doesn't build them: in a new client build directory,
   build `--target docopt fmt libprotobuf-lite raylib spdlog` first, as `build.sh` does.
 - A Debug configure of the server fails without `ccache`, `clang-format`, Catch2 and the other programs it looks for.
@@ -214,8 +234,9 @@ PREF_BENCH_TABLES=32768 PREF_BENCH_HISTORY_GAMES=100000 ./build-bench-server/bin
 for n in 1 2 4 8; do PREF_BENCH_THREADS=$n ./build-bench-server/bin/test_server "[.benchmark]"; done
 ```
 pytest (`tests/`): `test_server.py` (the real server over its WebSocket), `test_pref_cli.py`, `test_prefbuff.py`,
-`test_prefadmin.py`, `test_prefnotify.py` and `test_web.py` (the pages of `client/web/` and the head of the game's
-page; it runs `node tests/test_game_page.js` too, skipped without `node`). They need the Debug `server` and
+`test_prefadmin.py`, `test_prefnotify.py`, `test_build.py` (the include paths of the builds) and `test_web.py` (the
+pages of `client/web/` and the head of the game's page; it runs `node tests/test_game_page.js` too, skipped without
+`node`). They need the Debug `server` and
 `pref-cli`, `protoc`, the protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest,
 pytest-asyncio, pytest-timeout and websockets. The server tests get a temporary database (3 users, all friends) and a
 free port.
@@ -257,7 +278,7 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   `tools/emoji.py <emoji>...` from the Noto Color Emoji font (the game's fonts have no emoji). Changing the list
   needs both builds.
 - **Protocol**: a new message type in `proto/pref.proto` needs `PREF_DEFINE_METHOD_NAME` (`common/common.hpp`), or it
-  doesn't compile. Build the server before the client afterwards (see Build).
+  doesn't compile. Each build regenerates its own code from the `.proto` files (see Build).
 - **Logs**: a log line about a table starts with its ID: `PREF_DI(table.id, playerId, bid)`, `PREF_I("{}, stage: {}",
   PREF_V(table.id), ...)`; a function that doesn't see the `Table` takes a `TableId tableId` first.
   `grep -E '(table\.id|tableId): N\b'` gives the log of one table.

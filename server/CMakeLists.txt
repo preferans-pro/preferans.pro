@@ -45,7 +45,8 @@ find_package(botan REQUIRED)
 find_package(date REQUIRED)
 find_package(docopt REQUIRED)
 find_package(fmt REQUIRED)
-find_package(protobuf CONFIG REQUIRED)
+include(pinned_protobuf)
+pref_find_pinned_protobuf()
 find_package(range-v3 REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(stdexec REQUIRED)
@@ -90,29 +91,32 @@ if(PREF_SSL)
     message(STATUS "PREF_SSL: ${PREF_SSL}")
 endif()
 
+# The generated C++ code goes into the build directory, shared with no other build: the client makes its own.
+set(PREF_PROTO_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/proto)
+file(MAKE_DIRECTORY ${PREF_PROTO_OUT_DIR})
+
 add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto ${PROJECT_SOURCE_DIR}/../proto/admin.proto)
 target_link_libraries(proto-objects PRIVATE protobuf::libprotobuf-lite)
-if(ENABLE_SANITIZERS)
-    # Protobuf 36 uses a different default-message layout under ASan. Match the generated code and system library
-    # in every translation unit that includes protobuf headers.
-    add_compile_definitions(PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT)
-    # The generated code is built without ASan: with it, the has-bit check of the protobuf headers, which they turn on
-    # under ASan, crashes in the system libprotobuf-lite on every message (`TcParser::VerifyHasBitConsistency`).
-    target_compile_options(proto-objects PRIVATE -fno-sanitize=address)
-endif()
+target_include_directories(proto-objects PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_include_directories(proto-objects PRIVATE ${PREF_PROTO_OUT_DIR})
 protobuf_generate(
     TARGET
     proto-objects
     IMPORT_DIRS
     ${PROJECT_SOURCE_DIR}/../proto
     PROTOC_OUT_DIR
-    ${PROJECT_SOURCE_DIR}/../proto
+    ${PREF_PROTO_OUT_DIR}
     LANGUAGE
     cpp
+    PROTOC_EXE
+    ${PREF_PROTOC}
+    DEPENDENCIES
+    ${PREF_PROTOC}
 )
 # The generated code isn't ours to fix: build it without warnings.
 set_source_files_properties(
-    ${PROJECT_SOURCE_DIR}/../proto/pref.pb.cc ${PROJECT_SOURCE_DIR}/../proto/admin.pb.cc PROPERTIES COMPILE_OPTIONS -w
+    ${PREF_PROTO_OUT_DIR}/pref.pb.cc
+    ${PREF_PROTO_OUT_DIR}/admin.pb.cc
 )
 protobuf_generate(
     TARGET
@@ -123,6 +127,10 @@ protobuf_generate(
     ${PROJECT_SOURCE_DIR}/../tests
     LANGUAGE
     python
+    PROTOC_EXE
+    ${PREF_PROTOC}
+    DEPENDENCIES
+    ${PREF_PROTOC}
 )
 
 add_library(
@@ -158,6 +166,7 @@ if(PREF_SSL)
     target_link_libraries(serverlib PUBLIC OpenSSL::SSL)
 endif()
 
+target_include_directories(serverlib PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_include_directories(serverlib PUBLIC ${PROJECT_SOURCE_DIR}/..)
 target_include_directories(serverlib PUBLIC ${PROJECT_SOURCE_DIR}/src)
 
@@ -174,8 +183,6 @@ add_custom_target(server_version
 
 add_executable(server src/main.cpp)
 target_link_libraries(server serverlib)
-# for main.cpp, which is in the library and the server both
-target_include_directories(serverlib PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(serverlib server_version)
 
 add_executable(pref-cli src/pref_cli.cpp)

@@ -82,9 +82,40 @@ add_custom_target(client_version
     BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/version.hpp
     COMMENT "Checking the version of the client")
 
-add_executable(client src/client.cpp ../proto/pref.pb.cc)
+set(PREF_PROTO_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/proto)
+file(MAKE_DIRECTORY ${PREF_PROTO_OUT_DIR})
+set(PREF_PROTOC "" CACHE FILEPATH "Host protoc matching common/deps/protobuf (auto-detected via scripts/host-protoc.sh when empty)")
+if(PREF_PROTOC)
+    set(PREF_CLIENT_PROTOC "${PREF_PROTOC}")
+else()
+    execute_process(
+        COMMAND env -u CC -u CXX -u AR -u RANLIB -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CMAKE_TOOLCHAIN_FILE
+                ${PROJECT_SOURCE_DIR}/../scripts/host-protoc.sh
+        OUTPUT_VARIABLE PREF_CLIENT_PROTOC
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE PREF_PROTOC_RESULT
+    )
+    if(NOT PREF_PROTOC_RESULT EQUAL 0 OR NOT EXISTS "${PREF_CLIENT_PROTOC}")
+        message(FATAL_ERROR "Failed to locate or build host protoc matching common/deps/protobuf")
+    endif()
+endif()
+set(PREF_PROTO_SRCS ${PREF_PROTO_OUT_DIR}/pref.pb.cc)
+set(PREF_PROTO_HDRS ${PREF_PROTO_OUT_DIR}/pref.pb.h)
+add_custom_command(
+    OUTPUT ${PREF_PROTO_SRCS} ${PREF_PROTO_HDRS}
+    COMMAND "${PREF_CLIENT_PROTOC}"
+            --cpp_out=${PREF_PROTO_OUT_DIR}
+            -I${PROJECT_SOURCE_DIR}/../proto
+            -I${SHARED_DEPS}/protobuf/src
+            ${PROJECT_SOURCE_DIR}/../proto/pref.proto
+    DEPENDS ${PROJECT_SOURCE_DIR}/../proto/pref.proto "${PREF_CLIENT_PROTOC}"
+    COMMENT "Generating C++ protobuf code for client"
+    VERBATIM
+)
+
+add_executable(client src/client.cpp ${PREF_PROTO_SRCS} ${PREF_PROTO_HDRS})
 # The generated code isn't ours to fix: build it without warnings.
-set_source_files_properties(../proto/pref.pb.cc PROPERTIES COMPILE_OPTIONS -w)
+set_source_files_properties(${PREF_PROTO_SRCS} PROPERTIES COMPILE_OPTIONS -w)
 
 set_property(TARGET client PROPERTY VS_DEBUGGER_WORKING_DIRECTORY $<TARGET_FILE_DIR:client>)
 
@@ -156,9 +187,10 @@ target_include_directories(client SYSTEM PUBLIC ${SHARED_DEPS}/spdlog/include)
 target_include_directories(client SYSTEM PUBLIC ${SHARED_DEPS}/gsl/include)
 target_include_directories(client SYSTEM PUBLIC ${SHARED_DEPS}/docopt.cpp)
 target_include_directories(client SYSTEM PUBLIC ${SHARED_DEPS}/date/include)
-target_include_directories(client PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+# The code generated for this build goes before the source tree: older builds generated `proto/pref.pb.h` there, and
+# a copy they left isn't the header that this build's `pref.pb.cc` is compiled with (tests/test_build.py).
+target_include_directories(client PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${PROJECT_SOURCE_DIR}/..)
 add_dependencies(client client_version)
-target_include_directories(client PRIVATE ${PROJECT_SOURCE_DIR}/..)
 
 set_target_properties(client PROPERTIES SUFFIX ".html")
 set_target_properties(client PROPERTIES OUTPUT_NAME "index")
