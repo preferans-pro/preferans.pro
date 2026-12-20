@@ -2315,3 +2315,188 @@ assert.equal(h.getTip(), '5 MMR');
 """
     result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_mobile_game_tables_layout(project_dir):
+    """Game, deal, and filtered deal tables switch to labeled card rows on narrow screens."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+
+// CSS rules: desktop nowrap and narrow-screen card layout placed after zebra/hover rules.
+assert(html.includes('.games-table-wrap td { white-space: nowrap; }'), 'missing desktop games td nowrap');
+assert(html.includes('.games-table-wrap td.empty { white-space: normal; }'), 'missing games empty wrap');
+assert(html.includes('.filtered-deals-table .col-decision { width: auto; }'), 'missing filtered col-decision override');
+assert(html.includes('@container (max-width: 860px)'), 'missing medium container rule');
+const mobileBlockPos = html.indexOf('@container (max-width: 700px)');
+const zebraPos = html.indexOf('tbody tr:nth-child(odd) td { background: var(--table-bg-alt); }');
+assert(mobileBlockPos > zebraPos && zebraPos > 0, 'mobile container block must follow desktop zebra rules');
+for (const marker of [
+  '.games-table-wrap tbody tr.game-row',
+  '.deals-table tbody tr.deal-player-row',
+  '.deals-table tbody tr.deal-talon-row',
+  '.filtered-deals-table tbody tr.filtered-deal-row',
+  'td[data-label]::before',
+]) {
+  assert(html.includes(marker), `missing mobile CSS rule: ${marker}`);
+}
+
+// Rendered template markers in renderMain.
+for (const marker of [
+  '<tr class="filtered-deal-row">',
+  '<td class="col-game" data-label="${esc(headers.game)}">${m.gameDisplayId}</td>',
+  '<td class="col-contract" data-label="${esc(headers.contract)}">',
+  '<td class="col-date" data-label="${esc(headers.date)}">${esc(r.date)}</td>',
+  '<td class="col-time" data-label="${esc(headers.time)}">${esc(r.time)}</td>',
+  '<td class="col-result ${scoreClass(String(r.mmr))}">${esc(r.result)}</td>',
+  '<tr class="deal-talon-row">',
+  '<td class="deal-empty-cell"></td>',
+  '${dealRows(deal, headers)}',
+]) {
+  assert(html.includes(marker), `missing template marker: ${marker}`);
+}
+
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'let lang = "en";',
+  'const state = { selectedGameId: 1, pendingGameScrollId: null };',
+  'const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");',
+  'const allPlayersPassed = () => false;',
+  'const normalizeContract = c => c;',
+  'const bidHtml = b => esc(b);',
+  'const nameByPlayerId = pid => pid;',
+  'const scoreClass = () => "score-good";',
+  'const dealCardsHtml = cards => cards.join(" ");',
+  extractFn('L'),
+  extractFn('columnHeaders'),
+  extractFn('dealRows'),
+  extractFn('syncGamesTableViewport'),
+  extractFn('syncSelectedGameIntoView'),
+  extractFn('syncFilteredTableViewport'),
+  'return { state, setLang: v => { lang = v; }, dealRows, syncGamesTableViewport, syncSelectedGameIntoView, syncFilteredTableViewport };',
+].join('\n');
+
+let computedDisplay = 'table-row';
+const getComputedStyle = () => ({ display: computedDisplay });
+const h = new Function('getComputedStyle', code)(getComputedStyle);
+
+const sampleDeal = {
+  declarer_id: 'alice',
+  contract: '7♠',
+  talon: ['7♣', '8♣'],
+  discarded_cards: [],
+  hands: { alice: ['A♠', 'K♠'] },
+  decisions: { alice: '7♠' },
+  tricks: { alice: 7 },
+  scores: { alice: { dump: 0, pool: 4, whists: 2, mmr: 12 } },
+};
+
+h.setLang('en');
+const enRows = h.dealRows(sampleDeal);
+assert(enRows.includes('class="deal-player-row"'));
+assert(enRows.includes('class="col-name"'));
+assert(enRows.includes('class="col-decision"'));
+assert(enRows.includes('class="col-tricks" data-label="TRICKS"'));
+assert(enRows.includes('class="col-dpw" data-label="Dump/Pool/Whists"'));
+assert(enRows.includes('class="col-mmr score-good" data-label="MMR"'));
+assert(enRows.includes('class="col-cards cards"'));
+
+h.setLang('ua');
+const uaRows = h.dealRows(sampleDeal);
+assert(uaRows.includes('data-label="ВЗЯТКИ"'));
+assert(uaRows.includes('data-label="Гора/Пуля/Вісти"'));
+assert(uaRows.includes('data-label="РЕЙТИНГ"'));
+
+h.setLang('ru');
+const ruRows = h.dealRows(sampleDeal);
+assert(ruRows.includes('data-label="ВЗЯТКИ"'));
+assert(ruRows.includes('data-label="Гора/Пуля/Висты"'));
+assert(ruRows.includes('data-label="РЕЙТИНГ"'));
+
+// Viewport sync uses 3/6 rows in desktop table mode and 2/3 rows in mobile card grid mode.
+function makeWrap({ headerH, rowH, scrollTop = 0, clientHeight = 200, rowRect = null, wrapRect = null }) {
+  const thead = { getBoundingClientRect: () => ({ height: headerH }) };
+  const headerRow = { parentElement: thead, getBoundingClientRect: () => ({ height: headerH }) };
+  const firstDataRow = { getBoundingClientRect: () => ({ height: rowH }) };
+  const targetRow = {
+    offsetTop: 999,
+    offsetHeight: 50,
+    getBoundingClientRect: () => rowRect,
+  };
+  const wrap = {
+    style: {},
+    scrollTop,
+    clientHeight,
+    getBoundingClientRect: () => wrapRect || { top: 0, height: clientHeight },
+    querySelector: sel => {
+      if (sel === 'thead') return thead;
+      if (sel === 'thead tr') return headerRow;
+      if (sel === 'tbody tr') return firstDataRow;
+      if (sel.startsWith('tr[data-game-id=')) return targetRow;
+      return null;
+    },
+  };
+  return {
+    wrap,
+    root: { querySelector: sel => (sel === '.games-table-wrap' || sel === '.filtered-table-wrap' ? wrap : null) },
+  };
+}
+
+computedDisplay = 'table-row';
+const gDesktop = makeWrap({ headerH: 30, rowH: 40 });
+h.syncGamesTableViewport(gDesktop.root);
+assert.equal(gDesktop.wrap.style.maxHeight, '152px'); // 30 + 40 * 3 + 2
+
+const fDesktop = makeWrap({ headerH: 30, rowH: 40 });
+h.syncFilteredTableViewport(fDesktop.root);
+assert.equal(fDesktop.wrap.style.maxHeight, '272px'); // 30 + 40 * 6 + 2
+
+computedDisplay = 'grid';
+const gMobile = makeWrap({ headerH: 50, rowH: 90 });
+h.syncGamesTableViewport(gMobile.root);
+assert.equal(gMobile.wrap.style.maxHeight, '232px'); // 50 + 90 * 2 + 2
+
+const fMobile = makeWrap({ headerH: 50, rowH: 100 });
+h.syncFilteredTableViewport(fMobile.root);
+assert.equal(fMobile.wrap.style.maxHeight, '352px'); // 50 + 100 * 3 + 2
+
+// Scroll sync uses bounding rects and keeps row clear of the sticky header.
+const sUp = makeWrap({
+  headerH: 48,
+  rowH: 90,
+  scrollTop: 120,
+  clientHeight: 230,
+  wrapRect: { top: 100, height: 230 },
+  rowRect: { top: 120, height: 90 }, // rowTop = 20 + 120 = 140 < viewTop (120 + 48 = 168)
+});
+h.state.pendingGameScrollId = 7;
+h.syncSelectedGameIntoView(sUp.root);
+assert.equal(sUp.wrap.scrollTop, 92); // 140 - 48
+assert.equal(h.state.pendingGameScrollId, null);
+
+const sDown = makeWrap({
+  headerH: 48,
+  rowH: 90,
+  scrollTop: 0,
+  clientHeight: 230,
+  wrapRect: { top: 100, height: 230 },
+  rowRect: { top: 280, height: 90 }, // rowTop = 180, rowBottom = 270 > viewBottom (230)
+});
+h.state.pendingGameScrollId = 8;
+h.syncSelectedGameIntoView(sDown.root);
+assert.equal(sDown.wrap.scrollTop, 40); // 270 - 230
+assert.equal(h.state.pendingGameScrollId, null);
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout

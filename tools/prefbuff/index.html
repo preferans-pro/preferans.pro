@@ -452,6 +452,7 @@
       background: var(--table-bg);
     }
     .games-table-wrap {
+      position: relative;
       max-height: none;
       overflow: auto;
       border: 1px solid var(--table-border);
@@ -461,6 +462,8 @@
       border: none;
       border-radius: 0;
     }
+    .games-table-wrap td { white-space: nowrap; }
+    .games-table-wrap td.empty { white-space: normal; }
     .filtered-table-wrap {
       max-height: none;
       overflow: auto;
@@ -476,6 +479,7 @@
       min-width: 100%;
       table-layout: auto;
     }
+    .filtered-deals-table .col-decision { width: auto; }
     .filtered-deals-table .cards {
       white-space: nowrap;
     }
@@ -507,7 +511,7 @@
     .clickable:hover { text-decoration: underline; }
     .game-row { cursor: pointer; }
     .deal { margin-bottom: 24px; border-top: 1px solid var(--panel); }
-    .deal-head { padding: 14px 0; font-weight: 700; }
+    .deal-head { padding: 14px 0; font-weight: 700; line-height: 1.4; }
     /* Only the results table scrolls sideways. Tricks below it always fit the page. */
     .deal-table-wrap { overflow-x: auto; }
     .deals-table {
@@ -885,6 +889,228 @@
     }
     @media (max-width: 430px) {
       .back-link { padding-inline: 3px; }
+    }
+    @container (max-width: 860px) {
+      .games-table-wrap table { font-size: 12px; }
+      .games-table-wrap th, .games-table-wrap td { padding: 7px 6px; }
+      .games-table-wrap th { font-size: 10px; }
+    }
+    @container (max-width: 700px) {
+      :is(.games-table-wrap, .deal-table-wrap, .filtered-table-wrap) table,
+      :is(.games-table-wrap, .deal-table-wrap, .filtered-table-wrap) thead,
+      :is(.games-table-wrap, .deal-table-wrap, .filtered-table-wrap) tbody {
+        display: block;
+        width: 100%;
+        min-width: 0;
+      }
+      :is(.games-table-wrap, .deal-table-wrap, .filtered-table-wrap) colgroup { display: none; }
+      .deal-table-wrap { overflow-x: visible; }
+      .deals-table { border-radius: 8px; overflow: hidden; }
+      .deals-table thead { display: none; }
+      :is(.games-table-wrap, .filtered-table-wrap) thead {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: var(--table-head-bg);
+        border-bottom: 1px solid var(--table-border);
+      }
+      :is(.games-table-wrap, .filtered-table-wrap) thead tr {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 6px 8px;
+      }
+      :is(.games-table-wrap, .filtered-table-wrap) thead th {
+        position: static;
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 7px;
+        border: 1px solid var(--table-border);
+        border-radius: 6px;
+        background: var(--bg);
+        font-size: 10px;
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+      :is(.games-table-wrap, .filtered-table-wrap) thead th.active {
+        border-color: var(--purple);
+        background: var(--on-bg);
+        color: var(--purple);
+      }
+      :is(.games-table-wrap, .filtered-table-wrap) thead th.sortable:is(:hover, :focus-visible) {
+        border-color: var(--accent);
+        color: var(--accent);
+        box-shadow: none;
+      }
+      :is(.games-table-wrap, .filtered-table-wrap) thead th.sortable:active {
+        border-color: var(--purple);
+        color: var(--purple);
+        box-shadow: none;
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) tbody tr {
+        display: block;
+        background: var(--table-bg);
+        border-bottom: 1px solid var(--table-border);
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) tbody tr:last-child {
+        border-bottom: none;
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) tbody tr:nth-child(odd) {
+        background: var(--table-bg-alt);
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) tbody tr td,
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) tbody tr:nth-child(odd) td,
+      .games-table-wrap tbody tr.game-row:hover td,
+      .games-table-wrap tbody tr.game-row:is(:active, .selected) td {
+        background: transparent;
+        border-bottom: none;
+        padding: 0;
+      }
+      .games-table-wrap tbody tr td.empty {
+        display: block;
+        padding: 16px;
+        text-align: center;
+      }
+      .games-table-wrap tbody tr.game-row:hover { background: var(--hover-bg); }
+      .games-table-wrap tbody tr.game-row:is(:active, .selected) {
+        background: var(--panel);
+        box-shadow: inset 3px 0 var(--accent);
+      }
+      .games-table-wrap tbody tr.game-row:is(:active, .selected) td:first-child {
+        box-shadow: none;
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) td[data-label] {
+        display: block;
+        min-width: 0;
+      }
+      :is(.games-table-wrap, .deals-table, .filtered-deals-table) td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        margin-bottom: 2px;
+        font-size: 9px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .games-table-wrap tbody tr.game-row {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px 8px;
+        align-items: baseline;
+        padding: 9px 10px;
+        font-size: 13px;
+      }
+      .games-table-wrap tbody tr.game-row .col-game {
+        grid-column: 1;
+        grid-row: 1;
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .games-table-wrap tbody tr.game-row .col-game::before {
+        content: "#";
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .games-table-wrap tbody tr.game-row .col-result {
+        grid-column: 2 / 4;
+        grid-row: 1;
+        justify-self: end;
+        text-align: right;
+        font-size: 14px;
+      }
+      .games-table-wrap tbody tr.game-row .col-date { grid-column: 1; grid-row: 2; }
+      .games-table-wrap tbody tr.game-row .col-time { grid-column: 2; grid-row: 2; }
+      .games-table-wrap tbody tr.game-row .col-duration { grid-column: 3; grid-row: 2; }
+      .games-table-wrap tbody tr.game-row .col-mmr { grid-column: 1; grid-row: 3; }
+      .games-table-wrap tbody tr.game-row .col-dpw { grid-column: 2; grid-row: 3; }
+      .games-table-wrap tbody tr.game-row .col-type {
+        grid-column: 3;
+        grid-row: 3;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .deals-table tbody tr.deal-player-row {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px 8px;
+        align-items: center;
+        padding: 9px 10px;
+        font-size: 13px;
+      }
+      .deals-table tbody tr.deal-player-row .col-name {
+        grid-column: 1 / 3;
+        grid-row: 1;
+        font-size: 14px;
+        font-weight: 700;
+        overflow-wrap: anywhere;
+      }
+      .deals-table tbody tr.deal-player-row .col-decision {
+        grid-column: 3;
+        grid-row: 1;
+        justify-self: end;
+        width: auto;
+      }
+      .deals-table tbody tr.deal-player-row .col-tricks { grid-column: 1; grid-row: 2; }
+      .deals-table tbody tr.deal-player-row .col-dpw { grid-column: 2; grid-row: 2; white-space: nowrap; }
+      .deals-table tbody tr.deal-player-row .col-mmr { grid-column: 3; grid-row: 2; }
+      .deals-table tbody tr.deal-player-row .col-cards {
+        grid-column: 1 / -1;
+        grid-row: 3;
+        white-space: normal;
+        padding-top: 2px;
+      }
+      .deals-table tbody tr.deal-talon-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 10px;
+      }
+      .deals-table tbody tr.deal-talon-row .deal-empty-cell { display: none; }
+      .deals-table tbody tr.deal-talon-row .col-name {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--soft);
+      }
+      .deals-table tbody tr.deal-talon-row .col-cards { white-space: normal; }
+      .filtered-deals-table tbody tr.filtered-deal-row {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px 8px;
+        align-items: start;
+        padding: 9px 10px;
+        font-size: 13px;
+      }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-game { grid-column: 1; grid-row: 1; font-weight: 700; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-deal { grid-column: 2; grid-row: 1; font-weight: 700; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-mmr { grid-column: 3; grid-row: 1; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-contract {
+        grid-column: 1 / 3;
+        grid-row: 2;
+        overflow-wrap: anywhere;
+      }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-decision {
+        grid-column: 3;
+        grid-row: 2;
+        width: auto;
+      }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-tricks { grid-column: 1; grid-row: 3; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-dpw { grid-column: 2; grid-row: 3; white-space: nowrap; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-talon { grid-column: 3; grid-row: 3; white-space: normal; }
+      .filtered-deals-table tbody tr.filtered-deal-row .col-cards {
+        grid-column: 1 / -1;
+        grid-row: 4;
+        white-space: normal;
+      }
+      :is(.deals-table, .filtered-deals-table) .cards-list { gap: 3px; }
     }
     .summary-label, .hand-stat-label { overflow-wrap: anywhere; }
     /* A value of several numbers (dump/pool/whists, the declared games) stays on one line: its text takes the width
@@ -2499,7 +2725,7 @@
       render();
     }
 
-    function dealRows(deal) {
+    function dealRows(deal, headers = columnHeaders()) {
       const pids = [...new Set([
         ...Object.keys(deal.hands || {}),
         ...Object.keys(deal.scores || {}),
@@ -2528,13 +2754,13 @@
           ? `<span class="muted">-</span>`
           : dealCardsHtml(cards, rowTalonCards, rowDiscardedCards);
         return `
-          <tr>
-            <td>${esc(nameByPlayerId(pid))}</td>
+          <tr class="deal-player-row">
+            <td class="col-name">${esc(nameByPlayerId(pid))}</td>
             <td class="col-decision"><span class="pill">${bidHtml(decision)}</span></td>
-            <td>${esc(tricks)}</td>
-            <td>${esc(dpw)}</td>
-            <td class="${scoreClass(mmrText)}">${esc(mmrText)}</td>
-            <td class="cards">${cardsHtml}</td>
+            <td class="col-tricks" data-label="${esc(headers.tricks)}">${esc(tricks)}</td>
+            <td class="col-dpw" data-label="${esc(headers.dpw)}">${esc(dpw)}</td>
+            <td class="col-mmr ${scoreClass(mmrText)}" data-label="${esc(headers.mmr)}">${esc(mmrText)}</td>
+            <td class="col-cards cards">${cardsHtml}</td>
           </tr>
         `;
       }).join("");
@@ -3820,16 +4046,16 @@
                   </thead>
                   <tbody>
                     ${filteredMatches.map(m => `
-                      <tr>
-                        <td>${m.gameDisplayId}</td>
-                        <td>${m.dealId}</td>
-                        <td><span class="pill">${bidHtml(m.contract)}</span>${String(m.declarerId || "") === String(state.selectedUserId || "") ? "" : ` ${esc(m.declarerName || "-")}`}</td>
-                        <td><span class="pill">${bidHtml(m.decision)}</span></td>
-                        <td>${esc(m.tricks)}</td>
-                        <td>${esc(m.dpw)}</td>
-                        <td class="${scoreClass(String(m.mmr))}">${m.mmr > 0 ? "+" : ""}${m.mmr}</td>
-                        <td class="cards">${cardsHtml(m.talon || [])}</td>
-                        <td class="cards">${shouldShowSeparateTalonForMatch(m)
+                      <tr class="filtered-deal-row">
+                        <td class="col-game" data-label="${esc(headers.game)}">${m.gameDisplayId}</td>
+                        <td class="col-deal" data-label="${esc(headers.deal)}">${m.dealId}</td>
+                        <td class="col-contract" data-label="${esc(headers.contract)}"><span class="pill">${bidHtml(m.contract)}</span>${String(m.declarerId || "") === String(state.selectedUserId || "") ? "" : ` ${esc(m.declarerName || "-")}`}</td>
+                        <td class="col-decision" data-label="${esc(headers.decision)}"><span class="pill">${bidHtml(m.decision)}</span></td>
+                        <td class="col-tricks" data-label="${esc(headers.tricks)}">${esc(m.tricks)}</td>
+                        <td class="col-dpw" data-label="${esc(headers.dpw)}">${esc(m.dpw)}</td>
+                        <td class="col-mmr ${scoreClass(String(m.mmr))}" data-label="${esc(headers.mmr)}">${m.mmr > 0 ? "+" : ""}${m.mmr}</td>
+                        <td class="col-talon cards" data-label="${esc(headers.talon)}">${cardsHtml(m.talon || [])}</td>
+                        <td class="col-cards cards" data-label="${esc(headers.cards)}">${shouldShowSeparateTalonForMatch(m)
                           ? cardsHtml(m.cards || [])
                           : dealCardsHtml(m.cards || [], m.talon || [], m.discardedCards || [])}</td>
                       </tr>
@@ -3863,13 +4089,13 @@
                 ${rows.map(r => `
                   <tr class="game-row ${Number(r.id) === state.selectedGameId ? "selected" : ""}" data-game-id="${r.id}" data-game-display-id="${r.displayId}">
                     <td class="col-game">${r.displayId}</td>
-                    <td>${esc(r.date)}</td>
-                    <td>${esc(r.time)}</td>
-                    <td>${esc(r.duration)}</td>
-                    <td class="${scoreClass(String(r.mmr))}">${esc(r.result)}</td>
-                    <td class="${scoreClass(r.mmrTotalText)}">${esc(r.mmrTotalText)}</td>
-                    <td>${esc(r.dpw)}</td>
-                    <td>${esc(r.gameType)}</td>
+                    <td class="col-date" data-label="${esc(headers.date)}">${esc(r.date)}</td>
+                    <td class="col-time" data-label="${esc(headers.time)}">${esc(r.time)}</td>
+                    <td class="col-duration" data-label="${esc(headers.duration)}">${esc(r.duration)}</td>
+                    <td class="col-result ${scoreClass(String(r.mmr))}">${esc(r.result)}</td>
+                    <td class="col-mmr ${scoreClass(r.mmrTotalText)}" data-label="${esc(headers.mmr)}">${esc(r.mmrTotalText)}</td>
+                    <td class="col-dpw" data-label="${esc(headers.dpw)}">${esc(r.dpw)}</td>
+                    <td class="col-type" data-label="${esc(headers.type)}">${esc(r.gameType)}</td>
                   </tr>
                 `).join("") || `<tr><td colspan="8" class="empty">${L("No games", "Немає ігор", "Нет игр")}</td></tr>`}
               </tbody>
@@ -3908,14 +4134,14 @@
                   <tr><th>${headers.name}</th><th class="col-decision">${headers.decision}</th><th>${headers.tricks}</th><th>${headers.dpw}</th><th>${headers.mmr}</th><th>${headers.cards}</th></tr>
                 </thead>
                 <tbody>
-                  ${dealRows(deal)}
-                  <tr>
-                    <td>${L("Talon", "Прикуп", "Прикуп")}</td>
-                    <td></td>
-                    <td></td>
-                    <td></td>
-                    <td></td>
-                    <td class="cards">${cardsHtml(deal.talon || [])}</td>
+                  ${dealRows(deal, headers)}
+                  <tr class="deal-talon-row">
+                    <td class="col-name">${L("Talon", "Прикуп", "Прикуп")}</td>
+                    <td class="deal-empty-cell"></td>
+                    <td class="deal-empty-cell"></td>
+                    <td class="deal-empty-cell"></td>
+                    <td class="deal-empty-cell"></td>
+                    <td class="col-cards cards">${cardsHtml(deal.talon || [])}</td>
                   </tr>
                 </tbody>
               </table>
@@ -4093,9 +4319,11 @@
         wrap.style.maxHeight = "none";
         return;
       }
-      const headerH = headerRow.getBoundingClientRect().height;
+      const headerH = (headerRow.parentElement || headerRow).getBoundingClientRect().height;
       const rowH = firstDataRow.getBoundingClientRect().height;
-      const target = Math.ceil(headerH + rowH * 3 + 2);
+      const isCardLayout = typeof getComputedStyle === "function" && getComputedStyle(firstDataRow).display === "grid";
+      const visibleRows = isCardLayout ? 2 : 3;
+      const target = Math.ceil(headerH + rowH * visibleRows + 2);
       wrap.style.maxHeight = `${target}px`;
     }
 
@@ -4111,12 +4339,20 @@
         state.pendingGameScrollId = null;
         return;
       }
-      const rowTop = row.offsetTop;
-      const rowBottom = rowTop + row.offsetHeight;
-      const viewTop = wrap.scrollTop;
-      const viewBottom = viewTop + wrap.clientHeight;
+      const thead = wrap.querySelector("thead");
+      const headerH = thead && typeof thead.getBoundingClientRect === "function"
+        ? thead.getBoundingClientRect().height
+        : 0;
+      const hasRects = typeof row.getBoundingClientRect === "function" && typeof wrap.getBoundingClientRect === "function";
+      const rowTop = hasRects
+        ? row.getBoundingClientRect().top - wrap.getBoundingClientRect().top + wrap.scrollTop
+        : row.offsetTop;
+      const rowHeight = hasRects ? row.getBoundingClientRect().height : row.offsetHeight;
+      const rowBottom = rowTop + rowHeight;
+      const viewTop = wrap.scrollTop + headerH;
+      const viewBottom = wrap.scrollTop + wrap.clientHeight;
       if (rowTop < viewTop) {
-        wrap.scrollTop = rowTop;
+        wrap.scrollTop = Math.max(0, rowTop - headerH);
       } else if (rowBottom > viewBottom) {
         wrap.scrollTop = rowBottom - wrap.clientHeight;
       }
@@ -4132,9 +4368,11 @@
         wrap.style.maxHeight = "none";
         return;
       }
-      const headerH = headerRow.getBoundingClientRect().height;
+      const headerH = (headerRow.parentElement || headerRow).getBoundingClientRect().height;
       const rowH = firstDataRow.getBoundingClientRect().height;
-      const target = Math.ceil(headerH + rowH * 6 + 2);
+      const isCardLayout = typeof getComputedStyle === "function" && getComputedStyle(firstDataRow).display === "grid";
+      const visibleRows = isCardLayout ? 3 : 6;
+      const target = Math.ceil(headerH + rowH * visibleRows + 2);
       wrap.style.maxHeight = `${target}px`;
     }
 
