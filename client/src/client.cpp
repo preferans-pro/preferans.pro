@@ -8179,8 +8179,10 @@ auto updateWindowSize() -> void
     auto canvasCssH = 0.0;
     if (emscripten_get_element_css_size("#canvas", &canvasCssW, &canvasCssH) != EMSCRIPTEN_RESULT_SUCCESS) { return; }
     const auto dpr = emscripten_get_device_pixel_ratio();
-    ctx().windowWidth = static_cast<int>(canvasCssW * dpr);
-    ctx().windowHeight = static_cast<int>(canvasCssH * dpr);
+    // At fractional page zoom the CSS-to-device conversion can land just below a whole pixel. Truncating leaves the
+    // backing buffer one pixel too small, so the browser stretches the canvas and repeats a row or column.
+    ctx().windowWidth = std::max(1, static_cast<int>(std::lround(canvasCssW * dpr)));
+    ctx().windowHeight = std::max(1, static_cast<int>(std::lround(canvasCssH * dpr)));
     emscripten_set_canvas_element_size("#canvas", ctx().windowWidth, ctx().windowHeight);
     ctx().window.SetSize(ctx().windowWidth, ctx().windowHeight);
     const auto windowW = static_cast<float>(ctx().windowWidth);
