@@ -45,7 +45,7 @@ played in the browser and written in C++26.
 | `server/deps/` | server-only static dependency sources: Botan, SQLiteCpp and OpenSSL |
 | `common/` | shared by both: `common.hpp` (rules, constants, the envelope), `logger.hpp` |
 | `proto/` | `pref.proto` (the game), `admin.proto` (the admin API: server and tests only) |
-| `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `prefnotify.py` (Telegram), `indexnow.py` |
+| `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `prefnotify.py` (Telegram), `prefhttp.py` (the client's files, locally), `indexnow.py` |
 | `tests/` | the pytest tests |
 
 ## Commands
@@ -179,7 +179,7 @@ the build and the tests run again on the merged `main`.
 ## Run
 
 ```sh
-python3 -m http.server -d build-dbg-client/bin -b 192.168.2.194 8000 &
+python3 tools/prefhttp.py build-dbg-client/bin --host 192.168.2.194 --port 8000 &
 ./build-dbg-server/bin/server 192.168.2.194 8080 ./server/data/test.db --admin-port=9090
 python3 tools/prefbuff/server.py ./server/data/test.db --host 192.168.2.194 --port 8081 &
 python3 tools/prefadmin/server.py ./server/data/test.db --port 9091 --game-server 127.0.0.1:9090 &
@@ -250,16 +250,15 @@ PREF_BENCH_TABLES=32768 PREF_BENCH_HISTORY_GAMES=100000 ./build-bench-server/bin
 for n in 1 2 4 8; do PREF_BENCH_THREADS=$n ./build-bench-server/bin/test_server "[.benchmark]"; done
 ```
 pytest (`tests/`): `test_server.py` (the real server over its WebSocket), `test_pref_cli.py`, `test_prefbuff.py`,
-`test_prefadmin.py`, `test_prefnotify.py`, `test_build.py` (the include paths of the builds) and `test_web.py` (the
-pages of `client/web/` and the head of the game's page; it runs `node tests/test_game_page.js` too, skipped without
-`node`). They need the Debug `server` and
-`pref-cli`, `protoc`, the protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest,
-pytest-asyncio, pytest-timeout and websockets. The server tests get a temporary database (3 users, all friends) and a
-free port. The tests of the server over TLS (a restart with `wss`, a certificate that can't be read) need a server
-built with it, which nothing else builds: `cmake -S server -B build-ssl-server -GNinja -DCMAKE_BUILD_TYPE=Debug
--DPREF_SSL=ON`, then `cmake --build build-ssl-server --target server` (`--ssl-server-build-dir` names another
-directory). Without it they are skipped (`-rs` tells), and they warn when it is older than the sources of the server:
-build it again before relying on them.
+`test_prefadmin.py`, `test_prefnotify.py`, `test_prefhttp.py`, `test_build.py` (the include paths of the builds) and
+`test_web.py` (the pages of `client/web/` and the head of the game's page; it runs `node tests/test_game_page.js` too,
+skipped without `node`). They need the Debug `server` and `pref-cli`, `protoc`, the protobuf submodule (for
+`cpp_features.proto`), and the Python packages protobuf, pytest, pytest-asyncio, pytest-timeout and websockets. The
+server tests get a temporary database (3 users, all friends) and a free port. The tests of the server over TLS (a
+restart with `wss`, a certificate that can't be read) need a server built with it, which nothing else builds: `cmake
+-S server -B build-ssl-server -GNinja -DCMAKE_BUILD_TYPE=Debug -DPREF_SSL=ON`, then `cmake --build build-ssl-server
+--target server` (`--ssl-server-build-dir` names another directory). Without it they are skipped (`-rs` tells), and
+they warn when it is older than the sources of the server: build it again before relying on them.
 
 ## pref-cli
 
@@ -511,4 +510,7 @@ of the game.
   written before it watches again.
   A new `event_kind` that should be told goes into `EVENT_CATEGORIES` and `describe_event`; something that isn't in
   the database when it happens needs the server to write it first.
+- `prefhttp.py <directory> [--host] [--port]` (127.0.0.1:8000 by default): serves the client's files for a local run
+  (`run.sh` uses it) with `Cache-Control: no-cache`, as nginx does on the deployment. With `python3 -m http.server`,
+  which doesn't send it, a tab that reloads after a new build may get the old client from the cache of the browser.
 - `indexnow.py`: see Web pages under Rules for changes.

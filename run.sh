@@ -73,7 +73,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if (( run_http_server )); then
-  python3 -m http.server -d ./build-dbg-client/bin -b "$IP_ADDRESS" "$HTTP_PORT" &
+  python3 ./tools/prefhttp.py ./build-dbg-client/bin --host "$IP_ADDRESS" --port "$HTTP_PORT" &
   pids+=("$!")
 fi
 if (( run_prefbuff )); then
