@@ -393,14 +393,17 @@ struct TestServer {
         return client;
     }
 
-    // A new connection of the user that presents a valid auth token
-    auto auth(const std::string_view name) -> Client&
+    // A new connection of the user that presents a valid auth token. The client is an older one, which doesn't know of
+    // spectators, unless a test says otherwise.
+    auto auth(const std::string_view name, const bool supportsSpectators = false) -> Client&
     {
         auto& client = connect(name);
         client.authToken = bytes2hex(generateToken());
         // through the shared state, as the server adds one: a write of the store may be on its way meanwhile
         run(server.shared.addAuthToken(client.id, hashToken(hex2bytes(client.authToken))));
-        send(client, makeAuthRequest(client));
+        auto request = makeAuthRequest(client);
+        if (supportsSpectators) { request.mutable_client()->set_supports_spectators(true); }
+        send(client, request);
         return client;
     }
 

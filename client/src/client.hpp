@@ -457,6 +457,14 @@ enum class GameLang : std::size_t {
     PREF_X(FriendInParty, "In a party {}/{}", "У групі {}/{}", "В группе {}/{}")                                     \
     PREF_X(FriendInPartyWithOneBot, "In a party with a bot {}/{}", "У групі з ботом {}/{}", "В группе с ботом {}/{}")  \
     PREF_X(FriendInPartyWithBots, "In a party with bots {}/{}", "У групі з ботами {}/{}", "В группе с ботами {}/{}")   \
+    PREF_X(FriendPlaysPractice, "Playing a practice game", "Грає тренувальну гру", "Играет тренировочную игру") \
+    PREF_X(SpectateFriend, "Watch the game", "Дивитися гру", "Смотреть игру") \
+    PREF_X(SpectateFailed, "This game can’t be watched right now.", "Зараз цю гру не можна дивитися.", "Сейчас эту игру нельзя смотреть.") \
+    PREF_X(SpectatingEnded, "You’re no longer watching the game.", "Перегляд гри завершено.", "Просмотр игры завершён.") \
+    PREF_X(SpectatedBy, "Watching: {}", "Дивляться: {}", "Смотрят: {}") \
+    PREF_X(YouAreSpectating, "You’re watching {}", "Ви дивитеся гру: {}", "Вы смотрите игру: {}") \
+    PREF_X(StopSpectatingTitle, "STOP WATCHING", "ПРИПИНИТИ ПЕРЕГЛЯД", "ПРЕКРАТИТЬ ПРОСМОТР") \
+    PREF_X(StopSpectatingFailed, "Could not stop watching.", "Не вдалося припинити перегляд.", "Не удалось прекратить просмотр.") \
     PREF_X(TooltipFriendDisconnected, "Connection lost", "Зв’язок втрачено", "Связь потеряна")                        \
     PREF_X(TooltipFriendOffline, "Offline | Last seen", "Поза мережею | Був востаннє", "Не в сети | Виден последний раз") \
     PREF_X(LastSeenNever, "never", "ніколи", "никогда")                                                               \
@@ -478,6 +486,10 @@ enum class GameLang : std::size_t {
     PREF_X(FillLastSeat, "Invite a friend or add a bot", "Запросіть друга або додайте бота", "Пригласите друга или добавьте бота") \
     PREF_X(InviteToParty, "Invite to party", "Запросити до групи", "Пригласить в группу")                              \
     PREF_X(InvitesYouToParty, "{} invites you to a party.", "{} запрошує вас до групи.", "{} приглашает вас в группу.") \
+    PREF_X(InvitesYouToPartyFromSpectating, \
+           "{} invites you to a party. If you accept, you’ll stop watching the game.", \
+           "{} запрошує вас до групи. Якщо прийняти, перегляд гри завершиться.", \
+           "{} приглашает вас в группу. Если принять, просмотр игры завершится.") \
     PREF_X(InvitesYouToPartyFromPractice,                                                                              \
            "{} invites you to a party. Accepting ends the practice game.",                                             \
            "{} запрошує вас до групи. Якщо прийняти, тренування завершиться.",                                         \
@@ -688,6 +700,7 @@ enum class GameLang : std::size_t {
     PREF_X(ToolbarLogOut, "Log out", "Вийти з акаунта", "Выйти из аккаунта") \
     PREF_X(ToolbarAbandonGame, "Abandon game", "Покинути гру", "Покинуть игру") \
     PREF_X(ToolbarLeavePractice, "Leave practice", "Вийти з тренування", "Выйти из тренировки") \
+    PREF_X(ToolbarStopSpectating, "Stop watching", "Припинити перегляд", "Прекратить просмотр") \
     PREF_X(ToolbarReturnToLobby, "Return to lobby", "Повернутися до лобі", "Вернуться в лобби") \
     PREF_X(ToolbarStatistics, "Statistics", "Статистика", "Статистика") \
     PREF_X(ToolbarMuteVoice, "Mute voice chat", "Вимкнути звук голосового чату", "Выключить звук голосового чата") \

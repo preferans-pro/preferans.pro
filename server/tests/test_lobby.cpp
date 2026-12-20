@@ -15598,6 +15598,750 @@ TEST_CASE("practice pause limits", "[practice]")
     }
 }
 
+namespace {
+
+// What the viewer has got of the watched table, unwrapped: `received` reads it as the inbox of a client. The first
+// `from` updates are left out.
+[[nodiscard]] auto watchedBy(const Client& viewer, const TableId tableId, const std::size_t from = 0) -> Client
+{
+    auto result = Client{};
+    const auto updates = received<SpectatorUpdate>(viewer);
+    for (const auto& update : updates | rv::drop(static_cast<std::ptrdiff_t>(from))) {
+        REQUIRE(update.table_id() == tableId);
+        result.inbox.push_back(update.message());
+    }
+    return result;
+}
+
+auto spectate(TestServer& test, Client& viewer, const Client& player, const TableId tableId) -> void
+{
+    auto request = SpectateRequest{};
+    request.set_friend_id(player.id);
+    request.set_table_id(tableId);
+    test.send(viewer, request);
+}
+
+auto requireRefused(TestServer& test, Client& viewer, Client& player, const TableId tableId) -> void
+{
+    const auto states = std::size(received<SpectateState>(viewer));
+    const auto updates = std::size(received<SpectatorUpdate>(viewer));
+    const auto rosters = std::size(received<SpectatorList>(player));
+    spectate(test, viewer, player, tableId);
+    const auto after = received<SpectateState>(viewer);
+    REQUIRE(std::size(after) == states + 1);
+    CHECK_FALSE(after.back().error().empty());
+    CHECK(after.back().table_id() == 0);
+    CHECK(std::size(received<SpectatorUpdate>(viewer)) == updates);
+    CHECK(std::size(received<SpectatorList>(player)) == rosters);
+}
+
+[[nodiscard]] auto canSpectate(TestServer& test, Client& viewer, const Client& player) -> bool
+{
+    test.send(viewer, makeFrom<FriendsRequest>(viewer.id));
+    const auto snapshots = received<Friends>(viewer);
+    REQUIRE_FALSE(snapshots.empty());
+    const auto& friends = snapshots.back().friends();
+    const auto it = rng::find(friends, player.id, &Friend::player_id);
+    REQUIRE(it != friends.end());
+    return it->can_spectate();
+}
+
+// Anna plays a practice game against two bots. Boris and clara are anna's friends, dmitri is a friend of clara only.
+struct PracticeAudience {
+    Client* anna{};
+    Client* boris{};
+    Client* clara{};
+    Client* dmitri{};
+    TablePtr practice;
+};
+
+[[nodiscard]] auto startWatchedPractice(TestServer& test, const bool annaSupportsSpectators = true) -> PracticeAudience
+{
+    test.server.dealPause = 10ms;
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris", "clara"});
+    befriend(data, {"clara", "dmitri"});
+    auto& anna = test.auth("anna", annaSupportsSpectators);
+    auto& boris = test.auth("boris", true);
+    auto& clara = test.auth("clara", true);
+    auto& dmitri = test.auth("dmitri", true);
+    const auto practice = test.tableOf("anna");
+    test.send(anna, makeFrom<StartPractice>(anna.id));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(practice->phase() == TablePhase::Game);
+    REQUIRE(practice->stage == GameStage::BIDDING);
+    REQUIRE(practice->whoseTurnId() == anna.id);
+    return {&anna, &boris, &clara, &dmitri, practice};
+}
+
+} // namespace
+
+TEST_CASE("a friend watches a practice game", "[practice][spectators]")
+{
+    auto test = TestServer{};
+    const auto shutdown = shutdownAtExit(test);
+    const auto audience = startWatchedPractice(test);
+    auto& anna = *audience.anna;
+    auto& boris = *audience.boris;
+    auto& clara = *audience.clara;
+    const auto practice = audience.practice;
+    const auto tableId = practice->id;
+    const auto clarasTable = test.tableOf("clara");
+    const auto annaDeals = received<DealCards>(anna);
+    const auto annaDeal = rng::find(annaDeals, anna.id, &DealCards::player_id);
+    REQUIRE(annaDeal != std::end(annaDeals));
+    REQUIRE_FALSE(annaDeal->cards().empty());
+    CHECK(canSpectate(test, clara, anna));
+    const auto claraStates = std::size(received<PartyState>(clara));
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+
+    spectate(test, clara, anna, tableId);
+    settle();
+
+    const auto states = received<SpectateState>(clara);
+    REQUIRE(std::size(states) == 1);
+    REQUIRE(states.front().error().empty());
+    REQUIRE(states.front().table_id() == tableId);
+    REQUIRE(states.front().friend_id() == anna.id);
+    // the state comes first: the client knows what the updates are of
+    const auto firstOf = [&](const std::string_view method) {
+        return rng::find(clara.inbox, method, [](const Message& msg) { return std::string_view{msg.method()}; })
+            - std::begin(clara.inbox);
+    };
+    CHECK(firstOf(methodName<SpectateState>()) < firstOf(methodName<SpectatorUpdate>()));
+    for (const auto* client : {&anna, &clara}) {
+        const auto rosters = received<SpectatorList>(*client);
+        REQUIRE_FALSE(rosters.empty());
+        CHECK(rosters.back().table_id() == tableId);
+        REQUIRE(rosters.back().viewers_size() == 1);
+        CHECK(rosters.back().viewers(0).player_id() == clara.id);
+        CHECK(rosters.back().viewers(0).player_name() == clara.name);
+    }
+    // the viewer takes no seat
+    CHECK(test.tableOf("clara") == clarasTable);
+    CHECK(seatedIds(*clarasTable) == idsOf({"clara"}));
+    CHECK_FALSE(practice->players.contains(clara.id));
+    CHECK(std::size(practice->players) == 3);
+
+    const auto snapshot = watchedBy(clara, tableId);
+    const auto party = received<PartyState>(snapshot);
+    REQUIRE_FALSE(party.empty());
+    CHECK(party.back().kind() == PartyKind::PRACTICE);
+    CHECK(party.back().table_id() == tableId);
+    CHECK(toSet(party.back().players() | rv::transform(&PPlayer::player_id)) == seatedIds(*practice));
+    const auto deals = received<DealCards>(snapshot);
+    const auto shown = rng::find(deals, anna.id, &DealCards::player_id);
+    REQUIRE(shown != std::end(deals));
+    CHECK(shown->reconnect_snapshot());
+    CHECK(toSet(shown->cards()) == toSet(annaDeal->cards()));
+    for (const auto& deal : deals) {
+        if (deal.player_id() != anna.id) { CHECK(deal.cards().empty()); }
+    }
+    // and nothing of the watched table comes as the viewer's own
+    CHECK(received<DealCards>(clara).empty());
+    CHECK(std::size(received<PartyState>(clara)) == claraStates);
+
+    SECTION("the viewer follows the game and can't take part in it")
+    {
+        const auto progress = practiceProgress(*practice);
+        const auto annaInbox = std::size(anna.inbox);
+        const auto claraUpdates = std::size(received<SpectatorUpdate>(clara));
+        for (const auto& id : {anna.id, clara.id}) {
+            test.send(clara, makeBidding(id, PREF_PASS));
+            test.send(clara, makePlayCard(id, annaDeal->cards(0)));
+            auto phrase = makeFrom<SpeechBubble>(id);
+            phrase.set_text("phrase");
+            test.send(clara, phrase);
+        }
+        auto pause = GamePauseRequest{};
+        pause.set_pause(true);
+        test.send(clara, pause);
+        settle();
+        CHECK(practiceProgress(*practice) == progress);
+        CHECK_FALSE(practice->isPaused());
+        CHECK(std::size(anna.inbox) == annaInbox);
+        CHECK(std::size(received<SpectatorUpdate>(clara)) == claraUpdates);
+
+        const auto annaBids = std::size(received<Bidding>(anna));
+        const auto annaTurns = std::size(received<PlayerTurn>(anna));
+        const auto claraBids = std::size(received<Bidding>(watchedBy(clara, tableId)));
+        const auto claraTurns = std::size(received<PlayerTurn>(watchedBy(clara, tableId)));
+        practiceMove(test, anna, *practice);
+        settle();
+        const auto view = watchedBy(clara, tableId);
+        const auto bids = received<Bidding>(view);
+        REQUIRE(std::size(bids) > claraBids);
+        // the player isn't told of their own bid, the viewer is
+        CHECK(bids[claraBids].player_id() == anna.id);
+        CHECK(bids[claraBids].bid() == PREF_PASS);
+        const auto serialized = [](const auto& messages, const std::size_t from) {
+            return messages
+                | rv::drop(static_cast<std::ptrdiff_t>(from))
+                | rv::transform([](const auto& msg) { return msg.SerializeAsString(); })
+                | rng::to_vector;
+        };
+        CHECK(serialized(bids, claraBids + 1) == serialized(received<Bidding>(anna), annaBids));
+        const auto turns = serialized(received<PlayerTurn>(view), claraTurns);
+        CHECK_FALSE(turns.empty());
+        CHECK(turns == serialized(received<PlayerTurn>(anna), annaTurns));
+    }
+
+    SECTION("the viewer and the player write messages to each other")
+    {
+        const auto message = [&](const Player::IdView from, const std::string_view text) {
+            auto result = makeFrom<PartyMessage>(from);
+            result.set_table_id(tableId);
+            result.set_text(std::string{text});
+            return result;
+        };
+        const auto texts = [](const Client& client) {
+            const auto messages = received<PartyMessage>(client);
+            return messages
+                | rv::transform([](const PartyMessage& msg) { return std::string{msg.text()}; })
+                | rng::to_vector;
+        };
+        auto fromClara = message(clara.id, "from the viewer");
+        fromClara.set_spectator_name("Mallory");
+        test.send(clara, fromClara);
+        auto fromAnna = message(anna.id, "from the player");
+        fromAnna.set_spectator_name("Mallory");
+        test.send(anna, fromAnna);
+        // in the name of the player, and from a friend who isn't watching
+        test.send(clara, message(anna.id, "forged"));
+        test.send(boris, message(boris.id, "not watching"));
+        settle();
+
+        const auto toAnna = received<PartyMessage>(anna);
+        const auto view = watchedBy(clara, tableId);
+        const auto toClara = received<PartyMessage>(view);
+        const auto expected = std::vector<std::string>{"from the viewer", "from the player"};
+        CHECK(texts(anna) == expected);
+        CHECK(texts(view) == expected);
+        for (const auto* inbox : {&toAnna, &toClara}) {
+            REQUIRE(std::size(*inbox) == 2);
+            CHECK(inbox->front().player_id() == clara.id);
+            CHECK(inbox->front().spectator_name() == clara.name);
+            CHECK(inbox->front().table_id() == tableId);
+            CHECK(inbox->back().player_id() == anna.id);
+            CHECK(inbox->back().spectator_name().empty());
+        }
+        CHECK(toAnna.front().message_id() != toAnna.back().message_id());
+        CHECK(received<PartyMessage>(clara).empty());
+        CHECK(received<PartyMessage>(boris).empty());
+        CHECK(received<SpeechBubble>(anna).empty());
+    }
+
+    SECTION("watching ends")
+    {
+        const auto ending = GENERATE(as<std::string>{}, "leave", "player left", "unfriended", "disconnected");
+        CAPTURE(ending);
+        const auto stopped = [&] {
+            const auto after = received<SpectateState>(clara);
+            return std::size(after) == 2 and after.back().table_id() == 0;
+        };
+        const auto rosterEmpty = [&] {
+            const auto rosters = received<SpectatorList>(anna);
+            return not rosters.empty() and rosters.back().viewers().empty();
+        };
+        if (ending == "leave") {
+            test.send(clara, SpectateRequest{});
+        } else if (ending == "player left") {
+            test.leaveParty(anna);
+        } else if (ending == "unfriended") {
+            auto request = makeFrom<RemoveFriend>(anna.id);
+            request.set_friend_id(clara.id);
+            test.send(anna, request);
+        } else {
+            test.run(connectionClosed(test.server, clara.session));
+        }
+        // whether the viewer is cleaned up with the request or right after it
+        REQUIRE(waitUntil(test, [&] {
+            TestServer::drain(anna);
+            TestServer::drain(clara);
+            if (ending == "player left") { return stopped(); }
+            return rosterEmpty() and (ending == "disconnected" or stopped());
+        }));
+        settle();
+        if (ending != "disconnected") { CHECK(received<SpectateState>(clara).back().error().empty()); }
+
+        const auto updates = std::size(received<SpectatorUpdate>(clara));
+        const auto annaMessages = std::size(received<PartyMessage>(anna));
+        auto late = makeFrom<PartyMessage>(clara.id);
+        late.set_table_id(tableId);
+        late.set_text("too late");
+        test.send(clara, late);
+        if (ending != "player left") {
+            practiceMove(test, anna, *practice);
+            settle();
+        }
+        CHECK(std::size(received<SpectatorUpdate>(clara)) == updates);
+        CHECK(std::size(received<PartyMessage>(anna)) == annaMessages);
+    }
+}
+
+TEST_CASE("who may watch a game", "[practice][spectators]")
+{
+    auto test = TestServer{};
+
+    SECTION("a practice game, by an idle friend of the player")
+    {
+        const auto audience = startWatchedPractice(test);
+        auto& anna = *audience.anna;
+        auto& boris = *audience.boris;
+        auto& clara = *audience.clara;
+        auto& dmitri = *audience.dmitri;
+        const auto tableId = audience.practice->id;
+
+        requireRefused(test, dmitri, anna, tableId); // not a friend
+        requireRefused(test, clara, boris, test.tableOf("boris")->id); // no game on
+        requireRefused(test, clara, anna, test.tableOf("clara")->id); // not anna's table
+        CHECK_FALSE(canSpectate(test, clara, boris));
+        test.join(clara, dmitri);
+        requireRefused(test, clara, anna, tableId); // the viewer has company
+    }
+
+    SECTION("not a player whose client can't show who watches")
+    {
+        const auto audience = startWatchedPractice(test, false);
+        requireRefused(test, *audience.clara, *audience.anna, audience.practice->id);
+    }
+
+    SECTION("not a game of friends")
+    {
+        auto& data = test.server.shared.store.data;
+        for (const auto name : {"anna", "boris", "clara", "dmitri"}) { addUser(data, name); }
+        befriend(data, {"anna", "boris", "clara", "dmitri"});
+        auto& anna = test.auth("anna", true);
+        auto& boris = test.auth("boris", true);
+        auto& clara = test.auth("clara", true);
+        auto& dmitri = test.auth("dmitri", true);
+        test.join(anna, boris);
+        test.join(anna, clara);
+        test.readyCheck({&anna, &boris, &clara});
+        const auto table = test.tableOf("anna");
+        REQUIRE(table->phase() == TablePhase::Game);
+        CHECK_FALSE(canSpectate(test, dmitri, anna));
+        requireRefused(test, dmitri, anna, table->id);
+    }
+}
+
+namespace {
+
+using ShownHands = std::vector<std::pair<PlayerId, std::set<PlayerId>>>;
+
+// The hands that the inbox was shown, in the order they came
+[[nodiscard]] auto shownHands(const Client& client) -> ShownHands
+{
+    auto result = ShownHands{};
+    for (const auto& deal : received<DealCards>(client)) {
+        if (not deal.cards().empty()) { result.emplace_back(std::string{deal.player_id()}, toSet(deal.cards())); }
+    }
+    return result;
+}
+
+// The hand of each player as the inbox has it now, as the client keeps it: the latest one dealt to it, without the
+// cards played since. A player who isn't here was never shown a hand: a card played alone shows none. In a snapshot the
+// card on the table is played after a hand that is without it already.
+[[nodiscard]] auto latestHands(const Client& client) -> std::map<PlayerId, std::set<PlayerId>>
+{
+    auto result = std::map<PlayerId, std::set<PlayerId>>{};
+    for (const auto& msg : client.inbox) {
+        if (msg.method() == methodName<DealCards>()) {
+            const auto deal = makeMethod<DealCards>(msg);
+            REQUIRE(deal);
+            if (not deal->cards().empty()) {
+                result.insert_or_assign(std::string{deal->player_id()}, toSet(deal->cards()));
+            }
+        } else if (msg.method() == methodName<PlayCard>()) {
+            const auto played = makeMethod<PlayCard>(msg);
+            REQUIRE(played);
+            const auto it = result.find(std::string{played->player_id()});
+            if (it != std::end(result)) { it->second.erase(std::string{played->card()}); }
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] auto hasPlayed(const Client& client, const Player::IdView playerId, const CardNameView card) -> bool
+{
+    return rng::any_of(received<PlayCard>(client), [&](const PlayCard& played) {
+        return played.player_id() == playerId and played.card() == card;
+    });
+}
+
+// Anna and boris play a practice game against a bot, and clara may watch: a friend of anna's, and of boris's only if
+// `knowsBoris`
+struct MixedPractice {
+    Client* anna{};
+    Client* boris{};
+    Client* clara{};
+    TablePtr table;
+    PlayerId botId;
+};
+
+[[nodiscard]] auto startMixedPractice(TestServer& test, const bool knowsBoris) -> MixedPractice
+{
+    test.server.dealPause = 10ms;
+    auto& data = test.server.shared.store.data;
+    for (const auto name : {"anna", "boris", "clara"}) { addUser(data, name); }
+    befriend(data, {"anna", "boris"});
+    befriend(data, {"anna", "clara"});
+    if (knowsBoris) { befriend(data, {"boris", "clara"}); }
+    auto& anna = test.auth("anna", true);
+    auto& boris = test.auth("boris", true);
+    auto& clara = test.auth("clara", true);
+    const auto table = test.tableOf("anna");
+    test.join(anna, boris);
+    test.send(anna, makeFrom<AddBot>(anna.id));
+    test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+    test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table->phase() == TablePhase::Game);
+    REQUIRE(table->kind == PartyKind::PRACTICE);
+    const auto bot = rng::find_if(table->tableOrder, [&](const auto& id) { return table->player(id).isBot; });
+    REQUIRE(bot != std::end(table->tableOrder));
+    return {&anna, &boris, &clara, table, *bot};
+}
+
+// Anna proposes the rest of an open seven to boris, who accepts: the deal is over and the next one is dealt
+auto playToNextDeal(TestServer& test, const MixedPractice& game) -> void
+{
+    auto& table = *game.table;
+    auto& anna = *game.anna;
+    auto& boris = *game.boris;
+    test.run(stdx::starts_on(table.sch, [&]() -> task<> {
+        co_await prepareTenAgainstTwo(table, anna.id, boris.id, game.botId, false);
+        table.player(anna.id).bid = "7♠";
+        for (auto& player : table.players | rv::values) { player.tricksTaken = 0; }
+        table.player(game.botId).whistingChoice = PREF_PASS;
+        table.player(boris.id).howToPlayChoice = PREF_OPENLY;
+        table.player(anna.id).hand = {"9_of_diamonds", "10_of_diamonds", "ace_of_diamonds"};
+        table.player(boris.id).hand = {"jack_of_diamonds", "queen_of_diamonds", "king_of_diamonds"};
+        table.whoseTurnPlayerId = anna.id;
+        co_return;
+    }()));
+    const auto deal = table.dealId;
+    test.send(anna, makeProposal(anna.id, 7));
+    REQUIRE(table.practiceOffer);
+    auto accept = makeFrom<MakeOffer>(boris.id);
+    accept.set_offer(Offer::OFFER_ACCEPTED);
+    test.send(boris, accept);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(table.dealId == deal + 1);
+}
+
+// Clara stops watching and watches the player: returns what is shown from then on
+[[nodiscard]] auto watchAgain(TestServer& test, const MixedPractice& game, const Client& player) -> Client
+{
+    auto& clara = *game.clara;
+    test.send(clara, SpectateRequest{});
+    const auto from = std::size(received<SpectatorUpdate>(clara));
+    spectate(test, clara, player, game.table->id);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(received<SpectateState>(clara).back().table_id() == game.table->id);
+    return watchedBy(clara, game.table->id, from);
+}
+
+} // namespace
+
+TEST_CASE("a viewer is shown the hand of the watched friend only", "[practice][spectators][spectator-hands]")
+{
+    auto test = TestServer{};
+    const auto game = startMixedPractice(test, true);
+    auto& clara = *game.clara;
+    const auto isOfAnna = GENERATE(true, false);
+    auto& primary = isOfAnna ? *game.anna : *game.boris;
+    auto& secondary = isOfAnna ? *game.boris : *game.anna;
+    const auto tableId = game.table->id;
+    const auto handOf
+        = [&](const Client& player) { return std::pair{player.id, toSet(game.table->player(player.id).hand)}; };
+
+    spectate(test, clara, primary, tableId);
+    test.run(test.server.deals.on_empty());
+
+    CHECK(shownHands(watchedBy(clara, tableId)) == ShownHands{handOf(primary)});
+    CHECK(received<DealCards>(clara).empty());
+
+    const auto from = std::size(received<SpectatorUpdate>(clara));
+    playToNextDeal(test, game);
+    const auto shown = shownHands(watchedBy(clara, tableId, from));
+    REQUIRE_FALSE(shown.empty());
+    CHECK(shown.back() == handOf(primary));
+    // the other one is a friend of the viewer too, and proposes or is proposed to: their hand is never shown
+    CHECK_FALSE(latestHands(watchedBy(clara, tableId)).contains(secondary.id));
+    CHECK_FALSE(latestHands(watchedBy(clara, tableId)).contains(game.botId));
+}
+
+TEST_CASE("a viewer sees no cards of the other human player", "[practice][spectators][spectator-hands]")
+{
+    auto test = TestServer{};
+    const auto knowsBoris = GENERATE(false, true);
+    CAPTURE(knowsBoris);
+    const auto game = startMixedPractice(test, knowsBoris);
+    auto& anna = *game.anna;
+    auto& boris = *game.boris;
+    auto& clara = *game.clara;
+    const auto table = game.table;
+    const auto botId = game.botId;
+    const auto tableId = table->id;
+    const auto settle = [&] { test.run(test.server.deals.on_empty()); };
+    const auto handOf = [&](const PlayerId& id) { return toSet(table->player(id).hand); };
+    // boris's hand is never shown to who watches anna, to a friend of boris's neither
+    const auto checkBoris = [&](const Client& view) { CHECK_FALSE(latestHands(view).contains(boris.id)); };
+    // boris leads and anna follows: no bot has a move before a human
+    const auto leadBoris = [&] {
+        table->tableOrder = {boris.id, anna.id, botId};
+        table->forehandId = boris.id;
+        table->whoseTurnPlayerId = boris.id;
+        table->trick.clear();
+    };
+
+    spectate(test, clara, anna, tableId);
+    settle();
+    REQUIRE(received<SpectateState>(clara).back().table_id() == tableId);
+    CHECK(latestHands(watchedBy(clara, tableId))[anna.id] == handOf(anna.id));
+    CHECK_FALSE(latestHands(watchedBy(clara, tableId)).contains(botId));
+    checkBoris(watchedBy(clara, tableId));
+
+    SECTION("the talon and the discard of the other player")
+    {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            table->player(anna.id).bid = PREF_PASS;
+            table->player(botId).bid = PREF_PASS;
+            table->player(boris.id).bid.clear();
+            table->whoseTurnPlayerId = boris.id;
+            co_return;
+        }()));
+        test.send(boris, makeBidding(boris.id, PREF_SIX PREF_SPADE));
+        settle();
+        REQUIRE(table->stage == GameStage::TALON_PICKING);
+        REQUIRE(table->whoseTurnId() == boris.id);
+        REQUIRE(std::size(table->player(boris.id).hand) == 12);
+        // the two cards of the talon are among those that boris holds now: not told to who watches anna
+        const auto checkTalon = [&](const Client& view) {
+            const auto turns = received<PlayerTurn>(view);
+            REQUIRE_FALSE(turns.empty());
+            REQUIRE(turns.back().player_id() == boris.id);
+            REQUIRE(turns.back().stage() == GameStage::TALON_PICKING);
+            CHECK(turns.back().talon_size() == 0);
+        };
+        checkTalon(watchedBy(clara, tableId));
+        checkBoris(watchedBy(clara, tableId));
+        // who watches the declarer is told them
+        if (knowsBoris) {
+            const auto ofBoris = watchAgain(test, game, boris);
+            const auto turns = received<PlayerTurn>(ofBoris);
+            REQUIRE_FALSE(turns.empty());
+            CHECK(turns.back().talon_size() == 2);
+            CHECK(latestHands(ofBoris)[boris.id] == handOf(boris.id));
+        }
+        const auto from = std::size(received<SpectatorUpdate>(clara));
+        const auto again = watchAgain(test, game, anna);
+        checkTalon(again);
+        checkBoris(again);
+
+        auto discard = makeFrom<DiscardTalon>(boris.id);
+        discard.set_bid(PREF_SIX PREF_SPADE);
+        discard.add_cards(*std::begin(table->player(boris.id).hand));
+        discard.add_cards(*std::next(std::begin(table->player(boris.id).hand)));
+        test.send(boris, discard);
+        settle();
+        REQUIRE(std::size(table->player(boris.id).hand) == 10);
+        const auto view = watchedBy(clara, tableId, from);
+        checkBoris(view);
+        // what a player discards is their own secret
+        CHECK(received<DiscardTalon>(view).empty());
+    }
+
+    SECTION("the next deal")
+    {
+        const auto from = std::size(received<SpectatorUpdate>(clara));
+        playToNextDeal(test, game);
+        const auto view = watchedBy(clara, tableId, from);
+        CHECK(latestHands(view)[anna.id] == handOf(anna.id));
+        CHECK_FALSE(latestHands(view).contains(botId));
+        checkBoris(view);
+    }
+
+    SECTION("open whist shows the player the other hand")
+    {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            leadBoris();
+            table->stage = GameStage::HOW_TO_PLAY;
+            table->trump = PREF_SPADES;
+            table->player(botId).bid = "7♠";
+            table->player(anna.id).bid = PREF_PASS;
+            table->player(anna.id).whistingChoice = PREF_WHIST;
+            table->player(boris.id).bid = PREF_PASS;
+            table->player(boris.id).whistingChoice = PREF_PASS;
+            table->whoseTurnPlayerId = anna.id;
+            co_return;
+        }()));
+        auto howToPlay = makeFrom<HowToPlay>(anna.id);
+        howToPlay.set_choice(PREF_OPENLY);
+        test.send(anna, howToPlay);
+        settle();
+        REQUIRE(table->stage == GameStage::PLAYING);
+        REQUIRE(latestHands(anna)[boris.id] == handOf(boris.id)); // anna sees it
+        CHECK_FALSE(received<OpenWhistPlay>(watchedBy(clara, tableId)).empty());
+        checkBoris(watchedBy(clara, tableId));
+
+        // anna plays the card for boris: what is on the table is for everyone to see
+        const auto card = CardName{*std::begin(table->player(boris.id).hand)};
+        test.send(anna, makePlayCard(boris.id, card));
+        settle();
+        REQUIRE_FALSE(table->player(boris.id).hand.contains(card));
+        CHECK(hasPlayed(watchedBy(clara, tableId), boris.id, card));
+        checkBoris(watchedBy(clara, tableId));
+
+        const auto again = watchAgain(test, game, anna);
+        CHECK(latestHands(again)[anna.id] == handOf(anna.id));
+        CHECK_FALSE(latestHands(again).contains(botId));
+        CHECK(hasPlayed(again, boris.id, card));
+        checkBoris(again);
+    }
+
+    SECTION("a proposal shows the player the hand of the declarer")
+    {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            co_await prepareTenAgainstTwo(*table, boris.id, anna.id, botId, false);
+            table->player(boris.id).bid = "7♠";
+            for (auto& player : table->players | rv::values) { player.tricksTaken = 0; }
+            table->player(botId).whistingChoice = PREF_PASS;
+            table->player(anna.id).howToPlayChoice = PREF_OPENLY;
+            co_return;
+        }()));
+        test.send(boris, makeProposal(boris.id, 7));
+        REQUIRE(table->practiceOffer);
+        REQUIRE(latestHands(anna)[boris.id] == handOf(boris.id)); // anna sees it
+        checkBoris(watchedBy(clara, tableId));
+
+        // the bot's hand is shown as the player of the viewer sees it
+        const auto again = watchAgain(test, game, anna);
+        CHECK(latestHands(again)[anna.id] == handOf(anna.id));
+        CHECK(latestHands(again)[botId] == handOf(botId));
+        checkBoris(again);
+    }
+
+    SECTION("the cards of a misère")
+    {
+        test.run(stdx::starts_on(table->sch, [&]() -> task<> {
+            leadBoris();
+            table->stage = GameStage::PLAYING;
+            table->trump.clear();
+            table->isDeclarerFirstMiserTurn = false;
+            table->player(boris.id).bid = PREF_MISER;
+            for (const auto& id : {anna.id, botId}) {
+                table->player(id).bid = PREF_PASS;
+                table->player(id).whistingChoice = PREF_WHIST;
+            }
+            co_return;
+        }()));
+        const auto card = CardName{*std::begin(table->player(boris.id).hand)};
+        test.send(boris, makePlayCard(boris.id, card));
+        settle();
+        REQUIRE_FALSE(received<MiserCards>(anna).empty()); // anna is told them
+        const auto view = watchedBy(clara, tableId);
+        CHECK(hasPlayed(view, boris.id, card));
+        CHECK(received<MiserCards>(view).empty());
+        checkBoris(view);
+
+        const auto again = watchAgain(test, game, anna);
+        CHECK(hasPlayed(again, boris.id, card));
+        CHECK(received<MiserCards>(again).empty());
+        checkBoris(again);
+
+        // who watches the declarer is told them, and not the hand of anna, which the misère opens to boris
+        if (knowsBoris) {
+            const auto ofBoris = watchAgain(test, game, boris);
+            CHECK_FALSE(received<MiserCards>(ofBoris).empty());
+            CHECK(latestHands(ofBoris)[boris.id] == handOf(boris.id));
+            CHECK(latestHands(ofBoris)[botId] == handOf(botId));
+            CHECK_FALSE(latestHands(ofBoris).contains(anna.id));
+        }
+    }
+}
+
+TEST_CASE("a viewer stops watching when unfriending the watched player", "[practice][spectators][spectator-hands]")
+{
+    auto test = TestServer{};
+    const auto game = startMixedPractice(test, true);
+    auto& anna = *game.anna;
+    auto& boris = *game.boris;
+    auto& clara = *game.clara;
+    const auto tableId = game.table->id;
+    spectate(test, clara, anna, tableId);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(received<SpectateState>(clara).back().table_id() == tableId);
+
+    const auto isByViewer = GENERATE(false, true);
+    auto& remover = isByViewer ? clara : anna;
+    auto& removed = isByViewer ? anna : clara;
+    auto request = makeFrom<RemoveFriend>(remover.id);
+    request.set_friend_id(removed.id);
+    test.send(remover, request);
+    REQUIRE(waitUntil(test, [&] {
+        TestServer::drain(anna);
+        TestServer::drain(clara);
+        const auto rosters = received<SpectatorList>(anna);
+        return received<SpectateState>(clara).back().table_id() == 0
+            and not rosters.empty()
+            and rosters.back().viewers().empty();
+    }));
+    CHECK(received<SpectateState>(clara).back().error().empty());
+
+    const auto updates = std::size(received<SpectatorUpdate>(clara));
+    auto message = makeFrom<PartyMessage>(anna.id);
+    message.set_table_id(tableId);
+    message.set_text("still there?");
+    test.send(anna, message);
+    test.run(test.server.deals.on_empty());
+    CHECK(std::size(received<SpectatorUpdate>(clara)) == updates);
+    requireRefused(test, clara, anna, tableId);
+
+    // boris is a friend still: watching them shows nothing of anna's cards
+    const auto ofBoris = watchAgain(test, game, boris);
+    CHECK(latestHands(ofBoris)[boris.id] == toSet(game.table->player(boris.id).hand));
+    CHECK_FALSE(latestHands(ofBoris).contains(anna.id));
+}
+
+TEST_CASE("a viewer goes on watching when unfriending the other player", "[practice][spectators][spectator-hands]")
+{
+    auto test = TestServer{};
+    const auto game = startMixedPractice(test, true);
+    auto& anna = *game.anna;
+    auto& boris = *game.boris;
+    auto& clara = *game.clara;
+    const auto tableId = game.table->id;
+    spectate(test, clara, anna, tableId);
+    test.run(test.server.deals.on_empty());
+    REQUIRE(received<SpectateState>(clara).back().table_id() == tableId);
+    const auto states = std::size(received<SpectateState>(clara));
+
+    const auto isByViewer = GENERATE(false, true);
+    auto& remover = isByViewer ? clara : boris;
+    auto& removed = isByViewer ? boris : clara;
+    auto request = makeFrom<RemoveFriend>(remover.id);
+    request.set_friend_id(removed.id);
+    test.send(remover, request);
+    test.send(clara, makeFrom<FriendsRequest>(clara.id));
+    const auto snapshots = received<Friends>(clara);
+    REQUIRE_FALSE(snapshots.empty());
+    const auto& friends = snapshots.back().friends();
+    REQUIRE(rng::find(friends, boris.id, &Friend::player_id) == friends.end()); // they are friends no more
+
+    const auto from = std::size(received<SpectatorUpdate>(clara));
+    playToNextDeal(test, game);
+    CHECK(std::size(received<SpectateState>(clara)) == states);
+    const auto rosters = received<SpectatorList>(anna);
+    REQUIRE_FALSE(rosters.empty());
+    REQUIRE(rosters.back().viewers_size() == 1);
+    CHECK(rosters.back().viewers(0).player_id() == clara.id);
+    CHECK(latestHands(watchedBy(clara, tableId, from))[anna.id] == toSet(game.table->player(anna.id).hand));
+    CHECK_FALSE(latestHands(watchedBy(clara, tableId)).contains(boris.id));
+}
+
 TEST_CASE("outdated client build reload handshake")
 {
     auto test = TestServer{};

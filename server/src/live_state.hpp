@@ -34,6 +34,7 @@ inline constexpr auto LiveStateMaxAgeSec = std::int64_t{15 * 60};
 // - isGameStarting, isGameFinishing, offerPublishing, practiceOfferBusy, isAddingBot: in-flight flags; `saveTable`
 //   refuses a table that has any of these set.
 // - partyReceipts: never saved (promised by the terms of use).
+// - spectators: viewers are ephemeral, as their watches in the shared state are; they ask again after the restart.
 // - readyRoundId: ready-check state is not restored across a restart.
 // - botTurnSerial: bumped/rebuilt on restore; bots restart when humans reconnect.
 // - isOddsRunning, pendingOddsDiscard, oddsDiscard, oddsDiscardSerial, oddsJobs, oddsTestResult,

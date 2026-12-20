@@ -1558,7 +1558,7 @@ struct ChatWindow {
 
     auto refreshNameColors() -> void;
     [[nodiscard]] auto nameColorFor(const PlayerId& sender) -> std::optional<std::size_t>;
-    auto append(std::uint64_t messageId, const PlayerId& sender, std::string text) -> void;
+    auto append(std::uint64_t messageId, const PlayerId& sender, PlayerName name, std::string text) -> void;
     auto setReaction(std::uint64_t messageId, std::size_t emoji, bool active, const Player& player) -> void;
     auto layoutFor(float boxWidth) -> void;
 };
@@ -1869,6 +1869,7 @@ struct FriendEntry {
     std::optional<std::int64_t> lastSeenAgo{};
     std::uint32_t partyBotCount{};
     bool isInPractice{}; // plays against bots: invited to a party, which ends that game, never asked to let in
+    bool canSpectate{}; // that practice game is on, and the player may watch it
 
     [[nodiscard]] auto isOnline() const noexcept -> bool
     { return status == FriendStatus::ONLINE; }
@@ -1950,6 +1951,7 @@ struct FriendsPanel {
         bool isArmed{};
     };
     std::optional<RemovePress> removePress;
+    ActionMotions spectateMotion;
     ActionMotions declineMotion;
     ActionMotions withdrawMotion;
     std::optional<FriendRequestPress> requestPress;
@@ -1979,6 +1981,7 @@ struct FriendsPanel {
         pointsAtFriendAction = false;
         removeMotion.clear();
         removePress.reset();
+        spectateMotion.clear();
         declineMotion.clear();
         withdrawMotion.clear();
         requestPress.reset();
@@ -2329,6 +2332,28 @@ struct PracticeReplay {
     bool awaitingSnapshot{}; // reconnect sends the table as it is now, not a series of live moves
     bool lobbyDismissed{};
     bool legacyLeaveRequested{};
+};
+
+// The player watches a friend's practice game: the table is drawn from the seat of the friend, while the player stays
+// who they are (`myPlayerId`) in the chat, the friends and everything else. They keep their own party on the server.
+struct Spectating {
+    PlayerId friendId; // whom the server lets the player watch
+    std::uint64_t tableId{}; // of the friend, 0: not watching
+    PlayerId seatId; // the friend, once their table is shown in place of the own party
+    // The own party, and what the server has told about it since: shown again when the player stops watching
+    std::deque<Message> ownMessages;
+    bool isStopping{}; // the player has asked to stop, the server hasn't answered yet
+    bool hasEnded{}; // the server has ended it: what is left to show is the rest of the game and its results
+};
+
+// The friends who watch a practice table, as the server tells its players and those friends
+struct Spectators {
+    struct Entry {
+        PlayerId id;
+        PlayerName name;
+    };
+    std::uint64_t tableId{};
+    std::vector<Entry> entries;
 };
 
 // The windows of the client, which are stacked (`WindowStack`) and drawn over the scene from one table
@@ -2814,7 +2839,7 @@ struct Context {
     std::uint64_t readyCheckRound{};
     std::uint64_t readyCheckHighWater{};
     PartyKind partyKind = PartyKind::PARTY;
-    enum class LobbyAction { None, FindMatch, AddBot, LeavePractice };
+    enum class LobbyAction { None, FindMatch, AddBot, LeavePractice, Spectate, StopSpectating };
     LobbyAction lobbyAction{};
     // The game of the match is over and the server has told the player to leave it: the client does once the end
     // screen of the game is over (`handleDealFinished`)
@@ -2838,6 +2863,8 @@ struct Context {
     GameOverWindow gameOverWindow;
     GameInput gameInput;
     PracticeReplay practiceReplay;
+    Spectating spectating;
+    Spectators spectators;
     WindowStack windows;
     Ping ping;
     std::string url;
@@ -3003,8 +3030,14 @@ struct Context {
         return players[playerId];
     }
 
+    // Whose seat the table is seen from: the player's own, or that of the friend they watch. It is for what is on the
+    // table; who the player is stays `myPlayerId`.
+    [[nodiscard]] auto seatId() const noexcept -> const PlayerId&
+    { return std::empty(spectating.seatId) ? myPlayerId : spectating.seatId; }
+
+    // The player of that seat
     [[nodiscard]] auto myPlayer() const -> Player&
-    { return player(myPlayerId); }
+    { return player(seatId()); }
 };
 
 [[nodiscard]] auto ctx() -> Context&
@@ -3081,8 +3114,21 @@ auto raiseWindow(const WindowId id) -> void
         or ctx().gameInput.downThree.has_value();
 }
 
+// The table of a friend is shown (see `Spectating`): everything on it is only looked at
+[[nodiscard]] auto isSpectating() -> bool
+{ return not std::empty(ctx().spectating.seatId); }
+
+// Whether who watches is shown this hand besides that of the seat they watch from. The server decides whose cards it
+// sends them, and then sends that hand anew whenever the talon or the discard changes it.
+[[nodiscard]] auto isShownSideHand(const PlayerId& playerId) -> bool
+{ return isSpectating() and playerId != ctx().seatId() and not std::empty(ctx().player(playerId).hand); }
+
 [[nodiscard]] auto gameActionReleaseBlocked() -> bool
-{ return gameActionBlocked() or (ctx().gamePause.suppressActionRelease and ctx().windows.isLeftGestureActive); }
+{
+    return isSpectating()
+        or gameActionBlocked()
+        or (ctx().gamePause.suppressActionRelease and ctx().windows.isLeftGestureActive);
+}
 
 // The keys are for this window (typing, Enter, Tab, the arrows): it is the topmost open window that takes them.
 // Escape is not among them: it closes one window, see `beginWindowFrame`.
@@ -3144,17 +3190,41 @@ auto setLastTrickOrTalon(std::vector<CardNameView> cards) -> void;
 [[nodiscard]] auto hasOtherHuman() -> bool
 {
     return rng::any_of(ctx().players | rv::values, [](const Player& player) {
-        return not player.isBot
-            and player.id != ctx().myPlayerId
-            and not rng::contains(ctx().departedPlayers, player.id);
+        return not player.isBot and player.id != ctx().seatId() and not rng::contains(ctx().departedPlayers, player.id);
     });
 }
 
+// Who watches the table that is shown
+[[nodiscard]] auto tableSpectators() -> std::span<const Spectators::Entry>
+{
+    const auto& spectators = ctx().spectators;
+    if (not isPractice() or spectators.tableId == 0 or spectators.tableId != ctx().chat.tableId) { return {}; }
+    return spectators.entries;
+}
+
+[[nodiscard]] auto isTableSpectator(const PlayerId& playerId) -> bool
+{ return rng::contains(tableSpectators(), playerId, &Spectators::Entry::id); }
+
 [[nodiscard]] auto partyMessagesAvailable() -> bool
-{ return ctx().isLoggedIn and ctx().settingsMenu.textChat and ctx().chat.tableId != 0 and hasOtherHuman(); }
+{
+    return ctx().isLoggedIn
+        and ctx().settingsMenu.textChat
+        and ctx().chat.tableId != 0
+        and (hasOtherHuman() or isSpectating() or not std::empty(tableSpectators()));
+}
+
+// Who watches only writes messages: the players react to them and see who types and who has read what
+[[nodiscard]] auto partyReactionsAvailable() -> bool
+{ return partyMessagesAvailable() and not isSpectating(); }
 
 [[nodiscard]] auto isDecisionOddsActive() -> bool
-{ return ctx().hasSubscription and isPractice() and not hasOtherHuman() and ctx().isDecisionOddsEnabled; }
+{
+    return ctx().hasSubscription
+        and isPractice()
+        and not isSpectating()
+        and not hasOtherHuman()
+        and ctx().isDecisionOddsEnabled;
+}
 
 [[nodiscard]] auto voiceAvailable() -> bool
 { return ctx().hasSubscription and not isPractice() and ctx().settingsMenu.voiceChat; }
@@ -3456,7 +3526,7 @@ auto preventSilentPasswordAccess() -> void
 { return not std::empty(ctx().turnPlayerId) and ctx().turnPlayerId == playerId; }
 
 [[nodiscard]] auto isMyTurn() -> bool
-{ return isPlayerTurn(ctx().myPlayerId); }
+{ return isPlayerTurn(ctx().seatId()); }
 
 [[nodiscard]] auto isAllPassGame() -> bool;
 [[nodiscard]] auto isOpenNonPassGame() -> bool;
@@ -3479,7 +3549,7 @@ auto preventSilentPasswordAccess() -> void
 { return not std::empty(playerId) and rng::any_of(players(), equalTo(playerId), &Player::playsOnBehalfOf); }
 
 [[nodiscard]] auto isSomeonePlayingOnMyBehalf() -> bool
-{ return isSomeonePlayingOnBehalfOf(ctx().myPlayerId); }
+{ return isSomeonePlayingOnBehalfOf(ctx().seatId()); }
 
 [[nodiscard]] auto isPlayerTurnOnBehalfOfSomeone(const PlayerId& playerId) -> bool
 {
@@ -3489,7 +3559,7 @@ auto preventSilentPasswordAccess() -> void
 }
 
 [[nodiscard]] auto isMyTurnOnBehalfOfSomeone() -> bool
-{ return isPlayerTurnOnBehalfOfSomeone(ctx().myPlayerId); }
+{ return isPlayerTurnOnBehalfOfSomeone(ctx().seatId()); }
 
 struct TableSeats {
     PlayerId bottom;
@@ -3503,11 +3573,11 @@ struct TableSeats {
     const auto count = std::size(ctx().players);
     if (ctx().isGameStarted
         and not ctx().gameOrder.empty()
-        and rng::contains(ctx().gameOrder, ctx().myPlayerId)
+        and rng::contains(ctx().gameOrder, ctx().seatId())
         and rng::all_of(ctx().gameOrder, [](const auto& id) { return ctx().players.contains(id); })) {
         return ctx().gameOrder;
     }
-    if (std::size(ctx().tableOrder) == count and rng::contains(ctx().tableOrder, ctx().myPlayerId)) {
+    if (std::size(ctx().tableOrder) == count and rng::contains(ctx().tableOrder, ctx().seatId())) {
         return ctx().tableOrder;
     }
     auto fallback = std::vector<PlayerId>{};
@@ -3538,7 +3608,7 @@ struct TableSeats {
 {
     assert(ctx().canStartGame());
     const auto order = tableSeatOrder();
-    const auto it = rng::find(order, ctx().myPlayerId);
+    const auto it = rng::find(order, ctx().seatId());
     assert(it != order.end());
     const auto selfIndex = static_cast<std::size_t>(std::distance(order.begin(), it));
     const auto n = std::size(order);
@@ -3549,7 +3619,7 @@ struct TableSeats {
         for (const auto& id : order) {
             if (id != hidden) { active.push_back(id); }
         }
-        const auto bottomId = hidden == ctx().myPlayerId ? order[(selfIndex + 2) % n] : ctx().myPlayerId;
+        const auto bottomId = hidden == ctx().seatId() ? order[(selfIndex + 2) % n] : ctx().seatId();
         const auto bottomIt = rng::find(active, bottomId);
         assert(bottomIt != active.end());
         const auto bottomIdx = static_cast<std::size_t>(std::distance(active.begin(), bottomIt));
@@ -3579,7 +3649,7 @@ struct TableSeats {
     const auto seats = getTableSeats();
     if (playerId == seats.left) { return ctx().leftCardCount; }
     if (playerId == seats.right) { return ctx().rightCardCount; }
-    if (playerId == seats.bottom and playerId != ctx().myPlayerId) { return ctx().bottomCardCount; }
+    if (playerId == seats.bottom and playerId != ctx().seatId()) { return ctx().bottomCardCount; }
     return 0;
 }
 
@@ -3590,7 +3660,7 @@ auto setOpponentCardCount(const PlayerId& playerId, const int count) -> void
         ctx().leftCardCount = count;
     } else if (playerId == seats.right) {
         ctx().rightCardCount = count;
-    } else if (playerId == seats.bottom and playerId != ctx().myPlayerId) {
+    } else if (playerId == seats.bottom and playerId != ctx().seatId()) {
         ctx().bottomCardCount = count;
     }
 }
@@ -4011,7 +4081,7 @@ auto drawPassGameTalon() -> void
 
 [[nodiscard]] auto visibleHandCardPositions(const PlayerId& playerId, const std::list<const Card*>& hand)
     -> std::map<CardNameView, r::Vector2>
-{ return playerId == ctx().myPlayerId ? myHandCardPositions(hand) : visibleOpponentHandCardPositions(playerId, hand); }
+{ return playerId == ctx().seatId() ? myHandCardPositions(hand) : visibleOpponentHandCardPositions(playerId, hand); }
 
 [[nodiscard]] auto hiddenHandLayoutPositions(const PlayerId& playerId, const int cardCount) -> std::vector<r::Vector2>;
 
@@ -4040,16 +4110,16 @@ auto startInitialDealAnimations() -> void
     const auto deck = initialDealDeckPosition();
     const auto dealDurationMs
         = [&](const r::Vector2& to) { return cardMotionDurationMs(deck, to) * initialDealSpeedMultiplier; };
-    if (not isDealer(ctx().myPlayerId)) {
+    if (not isDealer(ctx().seatId())) {
         const auto myPositions = myHandCardPositions(ctx().myPlayer().hand);
         for (const auto* card : ctx().myPlayer().hand) {
-            targetsByPlayer[ctx().myPlayerId].push_back(
+            targetsByPlayer[ctx().seatId()].push_back(
                 InitialDealCardAnimation{
                     card, deck, myPositions.at(card->name), 0.0, dealDurationMs(myPositions.at(card->name)), false});
         }
     }
     auto opponentIds = std::vector<PlayerId>{seats.left, seats.right};
-    if (seats.bottom != ctx().myPlayerId) { opponentIds.push_back(seats.bottom); }
+    if (seats.bottom != ctx().seatId()) { opponentIds.push_back(seats.bottom); }
     for (const auto& playerId : opponentIds) {
         auto& player = ctx().player(playerId);
         if (!std::empty(player.hand)) {
@@ -4168,7 +4238,7 @@ auto startHiddenHandReflowAnimation(
     const auto progress = static_cast<float>(
         std::clamp((emscripten_get_now() - it->second.startedAt) / it->second.durationMs, 0.0, 1.0));
     const auto currentCardCount
-        = playerId == ctx().myPlayerId ? std::ssize(ctx().player(playerId).hand) : opponentCardCount(playerId);
+        = playerId == ctx().seatId() ? std::ssize(ctx().player(playerId).hand) : opponentCardCount(playerId);
     if (progress >= 1.0f && currentCardCount == it->second.futureCardCount) {
         ctx().hiddenHandReflowAnimations.erase(it);
         return std::nullopt;
@@ -4237,7 +4307,7 @@ auto startVisibleHandReflowAnimation(
     const std::list<const Card*>& futureHand,
     const double durationMs) -> void
 {
-    if (playerId == ctx().myPlayerId) {
+    if (playerId == ctx().seatId()) {
         startMyHandReflowAnimation(futureHand, durationMs);
         return;
     }
@@ -4410,7 +4480,7 @@ auto drawAnimatedMyHandCards(Player& player, const float progress) -> void
 {
     const auto positions = animatedMyHandCardPositions(progress);
     if (positions.empty()) { return; }
-    const auto drawTalonTransfersInHand = ctx().talonTransferPlayerId == ctx().myPlayerId
+    const auto drawTalonTransfersInHand = ctx().talonTransferPlayerId == ctx().seatId()
         && !ctx().talonTransfers.empty()
         && !ctx().talonTransferCards.empty();
     if (!drawTalonTransfersInHand) {
@@ -4727,24 +4797,24 @@ auto startPendingTalonTransfer() -> void
     const auto fromPositions = pendingTalonRevealPositions();
     auto toPositions = std::vector<r::Vector2>{};
     const auto transferCount = static_cast<int>(std::size(ctx().pendingTalonReveal));
-    const auto flipToBack = targetPlayerId != ctx().myPlayerId;
+    const auto flipToBack = targetPlayerId != ctx().seatId() and not isShownSideHand(targetPlayerId);
+    auto futureHand = ctx().player(targetPlayerId).hand;
     if (flipToBack) {
         toPositions = hiddenHandTargetPositions(targetPlayerId, transferCount);
     } else {
-        auto futureHand = ctx().myPlayer().hand;
-        for (const auto cardName : ctx().pendingTalonReveal) { futureHand.emplace_back(&getCard(cardName)); }
+        for (const auto cardName : ctx().pendingTalonReveal) {
+            const auto& card = getCard(cardName);
+            if (not rng::contains(futureHand, &card)) { futureHand.emplace_back(&card); }
+        }
         futureHand.sort(cardLess(&Card::name));
-        const auto positions = myHandCardPositions(futureHand);
+        const auto positions = visibleHandCardPositions(targetPlayerId, futureHand);
         for (const auto cardName : ctx().pendingTalonReveal) { toPositions.push_back(positions.at(cardName)); }
     }
     const auto fromCenter = positionsCenter(fromPositions);
     const auto toCenter = positionsCenter(toPositions);
     const auto durationMs = groupedAnchorMotionDurationMs(fromPositions, toPositions);
     if (!flipToBack) {
-        auto futureHand = ctx().myPlayer().hand;
-        for (const auto cardName : ctx().pendingTalonReveal) { futureHand.emplace_back(&getCard(cardName)); }
-        futureHand.sort(cardLess(&Card::name));
-        startMyHandReflowAnimation(futureHand, durationMs);
+        startVisibleHandReflowAnimation(targetPlayerId, ctx().player(targetPlayerId).hand, futureHand, durationMs);
     } else {
         const auto currentCardCount = not std::empty(ctx().player(targetPlayerId).hand)
             ? std::ssize(ctx().player(targetPlayerId).hand)
@@ -4777,17 +4847,16 @@ auto finalizePendingTalonTransfer() -> void
 {
     if (std::empty(ctx().talonTransferCards) or isTalonTransferAnimating()) { return; }
     auto nextLastTrickOrTalon = ctx().lastTrickOrTalon;
+    auto& target = ctx().player(ctx().talonTransferPlayerId);
+    const auto isFaceUp = target.id == ctx().seatId() or isShownSideHand(target.id);
     for (const auto cardName : ctx().talonTransferCards) {
         const auto& card = getCard(cardName);
         if (not rng::contains(nextLastTrickOrTalon, card.name)) { nextLastTrickOrTalon.push_back(card.name); }
-        if (ctx().talonTransferPlayerId == ctx().myPlayerId and not rng::contains(ctx().myPlayer().hand, &card)) {
-            ctx().myPlayer().hand.emplace_back(&card);
-        }
+        if (isFaceUp and not rng::contains(target.hand, &card)) { target.hand.emplace_back(&card); }
     }
     setLastTrickOrTalon(std::move(nextLastTrickOrTalon));
-    if (ctx().talonTransferPlayerId == ctx().myPlayerId) {
-        ctx().myPlayer().sortCards();
-    } else {
+    if (isFaceUp) { target.sortCards(); }
+    if (target.id != ctx().seatId()) {
         const auto added = static_cast<int>(std::ssize(ctx().talonTransferCards));
         setOpponentCardCount(ctx().talonTransferPlayerId, opponentCardCount(ctx().talonTransferPlayerId) + added);
     }
@@ -4813,7 +4882,7 @@ auto drawTalonTransfers() -> void
         const auto visibleWidth = transfer.flipToBack
             ? CardWidth * std::abs(std::cos(std::numbers::pi_v<float> * flipProgress))
             : CardWidth;
-        if (ctx().talonTransferPlayerId != ctx().myPlayerId) {
+        if (ctx().talonTransferPlayerId != ctx().seatId()) {
             const auto dest = r::Rectangle{
                 pos.x + (CardWidth - visibleWidth) * 0.5f, pos.y, std::max(visibleWidth, 0.5f), CardHeight};
             if (transfer.flipToBack) {
@@ -4838,7 +4907,7 @@ auto startMyTalonDiscardAnimation(const std::vector<CardNameView>& cardNames) ->
     const auto currentHand = ctx().myPlayer().hand;
     auto futureHand = currentHand;
     futureHand.remove_if([&](const Card* card) { return rng::contains(cardNames, card->name); });
-    const auto target = talonDiscardTargetPosition(ctx().myPlayerId);
+    const auto target = talonDiscardTargetPosition(ctx().seatId());
     auto fromPositions = std::vector<r::Vector2>{};
     for (const auto cardName : cardNames) {
         const auto it = ctx().cardPositions.find(cardName);
@@ -4880,6 +4949,39 @@ auto startHiddenTalonDiscardAnimation(const PlayerId& playerId, const int discar
     }
 }
 
+// Of a hand beside the watched seat that is shown too: the cards leave it face up, as they do from that seat
+auto startShownTalonDiscardAnimation(const PlayerId& playerId, const std::vector<CardNameView>& cardNames) -> void
+{
+    if (std::empty(cardNames)) { return; }
+    playSound(ctx().sound.discardCards);
+    const auto currentHand = ctx().player(playerId).hand;
+    auto futureHand = currentHand;
+    futureHand.remove_if([&](const Card* card) { return rng::contains(cardNames, card->name); });
+    const auto positions = visibleHandCardPositions(playerId, currentHand);
+    const auto fromPositions
+        = cardNames | rv::transform([&](const auto name) { return positions.at(name); }) | rng::to_vector;
+    const auto target = talonDiscardTargetPosition(playerId);
+    const auto toPositions = std::vector<r::Vector2>(std::size(fromPositions), target);
+    const auto fromCenter = positionsCenter(fromPositions);
+    const auto toCenter = positionsCenter(toPositions);
+    const auto durationMs = groupedAnchorMotionDurationMs(fromPositions, toPositions);
+    startVisibleHandReflowAnimation(playerId, currentHand, futureHand, durationMs);
+    const auto startedAt = emscripten_get_now();
+    for (const auto [i, name] : cardNames | rv::enumerate) {
+        ctx().talonDiscards.push_back(
+            TalonDiscardCard{
+                &getCard(name),
+                fromPositions.at(i),
+                target,
+                fromCenter,
+                toCenter,
+                startedAt,
+                durationMs,
+                false,
+                false});
+    }
+}
+
 auto drawTalonDiscards() -> void
 {
     if (std::empty(ctx().talonDiscards)) { return; }
@@ -4917,11 +5019,40 @@ auto drawTalonDiscards() -> void
     if (std::empty(ctx().talonDiscards)) { ctx().myHandDiscardAnimation.reset(); }
 }
 
+// What only a player of the table sends. Nothing on the screen of who watches should send it, and the server drops it.
+[[nodiscard]] auto isPlayerMessage(const std::string_view method) -> bool
+{
+    static constexpr auto methods = std::array<std::string_view, 18>{
+        "AddBot",
+        "AudioSignal",
+        "Bidding",
+        "DiscardTalon",
+        "FindMatch",
+        "GamePauseRequest",
+        "HowToPlay",
+        "LeaveParty",
+        "MakeOffer",
+        "PartyReaction",
+        "PartyReceipt",
+        "PartyTyping",
+        "PlayCard",
+        "ReadyCheck",
+        "RequestDecisionOdds",
+        "SpeechBubble",
+        "StartPractice",
+        "Whisting"};
+    return rng::contains(methods, method);
+}
+
 auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 {
     if (ctx().isReloading) { return false; }
     if (ws == 0) {
         PREF_W("error: ws is not open");
+        return false;
+    }
+    if (isSpectating() and isPlayerMessage(msg.method())) {
+        PREF_W("error: not sent while watching, method: {}", msg.method());
         return false;
     }
     auto data = msg.SerializeAsString();
@@ -5005,6 +5136,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
     result.set_kind(ClientKind::CLIENT_NATIVE);
 #endif // __EMSCRIPTEN__
     result.set_version(std::string{ClientVersion});
+    result.set_supports_spectators(true);
     // A client tells its build only when it can load itself anew for another one: the server asks a client of
     // another build for that, and doesn't seat it
     if (not std::empty(ClientBuild) and not ctx().isReloadImpossible and canReloadForUpdate()) {
@@ -5387,6 +5519,7 @@ auto sendLadderStandingsRequest() -> void
     auto request = LadderStandingsRequest{};
     request.set_player_id(ctx().myPlayerId);
     for (const auto& player : ctx().players | rv::values) {
+        if (isSpectating() and player.isBot) { continue; } // the players of the watched table are three others
         if (player.id != ctx().myPlayerId) { request.add_player_ids(player.id); }
     }
     sendMessage(ctx().ws, makeMessage(request));
@@ -5396,10 +5529,11 @@ auto updateScoreboardTable() -> void;
 
 [[nodiscard]] auto currentScoreboardScope() -> UserGamesScope
 {
-    if (isPractice() or (ctx().partyKind == PartyKind::PARTY and ctx().hasBots())) {
+    // the games are the player's own, whoever they watch
+    if (not isSpectating() and (isPractice() or (ctx().partyKind == PartyKind::PARTY and ctx().hasBots()))) {
         return UserGamesScope::USER_GAMES_PRACTICE;
     }
-    if (not isTableShown()) {
+    if (isSpectating() or not isTableShown()) {
         return ctx().hasCurrentSeasonGames == false ? UserGamesScope::USER_GAMES_ALL_SEASONS
                                                     : UserGamesScope::USER_GAMES_CURRENT_SEASON;
     }
@@ -5575,6 +5709,17 @@ auto sendLeaveParty() -> void
     ctx().sound.withoutTableSounds();
 }
 
+// The server answers with SpectateState, then with the table of the friend
+auto sendSpectate(const FriendEntry& f) -> void
+{
+    if (not lobbyActionAvailable() or isSpectating() or f.partyId == 0) { return; }
+    closeDeleteAccountWindow();
+    auto request = SpectateRequest{};
+    request.set_friend_id(f.id);
+    request.set_table_id(f.partyId);
+    if (sendMessage(ctx().ws, makeMessage(request))) { ctx().lobbyAction = Context::LobbyAction::Spectate; }
+}
+
 auto clearDecisionOdds() -> void
 { ctx().decisionOdds.clear(); }
 
@@ -5710,11 +5855,15 @@ auto sendGamePauseRequest(const std::uint64_t id) -> void
 { sendMessage(ctx().ws, makeMessage(makeLog(ctx().myPlayerId, text))); }
 
 auto sendSpeechBubble(const std::string& text) -> bool
-{ return phrasesAvailable() and sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text))); }
+{
+    return phrasesAvailable()
+        and not isSpectating()
+        and sendMessage(ctx().ws, makeMessage(makeSpeechBubble(ctx().myPlayerId, text)));
+}
 
 auto sendPartyMessage(const std::string& text) -> bool
 {
-    if (not partyMessagesAvailable()) { return false; }
+    if (not partyMessagesAvailable() or ctx().spectating.hasEnded) { return false; }
     auto message = PartyMessage{};
     message.set_player_id(ctx().myPlayerId);
     message.set_table_id(ctx().chat.tableId);
@@ -5748,7 +5897,7 @@ auto stopPartyTyping() -> void
 auto notePartyEdit(const double now) -> void
 {
     auto& chat = ctx().chat;
-    if (not partyMessagesAvailable()
+    if (not partyReactionsAvailable()
         or not ctx().isSessionReady
         or not lobbyActionAvailable()
         or not isValidPartyMessage(chat.partyInput.text)
@@ -5904,11 +6053,14 @@ auto setParty(const auto& response) -> void
     }
     ctx().chat.refreshNameColors();
     ctx().partyKind = response.kind();
+    if (not isPractice()) { ctx().spectators = {}; }
     ctx().isDecisionOddsEnabled = false;
     ctx().readyCheckPopUp.isVisible = false;
     // Parties, including ones with bots, ask from the lobby. The server asks the players of a match itself.
     ctx().startGameButton.isVisible = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY;
 }
+
+auto showPartyNotice(PartyNoticeText text, GameText title = GameText::PARTY) -> void;
 
 // The server is of another build than this client, which is seated all the same: the page couldn't load itself anew
 // (`isReloadImpossible`), or did and was given the client it had (the cache of the browser). The player is told to
@@ -5944,6 +6096,9 @@ auto showOutdatedClientNotice() -> void
 
 auto finishLogin(auto& response) -> void
 {
+    // A new session watches nothing: the player is back in their own party.
+    const auto wasSpectating = isSpectating();
+    ctx().spectating = {};
     const auto hadGame = ctx().isGameStarted;
     const auto wasPractice = isPractice();
     const auto nowPractice = response.kind() == PartyKind::PRACTICE;
@@ -5990,6 +6145,7 @@ auto finishLogin(auto& response) -> void
         teardownAudioEngine();
     }
     if (ctx().isGameStarted) { playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused); }
+    if (wasSpectating and not ctx().isGameStarted) { showPartyNotice(ctx().localizeText(GameText::SpectatingEnded)); }
 }
 
 auto handleLoginResponse(const Message& msg) -> void
@@ -6619,6 +6775,15 @@ auto handlePlayerJoined(const Message& msg) -> void
     syncAudioPeers();
 }
 
+// Nobody is left to write to
+auto closeUnavailablePartyMessages() -> void
+{
+    if (hasOtherHuman() or isSpectating() or not std::empty(tableSpectators())) { return; }
+    auto& chat = ctx().chat;
+    if (chat.mode == ChatWindow::Mode::Party) { chat.hide(); }
+    chat.partyInput.wipe();
+}
+
 auto handlePlayerLeft(const Message& msg) -> void
 {
     const auto playerLeft = makeMethod<PlayerLeft>(msg);
@@ -6669,11 +6834,7 @@ auto handlePlayerLeft(const Message& msg) -> void
         ctx().players.erase(playerId);
         std::erase(ctx().tableOrder, playerId);
     }
-    if (not hasOtherHuman()) {
-        auto& chat = ctx().chat;
-        if (chat.mode == ChatWindow::Mode::Party) { chat.hide(); }
-        chat.partyInput.wipe();
-    }
+    closeUnavailablePartyMessages();
     // ask again when enough players remain
     ctx().startGameButton.isVisible
         = ctx().canStartGame() and ctx().partyKind == PartyKind::PARTY and not ctx().isGameStarted;
@@ -6682,7 +6843,7 @@ auto handlePlayerLeft(const Message& msg) -> void
     syncAudioPeers();
 }
 
-auto showPartyNotice(PartyNoticeText text, const GameText title = GameText::PARTY) -> void
+auto showPartyNotice(PartyNoticeText text, const GameText title) -> void
 {
     static constexpr auto ShownFor = 4.0; // seconds
     if (const auto* plain = std::get_if<std::string>(&text)) {
@@ -6817,7 +6978,8 @@ auto handleFriends(const Message& msg) -> void
                  ? std::optional{f.last_seen_ago_seconds()}
                  : std::nullopt,
              .partyBotCount = f.party_bot_count(),
-             .isInPractice = f.in_practice()});
+             .isInPractice = f.in_practice(),
+             .canSpectate = f.can_spectate()});
     }
     // online first, then by the name
     rng::sort(panel.friends, [](const FriendEntry& lhs, const FriendEntry& rhs) {
@@ -7129,6 +7291,212 @@ auto handlePartyState(const Message& msg) -> void
     syncAudioPeers();
 }
 
+auto dispatchMessage(const Message& msg) -> void;
+auto receiveTableMessage(Message msg) -> void;
+
+// What the lobby shows now, as the server would tell it
+[[nodiscard]] auto ownPartyState() -> PartyState
+{
+    auto state = PartyState{};
+    state.set_kind(ctx().partyKind);
+    state.set_table_id(ctx().chat.tableId);
+    for (const auto& player : players()) {
+        if (not ctx().isLivePlayer(player.id)) { continue; }
+        auto& p = *state.add_players();
+        p.set_player_id(player.id);
+        p.set_player_name(player.name);
+        p.set_subscription(player.subscription);
+        p.set_avatar_version(player.avatarVersion);
+        p.set_bot(player.isBot);
+    }
+    return state;
+}
+
+// The own party comes back as the server has it now
+auto leaveSpectating() -> void
+{
+    const auto isEndTold = ctx().isGameOver or ctx().spectating.isStopping;
+    const auto wasShown = isSpectating();
+    const auto ownMessages = std::exchange(ctx().spectating, {}).ownMessages;
+    ctx().spectators = {};
+    ctx().lobbyAction = Context::LobbyAction::None;
+    ctx().logoutMessage.isVisible = false;
+    if (wasShown) { ctx().sound.withoutTableSounds(); }
+    for (const auto& msg : ownMessages) { dispatchMessage(msg); }
+    if (wasShown and not isEndTold) { showPartyNotice(ctx().localizeText(GameText::SpectatingEnded)); }
+}
+
+auto stopSpectating() -> void
+{
+    auto& spectating = ctx().spectating;
+    if (spectating.tableId == 0 or spectating.isStopping) { return; }
+    if (spectating.hasEnded) {
+        // The end waits for the rest of the game (`updatePracticeReplay`): it is let through between the frames.
+        spectating.isStopping = true;
+        auto& replay = ctx().practiceReplay;
+        replay.messages.clear();
+        replay.resumeAt = 0.0;
+        replay.lobbyDismissed = true;
+        return;
+    }
+    if (not sendMessage(ctx().ws, makeMessage(SpectateRequest{}))) { return; }
+    spectating.isStopping = true;
+    ctx().lobbyAction = Context::LobbyAction::StopSpectating;
+}
+
+// The server lets the player watch a friend (the table follows in SpectatorUpdate), or has ended it. With an error
+// nothing has changed.
+auto handleSpectateState(const Message& msg) -> void
+{
+    const auto state = makeMethod<SpectateState>(msg);
+    if (not state) { return; }
+    auto& spectating = ctx().spectating;
+    PREF_D("friendId: {}, tableId: {}, error: {}", state->friend_id(), state->table_id(), state->error());
+    if (not std::empty(state->error())) {
+        spectating.isStopping = false;
+        ctx().lobbyAction = Context::LobbyAction::None;
+        if (isSpectating()) {
+            showPartyNotice(ctx().localizeText(GameText::StopSpectatingFailed), GameText::StopSpectatingTitle);
+        } else {
+            showPartyNotice(ctx().localizeText(GameText::SpectateFailed));
+        }
+        return;
+    }
+    if (state->table_id() == 0) {
+        if (spectating.tableId != 0) { leaveSpectating(); }
+        return;
+    }
+    if (spectating.tableId == 0) { spectating.ownMessages.push_back(makeMessage(ownPartyState())); }
+    spectating.friendId = PlayerId{state->friend_id()};
+    spectating.tableId = state->table_id();
+    spectating.isStopping = false;
+    spectating.hasEnded = false;
+}
+
+// The table of the friend takes the place of the own party. What is on it follows, as after a reconnection.
+auto showWatchedTable(const PartyState& state) -> void
+{
+    auto& spectating = ctx().spectating;
+    const auto hasFriend
+        = rng::any_of(state.players(), [&](const auto& p) { return p.player_id() == spectating.friendId; });
+    if (not hasFriend or state.kind() != PartyKind::PRACTICE) {
+        PREF_W("error: not a practice table of {}", spectating.friendId);
+        stopSpectating();
+        return;
+    }
+    ++ctx().gameEpoch;
+    ctx().sound.withoutTableSounds();
+    ctx().sound.stopAllMusic();
+    clearGamePause();
+    ctx().clear();
+    ctx().scoreSheet.clear();
+    ctx().gameOverWindow = {};
+    ctx().logoutMessage.isVisible = false;
+    ctx().friendsPanel.friendToRemove.reset();
+    ctx().findFriendsWindow.hide();
+    ctx().lobbyAction = Context::LobbyAction::None;
+    ctx().leavesMatch = false;
+    spectating.seatId = spectating.friendId;
+    setParty(state);
+    ctx().chat.clearTableMessages();
+    teardownAudioEngine();
+    ctx().isGameStarted = true;
+    ctx().practiceReplay = {};
+    ctx().practiceReplay.awaitingSnapshot = true;
+    playMusic(ctx().sound.soundTrack, ctx().sound.isSoundTrackPaused);
+}
+
+// What the server tells about a table, its own or a watched one: the rest is about the player
+[[nodiscard]] auto isTableMessage(const std::string_view method) -> bool
+{
+    static constexpr auto methods = std::array<std::string_view, 29>{
+        "Bidding",
+        "DealCards",
+        "DealFinished",
+        "DiscardTalon",
+        "Forehand",
+        "GamePauseState",
+        "GameState",
+        "HowToPlay",
+        "LostOnTime",
+        "MakeOffer",
+        "MiserCards",
+        "OpenTalon",
+        "OpenWhistPlay",
+        "PartyMessage",
+        "PartyReaction",
+        "PartyReceipt",
+        "PartyTyping",
+        "PlayCard",
+        "PlayerConnectionChanged",
+        "PlayerJoined",
+        "PlayerLeft",
+        "PlayerTurn",
+        "PlayerUpdated",
+        "ScoreSheetState",
+        "SpeechBubble",
+        "TableOrder",
+        "TrickFinished",
+        "TurnClock",
+        "Whisting"};
+    return rng::contains(methods, method);
+}
+
+auto handleSpectatorUpdate(const Message& msg) -> void
+{
+    auto update = makeMethod<SpectatorUpdate>(msg);
+    if (not update or update->table_id() == 0 or update->table_id() != ctx().spectating.tableId) { return; }
+    auto& inner = *update->mutable_message();
+    if (inner.method() == "PartyState") {
+        if (const auto state = makeMethod<PartyState>(inner)) { showWatchedTable(*state); }
+        return;
+    }
+    if (inner.method() == "Ladder") {
+        dispatchMessage(inner); // the leagues of the players, by their IDs: nothing of the own party changes
+        return;
+    }
+    if (not isSpectating() or not isTableMessage(inner.method())) { return; }
+    receiveTableMessage(std::move(inner));
+}
+
+// Who watches a practice table: told to its players and to those who watch it, as a whole
+auto handleSpectatorList(const Message& msg) -> void
+{
+    const auto list = makeMethod<SpectatorList>(msg);
+    if (not list or list->table_id() == 0) { return; }
+    // the player's own table or the one they watch, which may not be shown yet
+    if (list->table_id() != ctx().chat.tableId and list->table_id() != ctx().spectating.tableId) { return; }
+    auto& spectators = ctx().spectators;
+    spectators.tableId = list->table_id();
+    spectators.entries.clear();
+    for (const auto& viewer : list->viewers()) {
+        spectators.entries.push_back({.id = PlayerId{viewer.player_id()}, .name = PlayerName{viewer.player_name()}});
+    }
+    PREF_D("tableId: {}, spectators: {}", spectators.tableId, std::size(spectators.entries));
+    closeUnavailablePartyMessages();
+}
+
+// While the player watches a friend, their own party isn't on the screen: what the server tells about it is kept for
+// when it is (`leaveSpectating`). Returns whether the message was about it.
+[[nodiscard]] auto keepOwnTableMessage(const Message& msg) -> bool
+{
+    auto& kept = ctx().spectating.ownMessages;
+    const auto method = std::string_view{msg.method()};
+    if (method == "PartyState") {
+        const auto state = makeMethod<PartyState>(msg);
+        if (not state or not std::empty(state->error())) { return false; } // told at once
+        kept.clear(); // another table: nothing of the old one matters
+        kept.push_back(msg);
+        return true;
+    }
+    if (method == "AudioSignal" or method == "PartyTyping") { return true; } // of the moment
+    if (not isTableMessage(method) and method != "FindMatch" and method != "LeaveParty" and method != "ReadyCheck") {
+        return false;
+    }
+    kept.push_back(msg);
+    return method != "PlayerUpdated"; // of a friend in the list or of the player too
+}
+
 auto handleTableOrder(const Message& msg) -> void
 {
     const auto tableOrder = makeMethod<TableOrder>(msg);
@@ -7157,7 +7525,7 @@ auto handleForehand(const Message& msg) -> void
     auto playerId = std::string{forehand->player_id()};
     PREF_DD(playerId);
     ctx().forehandId = std::move(playerId);
-    if (isDealer(ctx().myPlayerId)) { ctx().gamePause.pressedId.reset(); }
+    if (isDealer(ctx().seatId())) { ctx().gamePause.pressedId.reset(); }
     if (ctx().stage == GameStage::UNKNOWN and isFourPlayerGame()) {
         ctx().leftCardCount = 10;
         ctx().rightCardCount = 10;
@@ -7187,7 +7555,7 @@ auto handleDealCards(const Message& msg) -> void
 {
     auto dealCards = makeMethod<DealCards>(msg);
     if (not dealCards) { return; }
-    if (dealCards->player_id() == ctx().myPlayerId
+    if (dealCards->player_id() == ctx().seatId()
         and (not ctx().isGameStarted or ctx().isGameOver or ctx().gameOrder.empty())) {
         if (ctx().isGameOver) {
             ++ctx().gameEpoch;
@@ -7204,30 +7572,41 @@ auto handleDealCards(const Message& msg) -> void
     ctx().isDealFinished = false;
     const auto playerId = std::string{dealCards->player_id()};
     const auto shouldAnimateHandReveal = not ctx().practiceReplay.awaitingSnapshot
-        and playerId != ctx().myPlayerId
+        and playerId != ctx().seatId()
         and std::empty(ctx().player(playerId).hand)
         and not dealCards->cards().empty();
     auto& player = std::invoke([&] -> Player& {
-        if (playerId == ctx().myPlayerId) {
+        if (playerId == ctx().seatId()) {
             if (ctx().isGameStarted) { playSound(ctx().sound.dealCards); }
             ctx().clear();
             ctx().isRestoringDeal = dealCards->reconnect_snapshot();
         }
         return ctx().player(playerId);
     });
+    // Only a hand with the talon has more than ten cards: what it has lost is the discard.
+    if (isShownSideHand(playerId)
+        and not ctx().practiceReplay.awaitingSnapshot
+        and std::ssize(player.hand) > 10
+        and not dealCards->cards().empty()) {
+        startShownTalonDiscardAnimation(
+            playerId,
+            player.hand | rv::transform(&Card::name) | rv::filter([&](const auto name) {
+                return not rng::contains(dealCards->cards(), name);
+            }) | rng::to_vector);
+    }
     player.hand.clear();
     for (const auto& cardName : dealCards->cards()) { player.hand.emplace_back(&getCard(cardName)); }
     PREF_D("{}, hand: {}", PREF_V(player.id), player.hand | rv::transform(&Card::name));
     player.sortCards();
     const auto shouldAnimateInitialDeal = not ctx().practiceReplay.awaitingSnapshot
         && not(dealCards->reconnect_snapshot() and isFourPlayerGame())
-        && playerId == ctx().myPlayerId
+        && playerId == ctx().seatId()
         && ctx().stage == GameStage::UNKNOWN
         && std::empty(ctx().cardsOnTable)
         && ctx().canStartGame()
         && (!player.hand.empty() || isFourPlayerGame());
     if (shouldAnimateInitialDeal) { ctx().pendingInitialDeal = true; }
-    if (playerId == ctx().myPlayerId and not ctx().isGameStarted) {
+    if (playerId == ctx().seatId() and not ctx().isGameStarted) {
         static constexpr auto GameStartDelay = 500ms;
         const auto epoch = ctx().gameEpoch;
         const auto soundEpoch = ctx().sound.gameStartEpoch;
@@ -7313,8 +7692,12 @@ auto handlePlayerTurn(const Message& msg) -> void
     if (oldStage == TALON_PICKING and ctx().stage != TALON_PICKING) {
         const auto seats = getTableSeats();
         for (const auto& id : {seats.left, seats.right, seats.bottom}) {
-            if (id != ctx().myPlayerId and isDeclarer(ctx().player(id))) {
-                startHiddenTalonDiscardAnimation(id);
+            if (id != ctx().seatId() and isDeclarer(ctx().player(id))) {
+                // Who watches sees the discard of a hand they are shown (`handleDealCards`), and none of a hand that
+                // hasn't grown: they aren't told of every talon.
+                const auto isHiddenDiscard
+                    = not isSpectating() or (not isShownSideHand(id) and opponentCardCount(id) > 10);
+                if (isHiddenDiscard) { startHiddenTalonDiscardAnimation(id); }
                 setOpponentCardCount(id, 10);
             }
         }
@@ -7371,7 +7754,7 @@ auto handlePlayerTurn(const Message& msg) -> void
         if (ctx().offerPopUp.isVisible) { ctx().offerButton.isPossible = false; }
         if (not ctx().offerButton.isPossible) { ctx().offerButton.isVisible = false; }
     }
-    if (not isMyTurn) { return; }
+    if (not isMyTurn or isSpectating()) { return; } // the friend decides, not who watches
     if (ctx().stage == WITHOUT_TALON) {
         ctx().bidding.rank -= 7;
         ctx().bidding.isVisible = true;
@@ -7412,6 +7795,23 @@ auto showSeatDecision(Player& player, const SeatDecision::Kind kind, const std::
     return id;
 }
 
+// The cards that the watched friend discards: only those who watch them are told
+auto handleDiscardTalon(const Message& msg) -> void
+{
+    const auto discard = makeMethod<DiscardTalon>(msg);
+    if (not discard or not isSpectating() or discard->player_id() != ctx().seatId()) { return; }
+    auto& hand = ctx().myPlayer().hand;
+    auto cards = std::vector<CardNameView>{};
+    for (const auto& cardName : discard->cards()) {
+        const auto& card = getCard(cardName);
+        if (rng::contains(hand, &card)) { cards.push_back(card.name); }
+    }
+    PREF_DD(discard->player_id(), cards);
+    if (std::empty(cards)) { return; }
+    if (not ctx().practiceReplay.awaitingSnapshot) { startMyTalonDiscardAnimation(cards); }
+    removeCardsFromHand(ctx().myPlayer(), cards);
+}
+
 auto undoSeatDecision(Player& player, const std::uint64_t id) -> void
 {
     std::erase_if(player.seatDecisions, [id](const SeatDecision& decision) { return decision.id == id; });
@@ -7434,7 +7834,7 @@ auto handleBidding(const Message& msg) -> void
     auto bid = std::string{bidding->bid()};
     auto newRank = bidRank(bid);
     auto& curRank = ctx().bidding.rank;
-    if (ctx().myPlayerId == ctx().forehandId and newRank != 0) { --newRank; }
+    if (ctx().seatId() == ctx().forehandId and newRank != 0) { --newRank; }
     if ((newRank >= curRank or curRank == AllRanks) and (bid != PREF_PASS or curRank == AllRanks)) {
         ctx().bidding.bid = bid;
         ctx().bidding.playerId = playerId;
@@ -7594,7 +7994,7 @@ auto handleMakeOffer(const Message& msg) -> void
             and not ctx().practiceReplay.awaitingSnapshot
             and not snapshot
             and not needsMyAnswer
-            and ctx().player(playerId).isBot) {
+            and (ctx().player(playerId).isBot or isSpectating())) {
             ctx().offerPopUp.botProposalUntil = emscripten_get_now() + PracticeOfferCaptionMs;
         }
         return;
@@ -7640,12 +8040,12 @@ auto handlePlayCard(const Message& msg) -> void
         playSound(ctx().sound.placeCard);
     }
     PREF_DD(playerId, cardName);
-    const auto revealFromBack = playerId != ctx().myPlayerId && std::empty(ctx().player(playerId).hand);
+    const auto revealFromBack = playerId != ctx().seatId() && std::empty(ctx().player(playerId).hand);
     const auto visibleHandBeforePlay = ctx().player(playerId).hand;
     const auto hiddenCardCountBeforePlay = revealFromBack ? opponentCardCount(playerId) : 0;
 
     const auto& card = getCard(cardName);
-    if (playerId != ctx().myPlayerId) {
+    if (playerId != ctx().seatId()) {
         if (const auto count = opponentCardCount(playerId); count > 0) { setOpponentCardCount(playerId, count - 1); }
     }
 
@@ -7663,7 +8063,7 @@ auto handlePlayCard(const Message& msg) -> void
             = fromHint.value_or(handAnchor(playerId).value_or(playedCardPosition(playerId).value_or(r::Vector2{})));
         const auto to = playedCardPosition(playerId).value_or(from);
         const auto durationMs = cardMotionDurationMs(from, to);
-        if (playerId == ctx().myPlayerId && !ctx().myHandReflowAnimation.has_value()) {
+        if (playerId == ctx().seatId() && !ctx().myHandReflowAnimation.has_value()) {
             auto futureHand = ctx().myPlayer().hand;
             startMyHandReflowAnimation(visibleHandBeforePlay, futureHand, durationMs);
         } else if (!revealFromBack && !std::empty(ctx().player(playerId).hand)) {
@@ -7832,7 +8232,7 @@ auto handleGameState(const Message& msg) -> void
         const auto playerId = std::string{cardsLeft.player_id()};
         auto&& cardsLeftCount = cardsLeft.count();
         PREF_DD(playerId, cardsLeftCount);
-        if (playerId != ctx().myPlayerId) { setOpponentCardCount(playerId, std::min(cardsLeftCount, 10)); }
+        if (playerId != ctx().seatId()) { setOpponentCardCount(playerId, std::min(cardsLeftCount, 10)); }
     }
 }
 
@@ -7848,7 +8248,7 @@ auto collectTrick(const TrickFinished& trickFinished) -> void
         if (ctx().player(playerId).tricksTaken != tricksTaken) { winnerPlayerId = playerId; }
     }
     ctx().showScoreSheetAfterTrickCollection
-        = not isPractice() and (isDealer(ctx().myPlayerId) ? totalTricks >= 10 : std::empty(ctx().myPlayer().hand));
+        = not isPractice() and (isDealer(ctx().seatId()) ? totalTricks >= 10 : std::empty(ctx().myPlayer().hand));
     assert(std::size(ctx().cardsOnTable) == 3);
     ctx().pendingLastTrickOrTalon = ctx().cardsOnTable | rv::values | rv::transform(&Card::name) | rng::to_vector;
     const auto collectedTalonCard = ctx().passGameTalon.pop();
@@ -7887,6 +8287,10 @@ auto handleTrickFinished(const Message& msg) -> void
 // Leave the end screen from the toolbar, or when its timer expires.
 auto returnToLobby() -> void
 {
+    if (isSpectating()) {
+        stopSpectating();
+        return;
+    }
     if (isPractice()) {
         ctx().practiceReplay.lobbyDismissed = true;
         if (ctx().practiceReplay.legacyLeaveRequested) { sendLeaveParty(); }
@@ -8044,13 +8448,13 @@ auto handleDealFinished(const Message& msg) -> void
     } else if (
         isPractice()
         or not std::empty(ctx().myPlayer().hand)
-        or (isDealer(ctx().myPlayerId)
+        or (isDealer(ctx().seatId())
             and not ctx().isGameFreezed
             and std::empty(ctx().trickCollections)
             and std::empty(ctx().movingCards))
         or isEndedEarly) {
         ctx().scoreSheet.isVisible = true;
-    } else if (isDealer(ctx().myPlayerId)) {
+    } else if (isDealer(ctx().seatId())) {
         ctx().pendingDealerScoreSheet = true;
     }
     if (ctx().isGameOver) {
@@ -8080,14 +8484,19 @@ auto handlePartyMessage(const Message& msg) -> void
         return;
     }
     const auto id = PlayerId{message->player_id()};
-    if (not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
     const auto mine = id == ctx().myPlayerId;
-    messages.append(message->message_id(), id, std::string{message->text()});
+    // Someone who watches isn't among the players, and may be gone already: the server tells their name.
+    auto name = PlayerName{message->spectator_name()};
+    if (not mine and std::empty(name)) {
+        if (not ctx().isLivePlayer(id) or ctx().player(id).isBot) { return; }
+        name = ctx().player(id).name;
+    }
+    messages.append(message->message_id(), id, std::move(name), std::string{message->text()});
     if (mine) {
         messages.atBottom = true;
     } else {
         messages.typingPeers.erase(id);
-        sendPartyReceipt(messages.history.back(), false);
+        if (partyReactionsAvailable()) { sendPartyReceipt(messages.history.back(), false); }
         messages.unread = messages.unread
             or not(messages.isVisible
                    and messages.mode == ChatWindow::Mode::Party
@@ -8402,6 +8811,7 @@ auto updateWindowSize() -> void
     PREF_X(DealFinished) \
     PREF_X(DecisionOdds) \
     PREF_X(DeleteAccountResponse) \
+    PREF_X(DiscardTalon) \
     PREF_X(FindMatch) \
     PREF_X(Forehand) \
     PREF_X(FriendRequestResponse) \
@@ -8441,6 +8851,9 @@ auto updateWindowSize() -> void
     PREF_X(SessionEnded) \
     PREF_X(SetAvatarResponse) \
     PREF_X(SignUpResponse) \
+    PREF_X(SpectateState) \
+    PREF_X(SpectatorList) \
+    PREF_X(SpectatorUpdate) \
     PREF_X(SpeechBubble) \
     PREF_X(TableOrder) \
     PREF_X(TrickFinished) \
@@ -8497,11 +8910,12 @@ auto dispatchMessage(const Message& msg) -> void
 // the next one starts. In particular a new trick can't write to cardsOnTable until the old one is collected.
 [[nodiscard]] auto isPracticeReplayMessage(const std::string_view method) -> bool
 {
-    static constexpr auto methods = std::array<std::string_view, 16>{
+    static constexpr auto methods = std::array<std::string_view, 17>{
         "Bidding",
         "DealCards",
         "DealFinished",
         "DecisionOdds",
+        "DiscardTalon",
         "Forehand",
         "GameState",
         "HowToPlay",
@@ -8631,27 +9045,48 @@ auto onWsOpen(
     return EM_TRUE;
 }
 
+// A practice game is played back in order, whether the player is in it or watches it
+auto receiveTableMessage(Message msg) -> void
+{
+    auto& replay = ctx().practiceReplay;
+    if (not isPractice() or replay.awaitingSnapshot or not isPracticeReplayMessage(msg.method())) {
+        // In particular a pause or rejected action must reach the input handler without replay delay.
+        dispatchMessage(msg);
+    } else if (replay.lobbyMessages.empty()) {
+        replay.messages.push_back(std::move(msg));
+    }
+}
+
+auto receiveMessage(Message msg) -> void
+{
+    if (ctx().spectating.tableId != 0) {
+        const auto isEnd = [&] {
+            const auto state = msg.method() == "SpectateState" ? makeMethod<SpectateState>(msg) : std::nullopt;
+            return state and state->table_id() == 0 and state->error().empty();
+        };
+        if (isSpectating() and not ctx().spectating.isStopping and isEnd()) {
+            // First the rest of the game, then its results until they are closed, as for its players.
+            ctx().spectating.hasEnded = true;
+            ctx().practiceReplay.lobbyMessages.push_back(std::move(msg));
+        } else if (not keepOwnTableMessage(msg)) {
+            dispatchMessage(msg);
+        }
+        return;
+    }
+    if (isPractice() and ctx().lobbyAction != Context::LobbyAction::LeavePractice and isPracticeLobbyMessage(msg)) {
+        ctx().practiceReplay.lobbyMessages.push_back(std::move(msg));
+        return;
+    }
+    receiveTableMessage(std::move(msg));
+}
+
 auto onWsMessage(
     [[maybe_unused]] const int eventType, const EmscriptenWebSocketMessageEvent* event, [[maybe_unused]] void* ud)
     -> EM_BOOL
 {
     assert(event);
     if (ctx().isReloading) { return EM_TRUE; }
-    if (auto msg = makeMessage(*event)) {
-        if (isPractice()
-            and ctx().lobbyAction != Context::LobbyAction::LeavePractice
-            and isPracticeLobbyMessage(*msg)) {
-            ctx().practiceReplay.lobbyMessages.push_back(std::move(*msg));
-        } else if (
-            isPractice() and not ctx().practiceReplay.awaitingSnapshot and isPracticeReplayMessage(msg->method())) {
-            if (ctx().practiceReplay.lobbyMessages.empty()) {
-                ctx().practiceReplay.messages.push_back(std::move(*msg));
-            }
-        } else {
-            // In particular a pause or rejected action must reach the input handler without replay delay.
-            dispatchMessage(*msg);
-        }
-    }
+    if (auto msg = makeMessage(*event)) { receiveMessage(std::move(*msg)); }
     return EM_TRUE;
 }
 
@@ -8910,6 +9345,9 @@ auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, cons
     return static_cast<GuiState>(state);
 }
 
+[[nodiscard]] auto actionButtonShade(const Color fill, const bool isHovered, const bool isHeld) -> Color
+{ return isHovered ? ColorLerp(fill, BLACK, isHeld ? 0.22f : 0.10f) : fill; }
+
 [[nodiscard]] auto actionButtonFill(const Color accent, const bool isHovered, const bool isHeld) -> Color
 {
     // Soften the scheme's accent without making the idle button much darker.
@@ -8917,7 +9355,7 @@ auto drawRoundedButtonSurface(const r::Rectangle& bounds, const Color fill, cons
         = static_cast<unsigned char>(std::lround(0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b));
     const auto idleAccent = ColorLerp(accent, Color{gray, gray, gray, accent.a}, 0.30f);
     const auto fill = ColorLerp(readableTextToward(idleAccent, BLACK, luminance(WHITE)), idleAccent, 0.16f);
-    return isHovered ? ColorLerp(fill, BLACK, isHeld ? 0.22f : 0.10f) : fill;
+    return actionButtonShade(fill, isHovered, isHeld);
 }
 
 [[nodiscard]] auto actionButtonBorder(const Color fill) -> Color
@@ -11498,6 +11936,8 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
     ctx().isSessionReady = false;
+    ctx().spectating = {};
+    ctx().spectators = {};
     ctx().reconnectingSince.reset();
     ctx().isReconnectScheduled = false;
     ctx().chat.reset();
@@ -13121,10 +13561,18 @@ struct FriendActionLook {
     float idleAngle{};
     float turnAngle{};
     bool isCheck{};
+    bool isEye{};
 };
 
 [[nodiscard]] auto invitationActionLook() -> FriendActionLook
 { return {.accent = greenColor(), .turnInk = redColor(), .turnAngle = 135.f}; }
+
+// Gold in every scheme: the yellow of the scheme alone is a brown in the light ones.
+[[nodiscard]] auto spectateActionLook() -> FriendActionLook
+{
+    static constexpr auto gold = Color{244, 200, 88, 255};
+    return {.accent = ColorLerp(yellowColor(), gold, 0.6f), .turnInk = {}, .isEye = true};
+}
 
 [[nodiscard]] auto removalActionLook() -> FriendActionLook
 { return {.accent = redColor(), .turnInk = {}, .idleAngle = 45.f, .turnAngle = 90.f}; }
@@ -13152,8 +13600,11 @@ auto paintFriendAction(
     const auto scale = std::max(alpha, 0.5f);
     const auto box = button - (button.width - 40.f * scale);
     const auto accent = look.accent;
-    const auto fill = state.isEnabled ? actionButtonFill(accent, state.isHovered and not state.isPending, state.isHeld)
-                                      : static_cast<Color>(getGuiColor(BUTTON, BASE_COLOR_DISABLED));
+    const auto isHovered = state.isHovered and not state.isPending;
+    // The eye is dark on the accent as it is; the other marks are white on a darkened one.
+    const auto fill = not state.isEnabled ? static_cast<Color>(getGuiColor(BUTTON, BASE_COLOR_DISABLED))
+        : look.isEye                      ? actionButtonShade(accent, isHovered, state.isHeld)
+                                          : actionButtonFill(accent, isHovered, state.isHeld);
     const auto radius = 4.5f * scale;
     roundedWindowUi::surface(
         box,
@@ -13165,7 +13616,9 @@ auto paintFriendAction(
         drawPartyInviteTrail(box, radius, 3.f * scale, Fade(accent, pendingMix * alpha), *trailTime);
     }
 
-    const auto idleInk = state.isEnabled ? WHITE : static_cast<Color>(getGuiColor(BUTTON, TEXT_COLOR_DISABLED));
+    const auto idleInk = not state.isEnabled ? static_cast<Color>(getGuiColor(BUTTON, TEXT_COLOR_DISABLED))
+        : look.isEye                         ? static_cast<Color>(contrastingInk(ColorLerp(accent, BLACK, 0.82f), fill))
+                                             : WHITE;
     const auto pendingInk = look.turnInk ? fieldTextColor(ColorLerp(accent, rowFill, 0.15f), rowFill) : accent;
     const auto pendingInkMix
         = look.turnInk ? std::max(0.f, pendingMix - turnMix) / std::max(1.f - turnMix, 0.001f) : pendingMix;
@@ -13173,7 +13626,12 @@ auto paintFriendAction(
     if (look.turnInk) { ink = ColorLerp(ink, *look.turnInk, turnMix); }
     const auto center = Vector2{button.x + button.width * 0.5f, button.y + button.height * 0.5f};
     const auto mark = Fade(ink, alpha);
-    if (look.isCheck) {
+    if (look.isEye) {
+        const auto& icons = ctx().fontEye;
+        const auto size = fontSize(icons) * 0.72f * scale;
+        const auto extent = icons.MeasureText(EyeIcon, size, 0.f);
+        icons.DrawText(EyeIcon, {center.x - extent.x * 0.5f, center.y - extent.y * 0.5f}, size, 0.f, mark);
+    } else if (look.isCheck) {
         const auto point = [center, scale](const float x, const float y) {
             return Vector2{center.x + x * scale, center.y + y * scale};
         };
@@ -13265,6 +13723,38 @@ auto drawFriendAction(
     return roundedWindowUi::withoutGuiPaint([&] { return GuiButton(button, nullptr) != 0; });
 }
 
+// The eye on the row of a friend whose practice game is on. It comes and goes with the hover of the row, as the removal
+// and the invitation do, and takes the mouse only while the row is hovered, not while it fades out.
+[[nodiscard]] auto drawSpectateButton(
+    const r::Rectangle& button,
+    const Color rowFill,
+    const PlayerId& id,
+    const double now,
+    const bool isRowHovered,
+    const bool canSend) -> bool
+{
+    return withGuiState(STATE_DISABLED, not canSend, [&] {
+        const auto state = guiButtonState(button);
+        const auto isHovered = isRowHovered and (state == STATE_FOCUSED or state == STATE_PRESSED);
+        if (isRowHovered and r::Mouse::GetPosition().CheckCollision(button)) {
+            if (isHovered) { ctx().friendsPanel.pointsAtFriendAction = true; }
+            ctx().tooltip = ctx().localizeText(GameText::SpectateFriend);
+        }
+        drawFriendAction(
+            ctx().friendsPanel.spectateMotion,
+            button,
+            rowFill,
+            id,
+            now,
+            spectateActionLook(),
+            {.isVisible = isRowHovered,
+             .isHovered = isHovered,
+             .isHeld = isHovered and state == STATE_PRESSED,
+             .isEnabled = state != STATE_DISABLED});
+        return isRowHovered and roundedWindowUi::withoutGuiPaint([&] { return GuiButton(button, nullptr) != 0; });
+    });
+}
+
 [[nodiscard]] auto drawPanelFriendRequestButton(
     const r::Rectangle& button, const PlayerId& id, const UserRelation relation, const double now, const bool isMouse)
     -> bool
@@ -13312,12 +13802,13 @@ auto drawFriendAction(
     return withClickSound(isArmed and r::Mouse::IsButtonReleased(MOUSE_LEFT_BUTTON), UiSound::Cancel);
 }
 
-// The whole row is the invitation's target (easier to hit on a touch screen), except where the removal is.
+// The whole row is the invitation's target (easier to hit on a touch screen), except where the removal and the eye are.
 // Returns whether the pointer is on it and it shows its tooltip.
 auto drawPartyInviteButton(
     const r::Rectangle& button,
     const r::Rectangle& row,
     const std::optional<r::Rectangle>& removal,
+    const std::optional<r::Rectangle>& eye,
     const Color rowFill,
     const PlayerId& id,
     const FriendsPanel::PartyAction action,
@@ -13334,7 +13825,8 @@ auto drawPartyInviteButton(
     const auto pointsAtButton = isRevealedByHover
         and not panel.removePress
         and mouse.CheckCollision(row)
-        and not(removal and mouse.CheckCollision(*removal));
+        and not(removal and mouse.CheckCollision(*removal))
+        and not(eye and mouse.CheckCollision(*eye));
     const auto isActionHovered = pointsAtButton and ctx().ws != 0 and (isPending or canSend);
     auto pending = isPending;
     if (isActionHovered and r::Mouse::IsButtonPressed(MOUSE_LEFT_BUTTON)) {
@@ -13461,8 +13953,9 @@ auto drawRemoveFriendButton(
 
 // The friends of the player in the lobby, with the friend requests that wait for an answer. On top the requests the
 // player has got, which they accept (✓) or decline (✗); then the friends: who is online, `+`, which invites a friend or
-// asks to join their party, and ✗ on the hovered row, which opens a removal confirmation; at the end the requests the
-// player has sent (the + turns into × on hover to withdraw one). Below the group, ADD BOT fills one empty seat.
+// asks to join their party, and on the hovered row ✗, which opens a removal confirmation, and the eye, which watches
+// the practice game of the friend; at the end the requests the player has sent (the + turns into × on hover to withdraw
+// one). Below the group, ADD BOT fills one empty seat.
 auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
 {
     auto& panel = ctx().friendsPanel;
@@ -13471,6 +13964,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         panel.invitePress.reset();
         panel.removeMotion.clear();
         panel.removePress.reset();
+        panel.spectateMotion.clear();
         panel.declineMotion.clear();
         panel.withdrawMotion.clear();
         panel.requestPress.reset();
@@ -13484,6 +13978,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     }
     for (auto& [id, motion] : panel.inviteMotion) { motion.isDrawn = false; }
     for (auto& [id, motion] : panel.removeMotion) { motion.isDrawn = false; }
+    for (auto& [id, motion] : panel.spectateMotion) { motion.isDrawn = false; }
     for (auto& [id, motion] : panel.declineMotion) { motion.isDrawn = false; }
     for (auto& [id, motion] : panel.withdrawMotion) { motion.isDrawn = false; }
     static constexpr auto rowH = layout::ControlH;
@@ -13507,6 +14002,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     const auto isSolo = canInvite and isSoloParty;
     auto decline = std::optional<PlayerId>{};
     auto withdraw = std::optional<PlayerId>{};
+    auto spectate = std::optional<FriendEntry>{};
     withGuiFont(ctx().fontS, [&] {
         using enum FriendsRowKind;
         const auto rows = makeFriendsRows(panel);
@@ -13656,17 +14152,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         const auto dimLabel = [](const r::Rectangle& rect, const std::string& text) {
             withGuiState(STATE_DISABLED, true, [&] { GuiLabel(rect, text.c_str()); });
         };
-        const auto pendingText = ctx().localizeText(GameText::Pending);
-        const auto pendingSize = ctx().fontS.MeasureText(pendingText, ctx().fontSizeS(), FontSpacing);
-        const auto pendingLeft = [&](const r::Rectangle& button) { return button.x - pad * 0.5f - pendingSize.x; };
-        const auto drawPending = [&](const float x, const float centerY, const Color under) {
-            ctx().fontS.DrawText(
-                pendingText,
-                {x, centerY - pendingSize.y * 0.5f},
-                ctx().fontSizeS(),
-                FontSpacing,
-                mutedTextColor(LABEL, under));
-        };
         for (auto i = 0uz; i < shownRows; ++i) {
             const auto rowIndex = panel.firstRow + i;
             const auto& row = rows[rowIndex];
@@ -13718,10 +14203,17 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
             }
             case Outgoing: {
                 const auto request = panel.outgoing[row.index];
-                const auto pendingX = pendingLeft(button);
+                const auto pendingText = ctx().localizeText(GameText::Pending);
+                const auto pendingSize = ctx().fontS.MeasureText(pendingText, ctx().fontSizeS(), FontSpacing);
+                const auto pendingX = button.x - pad * 0.5f - pendingSize.x;
                 drawRowAvatar(request, centerY, true, panelFill);
                 dimLabel({nameX, rowTop, pendingX - nameX - pad * 0.5f, rowH}, request.name);
-                drawPending(pendingX, centerY, getGuiColor(BACKGROUND_COLOR));
+                ctx().fontS.DrawText(
+                    pendingText,
+                    {pendingX, centerY - pendingSize.y * 0.5f},
+                    ctx().fontSizeS(),
+                    FontSpacing,
+                    mutedTextColor(LABEL, panelFill));
                 if (drawPanelFriendRequestButton(
                         button, request.id, UserRelation::RELATION_REQUEST_SENT, now, isMouse and not isScrolling)) {
                     withdraw = request.id;
@@ -13773,6 +14265,12 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto isPending = pending != std::end(panel.invited);
                 const auto showsRemoval = not isInViewerParty and not isPending;
                 if (showsRemoval) { drawRemoveFriendButton(secondButton, rowFill, f.id, now, isHovered); }
+                // Left of the removal, whose place stays free while an invitation waits: the eye never moves.
+                // Only who has no party watches.
+                const auto canSpectate = f.canSpectate and isOnline and isSoloParty and not isInViewerParty;
+                const auto hasEyeSlot = canSpectate or panel.spectateMotion.contains(f.id);
+                const auto eyeButton = r::Rectangle{secondButton.x - buttonGap - buttonS, button.y, buttonS, buttonS};
+                const auto eye = canSpectate ? std::optional{eyeButton} : std::nullopt;
                 auto isRowAction = false;
                 const auto isReachable = isOnline and not isInViewerParty;
                 const auto showsAction = isPending or isReachable;
@@ -13799,6 +14297,7 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                         button,
                         rowArea,
                         removal,
+                        eye,
                         rowFill,
                         f.id,
                         action,
@@ -13808,11 +14307,20 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                         canSend,
                         isPending);
                 }
-                // Sending or withdrawing above can change the label in the same frame.
-                const auto showsPending = panel.friendToRemove != f.id and panel.invited.contains(f.id);
-                const auto pendingX = pendingLeft(button);
-                const auto nameRight = showsPending ? std::min(secondButton.x, pendingX) : secondButton.x;
-                if (showsPending) { drawPending(pendingX, centerY, rowFill); }
+                // An eye whose game has just ended fades out in its place, as it does while the removal of the
+                // friend is being confirmed or an invitation waits, like the invitation does for the removal.
+                const auto showsEye = canSpectate
+                    and isHovered
+                    and not guiControlExclusiveMode
+                    and panel.friendToRemove != f.id
+                    and not isPending;
+                if (hasEyeSlot
+                    and drawSpectateButton(
+                        eyeButton, rowFill, f.id, now, showsEye, isSolo and not panel.friendToRemove)) {
+                    spectate = f;
+                }
+                // The name keeps clear of the actions while they are hidden too: it doesn't move with the hover.
+                const auto nameRight = hasEyeSlot ? eyeButton.x : secondButton.x;
                 const auto name = std::string{f.name};
                 const auto nameW = nameRight - nameX - pad * 0.5f;
                 const auto identityLeft = textX - pad * 0.5f;
@@ -13857,6 +14365,10 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                     if (isIdentityHovered) { ctx().tooltip = ctx().localizeText(GameText::TooltipFriendOffline); }
                     const auto color = mutedTextColor(LABEL);
                     drawNameAndStatus(age, color, color);
+                } else if (canSpectate) {
+                    const auto status = ctx().localizeText(GameText::FriendPlaysPractice);
+                    if (isIdentityHovered) { ctx().tooltip = status; }
+                    drawNameAndStatus(status, getGuiColor(LABEL, TEXT_COLOR_NORMAL), mutedTextColor(LABEL, rowFill));
                 } else if ((isInViewerParty or isInParty) and botCount > 0) {
                     const auto size = isInViewerParty ? static_cast<int>(std::size(ctx().players)) : f.partySize;
                     const auto status = fmt::format(
@@ -13899,9 +14411,14 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
         panel.declineMotion.erase(*decline);
     }
     if (withdraw and sendCancelFriendRequest(*withdraw)) { panel.withdrawMotion.erase(*withdraw); }
+    if (spectate) {
+        playSound(UiSound::Open);
+        sendSpectate(*spectate);
+    }
     // A row that scrolled out is gone, not an animation on whatever now occupies its screen position.
     std::erase_if(panel.inviteMotion, [](const auto& entry) { return not entry.second.isDrawn; });
     std::erase_if(panel.removeMotion, [](const auto& entry) { return not entry.second.isDrawn; });
+    std::erase_if(panel.spectateMotion, [](const auto& entry) { return not entry.second.isDrawn; });
     std::erase_if(panel.declineMotion, [](const auto& entry) { return not entry.second.isDrawn; });
     std::erase_if(panel.withdrawMotion, [](const auto& entry) { return not entry.second.isDrawn; });
     if (panel.invitePress and not panel.inviteMotion.contains(panel.invitePress->id)) {
@@ -14162,7 +14679,11 @@ auto drawFindFriendsWindow() -> void
 }
 
 [[nodiscard]] auto isGameLeaveNotice(const GameText title) -> bool
-{ return title == GameText::AbandonGameTitle or title == GameText::PracticeLeaveTitle; }
+{
+    return title == GameText::AbandonGameTitle
+        or title == GameText::PracticeLeaveTitle
+        or title == GameText::StopSpectatingTitle;
+}
 
 // Only refusals to leave are told at the table; the other notices wait for the lobby.
 [[nodiscard]] auto isPartyNoticeShown() -> bool
@@ -14205,7 +14726,9 @@ auto drawPartyInvitePopUp() -> void
     auto& invitations = popUp.invitations;
     const auto& [fromId, fromName, kind, joinRequestId, itemId] = invitations.front();
     const auto isJoinRequest = kind == PartyInviteKind::JOIN_REQUEST;
-    const auto inviteText = isPractice() ? GameText::InvitesYouToPartyFromPractice : GameText::InvitesYouToParty;
+    const auto inviteText = isSpectating() ? GameText::InvitesYouToPartyFromSpectating
+        : isPractice()                     ? GameText::InvitesYouToPartyFromPractice
+                                           : GameText::InvitesYouToParty;
     const auto message = PlayerNoticeText{isJoinRequest ? GameText::AsksToJoinParty : inviteText, fromName};
     const auto buttons
         = fmt::format("{};{}", ctx().localizeText(GameText::ACCEPT), ctx().localizeText(GameText::DECLINE));
@@ -14216,6 +14739,8 @@ auto drawPartyInvitePopUp() -> void
     }
     // the first button accepts; the second one and the cross of the window decline
     const auto isAccepted = clicked == PREF_OK_CLICK;
+    // The own party is shown again before the friend's takes its place.
+    if (isAccepted and isSpectating()) { stopSpectating(); }
     if (isJoinRequest and isAccepted) {
         // the friend who has asked is let in by an invitation, which their side accepts by itself
         sendPartyInvite(fromId, PartyInviteKind::JOIN_ACCEPTED, joinRequestId);
@@ -14421,7 +14946,7 @@ auto drawOddsSummary(GameText caption, const OddsReasons& reasons, r::Vector2 ce
 { return isTalonChoiceReady() and not ctx().talonDiscardPopUp.isVisible; }
 
 [[nodiscard]] auto isDownThreeOffered() -> bool
-{ return ctx().stage == GameStage::TALON_PICKING and isMyTurn() and not isDealer(ctx().myPlayerId) and not isMiser(); }
+{ return ctx().stage == GameStage::TALON_PICKING and isMyTurn() and not isDealer(ctx().seatId()) and not isMiser(); }
 
 [[nodiscard]] auto canChooseDownThree() -> bool
 {
@@ -14435,10 +14960,10 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
 {
     using enum Shift;
     const auto horizontal = hasShift(shift, Horizont);
-    const auto isMyHand = ctx().myPlayerId == player.id;
+    const auto isMyHand = ctx().seatId() == player.id;
     const auto isTheirHand = ctx().myPlayer().playsOnBehalfOf == player.id;
-    const auto isRightTurn = (isMyHand and isMyTurn() and not isSomeonePlayingOnMyBehalf())
-        or (isTheirHand and isMyTurnOnBehalfOfSomeone());
+    const auto isRightTurn = not isSpectating()
+        and ((isMyHand and isMyTurn() and not isSomeonePlayingOnMyBehalf()) or (isTheirHand and isMyTurnOnBehalfOfSomeone()));
     const auto canInteract = not ctx().isGameFreezed
         and not gameActionBlocked()
         and not ctx().gameInput.cardPlay
@@ -15412,8 +15937,8 @@ struct PlayerNameLayout {
 
 [[nodiscard]] auto shouldRespondToOffer(const PlayerId& requesterId) -> bool
 {
-    if (requesterId == ctx().myPlayerId) { return false; }
-    if (isDealer(ctx().myPlayerId)) { return false; }
+    if (requesterId == ctx().myPlayerId or isSpectating()) { return false; }
+    if (isDealer(ctx().seatId())) { return false; }
     if (isAllPassGame()) { return false; } // a concession has no answer
     if (isPractice()) {
         const auto& requester = ctx().player(requesterId);
@@ -15426,7 +15951,7 @@ struct PlayerNameLayout {
     if (isDeclarer(requester)) { return isActiveWhister(ctx().myPlayer()); }
     if (isTwoDefendersOpenMiserOrTen()) { return true; }
     const auto declarer = declarerId();
-    return declarer.has_value() and *declarer == ctx().myPlayerId;
+    return declarer.has_value() and *declarer == ctx().seatId();
 }
 
 [[nodiscard]] auto offerCurrentTricks(const Player& requester) -> int
@@ -15470,7 +15995,7 @@ inline constexpr auto MaxOfferTricks = 10;
 // The rules of a new offer, separately from transient blocks such as a pause, which leave an open editor intact.
 [[nodiscard]] auto offerRuleRestriction() -> GameText
 {
-    if (isDealer(ctx().myPlayerId)) { return GameText::YouAreDealer; }
+    if (isDealer(ctx().seatId())) { return GameText::YouAreDealer; }
     if (areMyOffersBlocked()) { return GameText::ToolbarOfferBlocked; }
     if (ctx().isDealFinished or ctx().isGameOver) { return GameText::ToolbarOfferDealFinished; }
     if (ctx().stage != GameStage::PLAYING) { return GameText::ToolbarOfferBeforePlay; }
@@ -15491,10 +16016,7 @@ inline constexpr auto MaxOfferTricks = 10;
         });
         // In misère both defending hands may still be closed on the first lead, including after reconnecting.
         if (botMustAnswer and isMiser() and rng::any_of(players(), [](const Player& p) {
-                return p.id != ctx().myPlayerId
-                    and not isDeclarer(p)
-                    and p.hand.empty()
-                    and opponentCardCount(p.id) > 0;
+                return p.id != ctx().seatId() and not isDeclarer(p) and p.hand.empty() and opponentCardCount(p.id) > 0;
             })) {
             return GameText::ToolbarOfferMiserFirstLead;
         }
@@ -15800,7 +16322,7 @@ auto drawOfferDeclineOption(const float top, bool& checked) -> void
 
 auto drawOfferButton() -> void
 {
-    if (not isOfferUiVisible() or isDealer(ctx().myPlayerId)) { return; }
+    if (not isOfferUiVisible() or isDealer(ctx().seatId())) { return; }
     const auto& requester = ctx().myPlayer();
     if (requester.whistingChoice == PREF_PASS and requester.bid == PREF_PASS and not isAllPassGame()) { return; }
 
@@ -16142,7 +16664,7 @@ auto drawMyHand() -> void
     using enum DrawPosition;
     const auto seats = getTableSeats();
     auto& player = ctx().player(seats.bottom);
-    const auto isOwn = seats.bottom == ctx().myPlayerId;
+    const auto isOwn = seats.bottom == ctx().seatId();
     const auto baseCardCount = not std::empty(player.hand) ? std::ssize(player.hand) : ctx().bottomCardCount;
     const auto layout = isOwn ? currentMyHandLayoutMetrics()
                               : currentSideHandLayoutMetrics(seats.bottom, static_cast<int>(baseCardCount));
@@ -16153,7 +16675,8 @@ auto drawMyHand() -> void
     const auto cardLastRightCenterPos = r::Vector2{cardFirstLeftTopPos.x + totalWidth, cardCenterY};
     static constexpr auto gap = CardHeight / 27.f;
     const auto hasOffer = not std::empty(ctx().offerPopUp.requesterId) and not(isPractice() and isAllPassGame());
-    const auto turnBottom = isOwn ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
+    const auto turnBottom
+        = isOwn and not isSpectating() ? drawYourTurn(cardFirstLeftTopPos.y, gap, player.id, hasOffer) : std::nullopt;
     if (isOwn) {
         if (!ctx().initialDealAnimations.contains(player.id)) {
             if (const auto progress = myHandDiscardProgress(); progress.has_value()) {
@@ -16196,9 +16719,10 @@ auto drawMyHand() -> void
     }
     drawSeatDecision(cardLastRightCenterPos, player, Positive | Horizont);
     auto phraseTipY = playerName.pictureTopY - gap;
-    // From the dealer's seat, the bottom hand belongs to another player. Keep their status above the circle's
-    // other marks, between the last trick and the hand, and leave the room above it to their phrases and messages.
-    if (not isOwn and player.disconnected) {
+    // From the dealer's seat, or for who watches, the bottom hand is another player's. Keep their status above the
+    // circle's other marks, between the last trick and the hand, and leave the room above it to their phrases and
+    // messages.
+    if ((not isOwn or isSpectating()) and player.disconnected) {
         const auto left = lastTrickRightX() + gap;
         const auto right = cardFirstLeftTopPos.x - handTurnAura::maxOutset() - gap;
         if (right - left > ConnectionBadgePadX * 2.f) {
@@ -17760,8 +18284,9 @@ auto toggleMic() -> void
 inline constexpr auto VoiceToolbarButtons = 3; // speaker, microphone, volume
 
 // Unlike the party history, phrases and messages at the table are unavailable to a sitting-out dealer.
+// Who watches sees the phrases of the players but has none to say.
 [[nodiscard]] auto tableMessagesOffered() -> bool
-{ return isTableShown() and phrasesAvailable(); }
+{ return isTableShown() and phrasesAvailable() and not isSpectating(); }
 
 [[nodiscard]] auto tableMessagesAvailable() -> bool
 { return tableMessagesOffered() and not isDealer(ctx().myPlayerId); }
@@ -17828,12 +18353,14 @@ auto drawGamePause() -> void
 
     const auto now = ctx().window.GetTime();
     const auto isPaused = pause.id != 0;
+    const auto isWatching = isSpectating();
     const auto isSittingOut = isDealer(ctx().myPlayerId);
     const auto isPauser = isPaused and ctx().myPlayerId == pause.pausedBy;
     const auto seconds
         = isPaused and not isPauser ? static_cast<int>(std::ceil(std::max(0.0, pause.resumeAt - now))) : 0;
     const auto unlimited = isPractice() and not hasOtherHuman();
     const auto available = not isSittingOut
+        and not isWatching
         and ctx().ws
         and not pause.needsSnapshot
         and (isPaused ? seconds == 0 : unlimited or pause.pausesLeft != 0);
@@ -17861,6 +18388,7 @@ auto drawGamePause() -> void
             shownFor,
             static_cast<float>(std::clamp(shownFor / 0.2, 0.0, 1.0)),
             [&](const r::Rectangle& box) {
+                if (isWatching) { return pausePaint(STATE_NORMAL); } // told, not a button
                 pointsAtNotice = sceneOwnsMouse() and mouse.CheckCollision(box);
                 if (pointsAtNotice) {
                     ctx().tooltip = isSittingOut ? ctx().localizeText(GameText::YouAreDealer) : tooltip;
@@ -17888,6 +18416,7 @@ auto drawGamePause() -> void
             },
             true);
     }
+    if (isWatching) { return; }
 
     const auto index = communicationButtons() + 1;
     const auto button = toolbarButtonRect(index, false, false);
@@ -18148,6 +18677,13 @@ auto drawHandshakeOfferButton(const GameText ruleRestriction) -> void
 auto drawLogoutButton() -> void
 {
     if (not ctx().isLoggedIn) { return; }
+    if (isSpectating()) {
+        const auto tooltip = ctx().isGameOver ? GameText::ToolbarReturnToLobby : GameText::ToolbarStopSpectating;
+        withGuiState(STATE_DISABLED, not lobbyActionAvailable(), [&] {
+            drawToolbarButton(1, AbandonGameIcon, tooltip, UiSound::Close, stopSpectating, false);
+        });
+        return;
+    }
     const auto mode = currentLogoutMode();
     if (mode == LogoutMode::AbandonGame and ctx().isGameOver) {
         withGuiState(STATE_DISABLED, isPractice() and not lobbyActionAvailable(), [&] {
@@ -18211,7 +18747,7 @@ auto drawStatButton() -> void
                     window.open(url.href, "_blank", "noopener");
                 },
                 ctx().myPlayerId.c_str(),
-                ctx().isGameStarted and not isDecisionOddsActive() ? 1 : 0,
+                ctx().isGameStarted and not isDecisionOddsActive() and not isSpectating() ? 1 : 0,
                 PREFBUFF_URL,
                 season);
 #pragma GCC diagnostic pop
@@ -18841,14 +19377,21 @@ auto drawLadderButton() -> void
     return {left, button.y, button.x - ToolbarButtonGap - left, button.height};
 }
 
+inline constexpr auto TableBadgePadX = layout::PanelPad + layout::IconGap;
+inline constexpr auto TableBadgeSubtitleScale = 0.85f;
+inline constexpr auto TableBadgeSubtitleMinFit = 0.85f; // how small a subtitle is shrunk before a name in it is cut
+
+// Returns where the badge is, an empty rectangle when there is no room for it. With `minTextWidth` it has room
+// for a text that wide even when what it says is shorter, and a longer subtitle is shrunk to it.
 auto drawTableStatusBadge(
     const std::string& text,
     const r::Rectangle& gutter,
     const bool showBotMark,
     const Player* dealer = nullptr,
-    const std::string& subtitle = {}) -> void
+    const std::string& subtitle = {},
+    const float minTextWidth = 0.f) -> r::Rectangle
 {
-    static constexpr auto padX = layout::PanelPad + layout::IconGap;
+    static constexpr auto padX = TableBadgePadX;
     static constexpr auto avatarInset = 10.f;
     const auto height = gutter.height;
     const auto botRadius = height * 0.36f;
@@ -18866,7 +19409,7 @@ auto drawTableStatusBadge(
     const auto leadingPad = dealer ? avatarInset : padX;
     const auto trailingPad = hasTrick ? avatarInset : padX;
     const auto available = gutter.width - leadingPad - trailingPad;
-    if (available <= 0.f or text.empty()) { return; }
+    if (available <= 0.f or text.empty()) { return {}; }
 
     const auto& font = ctx().fontS;
     const auto size = ctx().fontSizeS();
@@ -18876,14 +19419,18 @@ auto drawTableStatusBadge(
     const auto& label = reconnecting ? joined : text;
     const auto extent = font.MeasureText(label, size, FontSpacing);
     const auto hasSubtitle = not reconnecting and not subtitle.empty();
-    const auto subSize = size * 0.85f;
-    const auto subtitleExtent = hasSubtitle ? font.MeasureText(subtitle, subSize, FontSpacing) : r::Vector2{};
-    const auto contentExtent = std::max(extent.x, subtitleExtent.x);
+    const auto subSize = size * TableBadgeSubtitleScale;
+    const auto fullSubtitleExtent = hasSubtitle ? font.MeasureText(subtitle, subSize, FontSpacing) : r::Vector2{};
+    const auto subtitleFit = hasSubtitle and minTextWidth > 0.f
+        ? std::min(1.f, std::max(extent.x, minTextWidth) / fullSubtitleExtent.x)
+        : 1.f;
+    const auto subtitleExtent = fullSubtitleExtent * subtitleFit;
+    const auto contentExtent = std::max({extent.x, subtitleExtent.x, minTextWidth});
     const auto botFits = showBotMark and contentExtent + botSpace <= available;
     const auto markInset = dealer ? avatarSide + layout::Gap : botFits ? botSpace : 0.f;
     const auto trickSpace = hasTrick ? trickSlotW + layout::Gap : 0.f;
     const auto textRoom = available - markInset - trickSpace;
-    if (textRoom <= 0.f or contentExtent <= 0.f) { return; }
+    if (textRoom <= 0.f or contentExtent <= 0.f) { return {}; }
 
     // Keep the countdown together and readable when the toolbar leaves a narrower gutter.
     const auto stacked = hasSubtitle or (reconnecting and extent.x > textRoom);
@@ -18893,7 +19440,7 @@ auto drawTableStatusBadge(
     const auto secondSize = hasSubtitle ? subtitleExtent
         : stacked                       ? font.MeasureText(status, size, FontSpacing)
                                         : r::Vector2{};
-    const auto naturalWidth = std::max(titleSize.x, secondSize.x);
+    const auto naturalWidth = std::max({titleSize.x, secondSize.x, minTextWidth});
     const auto scale = std::min(1.f, textRoom / naturalWidth);
     const auto width = std::min(gutter.width, naturalWidth * scale + markInset + trickSpace + leadingPad + trailingPad);
     const auto box = r::Rectangle{gutter.x + gutter.width - width, gutter.y, width, height};
@@ -18920,10 +19467,21 @@ auto drawTableStatusBadge(
     const auto lineStep = (titleSize.y + layout::LineGap * 0.5f) * scale;
     const auto textTop = centerY - (stacked ? lineStep + secondSize.y * scale : titleSize.y * scale) * 0.5f;
     const auto textX = contentX + markInset;
-    font.DrawText(stacked ? text : label, {textX, textTop}, size * scale, FontSpacing * scale, ink);
+    // A badge of a fixed width centers its lines in it.
+    const auto lineX = [&](const float lineWidth) {
+        return minTextWidth > 0.f ? textX + (naturalWidth * scale - lineWidth) * 0.5f : textX;
+    };
+    const auto firstWidth = (stacked ? titleSize.x : extent.x) * scale;
+    font.DrawText(stacked ? text : label, {lineX(firstWidth), textTop}, size * scale, FontSpacing * scale, ink);
     if (stacked) {
         const auto secondInk = hasSubtitle ? fieldHintColor(ink, surfaceFill) : ink;
-        font.DrawText(secondLine, {textX, textTop + lineStep}, secondFontSize * scale, FontSpacing * scale, secondInk);
+        const auto secondScale = scale * subtitleFit;
+        font.DrawText(
+            secondLine,
+            {lineX(secondSize.x * scale), textTop + lineStep},
+            secondFontSize * secondScale,
+            FontSpacing * secondScale,
+            secondInk);
     }
     if (hasTrick) {
         const auto trickCenter = r::Vector2{
@@ -18939,6 +19497,7 @@ auto drawTableStatusBadge(
             });
         });
     }
+    return box;
 }
 
 // The dealer has no hand on the table, so their avatar and status go together beside the toolbar.
@@ -18959,16 +19518,79 @@ auto drawDealerBadge() -> void
     drawTableStatusBadge(text, tableBadgeGutter(), false, &player);
 }
 
-// Keep the game mode visible even when the score sheet is open or the clocks are hidden.
+[[nodiscard]] auto tableBadgeSubtitleWidth(const std::string& text) -> float
+{ return ctx().fontS.MeasureText(text, ctx().fontSizeS() * TableBadgeSubtitleScale, FontSpacing).x; }
+
+// The text with the name in it, which is cut with an ellipsis when the badge can't shrink the text to the room
+[[nodiscard]] auto badgeSubtitleWithName(const GameText text, const std::string& name, const float room) -> std::string
+{
+    const auto format = ctx().localizeText(text);
+    auto result = fmt::format(fmt::runtime(format), name);
+    for (auto end = std::size(name); end > 1 and tableBadgeSubtitleWidth(result) * TableBadgeSubtitleMinFit > room;) {
+        end = previousCharacter(name, end);
+        result = fmt::format(fmt::runtime(format), name.substr(0, end) + Ellipsis);
+    }
+    return result;
+}
+
+// Who watches the game, as the badge has room for: every name, the first ones and how many more there are, or how
+// many they are. The name of a single one is cut when it is too long.
+[[nodiscard]] auto spectatorsSummary(const std::vector<std::string>& names, const float room) -> std::string
+{
+    const auto count = std::size(names);
+    if (count == 1) { return badgeSubtitleWithName(GameText::SpectatedBy, names.front(), room); }
+    const auto summaryOf = [](const std::string& who) {
+        return fmt::format(fmt::runtime(ctx().localizeText(GameText::SpectatedBy)), who);
+    };
+    for (auto shown = count; shown > 0; --shown) {
+        auto who = fmt::format("{}", fmt::join(names | rv::take(shown), ", "));
+        if (shown < count) { who += fmt::format(" +{}", count - shown); }
+        auto summary = summaryOf(who);
+        if (tableBadgeSubtitleWidth(summary) <= room) { return summary; }
+    }
+    return summaryOf(fmt::format("{}", count));
+}
+
+// Keep the game mode visible even when the score sheet is open or the clocks are hidden. Under it, whom the player
+// watches, who watches them, or that the game isn't recorded. The badge is as wide as its title and that last note
+// need, whatever it says: who comes and goes doesn't resize it. Hovering it tells the names in full.
 auto drawPracticeBadge() -> void
 {
-    const auto notRecorded = isDecisionOddsActive();
-    drawTableStatusBadge(
-        ctx().localizeText(GameText::PracticeLabel),
-        tableBadgeGutter(),
-        true,
-        nullptr,
-        notRecorded ? ctx().localizeText(GameText::PracticeNotRecorded) : std::string{});
+    const auto title = ctx().localizeText(GameText::PracticeLabel);
+    const auto notRecorded = ctx().localizeText(GameText::PracticeNotRecorded);
+    // the widest title and note of all the languages: the badge is the same in each of them
+    auto textWidth = 0.f;
+    for (const auto lang : {GameLang::English, GameLang::Ukrainian, GameLang::Russian}) {
+        const auto langTitle = std::string{localizeText(GameText::PracticeLabel, lang)};
+        const auto langNote = std::string{localizeText(GameText::PracticeNotRecorded, lang)};
+        textWidth = std::max(
+            {textWidth,
+             ctx().fontS.MeasureText(langTitle, ctx().fontSizeS(), FontSpacing).x,
+             tableBadgeSubtitleWidth(langNote)});
+    }
+    const auto names = tableSpectators() | rv::transform(&Spectators::Entry::name) | rng::to_vector;
+    const auto subtitle = std::invoke([&] {
+        if (isSpectating()) {
+            return badgeSubtitleWithName(GameText::YouAreSpectating, ctx().myPlayer().name, textWidth);
+        }
+        if (not std::empty(names)) { return spectatorsSummary(names, textWidth); }
+        return isDecisionOddsActive() ? notRecorded : std::string{};
+    });
+    const auto box = drawTableStatusBadge(title, tableBadgeGutter(), true, nullptr, subtitle, textWidth);
+    if (not sceneOwnsMouse() or not r::Mouse::GetPosition().CheckCollision(box)) { return; }
+    auto notes = std::vector<std::string>{};
+    if (isSpectating()) {
+        auto watched = fmt::format(fmt::runtime(ctx().localizeText(GameText::YouAreSpectating)), ctx().myPlayer().name);
+        if (watched != subtitle) { notes.push_back(std::move(watched)); }
+    }
+    if (not std::empty(names)) {
+        notes.push_back(
+            fmt::format(
+                fmt::runtime(ctx().localizeText(GameText::SpectatedBy)), fmt::format("{}", fmt::join(names, ", "))));
+        // the names have taken its place in the badge
+        if (isDecisionOddsActive()) { notes.push_back(notRecorded); }
+    }
+    if (not std::empty(notes)) { ctx().tooltip = fmt::format("{}", fmt::join(notes, " | ")); }
 }
 
 [[nodiscard]] constexpr auto caseFoldCodePoint(const char32_t cp) -> char32_t
@@ -19167,7 +19789,8 @@ auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size
     if (owner != nameColorOwners.end()) { return static_cast<std::size_t>(owner - nameColorOwners.begin()); }
 
     // A departure makes a slot available again without recoloring the speaker's old messages.
-    const auto canReuse = [](const PlayerId& id) { return id.empty() or not ctx().isLivePlayer(id); };
+    const auto canReuse
+        = [](const PlayerId& id) { return id.empty() or not(ctx().isLivePlayer(id) or isTableSpectator(id)); };
     const auto previous = std::ranges::find(history.rbegin(), history.rend(), sender, &Entry::sender);
     auto color = previous == history.rend() ? std::nullopt : previous->nameColor;
     if (not color or not canReuse(nameColorOwners[*color])) {
@@ -19185,7 +19808,8 @@ auto ChatWindow::nameColorFor(const PlayerId& sender) -> std::optional<std::size
 }
 
 // Wrap to fit the current window width and keep the sender's name as it was when the message arrived.
-auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, std::string text) -> void
+auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, PlayerName name, std::string text)
+    -> void
 {
     if (layoutWidth <= 0.f) { layoutWidth = placement().windowBoxW; }
     // Messages may have been skipped while text chat was off. Match the server's reaction window even then.
@@ -19204,7 +19828,7 @@ auto ChatWindow::append(const std::uint64_t messageId, const PlayerId& sender, s
     if (sender != ctx().myPlayerId) {
         entry.nameColor = nameColorFor(sender);
         entry.sender = sender;
-        entry.name = ctx().player(sender).name;
+        entry.name = std::move(name);
     }
     entry.text = std::move(text);
     layoutPartyMessageEntry(entry, partyMessageTextWidth(layoutWidth));
@@ -19481,7 +20105,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
                                           contrastingInk(accent, palette.title.fill)};
     const auto right = frame.x + frame.width - (maxScroll > 0.f ? TextBarSpace : 0.f);
     const auto mouse = r::Mouse::GetPosition();
-    const auto canReact = partyMessagesAvailable()
+    const auto canReact = partyReactionsAvailable()
         and ctx().isSessionReady
         and lobbyActionAvailable()
         and hovered(id, {frame.x, frame.y, right - frame.x, frame.height})
@@ -19505,7 +20129,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
     auto& panel = messages.reactionPanel;
     const ChatWindow::Entry* panelEntry = nullptr;
     auto panelPlace = std::optional<PanelLayout>{};
-    if (panel.messageId != 0 and partyMessagesAvailable() and ctx().isSessionReady and lobbyActionAvailable()) {
+    if (panel.messageId != 0 and partyReactionsAvailable() and ctx().isSessionReady and lobbyActionAvailable()) {
         auto y = top;
         for (const auto& entry : messages.history) {
             if (entry.messageId == panel.messageId) {
@@ -19540,7 +20164,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             ? (mine ? r::Color{dracula::Comment} : r::Color{dracula::Selection})
             : (mine ? r::Color{ColorLerp(palette.background, accent, 0.3f)} : r::Color{palette.title.fill});
         surface(bounds, 15.f, fill);
-        if (mine) { drawReceipt(entry.receipt, bounds, fill); }
+        if (mine and not isSpectating()) { drawReceipt(entry.receipt, bounds, fill); }
         const auto ink
             = isDracula ? r::Color{dracula::Foreground} : contrastingInk(getGuiColor(LABEL, TEXT_COLOR_NORMAL), fill);
         const auto width = bounds.width - 2.f * PanelPad;
@@ -19554,6 +20178,7 @@ auto drawPartyHistory(ChatWindow& messages, const r::Rectangle& frame, const rou
             label(row, line, ink);
             if (not mine
                 and viewing
+                and partyReactionsAvailable()
                 and entry.receipt != ChatWindow::Receipt::Read
                 and ctx().isSessionReady
                 and lobbyActionAvailable()
@@ -19784,9 +20409,12 @@ auto drawChatWindow() -> void
     const auto now = ctx().window.GetTime();
     const auto cooldown = tableMode ? static_cast<int>(std::ceil(std::max(0.0, chat.tableSendAfter - now))) : 0;
     const auto& text = phrase.empty() ? input.text : phrase;
-    const auto canSend = tableMode
-        ? tableMessagesAvailable() and ctx().ws != 0 and cooldown == 0 and not text.empty()
-        : partyMessagesAvailable() and ctx().isSessionReady and lobbyActionAvailable() and isValidPartyMessage(text);
+    const auto canSend = tableMode ? tableMessagesAvailable() and ctx().ws != 0 and cooldown == 0 and not text.empty()
+                                   : partyMessagesAvailable()
+            and not ctx().spectating.hasEnded
+            and ctx().isSessionReady
+            and lobbyActionAvailable()
+            and isValidPartyMessage(text);
     const auto sendHovered = hovered(id, button);
     if (sendHovered) {
         ctx().tooltip = ctx().localizeText(phrase.empty() ? GameText::SendMessage : GameText::SendPhrase);
@@ -20823,7 +21451,7 @@ auto drawScoreSheet() -> void
     const auto showsDealResult = not isInitialScore and (not isPractice() or not std::empty(lastDealResult));
     auto initialScore = ScoreSheet{};
     if (isInitialScore) {
-        for (const auto& playerId : {ctx().myPlayerId, leftId, rightId}) { initialScore.try_emplace(playerId); }
+        for (const auto& playerId : {ctx().seatId(), leftId, rightId}) { initialScore.try_emplace(playerId); }
     }
     const auto& scores = isInitialScore ? initialScore : recordedScore;
     const auto makeCumulativeValues = [](const auto& values) {
@@ -20872,7 +21500,7 @@ auto drawScoreSheet() -> void
                     ctx().fontS.MeasureText(dealText, dealResultFontSize, fSpace),
                     valueColor(dealValue)};
             });
-        if (playerId == ctx().myPlayerId) {
+        if (playerId == ctx().seatId()) {
             { // mid dump
                 const auto [prefixText, lastText, lastColor]
                     = makeValuesText(score.dump, lastDealScore.dump, yellowColor());
@@ -21017,7 +21645,7 @@ auto drawScoreSheet() -> void
                 const auto& lastDealWhist = lastDealScore.whists.contains(toWhomWhistId)
                     ? lastDealScore.whists.at(toWhomWhistId)
                     : emptyValues;
-                if (toWhomWhistId == ctx().myPlayerId) { // right whists to mid
+                if (toWhomWhistId == ctx().seatId()) { // right whists to mid
                     const auto [prefixText, lastText, lastColor] = makeValuesText(whist, lastDealWhist, yellowColor());
                     drawTextInTrapezoid(
                         font,
@@ -21111,7 +21739,7 @@ auto drawScoreSheet() -> void
                 const auto& lastDealWhist = lastDealScore.whists.contains(toWhomWhistId)
                     ? lastDealScore.whists.at(toWhomWhistId)
                     : emptyValues;
-                if (toWhomWhistId == ctx().myPlayerId) { // left whists to mid
+                if (toWhomWhistId == ctx().seatId()) { // left whists to mid
                     const auto [prefixText, lastText, lastColor] = makeValuesText(whist, lastDealWhist, yellowColor());
                     drawTextInTrapezoid(
                         font,
@@ -22261,8 +22889,8 @@ auto drawClocks() -> void
     const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
     // After the voice controls, chat and pause (at the table, until the end of the game).
     const auto& pause = ctx().gamePause;
-    const auto leftButtons
-        = communicationButtons() + (isTableShown() and pause.hasState and not ctx().isGameOver ? 1 : 0);
+    const auto leftButtons = communicationButtons()
+        + (isTableShown() and pause.hasState and not ctx().isGameOver and not isSpectating() ? 1 : 0);
     const auto left = leftButtons == 0
         ? BorderMargin
         : toolbarButtonRect(leftButtons, false, false).x + ToolbarButtonSize + ToolbarButtonGap;
@@ -23113,7 +23741,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             const auto offerRestriction = offerRuleRestriction();
             if (isPractice()) {
                 auto& button = ctx().offerButton;
-                button.isPossible = offerRestriction == GameText::None;
+                button.isPossible = offerRestriction == GameText::None and not isSpectating();
                 if (not button.isPossible) { button.isVisible = false; }
             }
             // Keep every table control, card and player mark in front of the non-interactive clock notice,
@@ -23146,7 +23774,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
             } else {
                 drawDealerBadge();
             }
-            drawHandshakeOfferButton(offerRestriction);
+            if (not isSpectating()) { drawHandshakeOfferButton(offerRestriction); }
             drawGamePause();
         } else {
             drawConnectedPlayers();

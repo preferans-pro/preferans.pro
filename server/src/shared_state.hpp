@@ -46,6 +46,26 @@ using TablePtr = std::shared_ptr<Table>;
 
 using SessionId = std::uint64_t;
 
+// A friend who watches the practice game of a player: asked of the shared state (`SharedState::spectate`), shown the
+// game by the watched table (`Table::spectators`). Both may end it, by `isOver`: nothing of the game is sent from then
+// on.
+struct Watch {
+    PlayerId viewerId;
+    PlayerName viewerName;
+    SessionId sessionId{}; // of the viewer
+    PlayerId friendId; // whose game, and whose view of it
+    TableId tableId{}; // the watched one
+    ChannelPtr ch; // of the viewer
+    std::atomic<bool> isOver{};
+    // of the watched table's strand
+    std::uint64_t partyMessageAtJoin{}; // messages up to this ID are older than the viewer
+    bool isLagging{}; // a message didn't fit in the channel
+};
+using WatchPtr = std::shared_ptr<Watch>;
+
+// The watch and the table it is of
+using Watching = std::pair<WatchPtr, TablePtr>;
+
 // A seat of a player, the one they had or a new one: the table tells which when the player gets to it
 struct Seat {
     TablePtr table;
@@ -97,6 +117,7 @@ struct FriendData {
     std::optional<std::int64_t> lastSeenAgo;
     std::uint32_t partyBotCount{};
     bool isInPractice{}; // plays against bots: invited to a party, which ends that game
+    bool canSpectate{}; // online in a running practice game, whose players all see who watches
 };
 
 // A friend request that waits for an answer: who has asked the player, or whom the player has asked
@@ -780,7 +801,8 @@ struct SharedState {
     // player to the table with the session ID they got here, and the table tells a new player from one who comes
     // back: two connections of a player get to it in any order. The friends who look at the list of their friends
     // are told to get it again when the player comes: they see them online at once.
-    [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
+    [[nodiscard]] auto seat(const PlayerIdView playerId, const bool supportsSpectators = false)
+        -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (isFreezing) { co_return std::unexpected{std::string{ServerIsFrozen}}; }
@@ -798,7 +820,21 @@ struct SharedState {
         if (not table) { co_return std::unexpected{std::string{ServerIsFull}}; }
         // a connection has come: the player is back, if they were gone
         disconnectedPlayers.erase(playerId);
-        notifyFriendsOf(playerId);
+        // nobody watches through or along a session that is replaced, or a player who couldn't see that they are
+        // watched
+        revokeWatchesOf(playerId);
+        if (supportsSpectators) {
+            spectatorClients.emplace(playerId);
+        } else {
+            spectatorClients.erase(PlayerId{playerId});
+            if (const auto tableId = lobbies->findByPlayer(playerId)) { revokeWatchesAt(*tableId); }
+        }
+        // whether a practice game can be watched is up to all its players: the friends of each one of them are told
+        if (const auto tableId = lobbies->findByPlayer(playerId); tableId and runningPractice.contains(*tableId)) {
+            notifyFriends(*lobbies->find(*tableId));
+        } else {
+            notifyFriendsOf(playerId);
+        }
         co_return Seat{
             .table = std::move(table),
             .sessionId = newSession(playerId),
@@ -818,6 +854,8 @@ struct SharedState {
         sessions.erase(sessions.find(playerId));
         disconnectedPlayers.erase(playerId);
         friendSubscribers.erase(playerId);
+        revokeWatchesOf(playerId);
+        spectatorClients.erase(PlayerId{playerId});
         dropInvitesOf(playerId);
         dropJoinRequestsOf(playerId);
         const auto closed = leaveLobby(tableId, playerId);
@@ -836,6 +874,7 @@ struct SharedState {
         co_await exec::reschedule_coroutine_on(sch);
         if (not holdsSeat(tableId, playerId, sessionId)) { co_return false; }
         dropJoinRequestsOf(playerId);
+        revokeWatchesOf(playerId);
         if (disconnectedPlayers.emplace(playerId).second) { notifyFriendsOf(playerId); }
         co_return true;
     }
@@ -917,7 +956,8 @@ struct SharedState {
                             ? std::optional{std::max<std::int64_t>(0, now - lastSeen)}
                             : std::nullopt,
                         .partyBotCount = isParty ? static_cast<std::uint32_t>(lobby->botCount) : 0u,
-                        .isInPractice = lobby and lobby->kind == PartyKind::PRACTICE});
+                        .isInPractice = lobby and lobby->kind == PartyKind::PRACTICE,
+                        .canSpectate = lobby and not disconnectedPlayers.contains(friendId) and isWatchable(*lobby)});
             });
         }
         const auto requestsOf = [&](const auto& ids) {
@@ -996,6 +1036,7 @@ struct SharedState {
         }
         if (not store.removeFriendship(playerId, friendId)) { co_return false; }
         store.save();
+        revokeWatchesBetween(playerId, friendId);
         // what the other one sent, wherever they are now, and the invitations to their party
         for (const auto& [invitedId, inviterId] : {std::pair{playerId, friendId}, std::pair{friendId, playerId}}) {
             while (takeInvite(invitedId, inviterId)) { }
@@ -1182,6 +1223,7 @@ struct SharedState {
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return NotSeated; }
         if (lobby->kind != PartyKind::PARTY) { co_return PlayerIsBusy; }
         if (lobby->inGame) { co_return GameIsOn; }
+        if (isWatching(playerId)) { co_return PlayerIsBusy; }
         if (not lobbies->addBot(tableId)) { co_return PartyIsFull; }
         notifyFriends(*lobby);
         co_return std::string_view{};
@@ -1215,6 +1257,7 @@ struct SharedState {
         if (const auto lobby = lobbies->find(tableId);
             lobby and lobby->kind == PartyKind::PRACTICE and lobby->botCount != 0) {
             lobbies->setKind(tableId, PartyKind::PARTY);
+            runningPractice.erase(tableId);
             notifyFriends(*lobby);
         }
     }
@@ -1253,11 +1296,13 @@ struct SharedState {
     // Not once the server is stopping, like any game: the snapshot of the stop has the last game ID by then
     // (`freeze`), and the next server would give the ID of a game that isn't recorded to another one.
     [[nodiscard]] auto startPracticeGame(
-        const std::vector<PlayerId>& humans, const std::int64_t started, const bool recorded)
+        const TableId tableId, const std::vector<PlayerId>& humans, const std::int64_t started, const bool recorded)
         -> task<std::expected<std::int32_t, std::string_view>>
     {
         co_await exec::reschedule_coroutine_on(sch);
         if (isFreezing) { co_return std::unexpected{ServerIsFrozen}; }
+        runningPractice.insert(tableId);
+        if (const auto lobby = lobbies->find(tableId)) { notifyFriends(*lobby); }
         const auto gameId = store.nextGameId();
         if (not recorded) { co_return gameId; }
         for (const auto& playerId : humans) {
@@ -1265,6 +1310,72 @@ struct SharedState {
         }
         store.save();
         co_return gameId;
+    }
+
+    // The game against bots of the table is over: nobody can start to watch it
+    auto endPracticeGame(const TableId tableId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        if (runningPractice.erase(tableId) == 0) { co_return; }
+        if (const auto lobby = lobbies->find(tableId)) { notifyFriends(*lobby); }
+    }
+
+    // The player, alone at their own table and watching nothing, asks to watch the practice game their friend plays at
+    // `tableId`. Every player of that game must be able to see who watches. The watched table lets the viewer in then,
+    // or ends the watch.
+    [[nodiscard]] auto spectate(
+        const TableId homeId,
+        const PlayerIdView playerId,
+        const SessionId sessionId,
+        const PlayerIdView friendId,
+        const TableId tableId,
+        const ChannelPtr ch) -> task<std::expected<Watching, std::string>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto error = [](const std::string_view text) { return std::unexpected{std::string{text}}; };
+        if (isFreezing) { co_return error(ServerIsFrozen); }
+        const auto home = lobbies->find(homeId);
+        if (not home or not holdsSeat(homeId, playerId, sessionId)) { co_return error(NotSeated); }
+        const auto user = userByPlayerId(std::as_const(store), playerId);
+        if (not user or isBanned(user->get(), nowInSec())) { co_return error(Banned); }
+        if (home->kind != PartyKind::PARTY
+            or home->size() != 1
+            or home->inGame
+            or isWatching(playerId)
+            or disconnectedPlayers.contains(playerId)) {
+            co_return error(PlayerIsBusy);
+        }
+        // NOLINTNEXTLINE(readability-suspicious-call-argument)
+        if (not areFriends(store, playerId, friendId) or not areFriends(store, friendId, playerId)) {
+            co_return error(NotFriends);
+        }
+        if (not sessions.contains(friendId) or disconnectedPlayers.contains(friendId)) {
+            co_return error(PlayerIsOffline);
+        }
+        const auto lobby = lobbies->find(tableId);
+        if (not lobby or lobbies->findByPlayer(friendId) != tableId or not isWatchable(*lobby)) {
+            co_return error(NoGameToWatch);
+        }
+        auto watch = std::make_shared<Watch>();
+        watch->viewerId = playerId;
+        watch->viewerName = user->get().player_name();
+        watch->sessionId = sessionId;
+        watch->friendId = friendId;
+        watch->tableId = tableId;
+        watch->ch = ch;
+        watches.insert_or_assign(PlayerId{playerId}, watch);
+        co_return Watching{std::move(watch), tableById(tableId)};
+    }
+
+    // What the session of the player watches, both empty when nothing
+    [[nodiscard]] auto watching(const PlayerIdView playerId, const SessionId sessionId) -> task<Watching>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto it = watches.find(playerId);
+        if (it == std::end(watches) or it->second->isOver or it->second->sessionId != sessionId) {
+            co_return Watching{};
+        }
+        co_return Watching{it->second, tableById(it->second->tableId)};
     }
 
     // A deal of a game against bots is over: `games` is what its humans have in the game now (the whole of it)
@@ -1506,6 +1617,10 @@ struct SharedState {
         }
         auto table = makeTable(tableId);
         tables.emplace(tableId, table);
+        // the game can be watched again once its humans are back with clients that show who watches (`seat`)
+        if (live.kind() == PartyKind::PRACTICE and live.stage() != GameStage::UNKNOWN) {
+            runningPractice.insert(tableId);
+        }
         auto humans = std::vector<RestoredSeat>{};
         humans.reserve(std::size(humanIds));
         for (const auto& id : humanIds) {
@@ -1532,6 +1647,10 @@ struct SharedState {
         for (const auto& [tableId, _] : closing) { lobbies->remove(tableId); }
         sessions.clear();
         disconnectedPlayers.clear();
+        for (const auto& [_, watch] : watches) { watch->isOver = true; }
+        watches.clear();
+        runningPractice.clear();
+        spectatorClients.clear();
         invites.clear();
         invitesByTable.clear();
         joinRequests.clear();
@@ -1611,6 +1730,13 @@ struct SharedState {
     // a new session or the leaving of the player ends it, see `setDisconnected`
     std::set<PlayerId, std::less<>> disconnectedPlayers;
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
+    // By the viewer. One that is over (`Watch::isOver`, set by the watched table too) stays until it is replaced or the
+    // viewer's session changes.
+    std::map<PlayerId, WatchPtr, std::less<>> watches;
+    std::set<TableId> runningPractice; // the tables with a game against bots on
+    std::set<PlayerId, std::less<>> spectatorClients; // the seated players whose client shows who watches
+    // The watched table forgets the watches that are over, and tells whom it concerns
+    std::function<void(TablePtr)> updateSpectatorsAt;
     bool isSaving{};
     bool isStopping{};
     bool isFreezing{};
@@ -1626,6 +1752,53 @@ struct SharedState {
     exec::async_scope saves;
 
 private:
+    [[nodiscard]] auto isWatching(const PlayerIdView playerId) const -> bool
+    {
+        const auto it = watches.find(playerId);
+        return it != std::end(watches) and not it->second->isOver;
+    }
+
+    // A practice game is on at the lobby, and every player of it sees who watches
+    [[nodiscard]] auto isWatchable(const LobbyInfo& lobby) const -> bool
+    {
+        return lobby.kind == PartyKind::PRACTICE
+            and runningPractice.contains(lobby.id)
+            and rng::all_of(lobby.players, [&](const auto& id) { return spectatorClients.contains(id); });
+    }
+
+    auto revokeWatches(const auto& isRevoked) -> void
+    {
+        std::erase_if(watches, [&](const auto& entry) {
+            const auto& watch = entry.second;
+            if (not isRevoked(*watch)) { return false; }
+            // at once, for the frames; the table tells the players and the viewer on its strand
+            if (not watch->isOver.exchange(true) and updateSpectatorsAt) {
+                if (auto table = tableById(watch->tableId)) { updateSpectatorsAt(std::move(table)); }
+            }
+            return true;
+        });
+    }
+
+    // As the viewer, and as the friend who is watched
+    auto revokeWatchesOf(const PlayerIdView playerId) -> void
+    {
+        revokeWatches([&](const Watch& watch) { return watch.viewerId == playerId or watch.friendId == playerId; });
+    }
+
+    auto revokeWatchesAt(const TableId tableId) -> void
+    {
+        revokeWatches([&](const Watch& watch) { return watch.tableId == tableId; });
+    }
+
+    // The two aren't friends anymore: whoever of them watches the other's game stops
+    auto revokeWatchesBetween(const PlayerIdView first, const PlayerIdView second) -> void
+    {
+        revokeWatches([&](const Watch& watch) {
+            return (watch.viewerId == first and watch.friendId == second)
+                or (watch.viewerId == second and watch.friendId == first);
+        });
+    }
+
     auto dropJoinRequestsOf(const PlayerIdView playerId) -> void
     {
         std::erase_if(joinRequests, [&](const auto& entry) {
@@ -1646,6 +1819,8 @@ private:
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { return error(NotSeated); }
         const auto isAlone = lobby->size() == 1;
+        // whoever watches a game stops watching it first
+        if (isWatching(playerId)) { return error(PlayerIsBusy); }
         if (std::holds_alternative<ToPractice>(target)) {
             if (maintenance.on) { return error(UnderMaintenance); }
             if (lobby->kind != PartyKind::PARTY or not isAlone) { return error(NotSolo); }
@@ -1668,6 +1843,10 @@ private:
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
             if (party->inGame) { return error(GameIsOn); }
+            // nobody joins a player who watches a game
+            if (rng::any_of(party->players, [&](const auto& id) { return isWatching(id); })) {
+                return error(PlayerIsBusy);
+            }
             if (not party->hasSeatForPlayer()) { return error(PartyIsFull); }
             auto moved = changeLobby(tableId, playerId, *partyId);
             notifyFriends(*lobby);
@@ -1718,6 +1897,7 @@ private:
         if (std::size(lobby->players) == 1) {
             lobbies->clearBots(tableId);
             lobbies->setKind(tableId, PartyKind::PARTY);
+            runningPractice.erase(tableId);
             notifyFriends(*lobby);
             return Moved{
                 .table = nullptr,
@@ -1815,6 +1995,7 @@ private:
     {
         PREF_DD(tableId);
         dropInvitesTo(tableId);
+        runningPractice.erase(tableId);
         lobbies->remove(tableId);
         tables.erase(tableId);
     }

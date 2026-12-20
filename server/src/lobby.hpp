@@ -33,6 +33,9 @@ inline constexpr auto PlayerIsBusy = std::string_view{"player is busy"};
 inline constexpr auto GameIsOn = std::string_view{"the game is on"};
 inline constexpr auto NotSolo = std::string_view{"only a solo player looks for a match"};
 inline constexpr auto NotSeated = std::string_view{"not at the table"};
+// What a friend asks to watch isn't a practice game that is on, or one that can't be watched
+inline constexpr auto NoGameToWatch = std::string_view{"no game to watch"};
+inline constexpr auto TooManySpectators = std::string_view{"too many viewers"};
 // The server has as many tables as it may run: nobody opens a new one until another closes
 inline constexpr auto ServerIsFull = std::string_view{"server is full"};
 inline constexpr auto ServerIsFrozen = std::string_view{"server is freezing"};

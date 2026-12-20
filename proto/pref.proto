@@ -34,6 +34,7 @@ message ClientInfo {
   string version = 2; // of the client: printable ASCII, at most `MaxClientVersionLength` characters are kept
   string build = 3; // bare build ID, sent only when the tab can reload (working sessionStorage)
   string reloaded_for = 4; // server build this tab already reloaded for, if any
+  bool supports_spectators = 5; // understands the roster shown to players
 }
 
 message LoginRequest {
@@ -324,6 +325,7 @@ message Friend {
   uint32 party_bot_count = 8; // bots included in party_size
   // Plays a practice game against bots: invited to a party (which ends that game), never asked to let in
   bool in_practice = 9;
+  bool can_spectate = 10; // online in a running practice game
 }
 
 // Asks for the friends of the player and the friend requests not answered yet (answered with Friends). The server
@@ -345,6 +347,39 @@ message Friends {
   uint64 viewer_table_id = 2;
   repeated FriendRequestEntry incoming = 3; // the players who ask the viewer to be friends
   repeated FriendRequestEntry outgoing = 4; // the players whom the viewer has asked
+}
+
+// Watch a friend's active practice game at the given table, or stop watching
+// (both fields empty). The viewer keeps their own identity and never takes a seat.
+message SpectateRequest {
+  string friend_id = 1;
+  uint64 table_id = 2;
+}
+
+// Sent to the viewer before the initial table snapshot and once viewing ends.
+// On error, the current view has not changed.
+message SpectateState {
+  uint64 table_id = 1; // zero when not watching
+  string friend_id = 2;
+  string error = 3;
+}
+
+message Spectator {
+  string player_id = 1;
+  string player_name = 2;
+}
+
+// Current viewer roster, sent to the players and the viewers of this table.
+message SpectatorList {
+  uint64 table_id = 1;
+  repeated Spectator viewers = 2;
+}
+
+// A table message for the watched perspective, distinct from traffic from the
+// viewer's own table. Only sent by the server, never accepted as a request.
+message SpectatorUpdate {
+  uint64 table_id = 1;
+  Message message = 2;
 }
 
 // A player looks for other users, to ask them to be friends: by the ID only, a full one or its first 8 characters at
@@ -697,6 +732,7 @@ message PartyMessage {
   string text = 2;
   uint64 table_id = 3;
   uint64 message_id = 4; // Assigned by the server, unique within the table.
+  string spectator_name = 5; // Assigned by the server for a viewer's message.
 }
 
 message PartyTyping {

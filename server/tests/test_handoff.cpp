@@ -50,7 +50,11 @@ auto copyStoreInto(TestServer& dst, const TestServer& src) -> void
     dst.server.shared.store.prepareSeasons();
 }
 
-auto reconnectClient(TestServer& test, const std::string_view name, const std::string_view build = {}) -> Client&
+auto reconnectClient(
+    TestServer& test,
+    const std::string_view name,
+    const std::string_view build = {},
+    const bool supportsSpectators = false) -> Client&
 {
     auto& client = test.connect(name);
     client.authToken = bytes2hex(generateToken());
@@ -60,6 +64,7 @@ auto reconnectClient(TestServer& test, const std::string_view name, const std::s
         req.mutable_client()->set_kind(ClientKind::CLIENT_WEB);
         req.mutable_client()->set_build(build);
     }
+    if (supportsSpectators) { req.mutable_client()->set_supports_spectators(true); }
     test.send(client, req);
     return client;
 }
@@ -315,7 +320,11 @@ auto makeMove(TestServer& test, Table& table, const DealKind kind) -> void
     case PLAYING:
         if (not makeProposal(test, table, kind)) { test.playCard(table); }
         break;
-    default: FAIL("the script has no move for the stage " << GameStage_Name(table.stage));
+    case UNKNOWN:
+    case WITHOUT_TALON:
+    case GameStage_INT_MIN_SENTINEL_DO_NOT_USE_:
+    case GameStage_INT_MAX_SENTINEL_DO_NOT_USE_:
+        FAIL("the script has no move for the stage " << GameStage_Name(table.stage));
     }
 }
 
@@ -581,7 +590,7 @@ TEST_CASE("frozen table refuses entry points and shared state mutators", "[hando
         CHECK(game.error() == ServerIsFrozen);
         // nor a game against bots, which takes a game ID as any game does: the snapshot has the last one already
         const auto humans = std::vector<PlayerId>{anna.id};
-        const auto practice = runValue(test, shared.startPracticeGame(humans, nowInSec(), true));
+        const auto practice = runValue(test, shared.startPracticeGame(table->id, humans, nowInSec(), true));
         REQUIRE_FALSE(practice.has_value());
         CHECK(practice.error() == ServerIsFrozen);
         CHECK(runValue(test, shared.startBotParty(table->id, humans)) == ServerIsFrozen);
@@ -1016,6 +1025,47 @@ TEST_CASE("practice game handoff resumes bots after human reconnects", "[handoff
     CHECK_FALSE(stopped.isAt(*dstTable));
     CHECK(dstTable->gameId == stopped.gameId);
     CHECK(dstTable->stage != GameStage::UNKNOWN);
+    dst.run(dst.server.shutdown());
+}
+
+TEST_CASE("a restored practice game can be watched", "[handoff][spectators]")
+{
+    auto src = TestServer{};
+    addUsersAndBefriend(src.server.shared.store.data, {"anna", "boris"});
+    auto& anna = src.auth("anna", true);
+    src.send(anna, makeFrom<StartPractice>(anna.id));
+    src.run(src.server.deals.on_empty());
+    const auto snap = runValue(src, src.server.freezeAndSnapshot());
+    REQUIRE(snap);
+    src.run(src.server.shutdown());
+
+    auto dst = TestServer{};
+    copyStoreInto(dst, src);
+    REQUIRE(runValue(dst, dst.server.restoreLiveState(*snap)).games == 1);
+    const auto tableId = dst.tableOf("anna")->id;
+    auto& boris = reconnectClient(dst, "boris", {}, true);
+    const auto canSpectate = [&] {
+        dst.send(boris, makeFrom<FriendsRequest>(boris.id));
+        const auto lists = received<Friends>(boris);
+        REQUIRE_FALSE(lists.empty());
+        REQUIRE(lists.back().friends_size() == 1);
+        return lists.back().friends(0).can_spectate();
+    };
+    CHECK_FALSE(canSpectate()); // the player isn't back yet
+
+    reconnectClient(dst, "anna", {}, true);
+    dst.run(dst.server.deals.on_empty());
+    CHECK(canSpectate());
+    auto request = SpectateRequest{};
+    request.set_friend_id(idOf("anna"));
+    request.set_table_id(tableId);
+    dst.send(boris, request);
+    dst.run(dst.server.deals.on_empty());
+    const auto states = received<SpectateState>(boris);
+    REQUIRE(std::size(states) == 1);
+    CHECK(states.front().error().empty());
+    CHECK(states.front().table_id() == tableId);
+    CHECK_FALSE(received<SpectatorUpdate>(boris).empty());
     dst.run(dst.server.shutdown());
 }
 

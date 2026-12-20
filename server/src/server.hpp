@@ -514,6 +514,8 @@ struct Table : std::enable_shared_from_this<Table> {
     std::optional<int> botSamples; // the bots think through this many deals, whatever the time: for the tests
     GameStage stage = GameStage::UNKNOWN;
     mutable Players players;
+    // The friends of the players who watch the game, by their IDs (`spectators.hpp`): changed by the sends
+    mutable std::map<Player::Id, WatchPtr, std::less<>> spectators;
     Player::Id whoseTurnPlayerId;
     Talon talon;
     std::vector<CardName> lastTrick;

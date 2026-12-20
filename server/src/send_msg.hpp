@@ -8,6 +8,7 @@
 #include "game_data.hpp"
 #include "serialization.hpp"
 #include "server.hpp"
+#include "spectators.hpp"
 #include "transport.hpp"
 
 #include <boost/asio.hpp>
@@ -89,19 +90,11 @@ using PlayerTurnData = std::tuple<Player::Id, GameStage, std::string, bool, int,
 // A practice table doesn't wait for its player's connection (its bots play on at once), so its messages are sent
 // without waiting. One that doesn't fit leaves the client with a gap in a game it replays in order: then nothing more
 // is sent, and the connection is closed as soon as there is room for that. The client reconnects and is sent the whole
-// state again (`reconnectPlayer`).
+// state again (`reconnectPlayer`). The viewers of the player are shown it too (`spectators.hpp`).
 inline auto sendToPracticePlayer(const Table& table, const Player& player, std::string payload) -> void
 {
-    const auto& ch = player.conn.ch;
-    if (not ch or player.conn.outOfSync) { return; }
-    if (trySendToOne(ch, std::move(payload)) or not ch->is_open()) { return; }
-    player.conn.outOfSync = true;
-    PREF_W("{}, playerId: {}, error: the channel is full, the connection is closed", PREF_V(table.id), player.id);
-    if (table.dealScope != nullptr) {
-        table.dealScope->spawn(
-            stdx::starts_on(table.sch, sendClose(ch, OutOfSyncReason))
-            | stdx::upon_error(Detached("sendToPracticePlayer")));
-    }
+    mirrorToSpectators(table, player.id, payload);
+    trySendToPracticePlayer(table, player, std::move(payload));
 }
 
 inline auto sendToAll(const Table& table, std::string payload) -> task<>
@@ -230,7 +223,9 @@ inline auto notifyConnectionChanged(const Table& table, const Player::IdView pla
     const auto payload = makePlayerConnectionChanged(
         table.id, playerId, disconnected, disconnected ? reconnectLeftSec(table.player(playerId)) : std::nullopt);
     for (const auto& player : players(table)) {
-        if (player.id != playerId) { std::ignore = trySendToOne(player.conn.ch, payload); }
+        if (player.id == playerId) { continue; }
+        mirrorToSpectators(table, player.id, payload);
+        std::ignore = trySendToOne(player.conn.ch, payload);
     }
 }
 
@@ -401,7 +396,9 @@ inline auto sendMiserCards(const Table& table) -> task<>
 inline auto notifyGamePause(const Table& table) -> void
 {
     for (const auto& player : players(table)) {
-        std::ignore = trySendToOne(player.conn.ch, makeGamePauseStateFor(table, player.id));
+        const auto payload = makeGamePauseStateFor(table, player.id);
+        mirrorToSpectators(table, player.id, payload);
+        std::ignore = trySendToOne(player.conn.ch, payload);
     }
 }
 

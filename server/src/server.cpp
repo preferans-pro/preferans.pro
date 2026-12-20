@@ -610,6 +610,8 @@ auto reconnectPlayer(
             and table.betweenDeals == betweenDeals
             and table.stage != GameStage::UNKNOWN;
     };
+    // who watches the game now
+    if (table.kind == PartyKind::PRACTICE) { std::ignore = trySendToOne(ch, makeSpectatorList(table)); }
     // before the turn: the client knows the game is paused when it learns whose move it is
     notifyGamePauseToOne(table, ch, playerId);
     co_await sendTableOrderToOne(table, ch);
@@ -966,6 +968,7 @@ auto dealCards(Table& table) -> task<>
 auto clearGameState(Table& table) -> void
 {
     ++table.botTurnSerial;
+    endAllSpectating(table);
     table.clear();
     table.passGame.resetRound();
     table.stage = GameStage::UNKNOWN;
@@ -1031,6 +1034,7 @@ auto vacateSeat(Table& table, Player::Id playerId, const bool isClosed, const bo
     clearGameState(table);
     releaseReturnHold(table);
     if (isGameOn and not practice and not isClosed) { co_await table.shared.endGame(table.id); }
+    if (isGameOn and practice and not isClosed) { co_await table.shared.endPracticeGame(table.id); }
     // the others of the game are the ones left at the table
     const auto penalty = penaltyGameId != 0
         ? co_await table.shared.penalizeAbandonment(
@@ -1672,8 +1676,9 @@ auto startGame(Table& table) -> task<>
         | rng::to_vector;
     // decided for the whole game: a game with the odds isn't recorded
     const auto oddsGame = table.canShowDecisionOdds();
-    const auto started = practice ? co_await table.shared.startPracticeGame(humanIds, gameStarted, not oddsGame)
-                                  : co_await table.shared.startGame(table.id, playerIds, gameStarted);
+    const auto started = practice
+        ? co_await table.shared.startPracticeGame(table.id, humanIds, gameStarted, not oddsGame)
+        : co_await table.shared.startGame(table.id, playerIds, gameStarted);
     if (not started) {
         // the party with bots that this start has made a practice table of is a party again (the server stops)
         if (newBotParty) { co_await returnBotParty(table); }
@@ -1686,6 +1691,7 @@ auto startGame(Table& table) -> task<>
     // a player may have left meanwhile: nobody plays that game, and the match is over for the others
     if (not rng::equal(table.players | rv::keys, playerIds)) {
         if (not practice and not table.isClosed) { co_await table.shared.endGame(table.id); }
+        if (practice and not table.isClosed) { co_await table.shared.endPracticeGame(table.id); }
         if (table.isMatchPlayed) { co_await sendLeaveMatch(table); }
         co_return;
     }
@@ -1934,12 +1940,14 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
 }
 
 // The player, whose password is checked or who has just signed up, gets a token and a seat
-auto logIn(Server& server, const ChannelPtr& ch, const PlayerId playerId, PlayerName playerName) -> task<PlayerSession>
+auto logIn(
+    Server& server, const ChannelPtr& ch, const PlayerId playerId, PlayerName playerName, const bool supportsSpectators)
+    -> task<PlayerSession>
 {
     auto& shared = server.shared;
     auto authToken = generateClientAuthToken();
     co_await shared.addAuthToken(playerId, toServerAuthToken(authToken));
-    auto seat = co_await shared.seat(playerId);
+    auto seat = co_await shared.seat(playerId, supportsSpectators);
     if (not seat) {
         // the token of a login that hasn't happened is nobody's
         co_await shared.revokeAuthToken(playerId, toServerAuthToken(authToken));
@@ -2013,7 +2021,8 @@ auto handleLoginRequest(Server& server, const Message& msg, const ChannelPtr& ch
         co_await shared.acceptTerms(login->playerId);
         PREF_I("terms of use accepted: {}, {}", PREF_V(playerName), PREF_V(login->playerId));
     }
-    co_return co_await logIn(server, ch, login->playerId, std::move(playerName));
+    co_return co_await logIn(
+        server, ch, login->playerId, std::move(playerName), loginRequest->client().supports_spectators());
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
@@ -2063,7 +2072,8 @@ auto handleSignUpRequest(Server& server, const Message& msg, const ChannelPtr& c
         co_return PlayerSession{};
     }
     PREF_I("signed up: {}, {}", PREF_V(playerName), PREF_V(*playerId));
-    co_return co_await logIn(server, ch, *playerId, std::move(playerName));
+    co_return co_await logIn(
+        server, ch, *playerId, std::move(playerName), signUpRequest->client().supports_spectators());
 }
 
 auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch) -> task<PlayerSession>
@@ -2099,7 +2109,7 @@ auto handleAuthRequest(Server& server, const Message& msg, const ChannelPtr& ch)
         co_await shared.acceptTerms(playerId);
         PREF_I("terms of use accepted: {}, {}", PREF_V(user->playerName), PREF_V(playerId));
     }
-    auto seat = co_await shared.seat(playerId);
+    auto seat = co_await shared.seat(playerId, authRequest->client().supports_spectators());
     if (not seat) {
         if (seat.error() == ServerIsFrozen) {
             PREF_I("the server is stopping, a login gets no answer: {}", PREF_V(playerId));
@@ -2278,6 +2288,8 @@ auto handleBidding(Table& table, const Message& msg) -> task<>
     table.dealRecord.bids.emplace_back(playerId, bid);
     table.player(playerId).bid = std::move(bid);
     const auto isDealOn = dealGuard(table);
+    // the viewers of the player are told what the player knows without being told
+    mirrorToSpectators(table, playerId, makeBidding(table.id, playerId, table.player(playerId).bid));
     co_await forwardToAllExcept(table, msg, playerId);
     if (not isDealOn()) { co_return; }
     updateStageGame(table);
@@ -2298,6 +2310,9 @@ auto handleDiscardTalon(Table& table, const Message& msg) -> task<>
     if (not discardTalon) { co_return; }
     const auto playerId = discardTalon->player_id();
     auto& declarer = table.player(playerId);
+    // Nobody is told of a discard, its own player knows it: their viewers are told here. The copy is taken before the
+    // cards are moved out of the message.
+    const auto discarded = makeMessage(*discardTalon).SerializeAsString();
     if (const auto isDownThreeTricks = discardTalon->bid() == PREF_PASS; isDownThreeTricks) {
         if (table.stage != GameStage::TALON_PICKING
             or table.betweenDeals
@@ -2306,12 +2321,14 @@ auto handleDiscardTalon(Table& table, const Message& msg) -> task<>
             or not std::empty(table.talon.discardedCards)) {
             co_return;
         }
+        mirrorToSpectators(table, playerId, discarded);
         declarer.tricksTaken = declarerReqTricks(makeContractLevel(declarer.bid)) - 3;
         assert(declarer.tricksTaken >= 3 and declarer.tricksTaken <= 7);
         for (auto& p : getTwoPassers(table)) { p.get().whistingChoice = PREF_PASS; }
         co_await finishDeal(table, true);
         co_return;
     }
+    mirrorToSpectators(table, playerId, discarded);
     declarer.bid = std::move(*discardTalon->mutable_bid());
     const auto& bid = declarer.bid;
     for (auto& card : *discardTalon->mutable_cards()) {
@@ -2447,6 +2464,7 @@ auto finishDeal(Table& table, const bool isDownThreeTricks) -> task<>
         const auto practice = table.kind == PartyKind::PRACTICE;
         clearGameState(table);
         if (not practice and not table.isClosed) { co_await table.shared.endGame(table.id); }
+        if (practice and not table.isClosed) { co_await table.shared.endPracticeGame(table.id); }
         // the players of a match don't play another game together: each one is solo again
         if (table.isMatchPlayed or table.legacyPractice) {
             co_await sendLeaveMatch(table);
@@ -2514,6 +2532,7 @@ auto handleWhisting(Table& table, const Message& msg) -> task<>
     table.dealRecord.whisting.emplace_back(playerId, choice);
     table.player(playerId).whistingChoice += choice; // Pass + Whist, Pass + Pass, etc.
     const auto isDealOn = dealGuard(table);
+    mirrorToSpectators(table, playerId, makeWhisting(table.id, playerId, choice));
     co_await forwardToAllExcept(table, msg, playerId);
     if (not isDealOn()) { co_return; }
     if (table.isHalfWhistAfterPass()) {
@@ -2606,6 +2625,7 @@ auto handleHowToPlay(Table& table, const Message& msg) -> task<>
     PREF_DD(table.id, playerName, playerId, choice);
     table.player(playerId).howToPlayChoice = std::move(choice);
     const auto isDealOn = dealGuard(table);
+    mirrorToSpectators(table, playerId, makeHowToPlay(table.id, playerId, table.player(playerId).howToPlayChoice));
     co_await forwardToAllExcept(table, msg, playerId);
     if (not isDealOn()) { co_return; }
     co_await handleHowToPlayChoice(table, table.player(playerId));
@@ -4074,6 +4094,7 @@ auto handleSpeechBubble(Table& table, const Message& msg) -> task<>
     if (not speechBubble) { co_return; }
     const auto playerId = speechBubble->player_id();
     PREF_DD(table.id, playerId);
+    mirrorToSpectators(table, playerId, makeMessage(*speechBubble).SerializeAsString());
     co_await forwardToAllExcept(table, msg, playerId);
 }
 
@@ -4128,6 +4149,7 @@ auto handlePartyMessage(Table& table, const PlayerSession& session, const Messag
 {
     auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
     if (not message or message->table_id() != table.id or not isValidPartyMessage(message->text())) { co_return; }
+    message->clear_spectator_name(); // only a viewer's message has one, set by the server
     message->set_message_id(++table.lastPartyMessageId);
     auto state = Table::PartyReceiptState{};
     state.author = session.playerId;
@@ -4209,6 +4231,211 @@ auto handlePartyReaction(const Table& table, const PlayerSession& session, const
     if (not channels.empty()) { co_await sendToMany(channels, msg.SerializeAsString()); }
 }
 
+// The game as the friend `friendId` of a viewer sees it now, as the one who reconnects is told it (`reconnectPlayer`).
+// Made in one go, so that it is the state at one moment and what follows it is what has happened since.
+[[nodiscard]] auto spectatorSnapshot(Table& table, const Player::Id& friendId, const std::string& ladder)
+    -> std::vector<std::string>
+{
+    auto result = std::vector<std::string>{};
+    result.push_back(makePartyState(table.id, table.kind, playersIdents(table, friendId), false));
+    result.push_back(ladder);
+    result.push_back(makeGamePauseStateFor(table, friendId));
+    result.push_back(makeTableOrder(table.id, table.tableOrder));
+    const auto addHand = [&](const Player::Id& id, const Hand& hand, const bool isSnapshot = false) {
+        result.push_back(makeDealCards(table.id, id, hand | rng::to_vector, isSnapshot));
+    };
+    const auto addScore = [&] {
+        if (not std::empty(table.scoreSheet)) {
+            result.push_back(makeScoreSheetState(table.scoreSheet, table.lastDealMmr, table.lastDealScoreSheet));
+        }
+    };
+    if (table.betweenDeals) {
+        addHand(friendId, {}, true);
+        result.push_back(makeForehand(table.id, table.forehandId));
+        result.push_back(
+            makePlayerTurn(table.id, {}, GameStage::UNKNOWN, table.passGame.minBid(), false, table.passGame.round, {}));
+        addScore();
+        result.push_back(makeGameState(table));
+        return result;
+    }
+    addHand(friendId, table.player(friendId).hand, true);
+    result.push_back(makeForehand(table.id, table.forehandId));
+    {
+        const auto [id, stage, minBid, canHalfWhist, passRound, talon] = makePlayerTurnData(table);
+        result.push_back(makePlayerTurn(table.id, id, stage, minBid, canHalfWhist, passRound, talon));
+    }
+    for (const auto& card : table.trick) { result.push_back(makePlayCard(table.id, card.playerId, card.name)); }
+    const auto players = pref::players(table);
+    for (const auto& p : players) {
+        if (not std::empty(p.bid)) { result.push_back(makeBidding(table.id, p.id, p.bid)); }
+    }
+    for (const auto& p : players) {
+        if (not std::empty(p.whistingChoice)) { result.push_back(makeWhisting(table.id, p.id, p.whistingChoice)); }
+    }
+    for (const auto& p : players) {
+        if (not std::empty(p.howToPlayChoice)) { result.push_back(makeHowToPlay(table.id, p.id, p.howToPlayChoice)); }
+    }
+    // the hands the friend sees besides their own
+    const auto declarerId = findDeclarerId(table);
+    const auto practiceOpen = declarerId
+        and table.stage == GameStage::PLAYING
+        and not table.passGame.now
+        and not table.isDeclarerFirstMiserTurn
+        and isMiserOrTenGame(table.player(declarerId->get()));
+    auto shown = std::set<Player::Id>{};
+    if (rng::any_of(players, equalTo(PREF_OPENLY), &Player::howToPlayChoice)
+        or (practiceOpen and table.areWhistersPassAndWhist())) {
+        const auto activeId = playerByWhistingChoice(table.players, WhistingChoice::Whist).id;
+        const auto passiveId = playerByWhistingChoice(table.players, WhistingChoice::Pass).id;
+        result.push_back(makeOpenWhistPlay(table.id, activeId, passiveId));
+        shown.insert({passiveId, activeId});
+    } else if (practiceOpen and table.areWhistersWhist()) {
+        for (const auto& p : players) {
+            if (p.bid == PREF_PASS) { shown.insert(p.id); }
+        }
+    }
+    for (const auto& p : players) {
+        if (p.handRevealed or p.id == table.practiceRevealedPlayer) { shown.insert(p.id); }
+    }
+    shown.erase(friendId);
+    for (const auto& id : shown) { addHand(id, table.player(id).hand); }
+    if (table.passGame.now and table.talon.open < std::size(table.talon.cards)) {
+        result.push_back(makeOpenTalon(table.id, table.talon.current));
+    }
+    if (table.stage == GameStage::PLAYING and declarerId and table.player(declarerId->get()).bid.contains(PREF_MIS)) {
+        result.push_back(makeMiserCards(table));
+    }
+    addScore();
+    result.push_back(makeGameState(table));
+    if (table.practiceOffer) {
+        const auto addOffer = [&](MakeOffer offer) {
+            offer.set_reconnect_snapshot(true);
+            result.push_back(makeMessage(offer).SerializeAsString());
+        };
+        addOffer(table.practiceOffer->request);
+        for (const auto& reply : table.practiceOffer->accepted) { addOffer(reply); }
+    }
+    return result;
+}
+
+// Lets the viewer of `watch` in, unless what the shared state has granted is gone by now
+auto joinSpectators(const TablePtr tablePtr, const WatchPtr watch) -> task<>
+{
+    auto& table = *tablePtr;
+    co_await waitForGameStart(table);
+    auto ladder = std::string{};
+    if (not table.isClosed) { ladder = co_await makeLadder(table); }
+    // nothing is waited for from here on
+    // a server that is stopping tells nobody: the connections go with it
+    if (table.isFrozen) {
+        watch->isOver = true;
+        co_return;
+    }
+    const auto isOn = [&] {
+        const auto it = table.players.find(watch->friendId);
+        return not watch->isOver
+            and not table.isClosed
+            and table.kind == PartyKind::PRACTICE
+            and table.stage != GameStage::UNKNOWN
+            and not table.isGameStarting
+            and std::size(table.tableOrder) == NumberOfPlayers
+            and it != std::end(table.players)
+            and it->second.conn.disconnectedAt == 0;
+    };
+    const auto error = not isOn()                              ? NoGameToWatch
+        : std::size(table.spectators) >= MaxSpectatorsPerTable ? TooManySpectators
+                                                               : std::string_view{};
+    if (not error.empty()) {
+        watch->isOver = true;
+        std::ignore = trySendToOne(watch->ch, makeSpectateState(0, {}, std::string{error}));
+        co_return;
+    }
+    PREF_I("{}, {}, watches: {}", PREF_V(table.id), PREF_V(watch->viewerId), PREF_V(watch->friendId));
+    watch->partyMessageAtJoin = table.lastPartyMessageId;
+    table.spectators.insert_or_assign(watch->viewerId, watch);
+    trySendToSpectator(table, *watch, makeSpectateState(table.id, watch->friendId));
+    // the players learn who watches before the viewer is shown anything
+    updateSpectators(table, true);
+    for (const auto& payload : spectatorSnapshot(table, watch->friendId, ladder)) {
+        if (const auto view = toSpectatorView(payload)) { sendViewToSpectator(table, *watch, *view); }
+    }
+    // the viewer may not have kept up
+    updateSpectators(table);
+}
+
+// The viewer stops watching
+auto leaveSpectators(const TablePtr tablePtr, const WatchPtr watch) -> task<>
+{
+    watch->isOver = true;
+    if (not tablePtr->isFrozen) { updateSpectators(*tablePtr); }
+    co_return;
+}
+
+// A viewer writes to the table they watch, as themselves: the players and the viewers get it
+auto messageFromSpectator(const TablePtr tablePtr, const WatchPtr watch, PartyMessage message) -> task<>
+{
+    auto& table = *tablePtr;
+    if (table.isFrozen) { co_return; }
+    const auto it = table.spectators.find(watch->viewerId);
+    if (it == std::end(table.spectators) or it->second != watch or watch->isOver) { co_return; }
+    message.set_message_id(++table.lastPartyMessageId);
+    message.set_spectator_name(watch->viewerName);
+    co_await forwardToAll(table, makeMessage(message));
+}
+
+// A message the player writes to the table they watch rather than to their own. Returns whether it is one.
+auto handleSpectatorMessage(Server& server, const PlayerSession& session, const Message& msg) -> task<bool>
+{
+    auto message = makeSessionMethod<PartyMessage>(session, msg, &PartyMessage::player_id);
+    if (not message or message->table_id() == session.tableId) { co_return false; }
+    auto [watch, table] = co_await server.shared.watching(session.playerId, session.id);
+    if (not watch or not table or message->table_id() != watch->tableId) { co_return false; }
+    if (not isValidPartyMessage(message->text())) { co_return true; }
+    const auto sch = table->sch;
+    co_await stdx::starts_on(sch, messageFromSpectator(std::move(table), std::move(watch), std::move(*message)));
+    co_return true;
+}
+
+// Starts to watch the game of a friend, or with neither of them named stops watching
+auto handleSpectateRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
+    -> task<>
+{
+    const auto request = makeMethod<SpectateRequest>(msg);
+    if (not request) { co_return; }
+    const auto friendId = PlayerId{request->friend_id()};
+    const auto tableId = TableId{request->table_id()};
+    auto current = co_await server.shared.watching(session.playerId, session.id);
+    if (friendId.empty() and tableId == 0) {
+        auto& [watch, table] = current;
+        if (not watch or not table) {
+            co_await sendToOne(ch, makeSpectateState(0, {}));
+            co_return;
+        }
+        const auto sch = table->sch;
+        co_await stdx::starts_on(sch, leaveSpectators(std::move(table), std::move(watch)));
+        co_return;
+    }
+    auto watching
+        = co_await server.shared.spectate(session.tableId, session.playerId, session.id, friendId, tableId, ch);
+    if (not watching) {
+        PREF_I(
+            "{}, {}, {}, error: {}",
+            PREF_V(session.tableId),
+            PREF_V(session.playerId),
+            PREF_V(friendId),
+            watching.error());
+        const auto& watch = current.first;
+        co_await sendToOne(
+            ch,
+            makeSpectateState(
+                watch ? watch->tableId : TableId{}, watch ? watch->friendId : PlayerId{}, std::move(watching.error())));
+        co_return;
+    }
+    auto& [watch, table] = *watching;
+    const auto sch = table->sch;
+    co_await stdx::starts_on(sch, joinSpectators(std::move(table), std::move(watch)));
+}
+
 auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSession& session, const Message& msg)
     -> task<>
 {
@@ -4218,7 +4445,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
     auto result = Friends{};
     result.set_viewer_table_id(session.tableId);
     for (
-        const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo, partyBotCount, isInPractice] :
+        const auto& [id, name, isOnline, isDisconnected, partySize, partyId, avatarVersion, lastSeenAgo, partyBotCount, isInPractice, canSpectate] :
         friends.friends) {
         auto* f = result.add_friends();
         f->set_player_id(id);
@@ -4231,6 +4458,7 @@ auto handleFriendsRequest(Server& server, const ChannelPtr& ch, const PlayerSess
         f->set_avatar_version(avatarVersion);
         f->set_party_bot_count(partyBotCount);
         f->set_in_practice(isInPractice);
+        f->set_can_spectate(canSpectate);
         if (lastSeenAgo) { f->set_last_seen_ago_seconds(*lastSeenAgo); }
     }
     const auto addRequests = [](auto& entries, const std::vector<FriendRequestData>& requests) {
@@ -4977,6 +5205,12 @@ auto handleTableMessage(const TablePtr tablePtr, const PlayerSession& session, c
         co_return co_await handleReadyCheck(table, session, msg);
     }
     if (method == "GamePauseRequest") { co_await handleGamePause(table, session, msg); co_return false; }
+    // Without a game there is nothing to move, and a viewer's own table has none. A practice table and a proposal
+    // answer such a message themselves.
+    if (table.stage == GameStage::UNKNOWN and table.kind != PartyKind::PRACTICE and isGameplayMethod(method)
+        and method != "MakeOffer") {
+        co_return false;
+    }
     if (isGameplayMethod(method) and isDealer(table, session.playerId)) { co_return false; }
     // Nothing that moves the game forward is accepted during a pause, and none of it is kept for later: the sender is
     // told which request was refused, with the state of the pause. Checked before any handler changes the table.
@@ -5075,6 +5309,7 @@ auto closeTable(const TablePtr table) -> task<>
     if (table->practiceOfferBootstrapTimer) { table->practiceOfferBootstrapTimer->cancel(); }
     if (table->turnClock.timer) { table->turnClock.timer->cancel(); }
     table->players.clear(); // the connections and the timers go while their executor is alive
+    table->spectators.clear();
     co_return;
 }
 
@@ -5236,6 +5471,12 @@ Server::Server(
     , passwordCheckerEx{passwordCheckerExecutor ? std::move(passwordCheckerExecutor) : ex}
     , shared{ex, std::move(gameStore), writerExecutor ? std::move(writerExecutor) : ex}
 {
+    shared.updateSpectatorsAt = [](TablePtr table) {
+        const auto strand = table->ex;
+        net::post(strand, [table = std::move(table)] {
+            if (not table->isFrozen) { updateSpectators(*table); }
+        });
+    };
     // the settings are the ones of the time the table is opened at
     shared.makeTable = [this](const TableId tableId) {
         auto table = std::make_shared<Table>(
@@ -5933,6 +6174,9 @@ auto routeMessage(Server& server, const ChannelPtr& ch, PlayerSession& session, 
     if (session.id == 0) { co_return; }
     if (method == "PingPong") { co_await handlePingPong(*msg, ch); co_return; }
     if (method == "Log") { handleLog(session, *msg); co_return; }
+    // Watching the game of a friend, and writing to its table
+    if (method == "SpectateRequest") { co_await handleSpectateRequest(server, ch, session, *msg); co_return; }
+    if (method == "PartyMessage" and co_await handleSpectatorMessage(server, session, *msg)) { co_return; }
     // What is between the tables: the friends, the parties and the matches
     if (method == "FriendsRequest") { co_await handleFriendsRequest(server, ch, session, *msg); co_return; }
     if (method == "SearchUsers") { co_await handleSearchUsers(server, ch, session, *msg); co_return; }
