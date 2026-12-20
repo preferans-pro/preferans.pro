@@ -1315,6 +1315,8 @@ struct KeyInputs {
     bool isMobileInputActive{};
     const TextField* lastSyncedField{};
     std::string textAfterEdit;
+    double typingFpsUntil{}; // keep the typing frame rate briefly after a text edit key
+    bool isTypingFps{};
 };
 
 // The terms of use and messages from the administrators share a small subset of Markdown. Keep the layout in
@@ -9010,8 +9012,10 @@ inline constexpr auto LoginWindowShiftY = (LoginSwitchButtonGap + LoginSwitchBut
 [[nodiscard]] constexpr auto loginSwitchButtonRect(const r::Rectangle& window) noexcept -> r::Rectangle
 { return {window.x, window.y + window.height + LoginSwitchButtonGap, window.width, LoginSwitchButtonHeight}; }
 
-// The frames of the game, a second: as many as the display shows while a text field has the focus (`endKeyInputFrame`)
+// The frames of the game, a second: follow the display (requestAnimationFrame) briefly while typing in a text field
+// (`endKeyInputFrame`)
 inline constexpr auto FramesPerSecond = 30;
+inline constexpr auto TypingFpsHoldSeconds = 0.5;
 
 auto pushKeyInput(KeyInput input) -> void
 {
@@ -9436,6 +9440,7 @@ struct TextEdit {
             break;
         }
         field.typedAt = now;
+        inputs.typingFpsUntil = now + TypingFpsHoldSeconds;
         if (applyTextKey(field, input, isPassword, isAllowed)) { edit.isChanged = true; }
         wipeKeyInput(input);
     }
@@ -9642,18 +9647,20 @@ auto onMobileFormKey(const int kindCode) -> void
     if (kind) { pushKeyInput({.kind = *kind}); }
 }
 
-// At the end of a frame: the keys that no field has taken are gone. While a field has the focus, the frames follow the
-// display (requestAnimationFrame) rather than the 30 a second of the game, so that what is typed is seen at once.
+// At the end of a frame: the keys that no field has taken are gone. While actively typing in a focused field, frames
+// follow the display (requestAnimationFrame) briefly rather than the `FramesPerSecond` of the game, so that what is
+// typed is seen at once without keeping a higher rate while idle.
 auto endKeyInputFrame() -> void
 {
     auto& inputs = ctx().keyInputs;
     const auto touchedField = std::exchange(inputs.pendingTouch, {}).field;
     if (not std::exchange(inputs.isKept, false)) { clearKeyInputQueue(inputs.queue); }
-    const auto wasFocused = inputs.wasFocused != nullptr;
     inputs.wasFocused = std::exchange(inputs.focused, nullptr);
     inputs.wasFocusedHidden = std::exchange(inputs.isFocusedHidden, false);
-    if (const auto isFocused = inputs.wasFocused != nullptr; isFocused != wasFocused) {
-        if (isFocused) {
+    if (inputs.wasFocused == nullptr) { inputs.typingFpsUntil = 0.0; }
+    const auto isTypingFps = inputs.wasFocused != nullptr and ctx().window.GetTime() < inputs.typingFpsUntil;
+    if (std::exchange(inputs.isTypingFps, isTypingFps) != isTypingFps) {
+        if (isTypingFps) {
             emscripten_set_main_loop_timing(EM_TIMING_RAF, 1);
         } else {
             emscripten_set_main_loop_timing(EM_TIMING_SETTIMEOUT, 1000 / FramesPerSecond);
