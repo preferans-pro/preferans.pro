@@ -1099,8 +1099,10 @@ struct Scoreboard {
 
 struct LadderMenu {
     static constexpr auto ToolbarIndex = 2;
-    static constexpr auto MaxWindowBoxH = layout::RightHalfH;
+    static constexpr auto DefaultMaxWindowBoxH = layout::RightHalfH;
     float windowBoxW{};
+    float height{}; // fit the rows up to DefaultMaxWindowBoxH until the player resizes the window
+    float minHeight{}; // updated on draw: fixed sections plus at least two top rows (or one when fewer exist)
     bool isVisible{};
     // The standings of everyone in the current season, asked for when the window opens and after every deal while it
     // is open. Without them (yet), the window ranks the players at the table.
@@ -1109,11 +1111,12 @@ struct LadderMenu {
     r::Rectangle scrollView{};
     r::Vector2 grabOffset{};
     bool moving{};
+    bool resizing{};
     bool hasBeenGrabbed{};
     r::Vector2 windowBoxPos{};
     r::Rectangle windowBox{};
 
-    [[nodiscard]] auto placeWindowBox(float width, float height) -> r::Rectangle;
+    [[nodiscard]] auto placeWindowBox(float width, float windowHeight) -> r::Rectangle;
 };
 
 struct MovingCard {
@@ -18582,7 +18585,7 @@ auto drawVoiceVolumeMenu() -> void
     if (not r::Mouse::IsButtonDown(MOUSE_LEFT_BUTTON)) { menu.draggedPlayer.reset(); }
 }
 
-auto LadderMenu::placeWindowBox(const float width, const float height) -> r::Rectangle
+auto LadderMenu::placeWindowBox(const float width, const float windowHeight) -> r::Rectangle
 {
     if (moving) { hasBeenGrabbed = true; }
     if (not hasBeenGrabbed) {
@@ -18590,7 +18593,7 @@ auto LadderMenu::placeWindowBox(const float width, const float height) -> r::Rec
         windowBoxPos = layout::rightColumn(width);
     }
     windowBoxW = width;
-    windowBox = r::Rectangle{windowBoxPos.x, windowBoxPos.y, width, height};
+    windowBox = r::Rectangle{windowBoxPos.x, windowBoxPos.y, width, windowHeight};
     return windowBox;
 }
 
@@ -21093,6 +21096,7 @@ auto drawLadderStandings(const LadderStandings& board) -> void
 {
     static constexpr auto rowH = layout::ListRowH;
     static constexpr auto pad = rowH * 0.6f;
+    static constexpr auto bottomPad = rowH;
     static constexpr auto captionH = rowH * 0.8f;
     auto& menu = ctx().ladderMenu;
     withGuiFont(ctx().fontS, [&] {
@@ -21133,16 +21137,22 @@ auto drawLadderStandings(const LadderStandings& board) -> void
         constexpr auto windowW = SettingsMenu::windowBoxW;
         const auto footerH = std::empty(footer) ? 0.f : rowH * 1.5f;
         const auto restH = roundedWindowUi::HeaderH
-            + pad * 2.f
+            + pad
             + captionH
             + rowH * 0.5f
             + captionH
             + rowH * static_cast<float>(std::ssize(table))
-            + footerH;
-        // the best of the season scroll in what is left of `MaxWindowBoxH`, a row at least
+            + footerH
+            + bottomPad;
+        // the best of the season scroll in what is left of the window height; fit up to `DefaultMaxWindowBoxH`
+        // until the player resizes it, keeping at least two rows (so the scroll panel stays tall enough) when more
+        // than one row exists
         const auto allTopH = rowH * static_cast<float>(std::max(1z, std::ssize(top)));
-        const auto topH = std::clamp(LadderMenu::MaxWindowBoxH - restH, rowH, allTopH);
-        const auto windowH = restH + topH;
+        const auto minTopH = std::min(allTopH, 2.f * rowH);
+        menu.minHeight = restH + minTopH;
+        const auto defaultWindowH = restH + std::clamp(LadderMenu::DefaultMaxWindowBoxH - restH, minTopH, allTopH);
+        const auto windowH = menu.height > 0.f ? std::max(menu.height, menu.minHeight) : defaultWindowH;
+        const auto topH = windowH - restH;
         const auto windowBox = menu.placeWindowBox(windowW, windowH);
         if (roundedWindowUi::drawChrome(WindowId::Ladder, windowBox, title, LadderIcon)) {
             menu.isVisible = false;
@@ -21267,6 +21277,7 @@ auto drawLadder() -> void
         drawLadderStandings(*menu.standings);
         return;
     }
+    menu.minHeight = 0.f;
     struct RankedPlayer {
         PlayerName name;
         int mmr{};
@@ -22360,7 +22371,17 @@ inline constexpr auto windowTable = std::array<WindowEntry, WindowCount>{{
              ctx().ladderMenu.isVisible = false;
              return true;
          },
-     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().ladderMenu); }},
+     .drag = []() -> std::optional<WindowDrag> { return windowDrag(ctx().ladderMenu); },
+     .resize = []() -> std::optional<WindowResize> {
+         auto& menu = ctx().ladderMenu;
+         if (not menu.standings or menu.minHeight <= 0.f) { return std::nullopt; }
+         return WindowResize{
+             .resizing = &menu.resizing,
+             .grabOffset = &menu.grabOffset,
+             .box = menu.windowBox,
+             .height = &menu.height,
+             .minSize = {0.f, menu.minHeight}};
+     }},
     {.id = WindowId::VoiceVolume,
      .isOpen = isVoiceVolumeShown,
      .draw = [](float) { drawVoiceVolumeMenu(); },
