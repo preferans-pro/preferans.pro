@@ -854,19 +854,36 @@ const BRAND = `<span class="preferans-logo" role="img" aria-label="Preferans Pro
   </span>
   <span class="brand-sub">PREFADMIN</span>`;
 
+// Use the same browser password manager as the game, never page storage.
+async function usePasswordManager(action) {
+  if (!window.isSecureContext || !window.PasswordCredential || !navigator.credentials) return;
+  try {
+    await action(navigator.credentials);
+  } catch {
+    // The browser may decline a request. Manual login still works.
+  }
+}
+
 function renderLogin(message = "") {
   document.title = ADMIN_TITLE;
   $("#root").innerHTML = `<div class="login">
     <div class="brand">${BRAND}</div>
-    <form id="login-form" autocomplete="on">
-      <div class="field"><label for="login-name">Name</label><input id="login-name" type="text" autocomplete="username" required></div>
-      <div class="field"><label for="login-password">Password</label><input id="login-password" type="password" autocomplete="current-password" required></div>
+    <form id="login-form" method="post" autocomplete="on">
+      <div class="field"><label for="login-name">Name</label><input id="login-name" name="username" type="text" autocomplete="username" required></div>
+      <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
       <div class="error">${esc(message)}</div>
       <button class="btn primary" style="width:100%;justify-content:center" type="submit">Log in</button>
     </form>
     <div class="note">The name and the password of your account of the game: an administrator's. The game server checks them, so it has to be running.</div>
   </div>`;
-  $("#login-name").focus();
+  const name = $("#login-name"), password = $("#login-password");
+  name.focus();
+  if (!message) usePasswordManager(async (manager) => {
+    const saved = await manager.get({ password: true, mediation: "optional" });
+    if (saved?.type !== "password" || !saved.password || !name.isConnected || name.value || password.value) return;
+    name.value = saved.id;
+    password.value = saved.password;
+  });
 }
 
 document.addEventListener("submit", async (event) => {
@@ -875,7 +892,9 @@ document.addEventListener("submit", async (event) => {
   const error = $("#login-form .error");
   error.textContent = "";
   try {
-    await post("api/login", { player_name: $("#login-name").value, password: $("#login-password").value });
+    const name = $("#login-name").value, password = $("#login-password").value;
+    await post("api/login", { player_name: name, password });
+    usePasswordManager(manager => manager.store(new PasswordCredential({ id: name, name, password })));
     await start();
   } catch (e) {
     error.textContent = e.status === 429 ? "Too many failed logins: try again later." : e.status === 503 ? "The game server can't be reached." : "Wrong name or password, or not an administrator.";
@@ -1686,6 +1705,7 @@ async function banDialog(ids, names) {
 
 const CLICKS = {
   async logout() {
+    usePasswordManager(manager => manager.preventSilentAccess());
     await post("api/logout").catch(() => {});
     state.me = null;
     renderLogin("You have logged out.");
