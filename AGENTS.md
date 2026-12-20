@@ -282,6 +282,8 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   `cmake --build build-dbg-server --target clang-format` from its root before final verification and any commit. It
   rewrites files anywhere in the checkout, so don't run it while other changes there are still in progress. Review the
   resulting diff for unrelated changes.
+- **Warnings**: every build (server, `pref-cli`, `test_server` and client, Debug and Release) must compile with zero
+  warnings. Fix any compiler warning in our code before committing rather than ignoring or suppressing it.
 - **Commits**: a capitalized imperative subject of at most 50 characters, without a period; a blank line; a body
   (what and why) wrapped at 72 characters; no `Co-Authored-By`. Commits stay local: never `git push`.
 - **Texts**: every text of the client is a `PREF_X(Id, "English", "Ukrainian", "Russian")` of `PREF_GAME_TEXT` in
