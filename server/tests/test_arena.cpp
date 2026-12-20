@@ -1344,6 +1344,7 @@ namespace {
         {"allPassRollout", &Tuning::allPassRollout},
         {"lowCardTie", &Tuning::lowCardTie},
         {"lateAllPassMix", &Tuning::lateAllPassMix},
+        {"claimClosest", &Tuning::claimClosest},
         {"lateAllPassFrom", &Tuning::lateAllPassFrom},
         {"whistSequence", &Tuning::whistSequence},
         {"whistLine", &Tuning::whistLine},

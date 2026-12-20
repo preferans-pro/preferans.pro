@@ -2013,6 +2013,44 @@ TEST_CASE("bot whists an eight or nine only with a margin over the pass", "[bot]
     CHECK(Tuning{}.whistMargin9 == 20.0);
 }
 
+TEST_CASE("a sample that can't keep to a claim is the closest one", "[bot]")
+{
+    const auto restore = TuningScope{};
+    REQUIRE(Tuning{}.claimClosest == 2.0);
+    auto k = Knowledge{};
+    k.sizes = {10, 10, 10};
+    k.restSize = 2;
+    k.known[0] = cards(
+        {"ace_of_spades",
+         "king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "ace_of_clubs",
+         "king_of_clubs",
+         "ace_of_hearts",
+         "king_of_hearts",
+         "ace_of_diamonds",
+         "king_of_diamonds"});
+    k.unknown = ~k.known[0];
+    // seat 1 can't have this strength in spades without the top spades, which seat 0 holds
+    k.claims.push_back({.seat = 1, .trump = 0, .atLeast = 9.5, .played = 0});
+    const auto mean = [&] {
+        auto rng = std::mt19937_64{7};
+        auto sum = 0.0;
+        for (auto i = 0; i < 30; ++i) {
+            const auto layout = sample(k, rng);
+            REQUIRE(layout);
+            sum += strength((*layout)[1], 0);
+        }
+        return sum / 30;
+    };
+    tuning.claimClosest = 0.0;
+    const auto last = mean();
+    tuning.claimClosest = 1.0;
+    const auto closest = mean();
+    CHECK(closest > last + 1.0);
+}
+
 TEST_CASE("a late all-pass card mixes the rollout of independent players", "[bot]")
 {
     const auto restore = TuningScope{};

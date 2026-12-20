@@ -125,6 +125,12 @@ struct Tuning {
     // tricks with the rest shared (0), by the rollout of three independent players (1), or by the solver uncapped (2);
     // 1 by default. `downThreeFloor`: a plain bid is worth at least going down three (1 by default).
     double uniformLayouts = 0.0;
+    // When no layout of `sample` keeps to the claims within its tries: 0 takes the last one drawn, which ignores them;
+    // 1 the one closest to them (`claimShortfall`); 2 the closest one only in the forecast of a whist
+    // (`forecastDefence`), and the last one elsewhere. With a strong hand of its own, a defender drew too few strong
+    // hands of a declarer of eight or nine and whisted contracts that were made: on fresh deals 2 gained +0.32 whists a
+    // deal on eights and nines (+0.76 at the real time limits) and +0.05 over all; 1 lost after three all-pass deals.
+    double claimClosest = 2.0;
     double anyStrainClaims = 0.0;
     double allPassForecast = 1.0;
     double downThreeFloor = 1.0;
@@ -243,6 +249,8 @@ struct SampleStats {
     std::uint64_t exhausted{}; // the last rejected layout, after `MaxClaimDraws` draws
 };
 inline thread_local auto samplingStats = SampleStats{};
+// Whether `forecastDefence` is sampling on this thread (`Tuning::claimClosest` 2)
+inline thread_local auto inWhistForecast = false;
 inline constexpr auto MaxClaimDraws = 400;
 
 // Whether a deal of the unknown cards to the seat of a claim keeps to it
@@ -263,6 +271,24 @@ inline constexpr auto MaxClaimDraws = 400;
     }
     return std::ranges::any_of(
         std::array{NoSuit, 0, 1, 2, 3}, [&](const int trump) { return strength(hand, trump) >= claim.atLeast; });
+}
+
+// How far a deal of the unknown cards to the seat of a claim is from keeping to it (0: it keeps to it)
+[[nodiscard]] inline auto claimShortfall(const Claim& claim, const Cards dealt) -> double
+{
+    if (keeps(claim, dealt)) { return 0.0; }
+    const auto hand = dealt | claim.played;
+    if (not claim.anyStrain) {
+        const auto value = strength(hand, claim.trump);
+        return std::max(0.0, claim.atLeast - value) + std::max(0.0, value - claim.atMost);
+    }
+    const auto rank = [](const int trump) { return trump == NoSuit ? 4 : trump == 2 ? 3 : trump == 3 ? 2 : trump; };
+    auto best = std::numeric_limits<double>::infinity();
+    for (const auto trump : std::array{NoSuit, 0, 1, 2, 3}) {
+        const auto higher = claim.ranked and rank(trump) < rank(claim.trump) ? 1.0 : 0.0;
+        best = std::min(best, std::max(0.0, claim.atLeast + higher - strength(hand, trump)));
+    }
+    return best;
 }
 
 // What a bid tells of the cards of whoever made it: a contract has about the strength of its level in the best strain.
@@ -406,6 +432,15 @@ struct PlanKey {
             return layout;
         }
         ++samplingStats.draws;
+        const auto shortfall = [&](const Layout& l) {
+            auto sum = 0.0;
+            for (const auto& c : k.claims) { sum += claimShortfall(c, l[static_cast<std::size_t>(c.seat)]); }
+            return sum;
+        };
+        const auto closest = (tuning.claimClosest == 1.0 or (tuning.claimClosest == 2.0 and inWhistForecast))
+            and not std::empty(k.claims);
+        auto best = layout;
+        auto bestShortfall = closest ? shortfall(*layout) : 0.0;
         for (auto attempt = 0; not std::empty(k.claims) and attempt < 300; ++attempt) {
             const auto all = std::ranges::all_of(
                 k.claims, [&](const Claim& c) { return keeps(c, (*layout)[static_cast<std::size_t>(c.seat)]); });
@@ -414,7 +449,16 @@ struct PlanKey {
             if (not next) { break; }
             ++samplingStats.draws;
             layout = next;
-            if (attempt == 299) { ++samplingStats.exhausted; }
+            if (closest) {
+                if (const auto s = shortfall(*layout); s < bestShortfall) {
+                    best = layout;
+                    bestShortfall = s;
+                }
+            }
+            if (attempt == 299) {
+                ++samplingStats.exhausted;
+                if (closest) { layout = best; }
+            }
         }
         ++samplingStats.kept;
         return layout;
@@ -998,6 +1042,14 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     const std::uint64_t seed,
     const std::optional<Whist> partnerSaid = std::nullopt) -> WhistForecast
 {
+    struct Scope {
+        bool before = std::exchange(inWhistForecast, true);
+        Scope() = default;
+        Scope(const Scope&) = delete;
+        auto operator=(const Scope&) -> Scope& = delete;
+        ~Scope()
+        { inWhistForecast = before; }
+    } const scope;
     auto forecast = WhistForecast{};
     const auto partner = static_cast<std::size_t>(Seats - seat - declarer);
     auto knowledge = Knowledge{};
