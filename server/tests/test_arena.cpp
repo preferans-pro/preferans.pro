@@ -1338,6 +1338,7 @@ namespace {
         {"miserExact", &Tuning::miserExact},
         {"talonAuction", &Tuning::talonAuction},
         {"talonBidMargin", &Tuning::talonBidMargin},
+        {"sureDeclare", &Tuning::sureDeclare},
         {"talonDeclare", &Tuning::talonDeclare},
         {"talonOuter", &Tuning::talonOuter},
         {"talonInner", &Tuning::talonInner},

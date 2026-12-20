@@ -168,6 +168,10 @@ struct Tuning {
     // after all-pass deals). 0: nothing is read. Reading also "who followed above the winning card has no higher card
     // of the suit" (broken 7.6% of the time) adds nothing
     double allPassRead = 2.0;
+    // Fair play: the share of the deals a higher contract must make for the declarer to order it rather than a lower
+    // one that is worth more whists (a sure seven ordered as a six, to catch a whister short of their tricks). 1: a
+    // contract made on every deal the declarer looked at is never ordered lower, whatever it costs; 0: by whists alone
+    double sureDeclare = 1.0;
     double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
     double talonOuter = 12.0; // the talons drawn for a bid (at most `MaxTalonGroups`)
     double talonInner = 6.0; // the hidden deals each finalist is valued on, in each talon (at most `MaxTalonInner`)
@@ -1018,16 +1022,19 @@ struct Declaration {
         bool miser{};
         std::vector<Contract> contracts;
         std::vector<double> sums;
+        std::vector<int> made; // the deals each contract is made on
     };
     auto candidates = std::vector<Candidate>{};
     const auto add = [&](const Cards discard, const int trump, const bool miser) {
-        auto candidate = Candidate{.discard = discard, .trump = trump, .miser = miser, .contracts = {}, .sums = {}};
+        auto candidate
+            = Candidate{.discard = discard, .trump = trump, .miser = miser, .contracts = {}, .sums = {}, .made = {}};
         for (const auto contract : allowed) {
             if ((contract.level == Miser) == miser and (miser or contract.trump == trump)) {
                 candidate.contracts.push_back(contract);
             }
         }
         candidate.sums.resize(std::size(candidate.contracts));
+        candidate.made.resize(std::size(candidate.contracts));
         if (not std::empty(candidate.contracts)) { candidates.push_back(std::move(candidate)); }
     };
     for (const auto trump : Trumps) {
@@ -1064,6 +1071,7 @@ struct Declaration {
             auto& candidate = candidates[c];
             for (auto i = 0uz; i < std::size(candidate.contracts); ++i) {
                 candidate.sums[i] += declaringValue(candidate.contracts[i], seat, *layout, taken[c]);
+                candidate.made[i] += not candidate.miser and taken[c] >= candidate.contracts[i].level ? 1 : 0;
             }
         }
         ++samples;
@@ -1074,6 +1082,23 @@ struct Declaration {
             const auto value = samples == 0 ? 0.0 : candidate.sums[i] / samples;
             if (value > best.value) {
                 best = {.discard = candidate.discard, .contract = candidate.contracts[i], .value = value};
+            }
+        }
+    }
+    // A contract that is as good as sure is ordered in full (`Tuning::sureDeclare`): the highest one above the choice
+    // that is made on that share of the deals, and of those the one worth the most
+    if (tuning.sureDeclare > 0.0 and samples > 0 and best.discard != 0 and best.contract.level != Miser) {
+        const auto chosen = best.contract.level;
+        for (const auto& candidate : candidates) {
+            if (candidate.miser) { continue; }
+            for (auto i = 0uz; i < std::size(candidate.contracts); ++i) {
+                const auto contract = candidate.contracts[i];
+                const auto value = candidate.sums[i] / samples;
+                const auto higher = contract.level > best.contract.level
+                    or (contract.level == best.contract.level and contract.level > chosen and value > best.value);
+                if (higher and candidate.made[i] >= tuning.sureDeclare * samples) {
+                    best = {.discard = candidate.discard, .contract = contract, .value = value};
+                }
             }
         }
     }

@@ -2580,6 +2580,39 @@ TEST_CASE("expired auctions do not complete a partial layout", "[bot]")
     CHECK((fallback.discard & ~twelve) == 0);
 }
 
+TEST_CASE("a declarer sure of a higher contract does not order a lower one", "[bot]")
+{
+    // six diamonds from the ace and four clubs with the ace: seven tricks whatever the others hold. A six would be
+    // worth more whists, since a whister of it is left short of their tricks
+    const auto twelve = cards(
+        {"king_of_spades",
+         "jack_of_spades",
+         "ace_of_clubs",
+         "9_of_clubs",
+         "8_of_clubs",
+         "7_of_clubs",
+         "ace_of_diamonds",
+         "king_of_diamonds",
+         "queen_of_diamonds",
+         "jack_of_diamonds",
+         "10_of_diamonds",
+         "8_of_diamonds"});
+    auto allowed = std::vector<Contract>{};
+    for (auto level = 6; level <= 10; ++level) {
+        for (const auto trump : Trumps) { allowed.push_back({.level = level, .trump = trump}); }
+    }
+    const auto budget = Budget{.maxSamples = 64, .minSamples = 64};
+    const auto saved = tuning;
+    tuning.sureDeclare = 0.0;
+    const auto byWhists = chooseDeclaration(twelve, 2, 0, allowed, budget, 7);
+    tuning.sureDeclare = 1.0;
+    const auto fair = chooseDeclaration(twelve, 2, 0, allowed, budget, 7);
+    tuning = saved;
+    CHECK(byWhists.contract.level == 6);
+    CHECK(fair.contract.level == 7);
+    CHECK(fair.value < byWhists.value);
+}
+
 TEST_CASE("expired card and whist searches do not start a layout", "[bot]")
 {
     const auto expired = Budget{.deadline = std::chrono::steady_clock::time_point::min()};
