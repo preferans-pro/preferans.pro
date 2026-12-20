@@ -615,6 +615,7 @@ enum class GameLang : std::size_t {
     PREF_X(YouAbandonedTheGame, "You abandoned the game.", "Ви покинули гру.", "Вы покинули игру.")                                \
     PREF_X(PlayerAbandonedTheGame, "{} abandoned the game.", "{} покинув(ла) гру.", "{} покинул(а) игру.")                                \
     PREF_X(Connecting, "Connecting…", "Підключення…", "Подключение…")                                                 \
+    PREF_X(Reconnecting, "Reconnecting…", "Перепідключення…", "Переподключение…")                                       \
     PREF_X(                                                                                                            \
         ConnectingCountdown,                                                                                           \
         "Connecting… ({}:{:02})",                                                                                      \

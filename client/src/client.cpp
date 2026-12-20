@@ -2734,6 +2734,8 @@ struct Context {
     bool isSessionReady{}; // the current connection has authenticated; false while reconnecting
     bool isLoginInProgress{};
     bool isLoginPending{}; // the player has asked to log in, the server hasn't answered yet
+    std::optional<double> reconnectingSince; // set while retrying a dropped connection or initial token auth
+    bool isReconnectScheduled{};
     double pendingSince{}; // when the login or the sign-up was asked for
     AnnouncementWindow announcementWindow;
     GameText loginError = GameText::None; // why the login didn't work out, shown in its window
@@ -3026,9 +3028,13 @@ auto raiseWindow(const WindowId id) -> void
     }
 }
 
+[[nodiscard]] auto isConnectionOverlayShown() -> bool
+{ return ctx().reconnectingSince.has_value(); }
+
 // A left click stays with the window or scene where it began. The pointer must still be over that surface.
 [[nodiscard]] auto mouseTargets(const std::optional<WindowId> id) -> bool
 {
+    if (isConnectionOverlayShown()) { return false; }
     const auto& windows = ctx().windows;
     return not windows.isDragging
         and windows.hovered == id
@@ -3061,7 +3067,7 @@ auto raiseWindow(const WindowId id) -> void
 // The keys are for this window (typing, Enter, Tab, the arrows): it is the topmost open window that takes them.
 // Escape is not among them: it closes one window, see `beginWindowFrame`.
 [[nodiscard]] auto hasKeyboard(const WindowId id) -> bool
-{ return ctx().windows.keyboard == id; }
+{ return not isConnectionOverlayShown() and ctx().windows.keyboard == id; }
 
 // A key of the scene (the lobby: Enter is PLAY or ACCEPT, Escape is CANCEL or DECLINE; the table: Escape hides the
 // offer), unless an open window takes keys: they are of that window then
@@ -5085,6 +5091,7 @@ auto sendMessage(const EMSCRIPTEN_WEBSOCKET_T ws, const Message& msg) -> bool
 // The login didn't work out: the player stays at its window and is told why
 auto failLogin(const GameText error, std::string detail = {}) -> void
 {
+    ctx().reconnectingSince.reset();
     ctx().credentialToRemember.reset();
     ctx().isLoginPending = false;
     ctx().loginError = error;
@@ -5160,11 +5167,17 @@ auto sendSignUpRequest() -> void
     }
 }
 
+auto scheduleReconnect(std::chrono::milliseconds delay) -> void;
+
 auto sendAuthRequest(const bool acceptTerms = false) -> void
 {
     auto request = makeAuthRequest(ctx().myPlayerId, ctx().authToken);
     request.set_accept_terms(acceptTerms);
-    if (not sendMessage(ctx().ws, makeMessage(request))) { ctx().isLoginInProgress = false; }
+    if (not sendMessage(ctx().ws, makeMessage(request))
+        and ctx().ws == 0
+        and (ctx().isLoggedIn or ctx().isLoginInProgress)) {
+        scheduleReconnect(2s);
+    }
 }
 
 // Sent from the window of the deletion, answered with DeleteAccountResponse (`handleDeleteAccountResponse`)
@@ -5832,6 +5845,7 @@ auto finishLogin(auto& response) -> void
     repeatPingPong();
     ctx().isLoggedIn = true;
     ctx().isSessionReady = true;
+    ctx().reconnectingSince.reset();
     // who the friends are, also for a player who comes back to a game: the players at the table who aren't friends
     // get a `+`. Asking for them, the player is told whenever they change.
     sendFriendsRequest();
@@ -6351,6 +6365,7 @@ auto handleAuthResponse(const Message& msg) -> void
     // the token is right, the terms of use aren't accepted yet: as with the password (`handleLoginResponse`)
     if (authResponse->terms_required()) {
         PREF_DI(authResponse->error());
+        ctx().reconnectingSince.reset();
         ctx().loginTerms = LoginTerms{.isVisible = true, .window = {}};
         return;
     }
@@ -8421,6 +8436,17 @@ auto updatePracticeReplay() -> void
 
 auto setupWebsocket() -> void;
 
+auto scheduleReconnect(const std::chrono::milliseconds delay) -> void
+{
+    if (not ctx().reconnectingSince) { ctx().reconnectingSince = ctx().window.GetTime(); }
+    if (ctx().isReconnectScheduled) { return; }
+    ctx().isReconnectScheduled = true;
+    waitFor(delay, [] {
+        ctx().isReconnectScheduled = false;
+        if ((ctx().isLoggedIn or ctx().isLoginInProgress) and ctx().ws == 0) { setupWebsocket(); }
+    });
+}
+
 auto onWsOpen(
     [[maybe_unused]] const int eventType,
     [[maybe_unused]] const EmscriptenWebSocketOpenEvent* event,
@@ -8505,7 +8531,15 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
     // no answer will come: the server is down or can't be reached
     if (ctx().signUp.isPending) { failSignUp(GameText::ServerIsUnavailable); }
     // a login that waits for the terms of use: the server closes the connection after asking for them
-    if (not ctx().isLoggedIn and not ctx().loginTerms.isVisible and (ctx().isLoginPending or ctx().isLoginInProgress)) {
+    if (not ctx().isLoggedIn and not ctx().loginTerms.isVisible and ctx().isLoginPending) {
+        ctx().isLoginInProgress = false; // the login window is shown again
+        failLogin(GameText::ServerIsUnavailable);
+    } else if (not ctx().isLoggedIn and not ctx().loginTerms.isVisible and ctx().isLoginInProgress) {
+        // Fresh page with a saved token: keep retrying on unclean closes until the server returns.
+        if (not e->wasClean) {
+            scheduleReconnect(2s);
+            return EM_TRUE;
+        }
         ctx().isLoginInProgress = false; // the login window is shown again
         failLogin(GameText::ServerIsUnavailable);
     }
@@ -8515,6 +8549,7 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         and getCloseReason(e->code) == "Policy violation"
         and (std::strcmp(e->reason, "Another tab connected") == 0 or std::strcmp(e->reason, "Session ended") == 0)) {
         ctx().isLoggedIn = false;
+        ctx().reconnectingSince.reset();
         ctx().chat.reset();
         ctx().logoutMessage.isVisible = false;
         teardownAudioEngine();
@@ -8529,9 +8564,8 @@ auto onWsClosed([[maybe_unused]] const int eventType, const EmscriptenWebSocketC
         waitFor(100ms, [] { setupWebsocket(); });
         return EM_TRUE;
     }
-    // TODO: draw error message: e.g., server is down, etc.
     if (not e->wasClean and ctx().isLoggedIn) {
-        waitFor(2s, [] { setupWebsocket(); });
+        scheduleReconnect(2s);
         // TODO: stop reconnection attempts at some point
     }
     return EM_TRUE;
@@ -8556,6 +8590,8 @@ auto setupWebsocket() -> void
     ctx().ws = emscripten_websocket_new(&attr);
     if (ctx().ws <= 0) {
         PREF_W("Failed to create WebSocket");
+        ctx().ws = 0;
+        if (ctx().isLoggedIn or ctx().isLoginInProgress) { scheduleReconnect(2s); }
         return;
     }
     emscripten_websocket_set_onopen_callback(ctx().ws, nullptr, onWsOpen);
@@ -11301,6 +11337,8 @@ auto forgetSession(const char* const reason, const bool keepsToken) -> void
     preventSilentPasswordAccess(); // the remembered password is offered, not used by itself
     ctx().isLoggedIn = false;
     ctx().isSessionReady = false;
+    ctx().reconnectingSince.reset();
+    ctx().isReconnectScheduled = false;
     ctx().chat.reset();
     ++ctx().gameEpoch; // what waits for a game to start, to be played or to end isn't of the next login
     clearGamePause();
@@ -22586,6 +22624,19 @@ auto updateOpenWindows() -> void
 auto beginWindowFrame() -> void
 {
     auto& stack = ctx().windows;
+    if (isConnectionOverlayShown()) {
+        updateOpenWindows();
+        stack.areSceneKeysFree = false;
+        stack.keyboard.reset();
+        stack.hovered.reset();
+        stack.isMouseActive = false;
+        stack.isLeftGestureActive = false;
+        stack.isCardGesture = false;
+        stack.leftPressOwner.reset();
+        stack.isDragging = false;
+        stack.resizeCursor.reset();
+        return;
+    }
     stack.areSceneKeysFree = rng::none_of(windowTable, [](const WindowEntry& window) {
         return (window.close != nullptr or window.takesKeys) and window.isOpen();
     });
@@ -22698,10 +22749,63 @@ auto beginWindowFrame() -> void
 auto setGuiMouseTarget(const bool ownsPointer) -> void
 {
     guiOwnsMouse = ownsPointer;
-    if (ctx().windows.isDragging or (ctx().windows.isMouseActive and not guiOwnsMouse)) {
+    if (isConnectionOverlayShown() or ctx().windows.isDragging or (ctx().windows.isMouseActive and not guiOwnsMouse)) {
         GuiLock();
     } else {
         GuiUnlock();
+    }
+}
+
+auto drawConnectionOverlay() -> void
+{
+    if (not ctx().reconnectingSince) { return; }
+    const auto elapsed = std::max(0.0, ctx().window.GetTime() - *ctx().reconnectingSince);
+    const auto alpha = static_cast<float>(std::min(1.0, elapsed / 0.2));
+    r::Rectangle{0.f, 0.f, VirtualW, VirtualH}.Draw(Fade(getGuiColor(BACKGROUND_COLOR), 0.55f * alpha));
+
+    const auto text = ctx().localizeText(GameText::Reconnecting);
+    const auto& font = ctx().fontM;
+    const auto size = ctx().fontSizeM();
+    const auto textExtent = font.MeasureText(text, size, FontSpacing);
+    const auto dotRadius = std::max(4.f, textExtent.y * 0.14f);
+    const auto dotGap = dotRadius * 3.0f;
+    const auto dotsWidth = dotGap * 2.f + dotRadius * 2.f;
+    const auto iconGap = textExtent.y * 0.45f;
+    const auto padX = textExtent.y * 0.8f;
+    const auto padY = textExtent.y * 0.45f;
+    const auto width = padX * 2.f + textExtent.x + iconGap + dotsWidth;
+    const auto height = padY * 2.f + textExtent.y;
+    const auto box = r::Rectangle{(VirtualW - width) * 0.5f, (VirtualH - height) * 0.5f, width, height};
+    const auto roundness = std::min(1.f, textExtent.y * 0.9f / height);
+
+    const auto fill = getGuiColor(BUTTON, BASE_COLOR_NORMAL);
+    const auto border = getGuiColor(BUTTON, BORDER_COLOR_NORMAL);
+    const auto ink = getGuiColor(BUTTON, TEXT_COLOR_NORMAL);
+    smooth::fillRoundedRectangle(
+        {box.x + NoticeShadowX, box.y + NoticeShadowY, box.width, box.height},
+        roundness,
+        Fade(r::Color::Black(), 0.25f * alpha));
+    smooth::fillRoundedRectangle(
+        {box.x - NoticeRim, box.y - NoticeRim, box.width + NoticeRim * 2.f, box.height + NoticeRim * 2.f},
+        roundness,
+        Fade(getGuiColor(BACKGROUND_COLOR), alpha));
+    smooth::fillRoundedRectangle(box, roundness, Fade(border, alpha));
+    const auto borderWidth = std::min(getGuiButtonBorderWidth(), 2.f);
+    const auto inner = r::Rectangle{
+        box.x + borderWidth, box.y + borderWidth, box.width - borderWidth * 2.f, box.height - borderWidth * 2.f};
+    const auto innerPoints = smooth::roundedRectanglePoints(inner, smooth::cornerRadius(box, roundness) - borderWidth);
+    smooth::fillConvexPolygon(innerPoints, Fade(fill, alpha));
+
+    const auto textX = box.x + padX;
+    const auto textY = box.y + padY;
+    font.DrawText(text, {textX, textY}, size, FontSpacing, Fade(ink, alpha));
+
+    const auto dotsStartX = textX + textExtent.x + iconGap + dotRadius;
+    const auto dotY = box.y + height * 0.5f;
+    for (auto i = 0; i < 3; ++i) {
+        const auto phase = std::sin(static_cast<float>(elapsed * 5.0) - static_cast<float>(i) * 0.9f);
+        const auto dotAlpha = (0.35f + 0.65f * (0.5f + 0.5f * phase)) * alpha;
+        smooth::fillCircle({dotsStartX + static_cast<float>(i) * dotGap, dotY}, dotRadius, Fade(ink, dotAlpha));
     }
 }
 
@@ -22800,7 +22904,7 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().friendsPanel.pointsAtFriendAction = false;
     if (not waitingForCards) {
         beginWindowFrame();
-        handleCardPointer();
+        if (not isConnectionOverlayShown()) { handleCardPointer(); }
     } else {
         ctx().gameInput.cardPress.reset();
         ctx().gameInput.pendingPointerGesture.reset();
@@ -22884,7 +22988,11 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
         const auto agreementsHeight = drawAgreements(reservedTop);
         drawFriendsPanel(reservedTop, agreementsHeight);
         drawWindows(reservedTop);
-        drawPendingTooltip();
+        if (isConnectionOverlayShown()) {
+            drawConnectionOverlay();
+        } else {
+            drawPendingTooltip();
+        }
         requestAvatars(); // of the players drawn in this frame
     }
     SetMouseCursor(
