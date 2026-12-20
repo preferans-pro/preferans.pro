@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 40 of 22 December 2026
+> Version 41 of 22 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -47,9 +47,9 @@ We may change the game, reset ratings at new seasons, pause it for maintenance, 
 The game is provided “as is”, without warranties: we cannot guarantee availability, freedom from bugs, accurate scoring or against data loss. We are not responsible for what other players write, upload or do. To the extent permitted by law, we are not liable for any loss or damage from using or being unable to use the game.
 
 ## 8. Open source and reports
-The game is open source under GNU Affero General Public License version 3; these terms do not limit rights under that license. Bug reports and suggestions are public. Send security issues, complaints about players and data requests privately via “Report a vulnerability” on the private reports page (seen only by administrators).
-- Bugs and suggestions: https://github.com/preferans-pro/preferans.pro/issues
-- Private reports: https://github.com/preferans-pro/preferans.pro/security
+The game is open source under GNU Affero General Public License version 3; these terms do not limit rights under that license. Bug reports and suggestions go to the public Telegram group (the “Telegram community” button in the lobby), where the code of conduct applies too. Send security issues, complaints about players and data requests privately to an administrator of the group.
+- Code: https://github.com/preferans-pro/preferans.pro
+- Community, bugs and suggestions: https://t.me/preferans_pro
 
 ## 9. Changes and agreement
 We may update these terms; continuing to play accepts the new version. By pressing ACCEPT, you confirm that you have read these terms, meet the age requirement and agree to follow them.
