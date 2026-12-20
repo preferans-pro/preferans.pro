@@ -967,8 +967,9 @@ inline constexpr auto RightHalfH = (BottomY - TopY - Gap) * 0.5f;
 [[nodiscard]] constexpr auto centered(const float width, const float height) noexcept -> r::Vector2
 { return {(VirtualW - width) * 0.5f, TopY + std::max(0.f, (BottomY - TopY - height) * 0.5f)}; }
 
-// The middle of a pop-up of the lobby, between the title and the players
-inline constexpr auto LobbyPopUpY = VirtualH * 0.23f;
+// The wordmark's capitals end at the toolbar. Open pop-ups just below it, clear of the players' heading.
+[[nodiscard]] constexpr auto lobbyQuestion(const float width) noexcept -> r::Vector2
+{ return {(VirtualW - width) * 0.5f, TopY}; }
 
 // A question at the table: where the decisions of the table are (the bids), above what tells whose turn it is and the
 // hand, whose chosen cards are raised
@@ -2691,7 +2692,6 @@ struct Context {
     FindFriendsWindow findFriendsWindow;
     PartyPopUp partyPopUp;
     float lobbyTop = VirtualH; // where the players of the lobby start, with their title: the pop-ups stay above it
-    float titleBottom{}; // where the title of the game (PREFERANS) ends, in the lobby
     float lobbyButtonsTop{}; // where the buttons under the players of the lobby start (FIND MATCH, PLAY), 0 before
     TalonDiscardPopUp talonDiscardPopUp;
     OfferButton offerButton;
@@ -8800,8 +8800,7 @@ auto drawWelcomeScreen() -> float
         {underlineEndX, proPos.y + proSize.y + underlineOffsetY - underlineRise},
         underlineThickness,
         Fade(proColor, 0.85f));
-    ctx().titleBottom = y + titleSize.y;
-    return ctx().titleBottom;
+    return y + titleSize.y;
 }
 
 // A tooltip next to the mouse, kept inside the window. Returns the origin of its content.
@@ -10829,12 +10828,6 @@ auto drawLoginTerms(const float reservedTop) -> void
     declineLoginTerms();
 }
 
-[[nodiscard]] constexpr auto makeMessageBoxRect(const r::Vector2 pos) noexcept -> r::Rectangle
-{
-    using namespace roundedWindowUi;
-    return {pos.x - MessageBoxW * 0.5f, pos.y - MessageBoxH * 0.5f, MessageBoxW, MessageBoxH};
-}
-
 [[nodiscard]] constexpr auto makeMessageBoxRectFromTopLeft(const r::Vector2 pos) noexcept -> r::Rectangle
 { return {pos.x, pos.y, roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH}; }
 
@@ -10929,13 +10922,6 @@ struct AbandonQuestion {
     return result;
 }
 
-[[nodiscard]] auto logoutMessageRect() noexcept -> r::Rectangle
-{
-    auto rect = makeMessageBoxRectFromTopLeft(ctx().logoutMessage.windowBoxPos);
-    if (ctx().logoutMessage.mode == LogoutMode::AbandonGame) { rect.height = abandonQuestion().height; }
-    return rect;
-}
-
 [[nodiscard]] auto currentLogoutMode() -> LogoutMode
 { return ctx().isGameStarted ? LogoutMode::AbandonGame : LogoutMode::LogOut; }
 
@@ -10945,31 +10931,24 @@ struct AbandonQuestion {
 [[nodiscard]] constexpr auto hasArea(const r::Rectangle& rect) noexcept -> bool
 { return rect.width > 0.f and rect.height > 0.f; }
 
-// The room of the lobby between the title of the game and its players (with their title), where its pop-ups go
-[[nodiscard]] auto lobbyRoom() -> std::pair<float, float>
-{ return {std::max(layout::TopY, ctx().titleBottom + layout::Gap), ctx().lobbyTop - layout::Gap}; }
+// The window shadow extends below the box, so leave a full padding above the heading.
+[[nodiscard]] auto lobbyRoomH() -> float
+{ return ctx().lobbyTop - layout::Pad - layout::TopY; }
 
-// A window of `height` in the middle of that room, if it fits there
-[[nodiscard]] auto lobbyRoomY(const float height) -> std::optional<float>
+// Keep the fitted height when a pop-up is moved by its title bar.
+[[nodiscard]] auto lobbyPopUpRect(const r::Vector2 pos = layout::lobbyQuestion(roundedWindowUi::MessageBoxW))
+    -> r::Rectangle
 {
-    const auto [top, bottom] = lobbyRoom();
-    if (height > bottom - top) { return std::nullopt; }
-    return top + (bottom - top - height) * 0.5f;
+    using namespace roundedWindowUi;
+    const auto minH = HeaderH + layout::ControlH + 3.f * Pad + messageLineHeight();
+    return {pos.x, pos.y, MessageBoxW, std::clamp(lobbyRoomH(), minH, MessageBoxH)};
 }
 
-// Lobby pop-ups fit between the game title and the player tiles: in the middle of that room, shorter if it is short.
-[[nodiscard]] auto lobbyPopUpRect() -> r::Rectangle
+[[nodiscard]] auto logoutMessageRect() -> r::Rectangle
 {
-    const auto minH = roundedWindowUi::HeaderH + layout::ControlH + 3.f * layout::Pad + ctx().fontSizeS();
-    auto rect = makeMessageBoxRect({VirtualW * 0.5f, layout::LobbyPopUpY});
-    if (const auto y = lobbyRoomY(rect.height)) {
-        rect.y = *y;
-        return rect;
-    }
-    const auto [top, bottom] = lobbyRoom();
-    rect.y = top;
-    rect.height = std::max(minH, bottom - top);
-    return rect;
+    const auto& message = ctx().logoutMessage;
+    if (message.mode == LogoutMode::LogOut) { return lobbyPopUpRect(message.windowBoxPos); }
+    return {message.windowBoxPos, r::Vector2{message.windowBoxW, abandonQuestion().height}};
 }
 
 // Where a message box goes at the table: where its decisions are
@@ -10979,23 +10958,16 @@ struct AbandonQuestion {
         layout::tableQuestion(roundedWindowUi::MessageBoxW, roundedWindowUi::MessageBoxH));
 }
 
-// Where a question opens: in the lobby where its pop-ups are, between the title and the players; at the table where its
-// decisions are (`layout::tableQuestion`)
 [[nodiscard]] auto dialogPos(const float width, const float height) -> r::Vector2
-{
-    if (ctx().isGameStarted) { return layout::tableQuestion(width, height); }
-    const auto rect = lobbyPopUpRect();
-    return {(VirtualW - width) * 0.5f, rect.y};
-}
+{ return ctx().isGameStarted ? layout::tableQuestion(width, height) : layout::lobbyQuestion(width); }
 
-// Where a form opens (the deletion of the account, the search of friends), which may be taller than a question: in the
-// lobby in the middle between the title and the players as the questions, unless it would cover the players; then over
-// them, just above their buttons (FIND MATCH, PLAY), which stay clear. At the table where its decisions are.
+// Center a form between the title and the players if it fits, otherwise keep the buttons under the players clear.
 [[nodiscard]] auto formPos(const float width, const float height) -> r::Vector2
 {
     if (ctx().isGameStarted or ctx().lobbyButtonsTop <= 0.f) { return layout::tableQuestion(width, height); }
     const auto x = (VirtualW - width) * 0.5f;
-    if (const auto y = lobbyRoomY(height)) { return {x, *y}; }
+    const auto room = lobbyRoomH();
+    if (height <= room) { return {x, layout::TopY + (room - height) * 0.5f}; }
     return {x, std::max(layout::TopY, ctx().lobbyButtonsTop - layout::Gap - height)};
 }
 
@@ -11759,9 +11731,11 @@ auto drawAnnouncementWindow() -> void
     const auto icon = window.title == GameText::MaintenanceTitle ? MaintenanceIcon
         : isWarning                                              ? WarningIcon
                                                                  : AnnouncementIcon;
-    // Leave the login form clear. In a session a tall message can use the space between both toolbars.
+    // Keep the login form or the players clear. At the table use the space between the toolbars.
     static constexpr auto loginTop = (VirtualH - LoginWindowHeight) * 0.5f - LoginWindowShiftY;
-    const auto maxH = window.isLoginNotice ? loginTop - layout::Gap - layout::Margin : layout::BottomY - layout::TopY;
+    const auto maxH = window.isLoginNotice ? loginTop - layout::Gap - layout::Margin
+        : ctx().isGameStarted              ? layout::BottomY - layout::TopY
+                                           : lobbyRoomH();
     const auto& message = window.message;
     const auto fullH = roundedWindowUi::HeaderH + 3.f * pad + std::max(rowH, std::ceil(message.height)) + rowH;
     const auto height = std::min(fullH, maxH);
@@ -13396,16 +13370,6 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     }
 }
 
-// Where the confirmation of REMOVE FRIEND opens (before fitting its text), then where the player moves it
-[[nodiscard]] auto removeFriendRect() -> r::Rectangle
-{
-    auto rect = lobbyPopUpRect();
-    const auto pos = ctx().friendsPanel.removeConfirmation.windowBoxPos;
-    rect.x = pos.x;
-    rect.y = pos.y;
-    return rect;
-}
-
 auto drawRemoveFriendConfirmation() -> void
 {
     auto& panel = ctx().friendsPanel;
@@ -13423,7 +13387,7 @@ auto drawRemoveFriendConfirmation() -> void
     const auto clicked = withGuiFont(ctx().fontS, [&] {
         return drawNoticeMessageBox(
             WindowId::RemoveFriend,
-            removeFriendRect(),
+            lobbyPopUpRect(panel.removeConfirmation.windowBoxPos),
             GameText::RemoveFriendTitle,
             PlayerNoticeText{GameText::ConfirmRemoveFriend, target->name},
             buttons,
