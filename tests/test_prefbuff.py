@@ -513,6 +513,73 @@ def test_the_leagues_are_the_ones_of_the_game_server(project_dir, cli_path, tmp_
     assert by_cli[(1, names[0])] != 'unranked' and seasons[1][names[0]][1] == 9
 
 
+def test_language_of_the_game(project_dir):
+    """The page is in the language chosen in the game (its cookie), else the browser's, and so are the bids."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'const LANGUAGE_KEY = "preferans_language";',
+  'const LANGUAGE_CODES = { english: "en", ukrainian: "ua", russian: "ru", alternative: "ru" };',
+  'const SEC_PER_DAY = 86400;',
+  'const DAYS_PER_MONTH = 365.25 / 12;',
+  'let lang = "en";',
+  extractFn('readLanguage'),
+  extractFn('L'),
+  extractFn('plural'),
+  extractFn('localizeBid'),
+  extractFn('formatSeasonDuration'),
+  'return { readLanguage, localizeBid, formatSeasonDuration, setLang: value => { lang = value; } };',
+].join('\n');
+
+function page({ cookie = '', saved = null, languages = ['en-US'] }) {
+  const document = { cookie };
+  const localStorage = { getItem: key => (key === 'preferans_language' ? saved : null) };
+  const navigator = { languages, language: languages[0] };
+  return new Function('document', 'localStorage', 'navigator', code)(document, localStorage, navigator);
+}
+
+// The cookie of the game wins over the saved choice and the browser's language.
+assert.equal(page({ cookie: 'a=1; preferans_language=ukrainian', saved: 'russian' }).readLanguage(), 'ua');
+assert.equal(page({ cookie: 'preferans_language=russian', languages: ['uk-UA'] }).readLanguage(), 'ru');
+assert.equal(page({ cookie: 'preferans_language=english', languages: ['ru-RU'] }).readLanguage(), 'en');
+assert.equal(page({ saved: 'alternative' }).readLanguage(), 'ru');
+assert.equal(page({ languages: ['de-DE', 'uk'] }).readLanguage(), 'ua');
+assert.equal(page({ languages: ['de-DE'] }).readLanguage(), 'en');
+
+const p = page({});
+const day = 86400;
+assert.equal(p.localizeBid('Misère'), 'Misère');
+assert.equal(p.formatSeasonDuration(0, 3 * day), '4 days');
+p.setLang('ru');
+assert.equal(p.localizeBid('Misère'), 'Мизер');
+assert.equal(p.localizeBid('9 WT'), '9 БП');
+assert.equal(p.localizeBid('7♠'), '7♠');
+assert.equal(p.formatSeasonDuration(0, 0), '1 день');
+assert.equal(p.formatSeasonDuration(0, 3 * day), '4 дня');
+assert.equal(p.formatSeasonDuration(0, 10 * day), '11 дней');
+assert.equal(p.formatSeasonDuration(0, 20 * day), '21 день');
+p.setLang('ua');
+assert.equal(p.localizeBid('Half-whist'), 'Піввіста');
+assert.equal(p.formatSeasonDuration(0, 3 * day), '4 дні');
+assert.equal(p.formatSeasonDuration(0, 79 * day), '2.6 місяця');
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
 def test_url_season_selection(project_dir):
     """An explicit practice link opens Practice even before any games are recorded."""
     if shutil.which('node') is None:
@@ -535,6 +602,8 @@ const code = [
   'const ALL_SEASONS = "all";',
   'const PRACTICE = "practice";',
   'let seasonSelectSignature = "";',
+  'const lang = "en";',
+  extractFn('L'),
   extractFn('currentSeason'),
   extractFn('isPracticeView'),
   extractFn('selectedSeasonInfo'),

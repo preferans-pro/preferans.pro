@@ -78,7 +78,11 @@ def _strip_leading_name(text: str, player_name: Any) -> str:
     return text
 
 
-def _call_claude(stats_payload: dict[str, Any]) -> str:
+# The languages of the page (`lang` of index.html), which the analysis is written in
+ANALYSIS_LANGUAGES = {"en": "English", "ua": "Ukrainian", "ru": "Russian"}
+
+
+def _call_claude(stats_payload: dict[str, Any], language: str = "en") -> str:
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY is not set")
@@ -89,7 +93,8 @@ def _call_claude(stats_payload: dict[str, Any]) -> str:
         "messages": [
             {
                 "role": "user",
-                "content": f"Player statistics (JSON):\n{json.dumps(stats_payload, ensure_ascii=False)}",
+                "content": f"Player statistics (JSON):\n{json.dumps(stats_payload, ensure_ascii=False)}\n\n"
+                f"Write the analysis in {ANALYSIS_LANGUAGES.get(language, 'English')}.",
             }
         ],
     }
@@ -716,6 +721,7 @@ def make_handler(store: DataStore):
                     "current": True,
                 }
             game_totals = payload.get("gameTotals") if isinstance(payload.get("gameTotals"), dict) else {}
+            language = payload.get("language") if payload.get("language") in ANALYSIS_LANGUAGES else "en"
             cache_payload = {
                 "player_name": player_name,
                 "season": season_context,
@@ -728,6 +734,7 @@ def make_handler(store: DataStore):
             cache_signature = {
                 "player_name": player_name,
                 "season": str(payload.get("season") or ""),
+                "language": language,
                 "totalGames": game_totals.get("totalGames"),
                 "opponents": {
                     pid: (op.get("gameTotals") or {}).get("totalGames")
@@ -741,7 +748,7 @@ def make_handler(store: DataStore):
                 _json_response(self, {"text": ANALYSIS_CACHE[cache_key], "cached": True})
                 return
             try:
-                text = _call_claude(cache_payload)
+                text = _call_claude(cache_payload, language)
             except Exception as exc:  # noqa: BLE001
                 _json_response(self, {"error": str(exc)}, status=500)
                 return

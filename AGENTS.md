@@ -277,8 +277,8 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   public web page changed (its key is `client/web/<key>.txt`); `tools/indexnow.py` also works manually (both in a
   checkout and in a deployed VPS release) and supports `--since` and `--dry-run`.
 - **Cookies**: the client mirrors the login into the cookies `preferans_player_id` and `preferans_auth_token`
-  (cookies, unlike the local storage, are shared across ports), which Prefbuff authenticates the viewer by: keep the
-  names in sync.
+  (cookies, unlike the local storage, are shared across ports), which Prefbuff authenticates the viewer by, and the
+  language of the Settings into `preferans_language`, which Prefbuff is shown in: keep the names in sync.
 
 ## Server (`server/src/`)
 
@@ -399,7 +399,9 @@ of the game.
   administrators see every player and all their games, and can switch between all players and friends only
   (`?scope=friends` on `api/me` and `api/users`, persisted in `localStorage`).
   Prefbuff keeps no data between requests except what the finished seasons give, so restart it after changing those
-  with pref-cli. Only subscribers can request AI analysis (`POST api/analysis`); the page requests it automatically
+  with pref-cli. The page is in the language of the game (English, Ukrainian or Russian, see Cookies), and every text
+  of it is an `L("English", "Ukrainian", "Russian")` of `index.html`, always in all three languages; the AI analysis
+  is written in it too. Only subscribers can request AI analysis (`POST api/analysis`); the page requests it automatically
   for them. Analysis sends the player's stats to the Anthropic API with `ANTHROPIC_API_KEY` (the model is
   `PREFBUFF_ANALYSIS_MODEL`); without the key the request fails and the page shows no analysis. The client's Statistics
   button defaults to HTTPS `/prefbuff/` for a `wss` build and to port 8081 on the page's host for a `ws` build.

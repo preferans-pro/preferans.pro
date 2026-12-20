@@ -3226,11 +3226,12 @@ auto saveToCookie(const std::string_view key, const std::string_view value, cons
     // clang-format on
 }
 
+constexpr auto CookieMaxAgeSec = 400 * 24 * 60 * 60; // browsers cap cookie lifetime at 400 days
+
 auto saveSessionCookies() -> void
 {
-    constexpr auto MaxAgeSec = 400 * 24 * 60 * 60; // browsers cap cookie lifetime at 400 days
-    saveToCookie(PlayerIdStorageKey, ctx().myPlayerId, MaxAgeSec);
-    saveToCookie(AuthTokenStorageKey, ctx().authToken, MaxAgeSec);
+    saveToCookie(PlayerIdStorageKey, ctx().myPlayerId, CookieMaxAgeSec);
+    saveToCookie(AuthTokenStorageKey, ctx().authToken, CookieMaxAgeSec);
 }
 
 auto removeSessionCookies() -> void
@@ -17187,6 +17188,7 @@ auto loadLang(const std::string_view lang) -> void
     ctx().settingsMenu.loadedLang = name;
     ctx().settingsMenu.langIdSelect = indexOf(langs, name);
     saveToLocalStorage("language", name);
+    saveToCookie("language", name, CookieMaxAgeSec); // Prefbuff is shown in it, on another port too
 }
 
 auto toggleMic() -> void

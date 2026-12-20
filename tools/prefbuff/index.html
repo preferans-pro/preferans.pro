@@ -991,6 +991,142 @@
   <div id="stat-tooltip" class="stat-tooltip"></div>
 
   <script>
+    // The language chosen in the Settings of the game, which the client mirrors into a cookie (shared across ports,
+    // unlike the local storage). Without it, the one the game's page would pick: its saved choice, else the
+    // browser's (Ukrainian, Russian, else English), as in index.html.in.
+    const LANGUAGE_KEY = "preferans_language";
+    const LANGUAGE_CODES = { english: "en", ukrainian: "ua", russian: "ru", alternative: "ru" };
+    const LANGUAGE_LOCALES = { en: "en-US", ua: "uk-UA", ru: "ru-RU" };
+
+    function readLanguage() {
+      const cookie = document.cookie.match(/(?:^|;\s*)preferans_language=([^;]*)/);
+      let saved = "";
+      try {
+        saved = cookie ? decodeURIComponent(cookie[1]) : (localStorage.getItem(LANGUAGE_KEY) || "");
+      } catch (_) {}
+      const code = LANGUAGE_CODES[String(saved).toLowerCase()];
+      if (code) return code;
+      const browser = navigator.languages?.length ? navigator.languages : [navigator.language || ""];
+      for (const tag of browser) {
+        const lower = String(tag).toLowerCase();
+        if (lower.startsWith("uk")) return "ua";
+        if (lower.startsWith("ru")) return "ru";
+      }
+      return "en";
+    }
+
+    let lang = readLanguage();
+
+    // A text of the page in its language: every text is given in all three, as the texts of the game are.
+    function L(en, ua, ru) {
+      return lang === "ua" ? ua : lang === "ru" ? ru : en;
+    }
+
+    // The form of a word for a count: `one` (1, 21), `few` (2-4, 22-24) or `many` (5-20, 25-30)
+    function plural(n, one, few, many) {
+      const mod10 = n % 10;
+      const mod100 = n % 100;
+      if (mod10 === 1 && mod100 !== 11) return one;
+      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+      return many;
+    }
+
+    function locale() {
+      return LANGUAGE_LOCALES[lang] || "en-US";
+    }
+
+    // The bids and the choices of the deals, recorded in English, as the game shows them
+    function localizeBid(text) {
+      const names = {
+        "Pass": ["Пас", "Пас"],
+        "Misère": ["Мізер", "Мизер"],
+        "Mis.WT": ["Міз.БП", "Миз.БП"],
+        "9 WT": ["9 БП", "9 БП"],
+        "Whist": ["Віст", "Вист"],
+        "Half-whist": ["Піввіста", "Полвиста"],
+        "Catch": ["Ловлю", "Ловлю"],
+        "Check": ["Перевіряю", "Проверяю"],
+        "Trust": ["Довіряю", "Доверяю"],
+        "Openly": ["У світлу", "В светлую"],
+        "Closed": ["У темну", "Втёмную"],
+        "Talon": ["Прикуп", "Прикуп"],
+      };
+      const name = names[text];
+      return name ? L(text, name[0], name[1]) : text;
+    }
+
+    // The texts of the page that aren't rendered by the script
+    function applyStaticTexts() {
+      document.documentElement.lang = L("en", "uk", "ru");
+      document.title = L(
+        "PREFBUFF · Player statistics | Preferans Pro",
+        "PREFBUFF · Статистика гравців | Preferans Pro",
+        "PREFBUFF · Статистика игроков | Preferans Pro");
+      const set = (selector, apply) => {
+        const el = document.querySelector(selector);
+        if (el) apply(el);
+      };
+      set("#app-title", el => {
+        el.title = L("Clear selection", "Скинути вибір", "Сбросить выбор");
+        el.setAttribute("aria-label", L(
+          "Preferans Pro Prefbuff: clear selection", "Преферанс Про Prefbuff: скинути вибір",
+          "Преферанс Про Prefbuff: сбросить выбор"));
+      });
+      // The logo as on the pages of the language (client/web/<language>/)
+      set(".preferans-logo", el => { el.setAttribute("aria-label", L("Preferans Pro", "Преферанс Про", "Преферанс Про")); });
+      set(".preferans-logo-title", el => { el.textContent = L("PREFERANS", "ПРЕФЕРАНС", "ПРЕФЕРАНС"); });
+      set("#season-select", el => {
+        el.title = L("Season", "Сезон", "Сезон");
+        el.setAttribute("aria-label", el.title);
+      });
+      set("#compare-toggle", el => { el.textContent = L("Overview", "Огляд", "Обзор"); });
+      set("#players-scope-toggle", el => {
+        el.setAttribute("aria-label", L("Players shown", "Які гравці показані", "Какие игроки показаны"));
+      });
+      set("[data-players-scope='all']", el => {
+        el.textContent = L("All", "Усі", "Все");
+        el.title = L("Show all players", "Показати всіх гравців", "Показать всех игроков");
+      });
+      set("[data-players-scope='friends']", el => {
+        el.textContent = L("Friends", "Друзі", "Друзья");
+        el.title = L("Show only friends", "Показати лише друзів", "Показать только друзей");
+      });
+      set("#hide-zero-games-toggle", el => {
+        el.title = L(
+          "Hide players with 0 games in the selected view", "Сховати гравців, які не грали за вибраний період",
+          "Скрыть игроков, которые не играли за выбранный период");
+      });
+      set("#hide-zero-games-toggle span", el => {
+        el.textContent = L("Hide 0 games", "Сховати без ігор", "Скрыть без игр");
+      });
+      set(".sidebar-resizer", el => {
+        el.setAttribute("aria-label", L("Player sidebar width", "Ширина панелі гравців", "Ширина панели игроков"));
+        el.setAttribute("aria-valuetext", sidebarWidthText(Number(el.getAttribute("aria-valuenow"))));
+        el.title = L(
+          "Drag to resize the sidebar (or use the Left and Right arrow keys)",
+          "Потягніть, щоб змінити ширину панелі (або натискайте стрілки вліво й вправо)",
+          "Потяните, чтобы изменить ширину панели (или нажимайте стрелки влево и вправо)");
+      });
+      set("#scroll-top-button", el => {
+        el.title = L("Scroll to top", "Нагору", "Наверх");
+        el.setAttribute("aria-label", el.title);
+      });
+    }
+
+    function sidebarWidthText(width) {
+      return L(`${width} pixels`, `${width} ${plural(width, "піксель", "пікселі", "пікселів")}`,
+        `${width} ${plural(width, "пиксель", "пикселя", "пикселей")}`);
+    }
+
+    // The language may be changed in the game while the page is open: it follows at the next refresh.
+    function refreshLanguage() {
+      const next = readLanguage();
+      if (next === lang) return false;
+      lang = next;
+      applyStaticTexts();
+      return true;
+    }
+
     const CURRENT_SEASON = "current";
     const ALL_SEASONS = "all";
     // The games against bots: of no season, shown apart (the server's `?season=practice`)
@@ -1225,17 +1361,19 @@
           card.isDiscarded ? "discarded-card" : "",
         ].filter(Boolean).join(" ");
         const title = card.isTalon && card.isDiscarded
-          ? "Talon card, then discarded"
-          : (card.isTalon ? "Talon card" : "Discarded card");
+          ? L("Talon card, then discarded", "З прикупу, у зносі", "Из прикупа, в сносе")
+          : (card.isTalon
+            ? L("Talon card", "З прикупу", "Из прикупа")
+            : L("Discarded card", "У зносі", "В сносе"));
         return `<span class="${classes}" title="${title}">${html}</span>`;
       }).join("")}</span>`;
     }
 
     function trickPlayLabel(playerId, deal) {
-      if (!playerId) return "Talon";
+      if (!playerId) return L("Talon", "Прикуп", "Прикуп");
       const hand = deal?.hands?.[playerId];
       if (!(Array.isArray(hand) && hand.length > 0)) {
-        return `${nameByPlayerId(playerId)} (Talon)`;
+        return `${nameByPlayerId(playerId)} (${L("Talon", "прикуп", "прикуп")})`;
       }
       return nameByPlayerId(playerId);
     }
@@ -1247,7 +1385,7 @@
       }
       return `
         <div class="deal-tricks">
-          <div class="deal-tricks-title">Tricks</div>
+          <div class="deal-tricks-title">${L("Tricks", "Взятки", "Взятки")}</div>
           <div class="deal-tricks-grid">
             ${tricks.map((trick, index) => {
               const winnerId = String(trick?.winner_player_id || "");
@@ -1260,7 +1398,7 @@
               });
               return `
                 <div class="trick-card">
-                  <div class="trick-head">Trick ${index + 1}</div>
+                  <div class="trick-head">${L(`Trick ${index + 1}`, `Взятка ${index + 1}`, `Взятка ${index + 1}`)}</div>
                   <div class="trick-plays">
                     ${plays.map(play => {
                       const playerId = String(play?.player_id || "");
@@ -1343,13 +1481,14 @@
 
     function formatDateTime(epochSec) {
       const d = new Date(Number(epochSec || 0) * 1000);
-      const date = d.toLocaleDateString("en-US", {
+      const date = d.toLocaleDateString(locale(), {
         month: "2-digit",
         day: "2-digit",
         year: "numeric"
       });
       const time = d.toLocaleTimeString("en-US", {
-        // Timestamps are UTC seconds: shown in the browser's time zone.
+        // Timestamps are UTC seconds: shown in the browser's time zone, with AM and PM in
+        // every language.
         hour: "2-digit",
         minute: "2-digit",
         hour12: true
@@ -1408,10 +1547,10 @@
     }
 
     function seasonLabel() {
-      if (state.selectedSeason === ALL_SEASONS) return "All seasons";
-      if (isPracticeView()) return "Practice";
+      if (state.selectedSeason === ALL_SEASONS) return L("All seasons", "Усі сезони", "Все сезоны");
+      if (isPracticeView()) return L("Practice", "Тренування", "Тренировка");
       const season = selectedSeasonInfo();
-      return season ? `Season ${season.id}` : "";
+      return season ? L(`Season ${season.id}`, `Сезон ${season.id}`, `Сезон ${season.id}`) : "";
     }
 
     function seasonChipHtml() {
@@ -1420,7 +1559,7 @@
 
     function formatSeasonDate(epochSec) {
       if (!epochSec) return "";
-      return new Date(Number(epochSec) * 1000).toLocaleDateString("en-US", {
+      return new Date(Number(epochSec) * 1000).toLocaleDateString(locale(), {
         month: "short",
         day: "numeric",
         year: "numeric"
@@ -1431,13 +1570,20 @@
     const DAYS_PER_MONTH = 365.25 / 12;
 
     // How long a season lasted, both its first and last days included: "4 days", "2.6 months".
-    // The same as formatSeasonDuration() in server/src/game_data.hpp.
+    // The same as formatSeasonDuration() in server/src/game_data.hpp, in the language of the page.
     function formatSeasonDuration(startSec, endSec) {
       const days = Math.max(0, Math.floor(endSec / SEC_PER_DAY) - Math.floor(startSec / SEC_PER_DAY)) + 1;
-      if (days < DAYS_PER_MONTH) return `${days} ${days === 1 ? "day" : "days"}`;
+      if (days < DAYS_PER_MONTH) {
+        return `${days} ${L(days === 1 ? "day" : "days", plural(days, "день", "дні", "днів"),
+          plural(days, "день", "дня", "дней"))}`;
+      }
       const tenths = Math.round((days / DAYS_PER_MONTH) * 10);
-      if (tenths % 10 === 0) return `${tenths / 10} ${tenths === 10 ? "month" : "months"}`;
-      return `${(tenths / 10).toFixed(1)} months`;
+      if (tenths % 10 === 0) {
+        const months = tenths / 10;
+        return `${months} ${L(months === 1 ? "month" : "months", plural(months, "місяць", "місяці", "місяців"),
+          plural(months, "месяц", "месяца", "месяцев"))}`;
+      }
+      return `${(tenths / 10).toFixed(1)} ${L("months", "місяця", "месяца")}`;
     }
 
     function localNowSec() {
@@ -1450,7 +1596,10 @@
     function seasonRangeParts(season) {
       if (!season || !season.started) return [];
       const started = formatSeasonDate(season.started);
-      if (season.current) return [`since ${started}`, `(${formatSeasonDuration(season.started, localNowSec())})`];
+      if (season.current) {
+        return [L(`since ${started}`, `з ${started}`, `с ${started}`),
+          `(${formatSeasonDuration(season.started, localNowSec())})`];
+      }
       const lastGame = season.ended || season.started;
       const ended = formatSeasonDate(lastGame);
       const duration = `(${formatSeasonDuration(season.started, lastGame)})`;
@@ -1470,8 +1619,17 @@
     };
     const emblemSvg = shape => `<svg class="emblem" viewBox="0 0 24 24" aria-hidden="true"><path d="${EMBLEM_PATHS[shape]}"/></svg>`;
     const LEAGUE_NAMES = {
-      bronze: "Bronze", silver: "Silver", gold: "Gold", platinum: "Platinum", diamond: "Diamond", champion: "Champion",
+      bronze: ["Bronze", "Бронза", "Бронза"],
+      silver: ["Silver", "Срібло", "Серебро"],
+      gold: ["Gold", "Золото", "Золото"],
+      platinum: ["Platinum", "Платина", "Платина"],
+      diamond: ["Diamond", "Діамант", "Алмаз"],
+      champion: ["Champion", "Чемпіон", "Чемпион"],
     };
+
+    function leagueName(league) {
+      return Object.hasOwn(LEAGUE_NAMES, league) ? L(...LEAGUE_NAMES[league]) : "";
+    }
 
     // The badge of the game: the league of the latest finished season the player was ranked in (a shield, a gem for
     // Diamond, a crown for Champion) and a crown with the number of the seasons they won. Nothing when the player
@@ -1481,14 +1639,25 @@
       if (!Object.hasOwn(LEAGUE_NAMES, league)) return "";
       const titles = Math.max(0, Number(user?.champion_titles) || 0);
       const awards = (Array.isArray(user?.awards) ? user.awards : [])
-        .map(a => `Season ${Number(a.season)}: ${LEAGUE_NAMES[a.league] || ""}, ${Number(a.place)} of ${Number(a.ranked)}`)
+        .map(a => {
+          const season = Number(a.season);
+          const name = leagueName(String(a.league || ""));
+          const place = Number(a.place);
+          const ranked = Number(a.ranked);
+          return L(`Season ${season}: ${name}, ${place} of ${ranked}`, `Сезон ${season}: ${name}, ${place} з ${ranked}`,
+            `Сезон ${season}: ${name}, ${place} из ${ranked}`);
+        })
         .join("\n");
       const emblem = emblemSvg(league === "champion" ? "crown" : league === "diamond" ? "gem" : "shield");
       const crown = league !== "champion" && titles > 0 ? emblemSvg("crown") : "";
       const count = titles > 1 ? `<span>×${titles}</span>` : "";
       const extra = crown || count ? `<span class="titles">${crown}${count}</span>` : "";
-      const label = `${LEAGUE_NAMES[league]}${titles > 0 ? `, champion ×${titles}` : ""}`;
+      const label = `${leagueName(league)}${titles > 0 ? `, ${L("champion", "чемпіон", "чемпион")} ×${titles}` : ""}`;
       return `<span class="league league-${league}" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${emblem}${extra}</span>`;
+    }
+
+    function MMR() {
+      return L("MMR", "Рейтинг", "Рейтинг");
     }
 
     function normalizeContract(contract) {
@@ -1523,7 +1692,7 @@
     }
 
     function bidHtml(text) {
-      const normalized = normalizeContract(text);
+      const normalized = localizeBid(normalizeContract(text));
       const safe = esc(normalized);
       return safe
         .replaceAll("♥", `<span class="suit-red">♥</span>`)
@@ -1762,6 +1931,10 @@
       });
     }
 
+    function noDealDataText(game) {
+      return L(`No deal data for game ${game}.`, `Про роздачі гри ${game} даних немає.`, `О раздачах игры ${game} данных нет.`);
+    }
+
     async function loadSelectedGameDetails() {
       if (state.selectedGameId === null) {
         state.gameDetails = null;
@@ -1771,13 +1944,13 @@
       try {
         state.gameDetails = await api(`api/games/${state.selectedGameId}`);
         if (!Array.isArray(state.gameDetails?.deals) || state.gameDetails.deals.length === 0) {
-          state.gameDetailsMessage = `No deal data for game ${state.selectedGameDisplayId ?? state.selectedGameId}.`;
+          state.gameDetailsMessage = noDealDataText(state.selectedGameDisplayId ?? state.selectedGameId);
         } else {
           state.gameDetailsMessage = "";
         }
       } catch (_) {
         state.gameDetails = null;
-        state.gameDetailsMessage = `No deal data for game ${state.selectedGameDisplayId ?? state.selectedGameId}.`;
+        state.gameDetailsMessage = noDealDataText(state.selectedGameDisplayId ?? state.selectedGameId);
       }
     }
 
@@ -2067,7 +2240,8 @@
         };
       } catch (err) {
         if (state.selectedUserId === userIdAtRequestStart) {
-          state.handStatsError = String(err?.message || err || "Failed to load hand stats.");
+          state.handStatsError = String(err?.message || err || L("Failed to load hand stats.", "Не вдалося завантажити статистику роздач.",
+            "Не удалось загрузить статистику раздач."));
         }
       } finally {
         state.handStatsCacheKey = cacheKey;
@@ -2076,9 +2250,10 @@
       }
     }
 
-    // The analysis describes the selected season only, so every season has its own.
+    // The analysis describes the selected season only, so every season has its own, and it is in the language of the
+    // page.
     function analysisKeyFor(userId) {
-      return `${seasonKey()}:${userId}`;
+      return `${seasonKey()}:${userId}:${lang}`;
     }
 
     async function generatePlayerAnalysis() {
@@ -2140,6 +2315,7 @@
           body: JSON.stringify({
             player_id: userId,
             season,
+            language: lang,
             player_name: user?.player_name || userId,
             stats: stripStats(state.handStats),
             gameTotals: stripTotals(buildTotals(state.games)),
@@ -2155,7 +2331,8 @@
         state.analysisByUser[analysisKey] = String(data?.text || "").trim();
       } catch (err) {
         state.analysisErrorFor = analysisKey;
-        state.analysisError = String(err?.message || err || "Failed to generate analysis.");
+        state.analysisError = String(err?.message || err || L("Failed to generate analysis.", "Не вдалося підготувати розбір.",
+          "Не удалось подготовить разбор."));
       } finally {
         if (state.analysisLoadingFor === analysisKey) state.analysisLoadingFor = null;
         renderMain();
@@ -2186,14 +2363,15 @@
       const visible = !state.signedOut && (hasSeveralSeasons() || showPractice);
       selectEl.hidden = !visible;
       // Rebuild the options only when the seasons change: a rebuild closes an open dropdown.
-      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",") + (showPractice ? "+p" : "");
+      const signature = state.seasons.map(s => `${s.id}:${s.current ? 1 : 0}`).join(",") + (showPractice ? "+p" : "")
+        + `:${lang}`;
       if (signature !== seasonSelectSignature) {
         seasonSelectSignature = signature;
         const newestFirst = [...state.seasons].reverse();
         selectEl.innerHTML = newestFirst.map(s =>
-          `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">Season ${Number(s.id)}</option>`
-        ).join("") + `<option value="${ALL_SEASONS}">All seasons</option>`
-          + (showPractice ? `<option value="${PRACTICE}">Practice</option>` : "");
+          `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">${L("Season", "Сезон", "Сезон")} ${Number(s.id)}</option>`
+        ).join("") + `<option value="${ALL_SEASONS}">${L("All seasons", "Усі сезони", "Все сезоны")}</option>`
+          + (showPractice ? `<option value="${PRACTICE}">${L("Practice", "Тренування", "Тренировка")}</option>` : "");
       }
       selectEl.value = String(state.selectedSeason);
       const rangeParts = visible ? seasonRangeParts(selectedSeasonInfo()) : [];
@@ -2349,13 +2527,13 @@
       const compareToggle = document.getElementById("compare-toggle");
       if (compareToggle) {
         compareToggle.classList.toggle("is-active", state.comparisonMode);
-        compareToggle.textContent = "Overview";
+        compareToggle.textContent = L("Overview", "Огляд", "Обзор");
       }
       // The hovered element is about to be replaced and will never report that the mouse left it
       if (usersEl.querySelector("[data-tip]:hover")) hideStatTooltip();
       const users = visibleUsers();
       if (users.length === 0 && state.hideZeroGameUsers && state.users.length > 0) {
-        usersEl.innerHTML = `<div class="empty">No players with games.</div>`;
+        usersEl.innerHTML = `<div class="empty">${L("No players with games.", "Ніхто ще не грав.", "Никто ещё не играл.")}</div>`;
         return;
       }
       usersEl.innerHTML = users.map(u => {
@@ -2364,14 +2542,14 @@
           return `
           <div class="list-item" data-user-id="${esc(u.player_id)}">
             <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
-            <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
+            <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
           </div>
           `;
         }
         return `
         <div class="list-item ${u.player_id === state.selectedUserId ? "active" : ""}" data-user-id="${esc(u.player_id)}">
           <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
-          <div class="meta">MMR: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
+          <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
         </div>
         `;
       }).join("");
@@ -2509,7 +2687,9 @@
       const desc = [...asc].reverse();
       return desc.map((g, idx) => {
         const mmr = Number(g.mmr || 0);
-        const resultLabel = mmr === 0 ? "Draw" : (mmr > 0 ? "Win" : "Lost");
+        const resultLabel = mmr === 0
+          ? L("Draw", "Нічия", "Ничья")
+          : (mmr > 0 ? L("Win", "Перемога", "Победа") : L("Lost", "Поразка", "Поражение"));
         const sign = mmr > 0 ? "+" : "";
         const result = `${resultLabel} (${sign}${mmr})`;
         const mmrTotal = Number(mmrDiffById.get(g.id) || 0);
@@ -2531,7 +2711,11 @@
           dump: Number(g.dump || 0),
           whists: Number(g.whists || 0),
           dpw: `${g.dump}/${g.pool}/${g.whists}`,
-          gameType: g.game_type === "RANKED_GAME" ? "Ranked" : g.game_type === "PRACTICE_GAME" ? "Practice" : "Unknown",
+          gameType: g.game_type === "RANKED_GAME"
+            ? L("Ranked", "Рейтингова", "Рейтинговая")
+            : g.game_type === "PRACTICE_GAME"
+              ? L("Practice", "Тренувальна", "Тренировочная")
+              : L("Unknown", "Невідома", "Неизвестная"),
         };
       });
     }
@@ -2962,7 +3146,8 @@
       }
       statTooltipEl?.classList.remove("score-good", "score-bad", "score-mid");
       statTooltipEl?.classList.add(scoreClass(String(Math.round(hoveredValue))));
-      showStatTooltip(`${Math.round(hoveredValue)} MMR`, e);
+      showStatTooltip(L(`${Math.round(hoveredValue)} MMR`, `Рейтинг: ${Math.round(hoveredValue)}`,
+        `Рейтинг: ${Math.round(hoveredValue)}`), e);
     }
 
     function hideTrendTooltip(e) {
@@ -3011,7 +3196,7 @@
       if (filterKey === "hands") {
         return `${total} • <span class="score-good">${positive}</span> • <span class="score-bad">${negative}</span>`;
       }
-      return `${total} • <span class="score-good">${positive}</span> • <span class="score-bad">${negative}</span> • <span class="${scoreClass(formatSignedInteger(totalMmr))}">${formatSignedInteger(totalMmr)}</span><span class="mmr-suffix"> MMR</span>`;
+      return `${total} • <span class="score-good">${positive}</span> • <span class="score-bad">${negative}</span> • <span class="${scoreClass(formatSignedInteger(totalMmr))}">${formatSignedInteger(totalMmr)}</span><span class="mmr-suffix"> ${L("MMR", "рейтингу", "рейтинга")}</span>`;
     }
 
     function comparisonKey(ids) {
@@ -3071,11 +3256,130 @@
         state.comparisonData = { byUser, userIds: [...ids] };
         state.comparisonCacheKey = cacheKey;
       } catch (err) {
-        state.comparisonError = String(err?.message || err || "Failed to load group view.");
+        state.comparisonError = String(err?.message || err || L("Failed to load group view.", "Не вдалося завантажити огляд.",
+          "Не удалось загрузить обзор."));
       } finally {
         state.comparisonLoading = false;
         if (state.comparisonMode) renderMain();
       }
+    }
+
+    // The tooltips of the statistics, in the player's page and in the overview
+    function statTips() {
+      const random = value => L(
+        `In a uniformly random deal, the expected value is ${value}.`,
+        `При випадковій здачі — у середньому ${value}.`,
+        `При случайной сдаче — в среднем ${value}.`);
+      return {
+        split: L("Total deals • positive • negative • total MMR.", "Роздач усього • у плюс • у мінус • підсумок за рейтингом.",
+          "Раздач всего • в плюс • в минус • итог по рейтингу."),
+        profit: L("Profitability rate: positive MMR divided by absolute MMR.",
+          "Прибутковість: яку частку всього виграного й програного рейтингу становить виграний.",
+          "Прибыльность: какую долю всего выигранного и проигранного рейтинга составляет выигранный."),
+        profitArrow: L("↑ - profitability rate for those deals: positive MMR divided by absolute MMR.",
+          "↑ — прибутковість цих роздач: яку частку всього виграного й програного рейтингу становить виграний.",
+          "↑ — прибыльность этих раздач: какую долю всего выигранного и проигранного рейтинга составляет выигранный."),
+        games: L("Total number of games.", "Скільки зіграно ігор.", "Сколько сыграно игр."),
+        hands: L("Number of hands played, excluding deals sitting out.",
+          "Скільки роздач зіграв гравець (не рахуючи тих, де він був без карт).",
+          "Сколько раздач сыграл игрок (не считая тех, где он был без карт)."),
+        mmr: L("Net MMR change.", "На скільки змінився рейтинг.", "На сколько изменился рейтинг."),
+        dpw: L("Total dump/pool/whist across all games.", "Гора, пуля й вісти за всі ігри.", "Гора, пуля и висты за все игры."),
+        totalDuration: L("Combined duration of all games.", "Скільки часу тривали всі ігри разом.",
+          "Сколько времени заняли все игры вместе."),
+        avgDuration: L("Average duration per game.", "Скільки в середньому триває гра.", "Сколько в среднем длится игра."),
+        deals: L("Total deals, including sitting out • positive • negative • total MMR.",
+          "Роздач усього, разом із тими, де гравець був без карт • у плюс • у мінус • підсумок за рейтингом.",
+          "Раздач всего, включая те, где игрок был без карт • в плюс • в минус • итог по рейтингу."),
+        pass: L("Percentage of deals passed.", "Як часто гравець пасує.",
+          "Как часто игрок пасует."),
+        whist: L("Percentage of deals played as whist/half-whist.", "Як часто гравець вістує або бере піввіста.",
+          "Как часто игрок вистует или берёт полвиста."),
+        declarer: L("Percentage of deals played as declarer.", "Як часто гравець розігрує гру.",
+          "Как часто игрок разыгрывает игру."),
+        allPass: L("Percentage of deals where all players passed.", "Як часто всі пасують і грають розпаси.",
+          "Как часто все пасуют и играют распасы."),
+        allPassZero: L("Percentage of All Pass deals played with 0 tricks.", "Як часто гравець не бере на розпасах жодної взятки.",
+          "Как часто игрок не берёт на распасах ни одной взятки."),
+        miser: L("Percentage of deals played as misère.", "Як часто гравець грає мізер.",
+          "Как часто игрок играет мизер."),
+        declaredLevels: L("Number of deals declared as a 6/7/8/9/10 game.",
+          "Скільки разів гравець грав на 6, 7, 8, 9 і 10 взяток.",
+          "Сколько раз игрок играл на 6, 7, 8, 9 и 10 взяток."),
+        levelPct: level => L(`Percentage of deals played by this player as a ${level} game declarer.`,
+          `Як часто гравець грає на ${level} взяток.`,
+          `Как часто игрок играет на ${level} взяток.`),
+        akq: L("Percentage of hands with at least one suited AKQ combination (e.g., A♠ K♠ Q♠).",
+          "Як часто приходять туз, король і дама однієї масті (наприклад, Т♠ К♠ Д♠).",
+          "Как часто приходят туз, король и дама одной масти (например, Т♠ К♠ Д♠).") + "\n" + random("9.54%"),
+        akqj: L("Percentage of hands with at least one suited AKQJ combination (e.g., A♠ K♠ Q♠ J♠).",
+          "Як часто приходять туз, король, дама й валет однієї масті (наприклад, Т♠ К♠ Д♠ В♠).",
+          "Как часто приходят туз, король, дама и валет одной масти (например, Т♠ К♠ Д♠ В♠).") + "\n" + random("2.33%"),
+        aces3: L("Percentage of hands with three or more aces (e.g., A♠ A♦ A♣).",
+          "Як часто приходять три або чотири тузи (наприклад, Т♠ Т♦ Т♣).",
+          "Как часто приходят три или четыре туза (например, Т♠ Т♦ Т♣).") + "\n" + random("7.93%"),
+        avgCp: L("Average Card Points\n(7=1, 8=2, 9=3, 10=4, J=5, Q=6, K=7, A=8).",
+          "Середня сила карт в очках\n(7=1, 8=2, 9=3, 10=4, В=5, Д=6, К=7, Т=8).",
+          "Средняя сила карт в очках\n(7=1, 8=2, 9=3, 10=4, В=5, Д=6, К=7, Т=8).") + "\n" + random("45"),
+        avgHcp: L("Average High Card Points\n(7-10=0, J=1, Q=2, K=3, A=4).",
+          "Середня сила старших карт в очках\n(7–10=0, В=1, Д=2, К=3, Т=4).",
+          "Средняя сила старших карт в очках\n(7–10=0, В=1, Д=2, К=3, Т=4).") + "\n" + random("12.5"),
+        avgTalonHcp: L("Average Talon High Card Points\n(7-10=0, J=1, Q=2, K=3, A=4).",
+          "Середня сила старших карт прикупу в очках\n(7–10=0, В=1, Д=2, К=3, Т=4).",
+          "Средняя сила старших карт прикупа в очках\n(7–10=0, В=1, Д=2, К=3, Т=4).") + "\n" + random("2.5"),
+      };
+    }
+
+    // The names of the statistics that the player's page and the overview share
+    function statLabels() {
+      return {
+        games: L("Games", "Ігри", "Игры"),
+        profitability: L("Profitability", "Прибутковість", "Прибыльность"),
+        dpw: L("D/P/W", "Г/П/В", "Г/П/В"),
+        totalDuration: L("Total Dur.", "Усього часу", "Всего времени"),
+        avgDuration: L("Avg Dur.", "Сер. тривалість", "Ср. длительность"),
+        avgCp: L("Avg CP", "Сер. сила карт", "Ср. сила карт"),
+        avgHcp: L("Avg HCP", "Сер. сила старших", "Ср. сила старших"),
+        avgTalonHcp: L("Avg Talon HCP", "Сер. сила прикупу", "Ср. сила прикупа"),
+      };
+    }
+
+    // The headers of the columns of the tables of games and deals
+    function columnHeaders() {
+      return {
+        game: L("GAME", "ГРА", "ИГРА"),
+        deal: L("DEAL", "РОЗДАЧА", "РАЗДАЧА"),
+        contract: L("CONTRACT", "КОНТРАКТ", "КОНТРАКТ"),
+        decision: L("DECISION", "РІШЕННЯ", "РЕШЕНИЕ"),
+        tricks: L("TRICKS", "ВЗЯТКИ", "ВЗЯТКИ"),
+        dpw: L("D/P/W", "Г/П/В", "Г/П/В"),
+        mmr: L("MMR", "РЕЙТИНГ", "РЕЙТИНГ"),
+        talon: L("TALON", "ПРИКУП", "ПРИКУП"),
+        cards: L("CARDS", "КАРТИ", "КАРТЫ"),
+        date: L("DATE", "ДАТА", "ДАТА"),
+        time: L("TIME", "ЧАС", "ВРЕМЯ"),
+        duration: L("DURATION", "ТРИВАЛІСТЬ", "ДЛИТЕЛЬНОСТЬ"),
+        result: L("RESULT", "РЕЗУЛЬТАТ", "РЕЗУЛЬТАТ"),
+        type: L("TYPE", "ТИП", "ТИП"),
+        name: L("NAME", "ГРАВЕЦЬ", "ИГРОК"),
+      };
+    }
+
+    // The title of the deals of a statistic, shown when it is clicked
+    function handFilterTitle(filter) {
+      const titles = {
+        hands: ["Hands", "Усі роздачі", "Все раздачи"],
+        akq: ["AKQ Suited Deals", "Роздачі з ТКД однієї масті", "Раздачи с ТКД одной масти"],
+        akqj: ["AKQJ Suited Deals", "Роздачі з ТКДВ однієї масті", "Раздачи с ТКДВ одной масти"],
+        aces3: ["3+ Aces Deals", "Роздачі з трьома тузами й більше", "Раздачи с тремя тузами и больше"],
+        miser: ["Misère Deals", "Мізери", "Мизеры"],
+        declarer: ["Declarer Deals", "Роздачі, де гравець розігрував", "Раздачи, где игрок разыгрывал"],
+        pass: ["Pass Deals", "Роздачі, де гравець пасував", "Раздачи, где игрок пасовал"],
+        passing: ["All Pass Deals", "Розпаси", "Распасы"],
+        passingZero: ["All Pass 0 Tricks Deals", "Розпаси без взяток", "Распасы без взяток"],
+        whist: ["Whist Deals", "Роздачі, де гравець вістував", "Раздачи, где игрок вистовал"],
+      };
+      return L(...(titles[filter] || titles.whist));
     }
 
     function comparisonRowDefs() {
@@ -3091,91 +3395,106 @@
         const mmr = Number(c.mmrSum || 0);
         return `${c.count} • <span class="score-good">${c.positive}</span> • <span class="score-bad">${c.negative}</span> • <span class="${scoreClass(String(mmr))}">${signed(mmr)}</span>`;
       };
-      const splitTip = "Total deals • positive • negative • total MMR.";
-      const profitTip = "Profitability rate: positive MMR divided by absolute MMR.";
-      const passFamilyTip = "Percentage of deals passed.";
-      const whistFamilyTip = "Percentage of deals played as whist/half-whist.";
-      const declarerFamilyTip = "Percentage of deals played as declarer.";
-      const allPassFamilyTip = "Percentage of deals where all players passed.";
-      const miserFamilyTip = "Percentage of deals played as misère.\n↑ - profitability rate for those deals: positive MMR divided by absolute MMR.";
-      const declaredRows = [6, 7, 8, 9, 10].flatMap(level => [
-        {
-          label: `${level} Game %`,
-          tip: `Percentage of deals played by this player as a ${level} game declarer.`,
-          text: d => esc(d.stats[`declared${level}Pct`]),
-        },
-        {
-          label: `${level} Game Profit.`,
-          tip: profitTip,
-          value: d => pctNum(d.stats[`declared${level}MadePct`]),
-          text: d => pctCell(d.stats[`declared${level}MadePct`]),
-          better: "higher",
-        },
-        {
-          label: `${level} Game Deals`,
-          tip: splitTip,
-          text: d => splitCell(d.stats[`declared${level}Category`]),
-        },
-      ]);
+      const tips = statTips();
+      const labels = statLabels();
+      const splitTip = tips.split;
+      const profitTip = tips.profit;
+      // "Pass %", "Pass Profit.", "Pass Deals" of a family of decisions
+      const family = (name, kind) => kind === "pct"
+        ? L(`${name[0]} %`, `${name[1]}: як часто`, `${name[2]}: как часто`)
+        : kind === "profit"
+          ? L(`${name[0]} Profit.`, `${name[1]}: прибутковість`, `${name[2]}: прибыльность`)
+          : L(`${name[0]} Deals`, `${name[1]}: роздачі`, `${name[2]}: раздачи`);
+      const PASS = ["Pass", "Пас", "Пас"];
+      const WHIST = ["Whist", "Віст", "Вист"];
+      const DECLARER = ["Declarer", "Розіграш", "Розыгрыш"];
+      const ALL_PASS = ["All Pass", "Розпаси", "Распасы"];
+      const ALL_PASS_ZERO = ["All Pass 0 Tricks", "Розпаси без взяток", "Распасы без взяток"];
+      const MISER = ["Misère", "Мізер", "Мизер"];
+      const AKQ = ["AKQ Suited", "ТКД однієї масті", "ТКД одной масти"];
+      const AKQJ = ["AKQJ Suited", "ТКДВ однієї масті", "ТКДВ одной масти"];
+      const ACES3 = ["3+ Aces", "3+ тузи", "3+ туза"];
+      const declaredRows = [6, 7, 8, 9, 10].flatMap(level => {
+        const game = [`${level} Game`, `Гра на ${level}`, `Игра на ${level}`];
+        return [
+          {
+            label: family(game, "pct"),
+            tip: tips.levelPct(level),
+            text: d => esc(d.stats[`declared${level}Pct`]),
+          },
+          {
+            label: family(game, "profit"),
+            tip: profitTip,
+            value: d => pctNum(d.stats[`declared${level}MadePct`]),
+            text: d => pctCell(d.stats[`declared${level}MadePct`]),
+            better: "higher",
+          },
+          {
+            label: family(game, "deals"),
+            tip: splitTip,
+            text: d => splitCell(d.stats[`declared${level}Category`]),
+          },
+        ];
+      });
       return [
-        { section: "Games" },
-        { label: "Games", tip: "Total number of games.", value: d => d.totals.totalGames, text: d => String(d.totals.totalGames), better: "higher" },
-        { label: "Total MMR", tip: "Net MMR change.", value: d => d.totals.totalMmr, text: d => mmrCell(d.totals.totalMmr), better: "higher" },
-        { label: "Profitability", tip: profitTip, value: d => pctNum(d.totals.profitabilityRate), text: d => pctCell(d.totals.profitabilityRate), better: "higher" },
-        { label: "D/P/W", tip: "Total dump/pool/whist across all games.", text: d => `${d.totals.totalDump}/${d.totals.totalPool}/${d.totals.totalWhists}` },
-        { label: "Total Dur.", tip: "Combined duration of all games.", text: d => esc(d.totals.totalDuration) },
-        { label: "Avg Dur.", tip: "Average duration per game.", text: d => esc(d.totals.avgDuration) },
-        { section: "Deals" },
-        { label: "Deals", tip: "Total deals, including sitting out • positive • negative • total MMR.", value: d => d.stats.dealsCount, text: d => `${d.stats.dealsCount} • <span class="score-good">${d.stats.dealsPositive}</span> • <span class="score-bad">${d.stats.dealsNegative}</span> • ${mmrCell(d.stats.dealsMmrSum)}`, better: "higher" },
-        { section: "Decisions" },
-        { label: "Pass %", tip: passFamilyTip, text: d => esc(d.stats.passRatePct) },
-        { label: "Pass Profit.", tip: profitTip, value: d => pctNum(d.stats.passMadePct), text: d => pctCell(d.stats.passMadePct), better: "higher" },
-        { label: "Pass Deals", tip: splitTip, text: d => splitCell(d.stats.passCategory) },
-        { label: "Whist %", tip: whistFamilyTip, text: d => esc(d.stats.whistRatePct) },
-        { label: "Whist Profit.", tip: profitTip, value: d => pctNum(d.stats.whistMadePct), text: d => pctCell(d.stats.whistMadePct), better: "higher" },
-        { label: "Whist Deals", tip: splitTip, text: d => splitCell(d.stats.whistCategory) },
-        { label: "Declarer %", tip: declarerFamilyTip, text: d => esc(d.stats.declarerPct) },
-        { label: "Declarer Profit.", tip: profitTip, value: d => pctNum(d.stats.declarerMadePct), text: d => pctCell(d.stats.declarerMadePct), better: "higher" },
-        { label: "Declarer Deals", tip: splitTip, text: d => splitCell(d.stats.declarerCategory) },
-        { label: "All Pass %", tip: allPassFamilyTip, text: d => esc(d.stats.passingRatePct) },
-        { label: "All Pass Profit.", tip: profitTip, value: d => pctNum(d.stats.passingMadePct), text: d => pctCell(d.stats.passingMadePct), better: "higher" },
-        { label: "All Pass Deals", tip: splitTip, text: d => splitCell(d.stats.passingCategory) },
-        { label: "All Pass 0 Tricks %", tip: "Percentage of All Pass deals played with 0 tricks.", text: d => esc(d.stats.passingZeroTricksPct) },
-        { label: "All Pass 0 Tricks Deals", tip: splitTip, text: d => splitCell(d.stats.passingZeroCategory) },
+        { section: L("Games", "Ігри", "Игры") },
+        { label: labels.games, tip: tips.games, value: d => d.totals.totalGames, text: d => String(d.totals.totalGames), better: "higher" },
+        { label: L("Total MMR", "Рейтинг", "Рейтинг"), tip: tips.mmr, value: d => d.totals.totalMmr, text: d => mmrCell(d.totals.totalMmr), better: "higher" },
+        { label: labels.profitability, tip: profitTip, value: d => pctNum(d.totals.profitabilityRate), text: d => pctCell(d.totals.profitabilityRate), better: "higher" },
+        { label: labels.dpw, tip: tips.dpw, text: d => `${d.totals.totalDump}/${d.totals.totalPool}/${d.totals.totalWhists}` },
+        { label: labels.totalDuration, tip: tips.totalDuration, text: d => esc(d.totals.totalDuration) },
+        { label: labels.avgDuration, tip: tips.avgDuration, text: d => esc(d.totals.avgDuration) },
+        { section: L("Deals", "Роздачі", "Раздачи") },
+        { label: L("Deals", "Роздачі", "Раздачи"), tip: tips.deals, value: d => d.stats.dealsCount, text: d => `${d.stats.dealsCount} • <span class="score-good">${d.stats.dealsPositive}</span> • <span class="score-bad">${d.stats.dealsNegative}</span> • ${mmrCell(d.stats.dealsMmrSum)}`, better: "higher" },
+        { section: L("Decisions", "Рішення", "Решения") },
+        { label: family(PASS, "pct"), tip: tips.pass, text: d => esc(d.stats.passRatePct) },
+        { label: family(PASS, "profit"), tip: profitTip, value: d => pctNum(d.stats.passMadePct), text: d => pctCell(d.stats.passMadePct), better: "higher" },
+        { label: family(PASS, "deals"), tip: splitTip, text: d => splitCell(d.stats.passCategory) },
+        { label: family(WHIST, "pct"), tip: tips.whist, text: d => esc(d.stats.whistRatePct) },
+        { label: family(WHIST, "profit"), tip: profitTip, value: d => pctNum(d.stats.whistMadePct), text: d => pctCell(d.stats.whistMadePct), better: "higher" },
+        { label: family(WHIST, "deals"), tip: splitTip, text: d => splitCell(d.stats.whistCategory) },
+        { label: family(DECLARER, "pct"), tip: tips.declarer, text: d => esc(d.stats.declarerPct) },
+        { label: family(DECLARER, "profit"), tip: profitTip, value: d => pctNum(d.stats.declarerMadePct), text: d => pctCell(d.stats.declarerMadePct), better: "higher" },
+        { label: family(DECLARER, "deals"), tip: splitTip, text: d => splitCell(d.stats.declarerCategory) },
+        { label: family(ALL_PASS, "pct"), tip: tips.allPass, text: d => esc(d.stats.passingRatePct) },
+        { label: family(ALL_PASS, "profit"), tip: profitTip, value: d => pctNum(d.stats.passingMadePct), text: d => pctCell(d.stats.passingMadePct), better: "higher" },
+        { label: family(ALL_PASS, "deals"), tip: splitTip, text: d => splitCell(d.stats.passingCategory) },
+        { label: family(ALL_PASS_ZERO, "pct"), tip: tips.allPassZero, text: d => esc(d.stats.passingZeroTricksPct) },
+        { label: family(ALL_PASS_ZERO, "deals"), tip: splitTip, text: d => splitCell(d.stats.passingZeroCategory) },
         ...declaredRows,
-        { label: "Misère %", tip: "Percentage of deals played as misère.", text: d => esc(d.stats.miserPct) },
-        { label: "Misère Profit.", tip: profitTip, value: d => pctNum(d.stats.miserMadePct), text: d => pctCell(d.stats.miserMadePct), better: "higher" },
-        { label: "Misère Deals", tip: splitTip, text: d => splitCell(d.stats.miserCategory) },
-        { section: "Hands" },
-        { label: "AKQ Suited %", tip: "Percentage of hands with at least one suited AKQ combination (e.g., A♠ K♠ Q♠).\nIn a uniformly random deal, the expected value is 9.54%.", text: d => {
+        { label: family(MISER, "pct"), tip: tips.miser, text: d => esc(d.stats.miserPct) },
+        { label: family(MISER, "profit"), tip: profitTip, value: d => pctNum(d.stats.miserMadePct), text: d => pctCell(d.stats.miserMadePct), better: "higher" },
+        { label: family(MISER, "deals"), tip: splitTip, text: d => splitCell(d.stats.miserCategory) },
+        { section: L("Hands", "Карти на руках", "Карты на руках") },
+        { label: family(AKQ, "pct"), tip: tips.akq, text: d => {
           const v = pctNum(d.stats.suitedAKQPct);
           const delta = formatSignedPpDelta(v - 9.5385);
           return `${esc(d.stats.suitedAKQPct)} <span class="${scoreClass(delta)}">${delta}</span>`;
         } },
-        { label: "AKQ Suited Deals", tip: splitTip, text: d => splitCell(d.stats.suitedAKQCategory) },
-        { label: "AKQJ Suited %", tip: "Percentage of hands with at least one suited AKQJ combination (e.g., A♠ K♠ Q♠ J♠).\nIn a uniformly random deal, the expected value is 2.33%.", text: d => {
+        { label: family(AKQ, "deals"), tip: splitTip, text: d => splitCell(d.stats.suitedAKQCategory) },
+        { label: family(AKQJ, "pct"), tip: tips.akqj, text: d => {
           const v = pctNum(d.stats.suitedAKQJPct);
           const delta = formatSignedPpDelta(v - 2.3334);
           return `${esc(d.stats.suitedAKQJPct)} <span class="${scoreClass(delta)}">${delta}</span>`;
         } },
-        { label: "AKQJ Suited Deals", tip: splitTip, text: d => splitCell(d.stats.suitedAKQJCategory) },
-        { label: "3+ Aces %", tip: "Percentage of hands with three or more aces (e.g., A♠ A♦ A♣).\nIn a uniformly random deal, the expected value is 7.93%.", text: d => {
+        { label: family(AKQJ, "deals"), tip: splitTip, text: d => splitCell(d.stats.suitedAKQJCategory) },
+        { label: family(ACES3, "pct"), tip: tips.aces3, text: d => {
           const v = pctNum(d.stats.threePlusAcesPct);
           const delta = formatSignedPpDelta(v - 7.9255);
           return `${esc(d.stats.threePlusAcesPct)} <span class="${scoreClass(delta)}">${delta}</span>`;
         } },
-        { label: "3+ Aces Deals", tip: splitTip, text: d => splitCell(d.stats.threePlusAcesCategory) },
-        { label: "Avg CP", tip: "Average Card Points\n(7=1, 8=2, 9=3, 10=4, J=5, Q=6, K=7, A=8).\nIn a uniformly random deal, the expected value is 45.", value: d => d.stats.avgCardPoints, text: d => {
+        { label: family(ACES3, "deals"), tip: splitTip, text: d => splitCell(d.stats.threePlusAcesCategory) },
+        { label: labels.avgCp, tip: tips.avgCp, value: d => d.stats.avgCardPoints, text: d => {
           const v = d.stats.avgCardPoints;
           const delta = formatSignedDelta(v - 45);
           return `${v.toFixed(2)} <span class="${scoreClass(delta)}">${delta}</span>`;
         } },
-        { label: "Avg HCP", tip: "Average High Card Points\n(7-10=0, J=1, Q=2, K=3, A=4).\nIn a uniformly random deal, the expected value is 12.5.", value: d => d.stats.avgHcp, text: d => {
+        { label: labels.avgHcp, tip: tips.avgHcp, value: d => d.stats.avgHcp, text: d => {
           const v = d.stats.avgHcp;
           const delta = formatSignedDelta(v - 12.5);
           return `${v.toFixed(2)} <span class="${scoreClass(delta)}">${delta}</span>`;
         } },
-        { label: "Avg Talon HCP", tip: "Average Talon High Card Points\n(7-10=0, J=1, Q=2, K=3, A=4).\nIn a uniformly random deal, the expected value is 2.5.", value: d => d.stats.avgDeclarerTalonHcp, text: d => {
+        { label: labels.avgTalonHcp, tip: tips.avgTalonHcp, value: d => d.stats.avgDeclarerTalonHcp, text: d => {
           const v = d.stats.avgDeclarerTalonHcp;
           const delta = formatSignedDelta(v - 2.5);
           return `${v.toFixed(2)} <span class="${scoreClass(delta)}">${delta}</span>`;
@@ -3183,13 +3502,18 @@
       ];
     }
 
+    function exitOverviewText() {
+      return L("Exit overview", "Закрити огляд", "Закрыть обзор");
+    }
+
     function renderComparisonView(content) {
       const ids = visibleUsers().map(u => u.player_id);
       if (ids.length < 2) {
         content.innerHTML = `
           <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
-            <div class="compare-empty compare-empty-inline">At least 2 players are needed to show the overview.</div>
+            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
+            <div class="compare-empty compare-empty-inline">${L("At least 2 players are needed to show the overview.",
+              "Для огляду потрібно хоча б 2 гравці.", "Для обзора нужно хотя бы 2 игрока.")}</div>
           </div>
         `;
         wireComparisonHandlers(content);
@@ -3198,8 +3522,9 @@
       if (state.comparisonLoading && !state.comparisonData) {
         content.innerHTML = `
           <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
-            <div class="compare-empty compare-empty-inline">Loading group view...</div>
+            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
+            <div class="compare-empty compare-empty-inline">${L("Loading group view...", "Завантаження огляду...",
+              "Загрузка обзора...")}</div>
           </div>
         `;
         wireComparisonHandlers(content);
@@ -3208,7 +3533,7 @@
       if (state.comparisonError) {
         content.innerHTML = `
           <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
+            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
             <div class="compare-empty compare-empty-inline">${esc(state.comparisonError)}</div>
           </div>
         `;
@@ -3219,8 +3544,9 @@
       if (!data) {
         content.innerHTML = `
           <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
-            <div class="compare-empty compare-empty-inline">Loading group view...</div>
+            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
+            <div class="compare-empty compare-empty-inline">${L("Loading group view...", "Завантаження огляду...",
+              "Загрузка обзора...")}</div>
           </div>
         `;
         wireComparisonHandlers(content);
@@ -3257,14 +3583,14 @@
       }).join("");
       content.innerHTML = `
         <div class="compare-title-row">
-          <h2 class="compare-title">Overview${seasonChipHtml()}</h2>
-          <button type="button" class="compare-close compare-floating-close" data-action="compare-exit" aria-label="Exit overview" title="Exit overview">⬅</button>
+          <h2 class="compare-title">${L("Overview", "Огляд", "Обзор")}${seasonChipHtml()}</h2>
+          <button type="button" class="compare-close compare-floating-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
         </div>
         <div class="compare-table-outer">
           <div class="compare-table-wrap">
             <table class="compare-table">
               <thead>
-                <tr><th>Statistic</th>${headerCells}</tr>
+                <tr><th>${L("Statistic", "Показник", "Показатель")}</th>${headerCells}</tr>
               </thead>
               <tbody>${bodyRows}</tbody>
             </table>
@@ -3297,7 +3623,8 @@
       const prevGamesScrollTop = content.querySelector(".games-table-wrap")?.scrollTop ?? 0;
       const prevFilteredScrollTop = content.querySelector(".filtered-table-wrap")?.scrollTop ?? 0;
       if (state.signedOut) {
-        content.innerHTML = `<div class="empty">Log in to the game to view stats.</div>`;
+        content.innerHTML = `<div class="empty">${L("Log in to the game to view stats.",
+          "Увійдіть у гру, щоб побачити статистику.", "Войдите в игру, чтобы увидеть статистику.")}</div>`;
         return;
       }
       if (state.comparisonMode) {
@@ -3313,12 +3640,14 @@
         return;
       }
       if (!state.selectedUserId) {
-        content.innerHTML = `<div class="empty">Select a user to view games and deals.</div>`;
+        content.innerHTML = `<div class="empty">${L("Select a user to view games and deals.",
+          "Виберіть гравця, щоб побачити ігри та роздачі.", "Выберите игрока, чтобы увидеть игры и раздачи.")}</div>`;
         return;
       }
       const user = visibleUsers().find(u => u.player_id === state.selectedUserId);
       if (!user) {
-        content.innerHTML = `<div class="empty">Selected user is not available.</div>`;
+        content.innerHTML = `<div class="empty">${L("Selected user is not available.", "Вибраний гравець недоступний.",
+          "Выбранный игрок недоступен.")}</div>`;
         return;
       }
 
@@ -3337,7 +3666,8 @@
         if (isPracticeView()) {
           return ""; // the analysis is of the games of a season, not of the ones against bots
         } else if (!state.hasSubscription) {
-          inner = `<span class="muted">AI analysis requires a subscription.</span>`;
+          inner = `<span class="muted">${L("AI analysis requires a subscription.", "Розбір від ШІ доступний за підпискою.",
+            "Разбор от ИИ доступен по подписке.")}</span>`;
         } else {
           const analysisKey = analysisKeyFor(state.selectedUserId);
           const analysisText = state.analysisByUser[analysisKey];
@@ -3347,81 +3677,86 @@
             queueMicrotask(() => { generatePlayerAnalysis().catch(() => {}); });
           }
           if (hasError) return "";
-          inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">Generating player analysis with AI...</span>` : ""));
+          inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">${L("Generating player analysis with AI...", "ШІ розбирає стиль гри...",
+            "ИИ разбирает стиль игры...")}</span>` : ""));
         }
-        return `<div class="player-analysis-inline" style="line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? "Show" : "Hide"} analysis" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">AI</span></button>${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}</div>`;
+        return `<div class="player-analysis-inline" style="line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? L("Show analysis", "Показати розбір", "Показать разбор") : L("Hide analysis", "Сховати розбір", "Скрыть разбор")}" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">${L("AI", "ШІ", "ИИ")}</span></button>${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}</div>`;
       })() : "";
+      const tips = statTips();
+      const labels = statLabels();
+      const headers = columnHeaders();
+      const withArrow = tip => esc(`${tip}\n${tips.profitArrow}`);
       const gamesTable = `
         <div class="games-block">
-          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="Toggle sidebar" title="Toggle sidebar">☰</button><h2 class="clearable" data-action="clear-main-selection" title="Clear selected game and stat filters">${esc(user.player_name)}</h2>${leagueHtml(user)}${seasonChipHtml()}${analysisInline}</div>
+          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}" title="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}">☰</button><h2 class="clearable" data-action="clear-main-selection" title="${L("Clear selected game and stat filters", "Скинути вибрану гру та фільтри", "Сбросить выбранную игру и фильтры")}">${esc(user.player_name)}</h2>${leagueHtml(user)}${seasonChipHtml()}${analysisInline}</div>
           <div class="summary-cards">
-            <div class="summary-card" data-tip="Total number of games.">
-              <div class="summary-label">Games</div>
+            <div class="summary-card" data-tip="${esc(tips.games)}">
+              <div class="summary-label">${labels.games}</div>
               <div class="summary-value">${totals.totalGames}</div>
             </div>
-            <div class="summary-card ${state.activeHandFilter === "hands" ? "is-active" : ""}" data-action="filter-hands" data-tip="Number of hands played, excluding deals sitting out.">
-              <div class="summary-label">Hands</div>
+            <div class="summary-card ${state.activeHandFilter === "hands" ? "is-active" : ""}" data-action="filter-hands" data-tip="${esc(tips.hands)}">
+              <div class="summary-label">${L("Hands", "Роздачі", "Раздачи")}</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.handsCount : "-")}</div>
             </div>
-            <div class="summary-card" data-tip="Net MMR change.">
-              <div class="summary-label">MMR</div>
+            <div class="summary-card" data-tip="${esc(tips.mmr)}">
+              <div class="summary-label">${MMR()}</div>
               <div class="summary-value ${scoreClass(String(totals.totalMmr))}">${totals.totalMmr}</div>
             </div>
-            <div class="summary-card" data-tip="Profitability rate: positive MMR divided by absolute MMR.">
-              <div class="summary-label">Profitability</div>
+            <div class="summary-card" data-tip="${esc(tips.profit)}">
+              <div class="summary-label">${labels.profitability}</div>
               <div class="summary-value ${profitabilityClass(totals.profitabilityRate)}">${totals.profitabilityRate}</div>
             </div>
-            <div class="summary-card ${state.activeHandFilter === "passing" ? "is-active" : ""}" data-action="filter-passing" data-tip="Percentage of deals where all players passed.&#10;↑ - profitability rate for those deals: positive MMR divided by absolute MMR.">
-              <div class="summary-label">All Pass</div>
+            <div class="summary-card ${state.activeHandFilter === "passing" ? "is-active" : ""}" data-action="filter-passing" data-tip="${withArrow(tips.allPass)}">
+              <div class="summary-label">${L("All Pass", "Розпаси", "Распасы")}</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.passingRatePct : "-")}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats?.passingMadePct || "")}">${state.handStats ? state.handStats.passingMadePct : "-"}</span></span></div>
             </div>
-            <div class="summary-card ${state.activeHandFilter === "passingZero" ? "is-active" : ""}" data-action="filter-passing-zero" data-tip="Percentage of All Pass deals played with 0 tricks.">
-              <div class="summary-label">0 Tricks</div>
+            <div class="summary-card ${state.activeHandFilter === "passingZero" ? "is-active" : ""}" data-action="filter-passing-zero" data-tip="${esc(tips.allPassZero)}">
+              <div class="summary-label">${L("0 Tricks", "Без взяток", "Без взяток")}</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.passingZeroTricksPct : "-")}</div>
             </div>
-            <div class="summary-card ${state.activeHandFilter === "miser" ? "is-active" : ""}" data-action="filter-miser" data-tip="Percentage of deals played as misère.&#10;↑ - profitability rate for those deals: positive MMR divided by absolute MMR.">
-              <div class="summary-label">Misère</div>
+            <div class="summary-card ${state.activeHandFilter === "miser" ? "is-active" : ""}" data-action="filter-miser" data-tip="${withArrow(tips.miser)}">
+              <div class="summary-label">${L("Misère", "Мізер", "Мизер")}</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.miserPct : "-")}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats?.miserMadePct || "")}">${state.handStats ? state.handStats.miserMadePct : "-"}</span></span></div>
             </div>
-            <div class="summary-card" data-tip="Total dump/pool/whist across all games.">
-              <div class="summary-label">D/P/W</div>
+            <div class="summary-card" data-tip="${esc(tips.dpw)}">
+              <div class="summary-label">${labels.dpw}</div>
               <div class="summary-value">${esc(totals.totalDPW)}</div>
             </div>
-            <div class="summary-card" data-tip="Average duration per game.">
-              <div class="summary-label">Avg Dur.</div>
+            <div class="summary-card" data-tip="${esc(tips.avgDuration)}">
+              <div class="summary-label">${labels.avgDuration}</div>
               <div class="summary-value">${esc(totals.avgDuration)}</div>
             </div>
-            <div class="summary-card" data-tip="Combined duration of all games.">
-              <div class="summary-label">Total Dur.</div>
+            <div class="summary-card" data-tip="${esc(tips.totalDuration)}">
+              <div class="summary-label">${labels.totalDuration}</div>
               <div class="summary-value">${esc(totals.totalDuration)}</div>
             </div>
           </div>
           <div class="hand-stats">
             ${state.handStatsLoading
-              ? `<div class="empty">Calculating hand stats...</div>`
+              ? `<div class="empty">${L("Calculating hand stats...", "Рахуємо статистику роздач...", "Считаем статистику раздач...")}</div>`
               : (state.handStatsError
                 ? `<div class="empty">${esc(state.handStatsError)}</div>`
                 : (!state.handStats || state.handStats.handsCount === 0
-                  ? `<div class="empty">No hands found for this user.</div>`
+                  ? `<div class="empty">${L("No hands found for this user.", "Цей гравець ще не зіграв жодної роздачі.", "Этот игрок ещё не сыграл ни одной раздачи.")}</div>`
                   : `
                     <div class="hand-stats-grid">
-                      <div class="hand-stat-card ${state.activeHandFilter === "pass" ? "is-active" : ""}" data-action="filter-pass" data-tip="Percentage of deals passed.&#10;↑ - profitability rate for those deals: positive MMR divided by absolute MMR."><div class="hand-stat-label">Pass</div><div class="hand-stat-value">${state.handStats.passRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.passMadePct)}">${state.handStats.passMadePct}</span></span></div></div>
-                      <div class="hand-stat-card ${state.activeHandFilter === "whist" ? "is-active" : ""}" data-action="filter-whist" data-tip="Percentage of deals played as whist/half-whist.&#10;↑ - profitability rate for those deals: positive MMR divided by absolute MMR."><div class="hand-stat-label">Whist</div><div class="hand-stat-value">${state.handStats.whistRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.whistMadePct)}">${state.handStats.whistMadePct}</span></span></div></div>
-                      <div class="hand-stat-card ${state.activeHandFilter === "declarer" ? "is-active" : ""}" data-action="filter-declarer" data-tip="Percentage of deals played as declarer.&#10;↑ - profitability rate for those deals: positive MMR divided by absolute MMR."><div class="hand-stat-label">Declarer</div><div class="hand-stat-value">${state.handStats.declarerPct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.declarerMadePct)}">${state.handStats.declarerMadePct}</span></span></div></div>
-                      <div class="hand-stat-card" data-tip="Number of deals declared as a 6/7/8/9/10 game."><div class="hand-stat-label">Declared 6/7/8/9/10</div><div class="hand-stat-value">${state.handStats.declared6Count}/${state.handStats.declared7Count}/${state.handStats.declared8Count}/${state.handStats.declared9Count}/${state.handStats.declared10Count}</div></div>
-                      <div class="hand-stat-card ${state.activeHandFilter === "akq" ? "is-active" : ""}" data-action="filter-akq" data-tip="Percentage of hands with at least one suited AKQ combination (e.g., A♠ K♠ Q♠).&#10;In a uniformly random deal, the expected value is 9.54%."><div class="hand-stat-label">AKQ Suited</div><div class="hand-stat-value">${state.handStats.suitedAKQPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385))}">${formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385)}</span></div></div>
-                      <div class="hand-stat-card ${state.activeHandFilter === "akqj" ? "is-active" : ""}" data-action="filter-akqj" data-tip="Percentage of hands with at least one suited AKQJ combination (e.g., A♠ K♠ Q♠ J♠).&#10;In a uniformly random deal, the expected value is 2.33%."><div class="hand-stat-label">AKQJ Suited</div><div class="hand-stat-value">${state.handStats.suitedAKQJPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334))}">${formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334)}</span></div></div>
-                      <div class="hand-stat-card ${state.activeHandFilter === "aces3" ? "is-active" : ""}" data-action="filter-aces3" data-tip="Percentage of hands with three or more aces (e.g., A♠ A♦ A♣).&#10;In a uniformly random deal, the expected value is 7.93%."><div class="hand-stat-label">3+ Aces</div><div class="hand-stat-value">${state.handStats.threePlusAcesPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255))}">${formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255)}</span></div></div>
-                      <div class="hand-stat-card" data-tip="Average Card Points&#10;(7=1, 8=2, 9=3, 10=4, J=5, Q=6, K=7, A=8).&#10;In a uniformly random deal, the expected value is 45."><div class="hand-stat-label">Avg CP</div><div class="hand-stat-value">${state.handStats.avgCardPoints.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgCardPoints - 45))}">${formatSignedDelta(state.handStats.avgCardPoints - 45)}</span></div></div>
-                      <div class="hand-stat-card" data-tip="Average High Card Points&#10;(7-10=0, J=1, Q=2, K=3, A=4).&#10;In a uniformly random deal, the expected value is 12.5."><div class="hand-stat-label">Avg HCP</div><div class="hand-stat-value">${state.handStats.avgHcp.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgHcp - 12.5))}">${formatSignedDelta(state.handStats.avgHcp - 12.5)}</span></div></div>
-                      <div class="hand-stat-card" data-tip="Average Talon High Card Points&#10;(7-10=0, J=1, Q=2, K=3, A=4).&#10;In a uniformly random deal, the expected value is 2.5."><div class="hand-stat-label">Avg Talon HCP</div><div class="hand-stat-value">${state.handStats.avgDeclarerTalonHcp.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgDeclarerTalonHcp - 2.5))}">${formatSignedDelta(state.handStats.avgDeclarerTalonHcp - 2.5)}</span></div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "pass" ? "is-active" : ""}" data-action="filter-pass" data-tip="${withArrow(tips.pass)}"><div class="hand-stat-label">${L("Pass", "Пас", "Пас")}</div><div class="hand-stat-value">${state.handStats.passRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.passMadePct)}">${state.handStats.passMadePct}</span></span></div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "whist" ? "is-active" : ""}" data-action="filter-whist" data-tip="${withArrow(tips.whist)}"><div class="hand-stat-label">${L("Whist", "Віст", "Вист")}</div><div class="hand-stat-value">${state.handStats.whistRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.whistMadePct)}">${state.handStats.whistMadePct}</span></span></div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "declarer" ? "is-active" : ""}" data-action="filter-declarer" data-tip="${withArrow(tips.declarer)}"><div class="hand-stat-label">${L("Declarer", "Розігрувач", "Разыгрывающий")}</div><div class="hand-stat-value">${state.handStats.declarerPct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.declarerMadePct)}">${state.handStats.declarerMadePct}</span></span></div></div>
+                      <div class="hand-stat-card" data-tip="${esc(tips.declaredLevels)}"><div class="hand-stat-label">${L("Declared 6/7/8/9/10", "Ігри на 6/7/8/9/10", "Игры на 6/7/8/9/10")}</div><div class="hand-stat-value">${state.handStats.declared6Count}/${state.handStats.declared7Count}/${state.handStats.declared8Count}/${state.handStats.declared9Count}/${state.handStats.declared10Count}</div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "akq" ? "is-active" : ""}" data-action="filter-akq" data-tip="${esc(tips.akq)}"><div class="hand-stat-label">${L("AKQ Suited", "ТКД однієї масті", "ТКД одной масти")}</div><div class="hand-stat-value">${state.handStats.suitedAKQPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385))}">${formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385)}</span></div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "akqj" ? "is-active" : ""}" data-action="filter-akqj" data-tip="${esc(tips.akqj)}"><div class="hand-stat-label">${L("AKQJ Suited", "ТКДВ однієї масті", "ТКДВ одной масти")}</div><div class="hand-stat-value">${state.handStats.suitedAKQJPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334))}">${formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334)}</span></div></div>
+                      <div class="hand-stat-card ${state.activeHandFilter === "aces3" ? "is-active" : ""}" data-action="filter-aces3" data-tip="${esc(tips.aces3)}"><div class="hand-stat-label">${L("3+ Aces", "3+ тузи", "3+ туза")}</div><div class="hand-stat-value">${state.handStats.threePlusAcesPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255))}">${formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255)}</span></div></div>
+                      <div class="hand-stat-card" data-tip="${esc(tips.avgCp)}"><div class="hand-stat-label">${labels.avgCp}</div><div class="hand-stat-value">${state.handStats.avgCardPoints.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgCardPoints - 45))}">${formatSignedDelta(state.handStats.avgCardPoints - 45)}</span></div></div>
+                      <div class="hand-stat-card" data-tip="${esc(tips.avgHcp)}"><div class="hand-stat-label">${labels.avgHcp}</div><div class="hand-stat-value">${state.handStats.avgHcp.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgHcp - 12.5))}">${formatSignedDelta(state.handStats.avgHcp - 12.5)}</span></div></div>
+                      <div class="hand-stat-card" data-tip="${esc(tips.avgTalonHcp)}"><div class="hand-stat-label">${labels.avgTalonHcp}</div><div class="hand-stat-value">${state.handStats.avgDeclarerTalonHcp.toFixed(2)}<span class="hand-stat-delta ${scoreClass(formatSignedDelta(state.handStats.avgDeclarerTalonHcp - 2.5))}">${formatSignedDelta(state.handStats.avgDeclarerTalonHcp - 2.5)}</span></div></div>
                     </div>
                   `))}
           </div>
           ${state.activeHandFilter ? `
           <div class="section">
-            <h2>${state.activeHandFilter === "hands" ? "Hands" : (state.activeHandFilter === "akq" ? "AKQ Suited Deals" : (state.activeHandFilter === "akqj" ? "AKQJ Suited Deals" : (state.activeHandFilter === "aces3" ? "3+ Aces Deals" : (state.activeHandFilter === "miser" ? "Misère Deals" : (state.activeHandFilter === "declarer" ? "Declarer Deals" : (state.activeHandFilter === "pass" ? "Pass Deals" : (state.activeHandFilter === "passing" ? "All Pass Deals" : (state.activeHandFilter === "passingZero" ? "All Pass 0 Tricks Deals" : "Whist Deals"))))))))} • ${formatDealSplit(state.handMatches[state.activeHandFilter], state.activeHandFilter)}</h2>
-            ${(state.handMatches[state.activeHandFilter]?.length || 0) === 0 ? `<div class="empty">No matching deals found.</div>` : `
+            <h2>${handFilterTitle(state.activeHandFilter)} • ${formatDealSplit(state.handMatches[state.activeHandFilter], state.activeHandFilter)}</h2>
+            ${(state.handMatches[state.activeHandFilter]?.length || 0) === 0 ? `<div class="empty">${L("No matching deals found.", "Таких роздач не було.", "Таких раздач не было.")}</div>` : `
               <div class="filtered-table-wrap">
                 <table class="filtered-deals-table">
                   <colgroup>
@@ -3437,15 +3772,15 @@
                   </colgroup>
                   <thead>
                     <tr>
-                      <th class="sortable ${state.filteredDealsSortKey === "game" ? "active" : ""}" data-filtered-sort-key="game">GAME${sortIndicator("game", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "deal" ? "active" : ""}" data-filtered-sort-key="deal">DEAL${sortIndicator("deal", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "contract" ? "active" : ""}" data-filtered-sort-key="contract">CONTRACT${sortIndicator("contract", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "decision" ? "active" : ""}" data-filtered-sort-key="decision">DECISION${sortIndicator("decision", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "tricks" ? "active" : ""}" data-filtered-sort-key="tricks">TRICKS${sortIndicator("tricks", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "dpw" ? "active" : ""}" data-filtered-sort-key="dpw">D/P/W${sortIndicator("dpw", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "mmr" ? "active" : ""}" data-filtered-sort-key="mmr">MMR${sortIndicator("mmr", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "talon" ? "active" : ""}" data-filtered-sort-key="talon">TALON${sortIndicator("talon", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
-                      <th class="sortable ${state.filteredDealsSortKey === "cards" ? "active" : ""}" data-filtered-sort-key="cards">CARDS${sortIndicator("cards", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "game" ? "active" : ""}" data-filtered-sort-key="game">${headers.game}${sortIndicator("game", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "deal" ? "active" : ""}" data-filtered-sort-key="deal">${headers.deal}${sortIndicator("deal", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "contract" ? "active" : ""}" data-filtered-sort-key="contract">${headers.contract}${sortIndicator("contract", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "decision" ? "active" : ""}" data-filtered-sort-key="decision">${headers.decision}${sortIndicator("decision", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "tricks" ? "active" : ""}" data-filtered-sort-key="tricks">${headers.tricks}${sortIndicator("tricks", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "dpw" ? "active" : ""}" data-filtered-sort-key="dpw">${headers.dpw}${sortIndicator("dpw", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "mmr" ? "active" : ""}" data-filtered-sort-key="mmr">${headers.mmr}${sortIndicator("mmr", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "talon" ? "active" : ""}" data-filtered-sort-key="talon">${headers.talon}${sortIndicator("talon", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
+                      <th class="sortable ${state.filteredDealsSortKey === "cards" ? "active" : ""}" data-filtered-sort-key="cards">${headers.cards}${sortIndicator("cards", state.filteredDealsSortKey, state.filteredDealsSortDir)}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -3477,14 +3812,14 @@
             <table>
               <thead class="score-header">
                 <tr>
-                  <th class="col-game sortable ${state.scoreSortKey === "game" ? "active" : ""}" data-sort-key="game">GAME${sortIndicator("game", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "date" ? "active" : ""}" data-sort-key="date">DATE${sortIndicator("date", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "time" ? "active" : ""}" data-sort-key="time">TIME${sortIndicator("time", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "duration" ? "active" : ""}" data-sort-key="duration">DURATION${sortIndicator("duration", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "result" ? "active" : ""}" data-sort-key="result">RESULT${sortIndicator("result", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "mmr" ? "active" : ""}" data-sort-key="mmr">MMR${sortIndicator("mmr", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "dpw" ? "active" : ""}" data-sort-key="dpw">D/P/W${sortIndicator("dpw", state.scoreSortKey, state.scoreSortDir)}</th>
-                  <th class="sortable ${state.scoreSortKey === "type" ? "active" : ""}" data-sort-key="type">TYPE${sortIndicator("type", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="col-game sortable ${state.scoreSortKey === "game" ? "active" : ""}" data-sort-key="game">${headers.game}${sortIndicator("game", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "date" ? "active" : ""}" data-sort-key="date">${headers.date}${sortIndicator("date", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "time" ? "active" : ""}" data-sort-key="time">${headers.time}${sortIndicator("time", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "duration" ? "active" : ""}" data-sort-key="duration">${headers.duration}${sortIndicator("duration", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "result" ? "active" : ""}" data-sort-key="result">${headers.result}${sortIndicator("result", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "mmr" ? "active" : ""}" data-sort-key="mmr">${headers.mmr}${sortIndicator("mmr", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "dpw" ? "active" : ""}" data-sort-key="dpw">${headers.dpw}${sortIndicator("dpw", state.scoreSortKey, state.scoreSortDir)}</th>
+                  <th class="sortable ${state.scoreSortKey === "type" ? "active" : ""}" data-sort-key="type">${headers.type}${sortIndicator("type", state.scoreSortKey, state.scoreSortDir)}</th>
                 </tr>
               </thead>
               <tbody>
@@ -3494,12 +3829,12 @@
                     <td>${esc(r.date)}</td>
                     <td>${esc(r.time)}</td>
                     <td>${esc(r.duration)}</td>
-                    <td class="${scoreClass(r.result)}">${esc(r.result)}</td>
+                    <td class="${scoreClass(String(r.mmr))}">${esc(r.result)}</td>
                     <td class="${scoreClass(r.mmrTotalText)}">${esc(r.mmrTotalText)}</td>
                     <td>${esc(r.dpw)}</td>
                     <td>${esc(r.gameType)}</td>
                   </tr>
-                `).join("") || `<tr><td colspan="8" class="empty">No games</td></tr>`}
+                `).join("") || `<tr><td colspan="8" class="empty">${L("No games", "Немає ігор", "Нет игр")}</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -3513,10 +3848,10 @@
         } else if (state.gameDetails && Array.isArray(state.gameDetails.deals) && state.gameDetails.deals.length > 0) {
           dealsSection = `
         <div class="section">
-          <h2>Game ${state.selectedGameDisplayId ?? state.gameDetails.id} • Deals: ${state.gameDetails.deals.length}</h2>
+          <h2>${L("Game", "Гра", "Игра")} ${state.selectedGameDisplayId ?? state.gameDetails.id} • ${L("Deals", "Роздачі", "Раздачи")}: ${state.gameDetails.deals.length}</h2>
           ${[...state.gameDetails.deals].sort((a, b) => Number(b.id) - Number(a.id)).map(deal => `
             <div class="deal">
-              <div class="deal-head">Deal ${deal.id} • Declarer: ${esc(deal.declarer_name || deal.declarer_id || "-")} • Contract: ${bidHtml(deal.contract)}</div>
+              <div class="deal-head">${L("Deal", "Роздача", "Раздача")} ${deal.id} • ${L("Declarer", "Розігрувач", "Разыгрывающий")}: ${esc(deal.declarer_name || deal.declarer_id || "-")} • ${L("Contract", "Контракт", "Контракт")}: ${bidHtml(deal.contract)}</div>
               <table class="deals-table">
                 <colgroup>
                   <col style="width:14.2857%">
@@ -3527,12 +3862,12 @@
                   <col style="width:28.5714%">
                 </colgroup>
                 <thead>
-                  <tr><th>NAME</th><th class="col-decision">DECISION</th><th>TRICKS</th><th>D/P/W</th><th>MMR</th><th>CARDS</th></tr>
+                  <tr><th>${headers.name}</th><th class="col-decision">${headers.decision}</th><th>${headers.tricks}</th><th>${headers.dpw}</th><th>${headers.mmr}</th><th>${headers.cards}</th></tr>
                 </thead>
                 <tbody>
                   ${dealRows(deal)}
                   <tr>
-                    <td>Talon</td>
+                    <td>${L("Talon", "Прикуп", "Прикуп")}</td>
                     <td></td>
                     <td></td>
                     <td></td>
@@ -3547,7 +3882,7 @@
         </div>
       `;
         } else {
-          dealsSection = `<div class="section"><div class="empty">No deal data for game ${esc(state.selectedGameDisplayId ?? state.selectedGameId)}.</div></div>`;
+          dealsSection = `<div class="section"><div class="empty">${esc(noDealDataText(state.selectedGameDisplayId ?? state.selectedGameId))}</div></div>`;
         }
       }
 
@@ -3891,6 +4226,7 @@
     function startAutoRefresh() {
       if (refreshTimer !== null) clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {
+        if (refreshLanguage()) render();
         refreshData().catch(() => {});
       }, 5000);
     }
@@ -3908,7 +4244,7 @@
         width = next;
         appEl.style.setProperty("--sidebar-width", `${width}px`);
         handle.setAttribute("aria-valuenow", width);
-        handle.setAttribute("aria-valuetext", `${width} pixels`);
+        handle.setAttribute("aria-valuetext", sidebarWidthText(width));
         return true;
       }
 
@@ -3939,6 +4275,7 @@
     }
 
     async function boot() {
+      applyStaticTexts();
       try {
         const appTitle = document.getElementById("app-title");
         const scrollTopButton = document.getElementById("scroll-top-button");
@@ -4075,7 +4412,7 @@
           return;
         }
         document.getElementById("content").innerHTML =
-          `<div class="empty">Failed to load data: ${esc(err?.message || err)}</div>`;
+          `<div class="empty">${L("Failed to load data:", "Не вдалося завантажити дані:", "Не удалось загрузить данные:")} ${esc(err?.message || err)}</div>`;
       }
     }
 
