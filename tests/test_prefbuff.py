@@ -215,8 +215,8 @@ def test_practice_games_are_shown_apart(prefbuff):
 
     # the practice view: the practice games only, of the viewer and the friends, never of anyone else
     users = json.loads(prefbuff('api/users?season=practice', as_player=alice)[1])
-    assert [(user['player_name'], user['games_count'], user['total_mmr']) for user in users] == [
-        ('Alice', 1, 500), ('Bob', 1, -500)]
+    assert {user['player_name']: (user['games_count'], user['total_mmr']) for user in users} == {
+        'Alice': (1, 500), 'Bob': (1, -500), 'Dealina': (1, 5), 'Vistera': (1, 5)}
     games = json.loads(prefbuff(f'api/users/{alice}/games?season=practice', as_player=alice)[1])
     assert [(game['id'], game['game_type'], game['mmr'], game['pool'], game['dump'], game['whists'])
             for game in games] == [(3, 'PRACTICE_GAME', 500, 3, 2, 1)]
@@ -234,6 +234,100 @@ def test_practice_games_are_shown_apart(prefbuff):
     with sqlite3.connect(prefbuff.db) as conn:
         conn.execute('DELETE FROM user_games WHERE game_type = 2')
     assert json.loads(prefbuff('api/me', as_player=alice)[1])['practice'] is False
+
+
+def test_practice_bot_scores_and_scope(prefbuff):
+    alice, bob, carol = prefbuff.ids
+
+    def deal(deal_id, scores, hand_only=()):
+        value = pref_pb2.Deal()
+        value.id = deal_id
+        value.contract = '6S'
+        for player_id, (pool, dump, whists, mmr) in scores.items():
+            score = value.scores[player_id]
+            score.pool, score.dump, score.whists, score.mmr = pool, dump, whists, mmr
+        for player_id in hand_only:
+            value.hands[player_id].cards.append('7S')
+        return prefdata.deal_to_row(pref_pb2, value)
+
+    with sqlite3.connect(prefbuff.db) as conn:
+        # Two visible user rows for game 3 must not count its deals twice.
+        for player_id, game_id in ((alice, 3), (bob, 3), (alice, 4), (carol, 5)):
+            conn.execute('INSERT INTO user_games VALUES (?, ?, 2, ?, 600, 0, 0, 0, 0)',
+                         (player_id, game_id, 1_700_000_000 + game_id))
+        for game_id in (3, 4, 5):
+            conn.execute('INSERT INTO games VALUES (?)', (game_id,))
+        conn.executemany('INSERT INTO deals VALUES (?, ?, ?)', [
+            (3, 1, deal(1, {'bot-1': (2, 1, 10, 4)}, ('bot-2',))),
+            (3, 2, deal(2, {'bot-1': (3, 4, -2, -1)})),
+            (4, 1, deal(1, {'bot-1': (7, 2, 6, 8), 'bot-2': (2, 1, 4, 5)})),
+            (5, 1, deal(1, {'bot-1': (11, 3, 1, 12), 'bot-2': (1, 2, 3, 4)})),
+        ])
+
+    def users(path, viewer=bob):
+        status, body = prefbuff(path, as_player=viewer)
+        assert status == 200
+        return {user['player_id']: user for user in json.loads(body)}
+
+    def games(path, viewer=bob):
+        status, body = prefbuff(path, as_player=viewer)
+        assert status == 200
+        return json.loads(body)
+
+    def no_games(path):
+        status, body = prefbuff(path, as_player=bob)
+        assert status != 200 or json.loads(body) == []
+
+    visible = users('api/users?season=practice')
+    assert visible['bot-1']['player_name'] == 'Dealina'
+    assert (visible['bot-1']['games_count'], visible['bot-1']['total_mmr']) == (1, 3)
+    assert 'bot-2' not in visible  # A hand alone, or a score in a friend's game, is not enough.
+    bot_games = games('api/users/bot-1/games?season=practice')
+    assert [(g['id'], g['game_type'], g['pool'], g['dump'], g['whists'], g['mmr']) for g in bot_games] == [
+        (3, 'PRACTICE_GAME', 5, 5, 8, 3)]
+    no_games('api/users/bot-2/games?season=practice')
+    alice_users = users('api/users?season=practice', viewer=alice)
+    assert alice_users['bot-1']['is_bot'] is True and alice_users['bot-2']['is_bot'] is True
+    assert not alice_users[alice].get('is_bot', False)
+    assert (alice_users['bot-1']['games_count'], alice_users['bot-1']['total_mmr']) == (2, 11)
+    assert (alice_users['bot-2']['player_name'], alice_users['bot-2']['games_count'],
+            alice_users['bot-2']['total_mmr']) == ('Vistera', 1, 5)
+    assert [g['id'] for g in games('api/users/bot-1/games?season=practice', viewer=alice)] == [4, 3]
+    assert [(g['id'], g['mmr']) for g in games('api/users/bot-2/games?season=practice', viewer=alice)] == [(4, 5)]
+    assert [g['id'] for g in games(f'api/users/{alice}/games?season=practice')] == [4, 3]
+    assert [g['id'] for g in games(f'api/users/{bob}/games?season=practice', viewer=alice)] == [3]
+    for query in ('', '?season=all', '?season=1'):
+        assert not ({'bot-1', 'bot-2'} & users(f'api/users{query}').keys())
+        no_games(f'api/users/bot-1/games{query}')
+
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (bob,))
+
+    all_users = users('api/users?season=practice')
+    assert (all_users['bot-1']['games_count'], all_users['bot-1']['total_mmr']) == (1, 3)
+    assert 'bot-2' not in all_users
+    assert [g['id'] for g in games('api/users/bot-1/games?season=practice')] == [3]
+    no_games('api/users/bot-2/games?season=practice')
+    scoped = users('api/users?season=practice&scope=friends')
+    assert (scoped['bot-1']['games_count'], scoped['bot-1']['total_mmr']) == (1, 3)
+    assert 'bot-2' not in scoped
+    assert [g['id'] for g in games('api/users/bot-1/games?season=practice&scope=friends')] == [3]
+    no_games('api/users/bot-2/games?season=practice&scope=friends')
+    assert [g['id'] for g in games(f'api/users/{carol}/games?season=practice')] == [5]
+    assert [g['id'] for g in games(f'api/users/{alice}/games?season=practice&scope=friends')] == [4, 3]
+    for query in ('', '?season=all', '?season=1'):
+        assert not ({'bot-1', 'bot-2'} & users(f'api/users{query}').keys())
+        no_games(f'api/users/bot-1/games{query}')
+
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (alice,))
+    for scope in ('all', 'friends'):
+        query = f'?season=practice&scope={scope}'
+        alice_admin = users(f'api/users{query}', viewer=alice)
+        assert (alice_admin['bot-1']['games_count'], alice_admin['bot-1']['total_mmr']) == (2, 11)
+        assert (alice_admin['bot-2']['games_count'], alice_admin['bot-2']['total_mmr']) == (1, 5)
+        assert [g['id'] for g in games(f'api/users/bot-1/games{query}', viewer=alice)] == [4, 3]
+        assert [g['id'] for g in games(f'api/users/bot-2/games{query}', viewer=alice)] == [4]
 
 
 def test_admin_sees_every_player_and_game(prefbuff):
@@ -293,8 +387,8 @@ def test_admin_sees_every_player_and_game(prefbuff):
     assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in users] == [
         ('Carol', 1, 6), ('Alice', 2, 2), ('Bob', 2, -2)]
     practice_users = json.loads(prefbuff('api/users?season=practice', as_player=bob)[1])
-    assert [(u['player_name'], u['games_count'], u['total_mmr']) for u in practice_users] == [
-        ('Carol', 1, 9), ('Alice', 0, 0), ('Bob', 0, 0)]
+    assert {u['player_name']: (u['games_count'], u['total_mmr']) for u in practice_users} == {
+        'Carol': (1, 9), 'Alice': (0, 0), 'Bob': (0, 0)}
 
     assert [g['id'] for g in json.loads(prefbuff(f'api/users/{carol}/games', as_player=bob)[1])] == [3]
     assert [g['id'] for g in json.loads(prefbuff(f'api/users/{carol}/games?season=practice', as_player=bob)[1])] == [4]
@@ -1069,8 +1163,8 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     assert result.returncode == 0, result.stderr or result.stdout
 
 
-def test_hide_zero_game_users_toggle(project_dir):
-    """Prefbuff renders a persisted Hide 0 games toggle that filters zero-game users across views."""
+def test_player_filter_toggles(project_dir):
+    """The persisted player filters combine and clear a selection that becomes hidden."""
     if shutil.which('node') is None:
         pytest.skip('node is not installed')
     script = r"""
@@ -1079,6 +1173,7 @@ const fs = require('node:fs');
 
 const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
 assert(html.includes('id="hide-zero-games-toggle"'), 'missing hide-zero-games-toggle element');
+assert(html.includes('id="hide-bots-toggle"'), 'missing hide-bots-toggle element');
 
 function extractFn(name) {
   const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
@@ -1106,13 +1201,13 @@ const code = [
   extractFn('showSignedOut'),
   extractFn('saveViewState'),
   extractFn('loadViewState'),
-  extractFn('renderHideZeroGamesToggle'),
+  extractFn('renderPlayerFilters'),
   extractFn('resetHandStats'),
   extractFn('loadUsers'),
   extractFn('loadGames'),
   extractFn('selectSeason'),
-  extractFn('setHideZeroGameUsers'),
-  'return { visibleUsers, showSignedOut, saveViewState, loadViewState, renderHideZeroGamesToggle, selectSeason, setHideZeroGameUsers };',
+  extractFn('setPlayerFilter'),
+  'return { visibleUsers, showSignedOut, saveViewState, loadViewState, renderPlayerFilters, selectSeason, setPlayerFilter };',
 ].join('\n');
 
 const factory = new Function('state', 'document', 'localStorage', 'api', 'render', 'loadHandStatsIfNeeded', code);
@@ -1123,19 +1218,26 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     getItem: key => (store.has(key) ? store.get(key) : null),
     setItem: (key, val) => store.set(key, String(val)),
   };
-  const classes = new Set();
-  const attrs = new Map();
-  const toggleBtn = {
-    hidden: true,
-    classList: {
-      toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)),
-      contains: name => classes.has(name),
-    },
-    setAttribute: (k, v) => attrs.set(k, String(v)),
-    getAttribute: k => attrs.get(k),
-  };
+  function makeToggle() {
+    const classes = new Set();
+    const attrs = new Map();
+    return {
+      hidden: true,
+      classList: {
+        toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)),
+        contains: name => classes.has(name),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k),
+    };
+  }
+  const toggleBtn = makeToggle();
+  const botToggle = makeToggle();
   const document = {
-    getElementById: id => (id === 'hide-zero-games-toggle' ? toggleBtn : null),
+    getElementById: id => ({
+      'hide-zero-games-toggle': toggleBtn,
+      'hide-bots-toggle': botToggle,
+    }[id] || null),
   };
   const calls = { api: [], render: 0, handStats: 0 };
   const state = {
@@ -1171,6 +1273,7 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     hasPractice: false,
     playersScope: 'all',
     hideZeroGameUsers: false,
+    hideBots: false,
     ...initialState,
   };
   const api = async path => {
@@ -1179,13 +1282,13 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
   };
   const render = () => {
     calls.render += 1;
-    fns.renderHideZeroGamesToggle();
+    fns.renderPlayerFilters();
   };
   const loadHandStatsIfNeeded = async () => {
     calls.handStats += 1;
   };
   const fns = factory(state, document, localStorage, api, render, loadHandStatsIfNeeded);
-  return { state, store, toggleBtn, calls, fns };
+  return { state, store, toggleBtn, botToggle, calls, fns };
 }
 
 (async () => {
@@ -1194,14 +1297,18 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     const h = makeHarness();
     h.fns.loadViewState();
     assert.equal(h.state.hideZeroGameUsers, false);
+    assert.equal(h.state.hideBots, false);
     h.state.hideZeroGameUsers = true;
+    h.state.hideBots = true;
     h.fns.saveViewState();
     const h2 = makeHarness({ storage: Object.fromEntries(h.store) });
     h2.fns.loadViewState();
     assert.equal(h2.state.hideZeroGameUsers, true);
+    assert.equal(h2.state.hideBots, true);
     h2.fns.showSignedOut();
     assert.equal(h2.state.signedOut, true);
     assert.equal(h2.state.hideZeroGameUsers, true);
+    assert.equal(h2.state.hideBots, true);
   }
 
   // 2. visibleUsers() filters out 0-game players only when hideZeroGameUsers is enabled.
@@ -1217,27 +1324,43 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['a', 'c']);
   }
 
-  // 3. renderHideZeroGamesToggle visibility and state attributes for signed-out, non-admin, and admin.
+  // 3. Both filters' visibility and state attributes follow sign-in and the selected view.
   {
     const h = makeHarness({ initialState: { signedOut: true, isAdmin: false, hideZeroGameUsers: true } });
-    h.fns.renderHideZeroGamesToggle();
+    h.fns.renderPlayerFilters();
     assert.equal(h.toggleBtn.hidden, true);
+    assert.equal(h.botToggle.hidden, true);
 
     h.state.signedOut = false;
-    h.fns.renderHideZeroGamesToggle();
+    h.fns.renderPlayerFilters();
     assert.equal(h.toggleBtn.hidden, false);
     assert.equal(h.toggleBtn.classList.contains('is-active'), true);
     assert.equal(h.toggleBtn.getAttribute('aria-checked'), 'true');
+    assert.equal(h.botToggle.hidden, true);
 
     h.state.isAdmin = true;
     h.state.hideZeroGameUsers = false;
-    h.fns.renderHideZeroGamesToggle();
+    h.state.selectedSeason = 'practice';
+    h.state.hideBots = true;
+    h.fns.renderPlayerFilters();
     assert.equal(h.toggleBtn.hidden, false);
     assert.equal(h.toggleBtn.classList.contains('is-active'), false);
     assert.equal(h.toggleBtn.getAttribute('aria-checked'), 'false');
+    assert.equal(h.botToggle.hidden, false);
+    assert.equal(h.botToggle.classList.contains('is-active'), true);
+    assert.equal(h.botToggle.getAttribute('aria-checked'), 'true');
+    h.state.isAdmin = false;
+    h.state.hideBots = false;
+    h.fns.renderPlayerFilters();
+    assert.equal(h.botToggle.hidden, false);
+    assert.equal(h.botToggle.classList.contains('is-active'), false);
+    assert.equal(h.botToggle.getAttribute('aria-checked'), 'false');
+    h.state.signedOut = true;
+    h.fns.renderPlayerFilters();
+    assert.equal(h.botToggle.hidden, true);
   }
 
-  // 4. setHideZeroGameUsers(true) persists, clears Overview cache, and clears 0-game selected user.
+  // 4. Setting the zero-game filter persists and clears a hidden selection and Overview cache.
   {
     const h = makeHarness({
       initialState: {
@@ -1256,7 +1379,7 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
         comparisonCacheKey: 'cmp:1',
       },
     });
-    h.fns.setHideZeroGameUsers(true);
+    h.fns.setPlayerFilter('hideZeroGameUsers', true);
     assert.equal(h.state.hideZeroGameUsers, true);
     assert.equal(JSON.parse(h.store.get('prefbuff_view_state_v1')).hideZeroGameUsers, true);
     assert.equal(h.state.comparisonData, null);
@@ -1271,7 +1394,7 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
     assert.equal(h.calls.render, 1);
   }
 
-  // 5. setHideZeroGameUsers(true) preserves selected user and games when games_count > 0.
+  // 5. The zero-game filter preserves selected users with games.
   {
     const h = makeHarness({
       initialState: {
@@ -1285,11 +1408,50 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
         gameDetails: { id: 1 },
       },
     });
-    h.fns.setHideZeroGameUsers(true);
+    h.fns.setPlayerFilter('hideZeroGameUsers', true);
     assert.equal(h.state.selectedUserId, 'alice');
     assert.equal(h.state.selectedGameId, 1);
     assert.deepEqual(h.state.games, [{ id: 1 }]);
     assert.deepEqual(h.state.gameDetails, { id: 1 });
+  }
+
+  // The filters combine using the API's is_bot flag, not a name or ID convention.
+  {
+    const h = makeHarness({
+      initialState: {
+        selectedSeason: 'practice',
+        users: [
+          { player_id: 'alice', games_count: 2 },
+          { player_id: 'bob', games_count: 0 },
+          { player_id: 'bot-1', games_count: 2, is_bot: true },
+          { player_id: 'bot-2', games_count: 0, is_bot: true },
+        ],
+        selectedUserId: 'bot-1',
+        selectedGameId: 7,
+        games: [{ id: 7 }],
+        gameDetails: { id: 7 },
+        handStats: { handsCount: 5 },
+        comparisonData: { stale: true },
+        comparisonCacheKey: 'cmp:1',
+      },
+    });
+    h.fns.setPlayerFilter('hideBots', true);
+    assert.equal(h.state.hideBots, true);
+    assert.equal(JSON.parse(h.store.get('prefbuff_view_state_v1')).hideBots, true);
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['alice', 'bob']);
+    assert.equal(h.state.selectedUserId, null);
+    assert.equal(h.state.selectedGameId, null);
+    assert.deepEqual(h.state.games, []);
+    assert.equal(h.state.gameDetails, null);
+    assert.equal(h.state.handStats, null);
+    assert.equal(h.state.comparisonData, null);
+    assert.equal(h.state.comparisonCacheKey, '');
+    h.fns.setPlayerFilter('hideZeroGameUsers', true);
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['alice']);
+    h.fns.setPlayerFilter('hideBots', false);
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['alice', 'bot-1']);
+    h.fns.setPlayerFilter('hideZeroGameUsers', false);
+    assert.deepEqual(h.fns.visibleUsers().map(u => u.player_id), ['alice', 'bob', 'bot-1', 'bot-2']);
   }
 
   // 6. selectSeason with hideZeroGameUsers clears selected user if 0 games in target season, else loads games.

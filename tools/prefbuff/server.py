@@ -256,6 +256,35 @@ class Database(prefdata.DataView):
             is not None
         )
 
+    def bot_games(self, viewer_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Bot histories are personal, even for administrators.
+        The scores in each deal are changes since the previous deal, not running totals."""
+        rows = self.db.execute(
+            "SELECT g.game_id, g.timestamp, g.duration, d.data FROM user_games g "
+            "JOIN deals d ON d.game_id = g.game_id "
+            f"WHERE g.player_id = ? AND {prefdata.PRACTICE_GAME} ORDER BY g.game_id DESC",
+            (viewer_id,),
+        )
+        version = self.version()
+        seasons = self.seasons()
+        result: dict[str, list[dict[str, Any]]] = {}
+        for game_id, timestamp, duration, data in rows:
+            deal = prefdata.deal_from_row(PREF_PB2, version, data)
+            for bot_id in BOT_NAMES:
+                if bot_id not in deal.scores:
+                    continue
+                games = result.setdefault(bot_id, [])
+                if not games or games[-1]["id"] != game_id:
+                    games.append({
+                        "id": game_id, "season": _season_id_by_game_id(seasons, game_id),
+                        "game_type": "PRACTICE_GAME", "timestamp": timestamp, "duration": duration,
+                        "pool": 0, "dump": 0, "whists": 0, "mmr": 0,
+                    })
+                score = deal.scores[bot_id]
+                for field in ("pool", "dump", "whists", "mmr"):
+                    games[-1][field] += getattr(score, field)
+        return result
+
     def user_totals(self, player_id: str, season_id: int | None, practice: bool = False) -> tuple[int, int]:
         """How many games the player has in the season, and the MMR they made in them; the practice games, which are
         of no season, when `practice` (`season_id` is None then)."""
@@ -432,14 +461,15 @@ def make_handler(store: DataStore):
                 return
             viewer_id, visible, has_subscription = auth
             is_admin = visible is None
-            if path == "/api/me":
+            listed_visible = visible
+            if path in ("/api/me", "/api/users"):
                 scope_ok, scope = _parse_scope(query)
                 if not scope_ok:
                     _json_response(self, {"error": "Unknown scope"}, status=400)
                     return
-                listed_visible = (
-                    database.visible_player_ids(viewer_id) if is_admin and scope == PLAYERS_SCOPE_FRIENDS else visible
-                )
+                if is_admin and scope == PLAYERS_SCOPE_FRIENDS:
+                    listed_visible = database.visible_player_ids(viewer_id)
+            if path == "/api/me":
                 _json_response(
                     self,
                     {
@@ -474,13 +504,6 @@ def make_handler(store: DataStore):
                 return
 
             if path == "/api/users":
-                scope_ok, scope = _parse_scope(query)
-                if not scope_ok:
-                    _json_response(self, {"error": "Unknown scope"}, status=400)
-                    return
-                listed_visible = (
-                    database.visible_player_ids(viewer_id) if is_admin and scope == PLAYERS_SCOPE_FRIENDS else visible
-                )
                 awards = _finished_seasons(database)["awards"]
                 users = []
                 if listed_visible is None:
@@ -488,42 +511,37 @@ def make_handler(store: DataStore):
                         pid: name for pid, name in database.all_user_names().items() if pid not in EXCLUDED_PLAYER_IDS
                     }
                     totals = database.season_totals(season_id, is_practice)
-                    for player_id, player_name in names.items():
-                        games_count, total_mmr = totals.get(player_id, (0, 0))
-                        player_awards = awards.get(player_id, [])
-                        users.append(
-                            {
-                                "player_id": player_id,
-                                "player_name": player_name,
-                                "games_count": games_count,
-                                "total_mmr": total_mmr,
-                                "league": prefdata.latest_league(player_awards),
-                                "champion_titles": prefdata.champion_titles(player_awards),
-                                "awards": player_awards,
-                            }
-                        )
                 else:
                     names = database.user_names(pid for pid in listed_visible if pid not in EXCLUDED_PLAYER_IDS)
-                    for player_id, player_name in names.items():
-                        games_count, total_mmr = database.user_totals(player_id, season_id, is_practice)
-                        player_awards = awards.get(player_id, [])
-                        users.append(
-                            {
-                                "player_id": player_id,
-                                "player_name": player_name,
-                                "games_count": games_count,
-                                "total_mmr": total_mmr,
-                                "league": prefdata.latest_league(player_awards),
-                                "champion_titles": prefdata.champion_titles(player_awards),
-                                "awards": player_awards,
-                            }
-                        )
+                    totals = {pid: database.user_totals(pid, season_id, is_practice) for pid in names}
+                if is_practice:
+                    for bot_id, games in database.bot_games(viewer_id).items():
+                        names[bot_id] = BOT_NAMES[bot_id]
+                        totals[bot_id] = len(games), sum(game["mmr"] for game in games)
+                for player_id, player_name in names.items():
+                    games_count, total_mmr = totals.get(player_id, (0, 0))
+                    player_awards = awards.get(player_id, [])
+                    users.append(
+                        {
+                            "player_id": player_id,
+                            "player_name": player_name,
+                            "is_bot": player_id in BOT_NAMES,
+                            "games_count": games_count,
+                            "total_mmr": total_mmr,
+                            "league": prefdata.latest_league(player_awards),
+                            "champion_titles": prefdata.champion_titles(player_awards),
+                            "awards": player_awards,
+                        }
+                    )
                 users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
                 _json_response(self, users)
                 return
 
             if path.startswith("/api/users/") and path.endswith("/games"):
                 player_id = path[len("/api/users/") : -len("/games")].strip("/")
+                if is_practice and player_id in BOT_NAMES:
+                    _json_response(self, database.bot_games(viewer_id).get(player_id, []))
+                    return
                 if visible is not None and player_id not in visible:
                     _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
                     return

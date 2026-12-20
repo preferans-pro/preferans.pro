@@ -752,7 +752,7 @@
     }
     /* The sidebar is narrow: a line may break between the dates and the duration, but not inside them */
     .season-range span { white-space: nowrap; }
-    .season-chip {
+    .season-chip, .bot-badge {
       flex: none;
       align-self: center;
       padding: 2px 8px;
@@ -765,6 +765,14 @@
       text-transform: uppercase;
       white-space: nowrap;
     }
+    .bot-badge {
+      display: inline-block;
+      padding: 1px 5px;
+      color: var(--accent);
+      font-size: 10px;
+      vertical-align: middle;
+    }
+    th .bot-badge { margin-left: 6px; }
     .compare-title .season-chip { margin-left: 8px; vertical-align: middle; }
     /* The league of the latest finished season the player was ranked in, and a crown with the seasons they won,
        as the badge of the game: the emblem and the rim in the color of the league on the background color. */
@@ -808,7 +816,8 @@
       fill: currentColor;
     }
     /* The sidebar is narrow: the badge always goes under the name */
-    .list-item .name .league {
+    .list-item .name .league,
+    .list-item .name .bot-badge {
       display: flex;
       width: fit-content;
       margin: 4px 0 0;
@@ -975,6 +984,10 @@
           <span>Hide 0 games</span>
           <span class="filter-switch" aria-hidden="true"></span>
         </button>
+        <button id="hide-bots-toggle" class="filter-toggle" type="button" role="switch" aria-checked="false" title="Hide bots in the player list and overview" hidden>
+          <span>Hide bots</span>
+          <span class="filter-switch" aria-hidden="true"></span>
+        </button>
       </div>
       <div id="users"></div>
     </aside>
@@ -1099,6 +1112,13 @@
       set("#hide-zero-games-toggle span", el => {
         el.textContent = L("Hide 0 games", "Сховати без ігор", "Скрыть без игр");
       });
+      set("#hide-bots-toggle", el => {
+        el.title = L("Hide bots in the player list and overview", "Сховати ботів у списку гравців та огляді",
+          "Скрыть ботов в списке игроков и обзоре");
+      });
+      set("#hide-bots-toggle span", el => {
+        el.textContent = L("Hide bots", "Сховати ботів", "Скрыть ботов");
+      });
       set(".sidebar-resizer", el => {
         el.setAttribute("aria-label", L("Player sidebar width", "Ширина панелі гравців", "Ширина панели игроков"));
         el.setAttribute("aria-valuetext", sidebarWidthText(Number(el.getAttribute("aria-valuenow"))));
@@ -1174,6 +1194,7 @@
       practiceLinked: false,
       playersScope: PLAYERS_SCOPE_ALL,
       hideZeroGameUsers: false,
+      hideBots: false,
       playerNames: {}
     };
     const VIEW_STATE_KEY = "prefbuff_view_state_v1";
@@ -1634,7 +1655,8 @@
     // The badge of the game: the league of the latest finished season the player was ranked in (a shield, a gem for
     // Diamond, a crown for Champion) and a crown with the number of the seasons they won. Nothing when the player
     // hasn't been ranked in a finished season. Hovering it lists every season: "Season 3: Gold, 12 of 340".
-    function leagueHtml(user) {
+    function playerBadgeHtml(user) {
+      if (user?.is_bot) return `<span class="bot-badge">${L("Bot", "Бот", "Бот")}</span>`;
       const league = String(user?.league || "");
       if (!Object.hasOwn(LEAGUE_NAMES, league)) return "";
       const titles = Math.max(0, Number(user?.champion_titles) || 0);
@@ -1728,8 +1750,9 @@
     }
 
     function visibleUsers() {
-      if (!state.hideZeroGameUsers) return state.users;
-      return state.users.filter(u => Number(u?.games_count || 0) > 0);
+      if (!state.hideZeroGameUsers && !state.hideBots) return state.users;
+      return state.users.filter(u => (!state.hideBots || !u.is_bot)
+        && (!state.hideZeroGameUsers || Number(u.games_count || 0) > 0));
     }
 
     function saveViewState() {
@@ -1747,6 +1770,7 @@
           comparisonSelectedUserIds: state.comparisonSelectedUserIds,
           playersScope: state.playersScope,
           hideZeroGameUsers: state.hideZeroGameUsers,
+          hideBots: state.hideBots,
         }));
       } catch (_) {}
     }
@@ -1770,6 +1794,7 @@
           : [];
         state.playersScope = normalizePlayersScope(parsed?.playersScope);
         state.hideZeroGameUsers = Boolean(parsed?.hideZeroGameUsers);
+        state.hideBots = Boolean(parsed?.hideBots);
       } catch (_) {}
     }
 
@@ -2183,7 +2208,7 @@
         const valid = allGameDetails.filter(Boolean);
         state.handStats = computeHandStatsForPlayer(state.selectedUserId, valid);
         state.opponentHandStats = {};
-        if (state.hasSubscription) {
+        if (state.hasSubscription && !isPracticeView()) {
           const allPlayerIds = new Set();
           for (const g of valid) {
             for (const d of (g?.deals || [])) {
@@ -2487,20 +2512,23 @@
       }
     }
 
-    function renderHideZeroGamesToggle() {
-      const btn = document.getElementById("hide-zero-games-toggle");
-      if (!btn) return;
-      const visible = !state.signedOut;
-      btn.hidden = !visible;
-      if (!visible) return;
-      btn.classList.toggle("is-active", state.hideZeroGameUsers);
-      btn.setAttribute("aria-checked", state.hideZeroGameUsers ? "true" : "false");
+    function renderPlayerFilters() {
+      for (const [id, active, visible] of [
+        ["hide-zero-games-toggle", state.hideZeroGameUsers, true],
+        ["hide-bots-toggle", state.hideBots, isPracticeView()],
+      ]) {
+        const btn = document.getElementById(id);
+        if (!btn) continue;
+        btn.hidden = state.signedOut || !visible;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      }
     }
 
-    function setHideZeroGameUsers(value) {
+    function setPlayerFilter(key, value) {
       const next = Boolean(value);
-      if (next === state.hideZeroGameUsers) return;
-      state.hideZeroGameUsers = next;
+      if (next === state[key]) return;
+      state[key] = next;
       state.comparisonData = null;
       state.comparisonError = "";
       state.comparisonCacheKey = "";
@@ -2522,7 +2550,7 @@
     function renderUsers() {
       renderSeasonSelect();
       renderPlayersScopeToggle();
-      renderHideZeroGamesToggle();
+      renderPlayerFilters();
       const usersEl = document.getElementById("users");
       const compareToggle = document.getElementById("compare-toggle");
       if (compareToggle) {
@@ -2541,14 +2569,14 @@
         if (state.comparisonMode) {
           return `
           <div class="list-item" data-user-id="${esc(u.player_id)}">
-            <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
+            <div class="name">${esc(u.player_name)}${playerBadgeHtml(u)}</div>
             <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
           </div>
           `;
         }
         return `
         <div class="list-item ${u.player_id === state.selectedUserId ? "active" : ""}" data-user-id="${esc(u.player_id)}">
-          <div class="name">${esc(u.player_name)}${leagueHtml(u)}</div>
+          <div class="name">${esc(u.player_name)}${playerBadgeHtml(u)}</div>
           <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
         </div>
         `;
@@ -3241,7 +3269,8 @@
           [...uniqueGameIds].map(id => fetchWithTimeout(`api/games/${id}`, 15000))
         );
         if (isStale()) return;
-        const validDetails = details.filter(Boolean);
+        // A friend's games can include the same bots without belonging to the viewer's bot histories.
+        const detailsById = new Map(details.filter(Boolean).map(game => [Number(game.id), game]));
         const byUser = {};
         ids.forEach((pid, i) => {
           const user = state.users.find(u => u.player_id === pid);
@@ -3249,7 +3278,7 @@
           byUser[pid] = {
             user,
             games,
-            stats: computeHandStatsForPlayer(pid, validDetails),
+            stats: computeHandStatsForPlayer(pid, games.map(g => detailsById.get(Number(g.id))).filter(Boolean)),
             totals: buildTotals(games),
           };
         });
@@ -3560,7 +3589,7 @@
       const rows = comparisonRowDefs();
       const headerCells = orderedIds.map(pid => {
         const user = data.byUser[pid]?.user;
-        return `<th>${esc(user?.player_name || pid)}${leagueHtml(user)}</th>`;
+        return `<th>${esc(user?.player_name || pid)}${playerBadgeHtml(user)}</th>`;
       }).join("");
       const bodyRows = rows.map(row => {
         if (row.section) {
@@ -3688,7 +3717,7 @@
       const withArrow = tip => esc(`${tip}\n${tips.profitArrow}`);
       const gamesTable = `
         <div class="games-block">
-          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}" title="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}">☰</button><h2 class="clearable" data-action="clear-main-selection" title="${L("Clear selected game and stat filters", "Скинути вибрану гру та фільтри", "Сбросить выбранную игру и фильтры")}">${esc(user.player_name)}</h2>${leagueHtml(user)}${seasonChipHtml()}${analysisInline}</div>
+          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}" title="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}">☰</button><h2 class="clearable" data-action="clear-main-selection" title="${L("Clear selected game and stat filters", "Скинути вибрану гру та фільтри", "Сбросить выбранную игру и фильтры")}">${esc(user.player_name)}</h2>${playerBadgeHtml(user)}${seasonChipHtml()}${analysisInline}</div>
           <div class="summary-cards">
             <div class="summary-card" data-tip="${esc(tips.games)}">
               <div class="summary-label">${labels.games}</div>
@@ -4365,11 +4394,8 @@
             setPlayersScope(btn.dataset.playersScope).catch(() => {});
           });
         }
-        const hideZeroGamesToggle = document.getElementById("hide-zero-games-toggle");
-        if (hideZeroGamesToggle) {
-          hideZeroGamesToggle.addEventListener("click", () => {
-            setHideZeroGameUsers(!state.hideZeroGameUsers);
-          });
+        for (const [id, key] of [["hide-zero-games-toggle", "hideZeroGameUsers"], ["hide-bots-toggle", "hideBots"]]) {
+          document.getElementById(id).addEventListener("click", () => setPlayerFilter(key, !state[key]));
         }
         loadViewState();
         const urlSelection = applySelectedUserIdFromUrl();
