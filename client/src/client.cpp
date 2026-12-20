@@ -13950,8 +13950,13 @@ auto drawCards(const r::Vector2 pos, Player& player, const Shift shift, const fl
             and isCardPlayable
             and (not isTalonSelectionLocked or isSelectedForTalon)
             and static_cast<int>(i) == hoveredIndex;
+        // The card sent to be played stays raised until the server confirms it, so its flight starts from there.
+        const auto& pendingPlay = ctx().gameInput.cardPlay;
+        const auto isPlayPending
+            = pendingPlay and pendingPlay->playerId == player.id and pendingPlay->card == card->name;
         static constexpr auto Offset = CardHeight / 10.f;
-        const auto offset = (isHovered or isSelectedForTalon) ? (hasShift(shift, Positive) ? Offset : -Offset) : 0.f;
+        const auto offset
+            = (isHovered or isSelectedForTalon or isPlayPending) ? (hasShift(shift, Positive) ? Offset : -Offset) : 0.f;
         const auto cardPosition = toPos(i, offset);
         ctx().cardPositions[card->name] = cardPosition;
         const auto shouldTintForPlayability = canInteract
