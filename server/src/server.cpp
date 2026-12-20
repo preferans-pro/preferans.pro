@@ -3502,25 +3502,63 @@ auto runBotTurn(const TablePtr tablePtr, const BotTurnAsked asked, bot::Turn tur
     const auto stage = turn.stage;
     const auto playerId = turn.ids[static_cast<std::size_t>(turn.toMove)];
     const auto& requesterId = turn.ids[static_cast<std::size_t>(turn.seat)];
-    const auto [message, tricks] = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer, amongBots] {
-        auto split = std::optional<std::array<int, bot::Seats>>{};
-        if (mayOffer and turn.contract.level == bot::AllPass) {
-            // The bot concedes when it takes every remaining trick anyway: all of them go to it.
-            if (bot::allPassSweepIsCertain(turn.play)) {
-                split.emplace();
-                (*split)[static_cast<std::size_t>(turn.seat)] = bot::Tricks - turn.play.position.trickNo;
-            }
-        } else if (mayOffer) {
-            split = exactPracticeOfferSplit(turn, AutomaticOfferProof);
-        }
-        // Against a human who plays, a bot offers only what nobody's play could better for it; among bots the best
-        // play is what would be played anyway
-        if (split and turn.contract.level != bot::AllPass and not amongBots and not botOfferIsAllowed(turn, *split)) {
-            split.reset();
-        }
-        // The exact offer often makes choosing a card unnecessary. If it can no longer be sent, reschedule.
-        return std::pair{split ? Message{} : bot::decideTurn(turn), split};
-    });
+    // What a decision got to think with: how long it waited for a worker, how long it thought, and the deals it
+    // sampled; the strength of the bots depends on these, and only the log of a deployment shows them
+    struct Thought {
+        Message message;
+        std::optional<std::array<int, bot::Seats>> tricks;
+        std::chrono::milliseconds queued{};
+        std::chrono::milliseconds thought{};
+        std::uint64_t sampled{};
+        std::string note; // what a bid or an answer to a contract compared
+    };
+    const auto [message, tricks, queued, thought, sampled, note]
+        = co_await runOn(botWorkers().get_executor(), table.ex, [turn, mayOffer, amongBots] {
+              const auto started = std::chrono::steady_clock::now();
+              const auto sampledBefore = bot::samplingStats.calls;
+              auto split = std::optional<std::array<int, bot::Seats>>{};
+              if (mayOffer and turn.contract.level == bot::AllPass) {
+                  // The bot concedes when it takes every remaining trick anyway: all of them go to it.
+                  if (bot::allPassSweepIsCertain(turn.play)) {
+                      split.emplace();
+                      (*split)[static_cast<std::size_t>(turn.seat)] = bot::Tricks - turn.play.position.trickNo;
+                  }
+              } else if (mayOffer) {
+                  split = exactPracticeOfferSplit(turn, AutomaticOfferProof);
+              }
+              // Against a human who plays, a bot offers only what nobody's play could better for it; among bots the
+              // best play is what would be played anyway
+              if (split
+                  and turn.contract.level != bot::AllPass
+                  and not amongBots
+                  and not botOfferIsAllowed(turn, *split)) {
+                  split.reset();
+              }
+              // The exact offer often makes choosing a card unnecessary. If it can no longer be sent, reschedule.
+              bot::lastDecisionNote.clear();
+              auto decision = split ? Message{} : bot::decideTurn(turn);
+              using std::chrono::duration_cast;
+              return Thought{
+                  .message = std::move(decision),
+                  .tricks = split,
+                  .queued = duration_cast<std::chrono::milliseconds>(started - turn.asked),
+                  .thought = duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started),
+                  .sampled = bot::samplingStats.calls - sampledBefore,
+                  .note = std::move(bot::lastDecisionNote)};
+          });
+    PREF_I(
+        "{}, bot decision, stage: {}, offer: {}, queued ms: {}, thought ms: {}, sampled deals: {}, gameId: {}, "
+        "dealId: {}, seat: {}, compared: {}",
+        PREF_V(table.id),
+        GameStage_Name(stage),
+        tricks.has_value(),
+        queued.count(),
+        thought.count(),
+        sampled,
+        gameId,
+        dealId,
+        turn.seat,
+        note);
     if (table.isClosed
         or table.kind != PartyKind::PRACTICE
         or table.gameId != gameId

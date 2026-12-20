@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -488,6 +489,10 @@ struct Turn {
     return value;
 }
 
+// What the last bid or answer to a contract of this thread compared, in whists, for the log of the server (the bots
+// never read it): real games then tell how far the forecasts are from what happens. Empty when nothing was compared
+inline thread_local auto lastDecisionNote = std::string{};
+
 // The bot's decision, as the message a player would send
 [[nodiscard]] inline auto decideTurn(const Turn& turn) -> Message
 {
@@ -611,6 +616,13 @@ struct Turn {
                 : opening ? openingFallback(turn.bids, turn.seat, allPassValue)
                           : allPassChance * allPassValue;
             const auto planned = isTrial ? planAuction(turn, {next}, talonBudget) : std::optional<TalonEstimate>{};
+            if (next >= 0) {
+                lastDecisionNote = std::format(
+                    "pass {:+.1f}, bid {:+.1f}{}",
+                    passValue,
+                    planned ? planned->steps.front() : fallbackPlainBidValue(forecast, next, turn.seat),
+                    planned ? " after the talon" : "");
+            }
             auto best = passValue;
             if (planned and planned->steps.front() > best + tuning.talonBidMargin) {
                 best = planned->steps.front();
@@ -778,6 +790,7 @@ struct Turn {
             const auto margin = turn.contract.level == 8 ? tuning.whistMargin8
                 : turn.contract.level == 9               ? tuning.whistMargin9
                                                          : 0.0;
+            lastDecisionNote = std::format("whist {:+.1f}, pass {:+.1f}", value.whist, value.pass);
             choice = value.whist >= value.pass + margin ? Whist::Whist : Whist::Pass;
             if (turn.canHalfWhist and value.half > std::max(value.whist, value.pass)) { choice = Whist::HalfWhist; }
         }
