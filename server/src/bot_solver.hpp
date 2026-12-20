@@ -329,6 +329,9 @@ private:
         if (left == 0) { return 0; }
         // the tricks still to be played, the current one included: the mover has a card for each
         const auto tricksLeft = left;
+        // The target takes between none and all of them, so a window outside of that is settled without a search
+        if (beta <= 0) { return 0; }
+        if (alpha >= tricksLeft) { return tricksLeft; }
         Entry* entry = nullptr;
         auto [ka, kb] = std::pair<std::uint64_t, std::uint64_t>{};
         if (p.played == 0) {
