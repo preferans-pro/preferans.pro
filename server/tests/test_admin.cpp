@@ -10,6 +10,7 @@
 #include "common/proto.hpp"
 #include "game_data.hpp"
 #include "harness.hpp"
+#include "live_state.hpp"
 #include "server.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -508,6 +509,231 @@ TEST_CASE("the moderation of the admin API")
         // the player may come back: a kick isn't a ban
         auto& clara = test.auth("clara");
         REQUIRE(clara.session.id != 0);
+    }
+
+    SECTION("an action that has begun ends before a stop freezes the tables")
+    {
+        // A stop of the server freezes the tables, which refuse every step from then on, the kick of a ban among
+        // them. A ban that was between the data and the table left the banned player seated in what the stop saved.
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        REQUIRE(test.tableOf("boris")->phase() == TablePhase::Game);
+        auto request = asAdmin(session);
+        request.mutable_ban()->set_player_id(idOf("clara"));
+        request.mutable_ban()->set_reason("cheating");
+        auto answer = AdminResponse{};
+        auto snapshot = std::optional<LiveState>{};
+        const auto ban = [&]() -> task<> { answer = co_await handleAdminRequest(server, admin, request); };
+        const auto freeze = [&]() -> task<> { snapshot = co_await server.freezeAndSnapshot(); };
+        // the ban begins, and the stop before it is over
+        test.run(ban(), freeze());
+        REQUIRE(answer.error() == AdminError::ADMIN_OK);
+        REQUIRE(sessionEndedOf(*players[1]).reason() == SessionEndReason::SESSION_BANNED);
+        // what the stop saves is the table as the ban left it: the two others, their game over
+        REQUIRE(snapshot);
+        REQUIRE(snapshot->tables_size() == 1);
+        auto saved = std::vector<PlayerId>{};
+        for (const auto& player : snapshot->tables(0).players()) { saved.emplace_back(player.id()); }
+        rng::sort(saved);
+        auto left = std::vector<PlayerId>{idOf("boris"), idOf("dmitri")};
+        rng::sort(left);
+        REQUIRE(saved == left);
+        REQUIRE(snapshot->tables(0).stage() == GameStage::UNKNOWN);
+        // and a request that comes after the stop has begun changes nothing
+        REQUIRE(
+            errorOf([&](AdminRequest& r) { r.mutable_ban()->set_player_id(idOf("boris")); })
+            == AdminError::ADMIN_FAILED);
+        REQUIRE_FALSE(isBanned(userByPlayerId(data, idOf("boris"))->get(), nowInSec()));
+    }
+
+    SECTION("no request is taken while a stop waits for an action")
+    {
+        // The stop waits for the action that has begun and takes no other one meanwhile: one after another, they
+        // would keep it waiting, and each would find the tables a moment nearer to their freeze
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Game);
+        // for as long as the password takes, whatever the machine is busy with
+        server.requestWaitTimeout = 2min;
+        auto passwords = HeldPasswords{server};
+        auto scope = ex::async_scope{};
+        auto request = asAdmin(session);
+        request.mutable_reset_password()->set_player_id(idOf("clara"));
+        request.mutable_reset_password()->set_password("a new password");
+        auto late = asAdmin(session);
+        late.mutable_ban()->set_player_id(idOf("boris"));
+        auto answer = AdminResponse{};
+        auto lateAnswer = AdminResponse{};
+        auto snapshot = std::optional<LiveState>{};
+        const auto reset = [&]() -> task<> { answer = co_await handleAdminRequest(server, admin, request); };
+        const auto ban = [&]() -> task<> { lateAnswer = co_await handleAdminRequest(server, admin, late); };
+        const auto freeze = [&]() -> task<> { snapshot = co_await server.freezeAndSnapshot(); };
+        // (checks, not requirements, from here to the end of both: a scope isn't left with its pieces)
+        test.begin(scope, reset());
+        CHECK(server.adminInFlight.load() == 1);
+        test.begin(scope, freeze());
+        CHECK(server.isStopping.load());
+        CHECK_FALSE(server.isFreezing.load());
+        test.run(ban());
+        CHECK(lateAnswer.error() == AdminError::ADMIN_FAILED);
+        CHECK(lateAnswer.detail() == "server is stopping");
+        CHECK(server.adminInFlight.load() == 1);
+        CHECK(passwords.checkOne());
+        test.end(scope);
+        // the one that had begun is done, at the table too, and the stop has the table as it left it
+        CHECK(answer.error() == AdminError::ADMIN_OK);
+        CHECK_FALSE(server.isCutByFreeze.load());
+        CHECK(seatedIds(*table) == idsOf({"boris", "dmitri"}));
+        CHECK(snapshot);
+        if (snapshot) {
+            CHECK(snapshot->tables_size() == 1);
+            if (snapshot->tables_size() == 1) { CHECK(snapshot->tables(0).players_size() == 2); }
+        }
+        CHECK_FALSE(isBanned(userByPlayerId(data, idOf("boris"))->get(), nowInSec()));
+    }
+
+    SECTION("an action that a stop doesn't wait out is told")
+    {
+        // The stop waits for an action only for so long (`requestWaitTimeout`: here not at all) and then freezes the
+        // tables under it: what the action changes in the data is changed, and its step at the table is refused (a
+        // banned player stays seated in what the stop has, and the next start drops that table). The log names the
+        // action as it begins and as the one that was cut, for whoever looks why.
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Game);
+        server.requestWaitTimeout = 0ms;
+        // A new password is hashed before it is set and the player is taken from the table: the action waits for
+        // that for as long as the test has it
+        auto passwords = HeldPasswords{server};
+        auto scope = ex::async_scope{};
+        auto request = asAdmin(session);
+        request.mutable_reset_password()->set_player_id(idOf("clara"));
+        request.mutable_reset_password()->set_password("a new password");
+        auto answer = AdminResponse{};
+        const auto reset = [&]() -> task<> { answer = co_await handleAdminRequest(server, admin, request); };
+        const auto log = LogCapture{};
+        // (checks, not requirements, from here to the end of both: a scope isn't left with its pieces)
+        test.begin(scope, reset());
+        CHECK(server.adminInFlight.load() == 1);
+        // The stop begins, freezes the tables and is over, the action still on its way. The table is in what the
+        // next server gets, the three of them at it: the stop doesn't wait once more for an action that only waits
+        // for the hash of a password (it used to, and gave the snapshot up when the hash took that long too).
+        auto snapshot = std::optional<LiveState>{};
+        test.run([&]() -> task<> { snapshot = co_await server.freezeAndSnapshot(); }());
+        CHECK(snapshot);
+        if (snapshot) {
+            CHECK(snapshot->tables_size() == 1);
+            if (snapshot->tables_size() == 1) { CHECK(snapshot->tables(0).players_size() == 3); }
+        }
+        CHECK(server.isCutByFreeze.load());
+        CHECK(server.adminInFlight.load() == 1);
+        CHECK(server.passwordsInFlight.load() == 1);
+        CHECK(passwords.checkOne());
+        test.end(scope);
+        // the password is set, and the player is at the table still: the table refused the step
+        CHECK(answer.error() == AdminError::ADMIN_OK);
+        CHECK(seatedIds(*table) == idsOf({"boris", "clara", "dmitri"}));
+        // told as it begins, as the stop goes on without it, and as it ends
+        const auto lines = log.lines();
+        const auto lineOf = [&](const std::string_view text) {
+            const auto it
+                = rng::find_if(lines, [&](const LogCapture::Line& line) { return line.message.contains(text); });
+            return rng::distance(std::begin(lines), it);
+        };
+        const auto none = rng::distance(lines);
+        const auto cut = lineOf("1 action(s) of administrators and 0 login(s) haven't ended");
+        CHECK(lineOf("reset password begins") < none);
+        CHECK(cut < none);
+        CHECK(lineOf("reset password ended after the tables were frozen") < none);
+        CHECK(cut < lineOf("reset password ended after the tables were frozen"));
+    }
+
+    SECTION("a rename that a stop doesn't wait out renames nobody")
+    {
+        // An administrator doesn't rename a player during a game: the table tells whether one is on. A table that a
+        // stop has frozen refuses the step whatever goes on at it, which the action took for a player who isn't
+        // seated: it renamed the user in the data, in the middle of a game that the stop had saved with the name.
+        // (The name is checked against the password of the player first, and the stop doesn't wait for that.)
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        const auto table = test.tableOf("boris");
+        REQUIRE(table->phase() == TablePhase::Game);
+        server.requestWaitTimeout = 0ms;
+        auto passwords = HeldPasswords{server};
+        auto scope = ex::async_scope{};
+        auto request = asAdmin(session);
+        request.mutable_rename()->set_player_id(idOf("boris"));
+        request.mutable_rename()->set_name("Borya");
+        auto answer = AdminResponse{};
+        const auto rename = [&]() -> task<> { answer = co_await handleAdminRequest(server, admin, request); };
+        // (checks, not requirements, from here to the end of both: a scope isn't left with its pieces)
+        test.begin(scope, rename());
+        CHECK(server.adminInFlight.load() == 1);
+        auto snapshot = std::optional<LiveState>{};
+        test.run([&]() -> task<> { snapshot = co_await server.freezeAndSnapshot(); }());
+        CHECK(snapshot);
+        CHECK(server.passwordsInFlight.load() == 1);
+        CHECK(passwords.checkOne());
+        test.end(scope);
+        CHECK(answer.error() == AdminError::ADMIN_FAILED);
+        CHECK(answer.detail() == "server is stopping");
+        CHECK(userByPlayerId(data, idOf("boris"))->get().player_name() == "boris");
+        CHECK(table->player(idOf("boris")).name == "boris");
+    }
+
+    SECTION("an action that ends once the tables are saved leaves them for the next start")
+    {
+        // The stop takes the tables without waiting for an action that waits for the hash of a password, and then
+        // waits for the connections: the one of the administrator runs the action to its end (`serveAdmin`). What
+        // the action records then, the reset of the password, comes before the stop in the data: the snapshot names
+        // the stop as the last event, and the next start takes it only when nothing comes after. (Were the stop
+        // recorded before the connections have ended, a reset at the wrong moment would cost every game.)
+        const auto players = test.party({"boris", "clara", "dmitri"});
+        test.readyCheck(players);
+        REQUIRE(test.tableOf("boris")->phase() == TablePhase::Game);
+        server.requestWaitTimeout = 0ms;
+        auto passwords = HeldPasswords{server};
+        auto request = asAdmin(session);
+        // of someone who isn't seated: the action has no step at a table
+        request.mutable_reset_password()->set_player_id(idOf("elena"));
+        request.mutable_reset_password()->set_password("a new password");
+        auto answer = AdminResponse{};
+        auto isSaved = false;
+        auto stopping = ex::async_scope{};
+        const auto reset = [&]() -> task<> { answer = co_await handleAdminRequest(server, admin, request); };
+        const auto stop = [&]() -> task<> { isSaved = co_await server.shutdown(); };
+        // (checks, not requirements, from here to the end of both: a scope isn't left with its pieces)
+        // as the connection of an administrator runs it: among the connections, and to its end
+        server.sessions.spawn(
+            stdx::starts_on(test.pool.get_scheduler(), unstoppable(reset()))
+            | stdx::upon_error([](const std::exception_ptr& e) { PrintError("reset", e); }));
+        test.run([]() -> task<> { co_return; }());
+        CHECK(server.adminInFlight.load() == 1);
+        test.begin(stopping, stop());
+        // the stop has taken the tables once it asks the connections to end, and waits for the action from then on
+        const auto connections = server.sessions.get_stop_token();
+        for (auto waited = 0ms; not connections.stop_requested() and waited < 1min; waited += 1ms) {
+            std::this_thread::sleep_for(1ms);
+        }
+        CHECK(connections.stop_requested());
+        CHECK(server.passwordsInFlight.load() == 1);
+        CHECK(passwords.checkOne());
+        test.end(stopping);
+        CHECK(isSaved);
+        CHECK(answer.error() == AdminError::ADMIN_OK);
+        // what the next start finds: the reset, then the stop, which the snapshot names
+        const auto next = GameStore{db.path};
+        const auto raw = next.loadedLiveState;
+        REQUIRE(raw);
+        auto state = LiveState{};
+        REQUIRE(state.ParseFromString(*raw));
+        CHECK(state.tables_size() == 1);
+        CHECK(state.stop_event_id() == next.eventId);
+        CHECK(
+            db.rows("SELECT kind FROM events ORDER BY id DESC LIMIT 2")
+            == std::vector<Row>{{"server-stop"}, {"password-reset"}});
     }
 
     SECTION("a ban: no login until it ends, with the reason; the player online is kicked")

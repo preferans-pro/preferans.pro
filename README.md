@@ -121,8 +121,9 @@ and the Python tools as native systemd services. New VPSes do not need Docker.
 
 The VPS must accept connections on ports 80, 443 and 8080. Ports 8081, 9090 and
 9091 stay on loopback. Updates preserve the existing database and take a
-verified backup before starting the new release. Deployments restart the
-game, so run them when no games are active.
+verified backup before starting the new release. Clean restarts and routine
+deployments save and restore active parties and games, and open browser tabs
+automatically reload onto a new client build and continue playing.
 
 The first deployment (or the first update of an older installation) needs
 interactive sudo to configure the host. After that, the deployment user

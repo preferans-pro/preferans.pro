@@ -27,6 +27,9 @@ played in the browser and written in C++26.
   the peer when voice stops. The generation on SDP/ICE keeps delayed signals from affecting a replacement
   connection. After deploying the voice toggle, have players reload any game pages left open before testing or
   relying on in-game voice restarts: the older client does not understand `ready` or `bye`.
+- The first deploy that introduces live-state handoff and client auto-reload cannot hand off from the previous
+  release (the running server writes no snapshot and the running client does not reload); deploy it while idle and
+  have players reload any open game tabs.
 
 | Path | Contents |
 |---|---|
@@ -221,6 +224,11 @@ the players. The harness (`harness.hpp`: `TestServer`, `Client`, `received<T>`, 
 - The tests run on one game thread, so the pieces of the server interleave in the same order every time. "the
   strands" runs on many (`max(2, hardware_concurrency())` and twice that); code that runs off the test's thread there
   counts failures instead of using Catch2, which isn't thread-safe.
+- A test that needs a piece of the server caught between its beginning and its end (a stop during a login) doesn't
+  rely on timing: `HeldPasswords` keeps the password checks until the test lets one go (`checkOne`), and
+  `TestServer::begin` and `end` start pieces and wait for them. Between the two the test reads only the atomics of
+  the server (the log, the tables and the clients after `end`), and checks rather than requires, so that a failure
+  doesn't leave a scope with its pieces.
 - The thread sanitizer shows whether the strands hold; helgrind doesn't follow the atomics of stdexec and Asio and
   reports races that aren't there.
 - The benchmarks are hidden (`[.benchmark]`): "many tables" (seat, ready check and one deal per table) and "many full
@@ -247,7 +255,11 @@ pages of `client/web/` and the head of the game's page; it runs `node tests/test
 `node`). They need the Debug `server` and
 `pref-cli`, `protoc`, the protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest,
 pytest-asyncio, pytest-timeout and websockets. The server tests get a temporary database (3 users, all friends) and a
-free port.
+free port. The tests of the server over TLS (a restart with `wss`, a certificate that can't be read) need a server
+built with it, which nothing else builds: `cmake -S server -B build-ssl-server -GNinja -DCMAKE_BUILD_TYPE=Debug
+-DPREF_SSL=ON`, then `cmake --build build-ssl-server --target server` (`--ssl-server-build-dir` names another
+directory). Without it they are skipped (`-rs` tells), and they warn when it is older than the sources of the server:
+build it again before relying on them.
 
 ## pref-cli
 
@@ -327,8 +339,9 @@ table, every connection and the shared state has one. What is on a strand runs o
 in parallel and nothing needs a lock: a table is touched only on its strand, the shared state only on its own. The
 other threads only take work off the game threads: 2 password checkers (Argon2: ~70 ms and 64 MiB each), the database
 writer and spdlog's (asynchronous, dropping the oldest lines rather than waiting). They get copies and hand the
-results back (`runOn` in `transport.hpp`). The strands are made of the pool, so `main` declares it before the
-`Server` and stops the game threads first.
+results back (`runOn` in `transport.hpp`). A password is checked or hashed with `onPasswordCheckers` (`server.hpp`),
+before the request changes anything: a stop of the server doesn't wait for a request that waits there (see Live
+state). The strands are made of the pool, so `main` declares it before the `Server` and stops the game threads first.
 
 **Staying on a strand.** An `exec::task` comes back to the scheduler it was started on after everything it waits for,
 and so do the coroutines it calls. So a strand needs only a scheduler (`StrandScheduler`, made by `makeStrand` in
@@ -388,6 +401,40 @@ action is a coroutine of the shared state and, for a seated player, a step on th
 (`kickAtTable`, `updateAtTable`, ...); it runs `unstoppable`, so a stop of the server doesn't cut it in between. The
 maintenance (`SetMaintenance`, in memory only) lets in nobody who isn't seated except administrators and starts no
 game; `Stop` stops the server as a signal does, with `when_idle` once no game is on.
+
+**Live state** (`live_state.hpp/cpp`, `proto/live_state.proto`): on a clean stop with a database, `Server::shutdown`
+first takes no new login and no new request of the admin API (`isStopping`) and lets those that have begun end
+(`adminInFlight`, `loginsInFlight`: they change the data and then a table, a ban and its kick, a token or the user of
+a sign-up and the seat, and a frozen table refuses every step; after `requestWaitTimeout` the tables are frozen under
+them, `isCutByFreeze`, and the log names the action that was cut). The tables go on meanwhile, with what the players
+send and with their clocks. Then it takes nothing anymore (`isFreezing`), freezes the tables (`isFrozen`), cancels
+timers and closes human channels, waits for the steps on their way (`inFlight`) and
+drains `reconnects`, `deals` and `turnClocks` (after `freezeDrainTimeout` the watchdog asks them to stop, and the stop
+goes on without a snapshot), and writes one serialized `LiveState` row into `live_state` (schema version 10) in the
+same flush as `ServerStop`. `shutdown` returns whether everything is saved. A drain that timed out, a table the codec
+refused (`snapshotSkipped`) or a failed write is an error in the log and the exit status 3 of the server
+(`ExitNotSaved`); "saved live-state snapshot" is logged only once the row is written. `scripts/deploy.sh` reads the
+result of the unit after the stop and warns (the deployment goes on). The unit doesn't start a server again that
+exited with 3 (`RestartPreventExitStatus`), as it does one that failed: a server that was told to stop (`Stop` of the
+admin API) stays stopped. At startup (`main.cpp`) the ports are bound and the signals handled first, so a
+server that can't start leaves the row for the next start. Then the row is read, deleted and flushed before anything
+is restored (at-most-once; a server that can't write that exits with the row kept), and discarded if its format is
+unknown, its `stop_event_id` does not match the last event ID as loaded, or `saved_at` is older than 15 minutes.
+While the snapshot is out of the data and not yet back in the memory, a copy of it is in
+`<data>.live-state-restoring` (written before the row is deleted, readable by its owner only), removed once every
+table is restored. A snapshot that is discarded, or a table of it that the check refuses (`validateLiveTable`), is an
+error in the log (the players are in the lobby, their game is gone), and the copy is kept as
+`<data>.live-state-not-restored` (one file, the latest takes the place of the one before), which tells why. A copy
+that a start finds, and that isn't the snapshot in the data or a beginning of it (the data has none, or another one:
+that start stopped of an error and saved the tables it had restored), is of a start that ended while it was restoring
+(killed, or dead of what the snapshot had): it is kept in the same way, with an error. A kept copy that can't be given
+that name stays where it is, and the start makes none of its own (an error in the log too).
+After the restore the scopes of the server hold waits, so every way out of `runServer` goes through `shutdown`
+(destroying the `Server` with them aborts the process). SIGINT and SIGTERM stay handled until the process is gone
+(`keepSignalsHandled`). Restored seats carry `awaitsReturn` (cleared in `prepareNewSession`, never serialized): they
+expire without the abandonment penalty, hold the turn clock and between-deals wait until all awaited seats return, and
+are not held by pauses. Every field of `Table` and `Player` must either be serialized in the codec or listed in
+`live_state.hpp` as not restored.
 
 ## Client (`client/src/`)
 

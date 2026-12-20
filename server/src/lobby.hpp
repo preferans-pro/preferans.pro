@@ -35,6 +35,7 @@ inline constexpr auto NotSolo = std::string_view{"only a solo player looks for a
 inline constexpr auto NotSeated = std::string_view{"not at the table"};
 // The server has as many tables as it may run: nobody opens a new one until another closes
 inline constexpr auto ServerIsFull = std::string_view{"server is full"};
+inline constexpr auto ServerIsFrozen = std::string_view{"server is freezing"};
 inline constexpr auto Banned = std::string_view{"banned"}; // suspended by an administrator
 // nobody gets a seat now, but the players who have one, and no game starts (see `SharedState::maintenance`)
 inline constexpr auto Maintenance = std::string_view{"maintenance"};
@@ -98,6 +99,9 @@ public:
     // The matches with a free seat, the oldest first
     [[nodiscard]] virtual auto openMatches() const -> std::vector<TableId> = 0;
     [[nodiscard]] virtual auto size() const -> std::size_t = 0;
+    [[nodiscard]] virtual auto lastId() const -> TableId = 0;
+    virtual auto setLastId(TableId lastId) -> void = 0;
+    [[nodiscard]] virtual auto restore(LobbyInfo lobby) -> bool = 0;
 };
 
 class InMemoryLobbyDirectory final : public LobbyDirectory {
@@ -225,6 +229,26 @@ public:
 
     [[nodiscard]] auto size() const -> std::size_t override
     { return std::size(m_lobbies); }
+
+    [[nodiscard]] auto lastId() const -> TableId override
+    { return m_lastId; }
+
+    auto setLastId(const TableId lastId) -> void override
+    { m_lastId = std::max(m_lastId, lastId); }
+
+    [[nodiscard]] auto restore(LobbyInfo lobby) -> bool override
+    {
+        if (lobby.id == 0 or m_lobbies.contains(lobby.id)) { return false; }
+        for (const auto& playerId : lobby.players) {
+            if (m_tableIdByPlayerId.contains(playerId)) { return false; }
+        }
+        const auto id = lobby.id;
+        for (const auto& playerId : lobby.players) { m_tableIdByPlayerId.emplace(playerId, id); }
+        auto [it, _] = m_lobbies.emplace(id, std::move(lobby));
+        updateOpenMatch(it->second);
+        m_lastId = std::max(m_lastId, id);
+        return true;
+    }
 
 private:
     auto updateOpenMatch(const LobbyInfo& lobby) -> void

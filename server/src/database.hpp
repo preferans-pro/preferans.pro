@@ -55,8 +55,9 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 9; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 10; // `PRAGMA user_version`
 inline constexpr auto CompactDealsDatabaseVersion = 9;
+inline constexpr auto LiveStateDatabaseVersion = 10;
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
@@ -67,7 +68,8 @@ inline constexpr auto CompactDealsDatabaseVersion = 9;
 // practice games (`user_games.game_type` of `GameType::PRACTICE_GAME`, games against bots, which count for no season):
 // the schema is the same, and the version only keeps a program that doesn't know them from reading the rows as games of
 // the seasons (an older server or tool refuses the database), so the upgrade only sets the version. Versions 1 to 8
-// store `deals.data` as a serialized `Deal`; version 9 stores a serialized `StoredDeal` (`deal_storage.hpp`).
+// store `deals.data` as a serialized `Deal`; version 9 stores a serialized `StoredDeal` (`deal_storage.hpp`). Version
+// 10 adds `live_state`, written by the server on a clean stop and deleted on the next start (tools ignore it).
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -183,6 +185,14 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_by_player ON events (player_id, id);
 CREATE INDEX IF NOT EXISTS events_by_kind ON events (kind, id);
+)sql";
+
+// Version 10: at most one live-state snapshot written at a clean stop and deleted at the next start.
+inline constexpr auto LiveStateSchema = R"sql(
+CREATE TABLE IF NOT EXISTS live_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data BLOB NOT NULL
+);
 )sql";
 
 // The columns of the users since version 6, added to an older database by its upgrade
@@ -374,6 +384,12 @@ struct AvatarChanged {
     std::string image; // a PNG
 };
 
+struct LiveStateSaved {
+    std::string data;
+};
+
+struct LiveStateCleared { };
+
 using StoreChange = std::variant<
     UserGameChange,
     DealChange,
@@ -400,7 +416,9 @@ using StoreChange = std::variant<
     LoginStarted,
     LoginEnded,
     EventAdded,
-    LadderVisibilityChanged>;
+    LadderVisibilityChanged,
+    LiveStateSaved,
+    LiveStateCleared>;
 
 namespace detail {
 
@@ -530,6 +548,7 @@ struct CompactDealsUpgrade {
             db.exec(FriendRequestsSchema);
             db.exec(AvatarsSchema);
             db.exec(ActivitySchema);
+            db.exec(LiveStateSchema);
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
         } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
@@ -544,6 +563,7 @@ struct CompactDealsUpgrade {
                 db.exec("ALTER TABLE users ADD COLUMN hidden_from_ladder INTEGER NOT NULL DEFAULT 0");
             }
             if (version < CompactDealsDatabaseVersion) { compactUpgrade = detail::upgradeToVersion9(db); }
+            if (version < LiveStateDatabaseVersion) { db.exec(LiveStateSchema); }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
@@ -890,18 +910,25 @@ struct StoredData {
     std::int64_t lastLoginId{}; // of the sessions and the events, which the server gives the next IDs after
     std::int64_t lastEventId{};
     std::vector<std::pair<std::int32_t /*season ID*/, std::vector<SeasonTotal>>> finishedSeasons;
+    std::optional<std::string> liveState;
 };
 
 // In the transaction of the caller
 [[nodiscard]] inline auto readStoredData(SQLite::Database& db) -> StoredData
 {
     auto finished = detail::FinishedSeasons{};
+    const auto version = db.execAndGet("PRAGMA user_version").getInt();
     auto result = StoredData{
         .data = detail::readGameData(db, Games::None, &finished),
         .lastGameId = lastStoredGameId(db),
         .lastLoginId = db.execAndGet("SELECT coalesce(max(id), 0) FROM logins").getInt64(),
         .lastEventId = db.execAndGet("SELECT coalesce(max(id), 0) FROM events").getInt64(),
-        .finishedSeasons = {}};
+        .finishedSeasons = {},
+        .liveState = std::nullopt};
+    if (version >= LiveStateDatabaseVersion) {
+        auto query = SQLite::Statement{db, "SELECT data FROM live_state WHERE id = 1"};
+        if (query.executeStep()) { result.liveState = query.getColumn(0).getString(); }
+    }
     for (auto index = 0uz; index < std::size(finished); ++index) {
         auto& totals = result.finishedSeasons
                            .emplace_back(result.data.seasons(static_cast<int>(index)).id(), std::vector<SeasonTotal>{})
@@ -1225,6 +1252,15 @@ private:
             detail::run(removeFriend, friendId, playerId);
         }
 
+        auto apply(const LiveStateSaved& change) -> void
+        { detail::run(upsertLiveState, detail::Blob{change.data}); }
+
+        auto apply(const LiveStateCleared& /*change*/) -> void
+        {
+            clearLiveState.tryReset();
+            clearLiveState.exec();
+        }
+
         SQLite::Database db;
         SQLite::Statement upsertUserGame{
             db,
@@ -1294,6 +1330,11 @@ private:
             db,
             "SELECT game_id, game_type, timestamp, duration, pool, dump, whists, mmr "
             "FROM user_games WHERE player_id = ? AND game_type = ? ORDER BY game_id"};
+        SQLite::Statement upsertLiveState{
+            db,
+            "INSERT INTO live_state (id, data) VALUES (1, ?) "
+            "ON CONFLICT (id) DO UPDATE SET data = excluded.data"};
+        SQLite::Statement clearLiveState{db, "DELETE FROM live_state"};
     };
 
     [[nodiscard]] auto open(const fs::path& path) -> Connection&

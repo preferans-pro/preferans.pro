@@ -427,7 +427,7 @@ def test_cross_language_v8_upgrade_and_byte_identity(cli_path, tmp_path):
         check=True, capture_output=True, text=True,
     )
     with sqlite3.connect(db) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
         rows = conn.execute("SELECT game_id, deal_id, data FROM deals ORDER BY rowid").fetchall()
 
     after = {gid: show_game(gid) for gid in game_ids}

@@ -268,6 +268,36 @@ private:
     return std::empty(rest) or rest.starts_with(", ") ? std::optional{id} : std::nullopt;
 }
 
+// The passwords of the server of a test are checked when the test says so. What needs one checked (a login, a
+// sign-up, a password that an administrator sets) is taken and then waits for that: the test has it between its
+// beginning and its end for as long as it wants, whatever the machine is busy with. Made after the server of the
+// test, which it leaves as it found it.
+class HeldPasswords {
+public:
+    explicit HeldPasswords(Server& server)
+        : m_server{server}
+        , m_previous{std::exchange(server.passwordCheckerEx, m_checker.get_executor())}
+    {
+    }
+    HeldPasswords(const HeldPasswords&) = delete;
+    HeldPasswords(HeldPasswords&&) = delete;
+    auto operator=(const HeldPasswords&) -> HeldPasswords& = delete;
+    auto operator=(HeldPasswords&&) -> HeldPasswords& = delete;
+    ~HeldPasswords()
+    { m_server.passwordCheckerEx = std::move(m_previous); }
+
+    // Checks the one password that the server waits for, or will wait for when it gets there. False when the server
+    // asks for none in a minute: a test checks that rather than requires it, so that what it has begun still ends.
+    [[nodiscard]] auto checkOne() -> bool
+    { return m_checker.run_one_for(1min) == 1; }
+
+private:
+    Server& m_server;
+    net::io_context m_checker;
+    net::executor_work_guard<net::io_context::executor_type> m_guard = net::make_work_guard(m_checker);
+    net::any_io_executor m_previous;
+};
+
 // The tables as the shared state has them: read directly, while the server idles
 [[nodiscard]] inline auto tableById(const Server& server, const TableId tableId) -> TablePtr
 {
@@ -304,6 +334,22 @@ struct TestServer {
     auto run(Tasks... work) -> void
     {
         stdx::sync_wait(stdx::when_all(stdx::starts_on(pool.get_scheduler(), std::move(work))...));
+        for (auto& client : clients) { drain(client); }
+    }
+
+    // Starts a piece of the server and returns once it is on its way: it has run on the game thread to where it
+    // first waits, so it is taken and counted, and whatever the test does next finds it begun. It may run on from
+    // there: until `end`, the test reads only what is made for that (the atomics of the server), not the log, the
+    // tables or the clients. `end` waits for the pieces of the scope and collects what they have sent.
+    auto begin(ex::async_scope& scope, task<> work) -> void
+    {
+        scope.spawn(stdx::starts_on(pool.get_scheduler(), std::move(work)));
+        run([]() -> task<> { co_return; }());
+    }
+
+    auto end(ex::async_scope& scope) -> void
+    {
+        stdx::sync_wait(scope.on_empty());
         for (auto& client : clients) { drain(client); }
     }
 

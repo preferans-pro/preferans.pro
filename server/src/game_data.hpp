@@ -963,6 +963,7 @@ struct GameStore {
         for (const auto& user : data.users()) {
             lastAvatarVersion = std::max(lastAvatarVersion, user.avatar_version());
         }
+        loadedLiveState = std::move(stored.liveState);
     }
 
     // Game IDs are unique and grow across all the tables: a season is a range of them
@@ -999,6 +1000,12 @@ struct GameStore {
             std::make_move_iterator(std::end(write->changes)));
         isDirty = true;
     }
+
+    auto saveLiveState(std::string bytes) -> void
+    { recordChange(LiveStateSaved{.data = std::move(bytes)}); }
+
+    auto clearLiveState() -> void
+    { recordChange(LiveStateCleared{}); }
 
     // Writes the changes now, and empties the write-ahead log into the database file
     auto flush() -> bool
@@ -1683,6 +1690,7 @@ struct GameStore {
     mutable std::optional<StringMap<std::vector<PlayerId>>> incomingRequests;
     AvatarVersion lastAvatarVersion{}; // the latest version of a picture given out, or of the database
     StringMap<std::string> avatarImages; // the pictures of the users, when there is no database to keep them
+    std::optional<std::string> loadedLiveState; // snapshot read at startup before clearing it
 
 private:
     [[nodiscard]] auto mutableUser(const PlayerIdView playerId) -> User*

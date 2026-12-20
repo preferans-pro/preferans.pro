@@ -254,7 +254,13 @@ template<typename Work>
 inline auto sendToOne(const ChannelPtr& ch, std::string payload) -> task<>
 {
     assert(ch);
-    if (const auto [error] = co_await ch->async_send({}, std::move(payload), net::as_tuple); error) { PREF_DW(error); };
+    if (const auto [error] = co_await ch->async_send({}, std::move(payload), net::as_tuple); error) {
+        if (error == net::experimental::error::channel_closed or error == net::experimental::error::channel_cancelled) {
+            PREF_D("{}", error.message());
+        } else {
+            PREF_DW(error);
+        }
+    }
 }
 
 inline auto sendToMany(const std::span<const ChannelPtr> channels, std::string payload) -> task<>

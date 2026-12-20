@@ -11794,7 +11794,9 @@ TEST_CASE("the server stops with players connected")
     REQUIRE(storeGameData(test->server.shared.store.path, test->server.shared.store.data));
     test->server.shared.store.load();
     auto accepting = ex::async_scope{};
-    accepting.spawn(stdx::starts_on(test->pool.get_scheduler(), createAcceptor(test->server, endpoint)));
+    accepting.spawn(
+        stdx::starts_on(
+            test->pool.get_scheduler(), acceptConnections(test->server, Acceptor{test->server.ex, endpoint})));
 
     auto io = net::io_context{};
     auto ws = web::stream<beast::tcp_stream>{io};

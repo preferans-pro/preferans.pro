@@ -203,6 +203,7 @@ if(CMAKE_BUILD_TYPE STREQUAL Debug OR CMAKE_BUILD_TYPE STREQUAL RelWithDebInfo)
         tests/test_arena.cpp
         tests/test_bot.cpp
         tests/test_deal_storage.cpp
+        tests/test_handoff.cpp
         tests/test_live_state.cpp
         tests/test_lobby.cpp
         tests/test_server.cpp

@@ -5,6 +5,7 @@
 
 #include "common/admin_proto.hpp"
 #include "common/common.hpp"
+#include "common/live_state_proto.hpp"
 #include "common/logger.hpp"
 #include "common/proto.hpp"
 #include "game_data.hpp"
@@ -15,6 +16,7 @@
 #include <boost/asio.hpp>
 #include <boost/system.hpp>
 #include <exec/async_scope.hpp>
+#include <exec/scope.hpp>
 #include <range/v3/all.hpp>
 
 #include <array>
@@ -32,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace pref {
@@ -97,6 +100,9 @@ struct Player {
     // player when the seat is given up, or is cleared by the connection that takes the seat over, once that has its
     // channel and its state (`reconnectPlayer`), which then starts the game the mark held back. `clear` leaves it.
     bool isLeaving{};
+    // Set when restored from a live-state snapshot and cleared on the player's first reconnect (`prepareNewSession`).
+    // Never serialized; holds turn clocks / deal waits and prevents pauses from extending the return window.
+    bool awaitsReturn{};
     Offer offer = Offer::NO_OFFER;
     int offerTricks{};
     bool offeredThisTurn{};
@@ -270,6 +276,7 @@ struct TurnClockState {
         bonusLeft; // of every player, at `since` for `playerId`
     std::chrono::steady_clock::time_point since; // since when it runs, while it isn't held
     bool isHeld{}; // by a pause
+    bool isHeldByReturn{}; // while restored players have not yet returned after a restart
     // A move of the player is being handled: the time still counts, but they don't lose on time while the step that
     // handles it waits, which would end the game under it. If the move starts no turn (it is refused), the wait goes
     // on from where it is.
@@ -277,7 +284,7 @@ struct TurnClockState {
     std::optional<SteadyTimer> timer; // wakes the wait of the turn (`waitTurnClock`): cancelled by any change
 
     [[nodiscard]] auto isRunning() const noexcept -> bool
-    { return not std::empty(playerId) and not isHeld; }
+    { return not std::empty(playerId) and not isHeld and not isHeldByReturn; }
 
     [[nodiscard]] auto bonusOf(const Player::IdView id) const -> std::chrono::milliseconds
     {
@@ -414,7 +421,11 @@ struct Table : std::enable_shared_from_this<Table> {
     std::atomic<bool> isDealDelayed{};
     bool dealDelayHeld{}; // a pause has stored what is left of the wait, which isn't armed again yet
     bool isClosed{};
+    bool isFrozen{}; // shutdown freeze: refuses new steps without abandoning in-flight ones
     bool isGameStarting{}; // the game is on its way to the shared state for its ID
+
+    [[nodiscard]] auto hasAwaitingReturn() const -> bool
+    { return rng::any_of(players | rv::values, &Player::awaitsReturn); }
     std::uint64_t rosterGeneration{};
     std::uint64_t lastPartyMessageId{};
     struct PartyReceiptState {
@@ -569,11 +580,50 @@ struct Server {
     auto operator=(Server&&) -> Server& = delete;
     ~Server() = default;
 
-    // Closes the tables and writes what is left of the data
-    auto shutdown() -> task<>;
+    struct RestoreResult {
+        std::size_t tables{};
+        std::size_t games{};
+        std::size_t dropped{};
+    };
+
+    // Freezes tables, drains in-flight work, and serializes a live-state snapshot (nullopt if drain timed out).
+    // A table that can't be saved is left out, counted in `snapshotSkipped` and told in the log.
+    [[nodiscard]] auto freezeAndSnapshot(std::int64_t stopEventId = 0) -> task<std::optional<LiveState>>;
+    // Restores tables and lobbies from a live-state snapshot before the acceptor starts.
+    [[nodiscard]] auto restoreLiveState(const LiveState& state) -> task<RestoreResult>;
+    // Closes the tables and writes what is left of the data. Returns whether all of it is written, the tables that
+    // are to go on after the next start among it: if not, the log says what is lost, and `main` exits with an error.
+    [[nodiscard]] auto shutdown() -> task<bool>;
 
     // the clock of the data, and the steady one for how long it has run
     std::string buildId; // bare commit (with -dirty), empty when unknown
+    // A stop of the server (`freezeAndSnapshot`) has two steps. First nobody new comes (`isStopping`): no login and
+    // no request of the admin API is taken, while the tables go on as they are, with what the players send and with
+    // their clocks. Once those that had begun have ended, nothing is taken anymore (`isFreezing`) and the tables are
+    // frozen.
+    std::atomic<bool> isStopping{};
+    std::atomic<bool> isFreezing{};
+    std::atomic<std::size_t> inFlight{};
+    // The requests of the admin API and the logins among them: the freeze lets those that have begun end before it
+    // touches a table. They change the data and then a table (a ban and the kick; a token, or the user of a sign-up,
+    // and the seat), and a frozen table takes no step.
+    std::atomic<std::size_t> adminInFlight{};
+    std::atomic<std::size_t> loginsInFlight{};
+    // Those of `inFlight` that wait for the password checkers (`onPasswordCheckers`). The freeze doesn't wait for
+    // them: they have changed nothing yet, and what they go on to finds the tables frozen.
+    std::atomic<std::size_t> passwordsInFlight{};
+    // The stop didn't wait them out (`requestWaitTimeout`): what ends from now on has had the tables frozen under it
+    std::atomic<bool> isCutByFreeze{};
+    // The messages of the players that the stop didn't take (the logins once it has begun, everything once the
+    // tables freeze): for the log of the stop
+    std::atomic<std::size_t> droppedMessages{};
+    std::atomic<std::size_t> droppedLogins{};
+    // How long a stop waits for the logins and the requests of the admin API that have begun to end before it
+    // freezes the tables under them
+    std::chrono::milliseconds requestWaitTimeout = 10s;
+    // How long the freeze waits for the steps and the waits of the tables to end before it gives the snapshot up
+    std::chrono::milliseconds freezeDrainTimeout = 10s;
+    std::size_t snapshotSkipped{}; // the tables the last `freezeAndSnapshot` could not save
     std::int64_t started = nowInSec();
     std::chrono::steady_clock::time_point startedSteady = std::chrono::steady_clock::now();
     std::atomic<std::int32_t> openConnections{}; // of the game, logged in or not
@@ -608,6 +658,19 @@ struct Server {
     // The connections the acceptor accepted: `shutdown` waits for them before closing the tables.
     ex::async_scope sessions;
 };
+
+// The check or the hash of a password on the password checkers: Argon2 takes tens of milliseconds and 64 MiB, so the
+// tables don't wait for it. The checkers get copies: the data may change meanwhile. Whoever waits here is counted
+// (`Server::passwordsInFlight`), and a stop of the server doesn't wait for them: a request checks the password before
+// it changes anything.
+template<typename Work>
+[[nodiscard]] auto onPasswordCheckers(Server& server, Work work) -> task<std::invoke_result_t<Work&>>
+{
+    server.passwordsInFlight.fetch_add(1, std::memory_order_seq_cst);
+    auto guard
+        = ex::scope_guard{[&server]() noexcept { server.passwordsInFlight.fetch_sub(1, std::memory_order_seq_cst); }};
+    co_return co_await runOn(server.passwordCheckerEx, server.ex, std::move(work));
+}
 
 inline constexpr auto ToPlayerId = &Table::Players::value_type::first;
 inline constexpr auto ToPlayer = &Table::Players::value_type::second;
@@ -718,11 +781,13 @@ auto refreshStandingsAtTable(TablePtr tablePtr) -> task<>;
 // The longest version of a client kept with a session; a longer one, or one that isn't printable ASCII, is "unknown"
 inline constexpr auto MaxClientVersionLength = 64uz;
 
-auto createAcceptor(
+// The connections of the players are accepted on a socket that listens already: the caller has bound it, and so knows
+// that the server can listen before it does anything else (`main` takes the saved tables out of the data after that)
+auto acceptConnections(
     Server& server,
 #ifdef PREF_SSL
     net::ssl::context ssl,
 #endif // PREF_SSL
-    net::ip::tcp::endpoint endpoint) -> task<>;
+    Acceptor acceptor) -> task<>;
 
 }; // namespace pref

@@ -5,6 +5,7 @@
 
 #include "common/admin_proto.hpp"
 #include "common/common.hpp"
+#include "common/live_state_proto.hpp"
 #include "common/logger.hpp"
 #include "common/proto.hpp"
 #include "game_data.hpp"
@@ -37,6 +38,8 @@
 namespace pref {
 
 struct Table;
+[[nodiscard]] auto validateLiveTable(const LiveTable& live, GameStore* store, std::int64_t nowSec)
+    -> std::expected<void, std::string>;
 
 // Whoever works with a table across suspension points holds it, a closed table included
 using TablePtr = std::shared_ptr<Table>;
@@ -171,6 +174,30 @@ struct SharedSnapshot {
     std::vector<TablePtr> tables;
 };
 
+struct FrozenTable {
+    TablePtr table;
+    std::uint32_t botCount{};
+};
+
+struct FreezeSnapshot {
+    std::vector<FrozenTable> tables;
+    TableId lastTableId{};
+    std::int32_t lastGameId{};
+};
+
+struct RestoredSeat {
+    PlayerId playerId;
+    SessionId sessionId{};
+    PlayerName playerName;
+    bool subscription{};
+    AvatarVersion avatarVersion{};
+};
+
+struct RestoredTable {
+    TablePtr table;
+    std::vector<RestoredSeat> humans;
+};
+
 // Everything the tables share: the persisted data, the lobby lookup, the invitations to the parties, the live tables
 // and the writes in flight. A table owns the rest (see `Table`), so this is all that tables running on different
 // threads would have in common.
@@ -226,6 +253,8 @@ struct SharedState {
         -> task<std::optional<PlayerId>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        // nobody is seated anymore: see `handleSignUpRequest`
+        if (isFreezing) { co_return std::nullopt; }
         auto playerId = store.addUser(playerName, std::move(passwordHash));
         if (playerId) {
             recordOwnEvent(event_kind::SignUp, *playerId, {}, PlayerName{playerName});
@@ -748,6 +777,7 @@ struct SharedState {
     [[nodiscard]] auto seat(const PlayerIdView playerId) -> task<std::expected<Seat, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return std::unexpected{std::string{ServerIsFrozen}}; }
         const auto user = userByPlayerId(std::as_const(store), playerId);
         // a ban may have come since the password or the token was checked
         if (user and isBanned(user->get(), nowInSec())) { co_return std::unexpected{std::string{Banned}}; }
@@ -814,6 +844,7 @@ struct SharedState {
         -> task<std::expected<Moved, std::string>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return std::unexpected{std::string{ServerIsFrozen}}; }
         auto moved = moveSeat(tableId, playerId, sessionId, target);
         if (moved) {
             dropJoinRequestsOf(playerId);
@@ -1140,6 +1171,7 @@ struct SharedState {
         -> task<std::string_view>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return ServerIsFrozen; }
         const auto lobby = lobbies->find(tableId);
         if (not lobby or not holdsSeat(tableId, playerId, sessionId)) { co_return NotSeated; }
         if (lobby->kind != PartyKind::PARTY) { co_return PlayerIsBusy; }
@@ -1154,6 +1186,7 @@ struct SharedState {
         -> task<std::string_view>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return ServerIsFrozen; }
         if (maintenance.on) { co_return UnderMaintenance; }
         const auto lobby = lobbies->find(tableId);
         if (not lobby
@@ -1187,6 +1220,7 @@ struct SharedState {
         -> task<std::expected<std::int32_t, std::string_view>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return std::unexpected{ServerIsFrozen}; }
         if (maintenance.on) { co_return std::unexpected{UnderMaintenance}; }
         const auto lobby = lobbies->find(tableId);
         // A seat may already have been reserved here while its player is still moving to the table.
@@ -1210,10 +1244,14 @@ struct SharedState {
     // gets an ID like any game, and its humans have it as a game of the type practice, which goes to the disk only
     // (no season, no standings, and the counters of the games don't count it). It starts even under maintenance, as the
     // next game of a practice table always did. A game with the odds shown (`recorded` false) only takes the ID.
+    // Not once the server is stopping, like any game: the snapshot of the stop has the last game ID by then
+    // (`freeze`), and the next server would give the ID of a game that isn't recorded to another one.
     [[nodiscard]] auto startPracticeGame(
-        const std::vector<PlayerId>& humans, const std::int64_t started, const bool recorded) -> task<std::int32_t>
+        const std::vector<PlayerId>& humans, const std::int64_t started, const bool recorded)
+        -> task<std::expected<std::int32_t, std::string_view>>
     {
         co_await exec::reschedule_coroutine_on(sch);
+        if (isFreezing) { co_return std::unexpected{ServerIsFrozen}; }
         const auto gameId = store.nextGameId();
         if (not recorded) { co_return gameId; }
         for (const auto& playerId : humans) {
@@ -1394,6 +1432,91 @@ struct SharedState {
         co_return result;
     }
 
+    // Freezes the shared state for a shutdown snapshot: no new seats, moves, bots, or games start afterwards.
+    [[nodiscard]] auto freeze() -> task<FreezeSnapshot>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        isFreezing = true;
+        auto result = FreezeSnapshot{
+            .tables = {},
+            .lastTableId = lobbies->lastId(),
+            .lastGameId = store.gameId,
+        };
+        result.tables.reserve(std::size(tables));
+        for (const auto& [tableId, table] : tables) {
+            const auto lobby = lobbies->find(tableId);
+            result.tables.push_back(
+                FrozenTable{
+                    .table = table,
+                    .botCount = lobby ? static_cast<std::uint32_t>(lobby->botCount) : 0U,
+                });
+        }
+        co_return result;
+    }
+
+    auto restoreCounters(const TableId lastTableId, const std::int32_t lastGameId) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        lobbies->setLastId(lastTableId);
+        store.gameId = std::max(store.gameId, lastGameId);
+    }
+
+    // Registers one validated table from a live-state snapshot into `lobbies`, `tables`, `sessions`, and
+    // `disconnectedPlayers`. Caller loads table fields on the table's strand.
+    [[nodiscard]] auto restoreTable(const LiveTable& live) -> task<std::optional<RestoredTable>>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        const auto tableId = TableId{live.id()};
+        // Whoever was at the table finds themselves in the lobby, and the game they played is gone: an error to look
+        // at, with what it takes to find the players and the cause
+        const auto tellDropped = [&](const std::string_view reason) {
+            PREF_E(
+                "{}, the table of the snapshot isn't restored: {}; gameId: {}, stage: {}, players: {}",
+                PREF_V(tableId),
+                reason,
+                live.game_id(),
+                GameStage_Name(live.stage()),
+                fmt::join(live.players() | rv::transform(&LivePlayer::id), ", "));
+        };
+        if (const auto valid = validateLiveTable(live, &store, nowInSec()); not valid) {
+            tellDropped(valid.error());
+            co_return std::nullopt;
+        }
+        auto humanIds = std::vector<PlayerId>{};
+        for (const auto& lp : live.players()) {
+            if (not lp.is_bot()) { humanIds.emplace_back(lp.id()); }
+        }
+        auto lobby = LobbyInfo{
+            .id = live.id(),
+            .players = humanIds,
+            .kind = live.kind(),
+            .isPlayed = live.is_match_played(),
+            .inGame = live.stage() != GameStage::UNKNOWN,
+            .botCount = live.bot_count(),
+        };
+        if (not lobbies->restore(std::move(lobby))) {
+            tellDropped("its ID or one of its players is at another table of the snapshot");
+            co_return std::nullopt;
+        }
+        auto table = makeTable(tableId);
+        tables.emplace(tableId, table);
+        auto humans = std::vector<RestoredSeat>{};
+        humans.reserve(std::size(humanIds));
+        for (const auto& id : humanIds) {
+            const auto user = userByPlayerId(std::as_const(store), id);
+            humans.push_back(
+                RestoredSeat{
+                    .playerId = id,
+                    .sessionId = newSession(id),
+                    .playerName = user ? PlayerName{user->get().player_name()} : PlayerName{},
+                    .subscription = user and user->get().subscription(),
+                    .avatarVersion = user ? user->get().avatar_version() : AvatarVersion{},
+                });
+            disconnectedPlayers.insert(id);
+        }
+        co_return RestoredTable{.table = std::move(table), .humans = std::move(humans)};
+    }
+
     // The server stops: no table is open anymore. Returns the ones that were, for the caller to close.
     [[nodiscard]] auto stop() -> task<std::map<TableId, TablePtr>>
     {
@@ -1409,13 +1532,34 @@ struct SharedState {
         co_return closing;
     }
 
-    // Writes what is left: after `stop`
-    auto flush() -> task<>
+    [[nodiscard]] auto hasDatabase() -> task<bool>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        co_return not std::empty(store.path);
+    }
+
+    auto saveLiveState(std::string bytes) -> task<>
+    {
+        co_await exec::reschedule_coroutine_on(sch);
+        store.saveLiveState(std::move(bytes));
+    }
+
+    // Writes what is left: after `stop`. Returns whether it is written.
+    [[nodiscard]] auto flush() -> task<bool>
     {
         co_await exec::reschedule_coroutine_on(sch);
         saves.request_stop(); // cuts the delay before a write short
         co_await saves.on_empty(); // the write on its way is older than the final one
-        store.flush(); // what is left, with the last write again if the stop has cut its result off
+        constexpr auto MaxAttempts = 3;
+        for (auto attempt = 1; attempt <= MaxAttempts; ++attempt) {
+            if (store.flush()) { co_return true; }
+            if (attempt < MaxAttempts) {
+                PREF_W("database flush failed (attempt {}/{}), retrying", attempt, MaxAttempts);
+                co_await sleepFor(100ms * attempt, ex);
+            }
+        }
+        PREF_E("database flush failed after {} attempts; pending changes may be lost", MaxAttempts);
+        co_return false;
     }
 
     // Writes the changes in the background, unless a write is already on its way: it writes again when it's done
@@ -1463,6 +1607,7 @@ struct SharedState {
     std::map<PlayerId, std::weak_ptr<Channel>, std::less<>> friendSubscribers;
     bool isSaving{};
     bool isStopping{};
+    bool isFreezing{};
     // the writes since the start: how many, how many failed, when the latest one was (the clock of the data) and
     // whether it went well
     std::int64_t writes{};

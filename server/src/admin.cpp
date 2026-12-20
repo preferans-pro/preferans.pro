@@ -238,10 +238,9 @@ auto adminLogin(Server& server, const AdminLogin request) -> task<AdminResponse>
     const auto login = co_await shared.findLogin(request.player_name());
     auto isValid = false;
     if (login) {
-        isValid = co_await runOn(
-            server.passwordCheckerEx, server.ex, [password = request.password(), hash = login->passwordHash] {
-                return verifyPassword(password, hash);
-            });
+        isValid = co_await onPasswordCheckers(server, [password = request.password(), hash = login->passwordHash] {
+            return verifyPassword(password, hash);
+        });
     }
     if (not isValid or not login->admin or login->banned) { // NOLINT(bugprone-unchecked-optional-access)
         ++shared.counters.refusedLogins;
@@ -342,8 +341,7 @@ auto isAnyGameOn(Server& server) -> task<bool>
 // The hash of the password, of the password checkers: Argon2 takes them, not the game threads
 auto hashOnCheckers(Server& server, std::string password) -> task<std::string>
 {
-    co_return co_await runOn(
-        server.passwordCheckerEx, server.ex, [password = std::move(password)] { return hashPassword(password); });
+    co_return co_await onPasswordCheckers(server, [password = std::move(password)] { return hashPassword(password); });
 }
 
 // Whether the text is the password of the player, of the password checkers
@@ -351,9 +349,8 @@ auto isPasswordOf(Server& server, const PlayerIdView playerId, std::string text)
 {
     const auto hash = co_await server.shared.passwordHash(playerId);
     if (not hash) { co_return false; }
-    co_return co_await runOn(server.passwordCheckerEx, server.ex, [text = std::move(text), hash = *hash] {
-        return verifyPassword(text, hash);
-    });
+    co_return co_await onPasswordCheckers(
+        server, [text = std::move(text), hash = *hash] { return verifyPassword(text, hash); });
 }
 
 auto recordAdminEvent(
@@ -459,6 +456,12 @@ auto rename(Server& server, const Actor& actor, const Rename request) -> task<Ad
         const auto sch = table->sch;
         error = co_await stdx::starts_on(
             sch, renameAtTableAsAdmin(std::move(table), PlayerId{playerId}, newName, actor.id));
+        // A table that a stop of the server has frozen refuses the step whatever the player does at it, in a game
+        // too (the stop didn't wait for this action: the check of the name took longer). Nobody is renamed then:
+        // the table is saved with the name, and a player isn't renamed during a game.
+        if (error == ChangeNameError::CHANGE_NAME_FAILED and server.isFreezing.load(std::memory_order_seq_cst)) {
+            co_return failure(AdminError::ADMIN_FAILED, "server is stopping");
+        }
     }
     // not seated, or gone from the table meanwhile: the user only
     if (error == ChangeNameError::CHANGE_NAME_FAILED) {
@@ -711,23 +714,36 @@ auto startSeason(Server& server, const Actor& actor) -> task<AdminResponse>
 auto handleAction(Server& server, const Actor& actor, const AdminRequest& request) -> task<AdminResponse>
 { // clang-format off
     ++server.shared.counters.adminActions;
-    if (request.has_kick()) { co_return co_await kick(server, actor, request.kick()); }
-    if (request.has_ban()) { co_return co_await ban(server, actor, request.ban()); }
-    if (request.has_unban()) { co_return co_await unban(server, actor, request.unban()); }
-    if (request.has_revoke_tokens()) { co_return co_await revokeTokens(server, actor, request.revoke_tokens()); }
-    if (request.has_reset_password()) { co_return co_await resetPassword(server, actor, request.reset_password()); }
-    if (request.has_rename()) { co_return co_await rename(server, actor, request.rename()); }
-    if (request.has_remove_avatar()) { co_return co_await removeAvatar(server, actor, request.remove_avatar()); }
-    if (request.has_set_flag()) { co_return co_await setFlag(server, actor, request.set_flag()); }
-    if (request.has_delete_user()) { co_return co_await deleteUser(server, actor, request.delete_user()); }
-    if (request.has_create_user()) { co_return co_await createUser(server, actor, request.create_user()); }
-    if (request.has_notify()) { co_return co_await notify(server, actor, request.notify()); }
-    if (request.has_set_friendship()) { co_return co_await setFriendship(server, actor, request.set_friendship()); }
-    if (request.has_drop_friend_request()) { co_return co_await dropFriendRequest(server, actor, request.drop_friend_request()); }
-    if (request.has_close_table()) { co_return co_await closeTable(server, actor, request.close_table()); }
-    if (request.has_void_game()) { co_return co_await voidGame(server, actor, request.void_game()); }
-    if (request.has_announce()) { co_return co_await announce(server, actor, request.announce()); }
-    if (request.has_start_season()) { co_return co_await startSeason(server, actor); }
+    // An action tells its end itself; here it is told as it begins, and at its end when a stop of the server didn't
+    // wait for it (`Server::freezeAndSnapshot`): the tables were frozen under it then, and refused its steps.
+    const auto run = [&](const std::string_view name, task<AdminResponse> action) -> task<AdminResponse> {
+        PREF_I("admin {}: {} begins", PREF_V(actor.name), name);
+        auto response = co_await std::move(action);
+        if (server.isCutByFreeze.load(std::memory_order_seq_cst)) {
+            PREF_E(
+                "admin {}: {} ended after the tables were frozen: what it changes at a table may not be changed",
+                PREF_V(actor.name),
+                name);
+        }
+        co_return response;
+    };
+    if (request.has_kick()) { co_return co_await run("kick", kick(server, actor, request.kick())); }
+    if (request.has_ban()) { co_return co_await run("ban", ban(server, actor, request.ban())); }
+    if (request.has_unban()) { co_return co_await run("unban", unban(server, actor, request.unban())); }
+    if (request.has_revoke_tokens()) { co_return co_await run("revoke tokens", revokeTokens(server, actor, request.revoke_tokens())); }
+    if (request.has_reset_password()) { co_return co_await run("reset password", resetPassword(server, actor, request.reset_password())); }
+    if (request.has_rename()) { co_return co_await run("rename", rename(server, actor, request.rename())); }
+    if (request.has_remove_avatar()) { co_return co_await run("remove avatar", removeAvatar(server, actor, request.remove_avatar())); }
+    if (request.has_set_flag()) { co_return co_await run("set flag", setFlag(server, actor, request.set_flag())); }
+    if (request.has_delete_user()) { co_return co_await run("delete user", deleteUser(server, actor, request.delete_user())); }
+    if (request.has_create_user()) { co_return co_await run("create user", createUser(server, actor, request.create_user())); }
+    if (request.has_notify()) { co_return co_await run("notify", notify(server, actor, request.notify())); }
+    if (request.has_set_friendship()) { co_return co_await run("set friendship", setFriendship(server, actor, request.set_friendship())); }
+    if (request.has_drop_friend_request()) { co_return co_await run("drop friend request", dropFriendRequest(server, actor, request.drop_friend_request())); }
+    if (request.has_close_table()) { co_return co_await run("close table", closeTable(server, actor, request.close_table())); }
+    if (request.has_void_game()) { co_return co_await run("void game", voidGame(server, actor, request.void_game())); }
+    if (request.has_announce()) { co_return co_await run("announce", announce(server, actor, request.announce())); }
+    if (request.has_start_season()) { co_return co_await run("start season", startSeason(server, actor)); }
     --server.shared.counters.adminActions;
     co_return failure(AdminError::ADMIN_BAD_REQUEST, "not supported");
 } // clang-format on
@@ -889,6 +905,17 @@ auto collectStats(Server& server, AdminContext& admin, const StatsRequest reques
 
 auto handleAdminRequest(Server& server, AdminContext& admin, AdminRequest request) -> task<AdminResponse>
 {
+    // Counted before the stop is looked at, which is set before the counters are looked at: a request either sees
+    // the stop and is refused, or is seen by it and runs to its end with the tables as they are
+    server.inFlight.fetch_add(1, std::memory_order_seq_cst);
+    server.adminInFlight.fetch_add(1, std::memory_order_seq_cst);
+    auto inFlightGuard = ex::scope_guard{[&server]() noexcept {
+        server.adminInFlight.fetch_sub(1, std::memory_order_seq_cst);
+        server.inFlight.fetch_sub(1, std::memory_order_seq_cst);
+    }};
+    if (server.isStopping.load(std::memory_order_seq_cst)) {
+        co_return failure(AdminError::ADMIN_FAILED, "server is stopping");
+    }
     if (request.has_login()) { co_return co_await adminLogin(server, request.login()); }
     auto& shared = server.shared;
     const auto token = serverTokenOf(request.auth_token());

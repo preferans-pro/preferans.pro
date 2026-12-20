@@ -88,8 +88,9 @@ def load_protos(gen_dir: Path, protos: Iterable[str]) -> list[ModuleType]:
 # ...), the sessions (`logins`) and the history of the accounts (`events`), version 7 who is hidden from the ladder
 # (`users.hidden_from_ladder`), version 8 the practice games (games against bots, see `PRACTICE_GAME_TYPE`).
 # Version 9 stores deals as serialized `StoredDeal` instead of `Deal` (see `deal_from_row`, `deal_to_row`).
+# Version 10 adds `live_state`, written by the server on clean stop and deleted on next start (not read by tools).
 COMPACT_DEALS_DATABASE_VERSION = 9
-DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
+DATABASE_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)  # `PRAGMA user_version` read, as `OldestReadableDatabaseVersion`..`DatabaseVersion`
 
 # Compact deal storage lookup tables: append-only, mirrored from server/src/deal_storage.hpp
 # (verified by tests/test_deal_storage.py).

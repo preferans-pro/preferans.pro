@@ -5920,21 +5920,27 @@ auto showOutdatedClientNotice() -> void
 
 auto finishLogin(auto& response) -> void
 {
-    if (isPractice() or response.kind() == PartyKind::PRACTICE) {
-        // A reconnect may find a different deal, a finished practice table, or a solo seat after a timeout.
-        // Let the new snapshot rebuild the table and invalidate old deal animations and end-screen timers.
+    const auto hadGame = ctx().isGameStarted;
+    const auto wasPractice = isPractice();
+    const auto nowPractice = response.kind() == PartyKind::PRACTICE;
+    ctx().isGameStarted = response.stage() != GameStage::UNKNOWN;
+    if (hadGame or ctx().isGameStarted or wasPractice or nowPractice) {
+        // A reconnect may find a different deal, a restored game, a finished table, or a solo seat after a crash
+        // or timeout. Let the new snapshot rebuild the table and invalidate old deal animations and timers.
         ++ctx().gameEpoch;
         clearGamePause();
         ctx().clear();
         ctx().scoreSheet.clear();
         ctx().gameOverWindow = {};
         ctx().logoutMessage.isVisible = false;
-        ctx().stage = response.stage();
-        ctx().isGameStarted = ctx().stage != GameStage::UNKNOWN;
         ctx().practiceReplay = {};
-        ctx().practiceReplay.awaitingSnapshot = ctx().isGameStarted;
+        ctx().practiceReplay.awaitingSnapshot = nowPractice and ctx().isGameStarted;
         if (not ctx().isGameStarted) { ctx().sound.stopAllMusic(); }
+    } else {
+        clearGamePause();
     }
+    // after `clear`, which leaves no stage
+    ctx().stage = response.stage();
     ctx().lobbyAction = Context::LobbyAction::None;
     setParty(response);
     ctx().scoreboard.requestedScope.reset();
@@ -5996,13 +6002,7 @@ auto handleLoginResponse(const Message& msg) -> void
     ctx().isLoginPending = false;
     ctx().loginError = GameText::None;
     ctx().loginNotice = GameText::None;
-    ctx().stage = loginResponse->stage();
-    if (ctx().stage != GameStage::UNKNOWN) {
-        ctx().isGameStarted = true;
-    } else {
-        clearGamePause();
-    }
-    PREF_D("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(ctx().stage));
+    PREF_D("playerId: {}, stage: {}", loginResponse->player_id(), GameStage_Name(loginResponse->stage()));
     ctx().myPlayerId = std::string{loginResponse->player_id()};
     ctx().authToken = std::string{loginResponse->auth_token()};
     saveToLocalStoragePlayerId();
@@ -6525,14 +6525,8 @@ auto handleAuthResponse(const Message& msg) -> void
         removeSessionCookies();
         return;
     }
-    ctx().stage = authResponse->stage();
-    if (ctx().stage != GameStage::UNKNOWN) {
-        ctx().isGameStarted = true;
-    } else {
-        clearGamePause();
-    }
     ctx().myPlayerName = std::string{authResponse->player_name()};
-    PREF_D("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(ctx().stage));
+    PREF_D("playerName: {}, stage: {}", ctx().myPlayerName, GameStage_Name(authResponse->stage()));
     saveToLocalStoragePlayerName();
     saveSessionCookies();
     ctx().isLoginPending = false;

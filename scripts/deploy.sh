@@ -13,12 +13,16 @@
 #
 # Notes that matter to operators:
 #  * A certificate renewal restarts preferans-server (the game needs the new
-#    certificate), so every connected player is dropped once per renewal
-#    (about every 60 days); nginx is only reloaded.
+#    certificate). The server snapshots live parties and games on stop and
+#    restores them on start, so players reconnect automatically without losing
+#    their game (same build: no tab reload); nginx is only reloaded.
 #  * Ports 80, 443 and 8080 must be reachable (open them in the firewall yourself);
 #    8081, 9090 and 9091 stay on the loopback. Old releases and backups are never
 #    deleted automatically.
-#  * An update restarts the services and interrupts running games.
+#  * An update restarts the services, saves and restores active parties and
+#    games across the restart, and open browser tabs reload onto the new client
+#    build and resume playing. A server that could not save them exits with an
+#    error: the update goes on and ends with a warning that says so.
 #  * Nothing is rolled back automatically: a new server may migrate the
 #    database. The offline backup taken before each start is in $base/backups.
 
@@ -38,8 +42,10 @@ Build a WSS release, upload it and install/update it on an Ubuntu 24.04 x86_64
 VPS (apt, nginx, certbot, native systemd services). The first run needs sudo
 (with a password); later routine runs need no password.
 Ports 80, 443 and 8080 must be open in the firewall (not changed here); old
-releases and backups are never deleted. After a successful preferans.pro deploy,
-changed public web pages are submitted to IndexNow (non-fatal).
+releases and backups are never deleted. Routine updates preserve active games
+across the restart and open browser tabs auto-reload onto the new client build.
+After a successful preferans.pro deploy, changed public web pages are submitted
+to IndexNow (non-fatal).
 
   SSH_DESTINATION   user@host or an ssh alias (default: $PREFERANS_DEPLOY_SSH)
   VPS_DEPLOY_DIR    absolute path (default: $PREFERANS_DEPLOY_DIR or /srv/preferans)
@@ -911,7 +917,7 @@ install_renew_hook() {
     cat > "$tmp" <<EOF
 #!/bin/sh
 $(hook_line)
-# Restarting the game server drops the connected players once per renewal.
+# Restarting the game server preserves active games across the restart; players reconnect automatically.
 [ "\$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$domain" ] || exit 0
 nginx -t && systemctl reload nginx
 systemctl restart preferans-server.service
@@ -1144,6 +1150,9 @@ ensure_tls_and_site() {
 
 # ---- systemd units
 
+# The game server exits with 3 when it has stopped as it was told to but could not save its games (`ExitNotSaved` in
+# server/src/main.cpp): the unit is failed then, which a deployment tells, and is not started again, as a server that
+# was stopped is not.
 render_unit() {
     local name=$1 tpl
     read -r -d '' tpl <<'EOF' || true
@@ -1181,7 +1190,8 @@ EOF
 LoadCredential=privkey.pem:$cert_dir/privkey.pem
 LoadCredential=ssl-dhparams.pem:$dh
 KillSignal=SIGINT
-TimeoutStopSec=60"
+TimeoutStopSec=60
+RestartPreventExitStatus=3"
             exec_start="$base/current/server/server 0.0.0.0 8080 $db --threads=1 --admin-port=9090 --cert=%d/fullchain.pem --key=%d/privkey.pem --dh=%d/ssl-dhparams.pem"
             ;;
         prefbuff)
@@ -1229,12 +1239,27 @@ write_units() {
 
 # ---- stop, start, verify
 
+# The game server saves its tables as it stops, for the next one to go on with, and exits with an error when it
+# could not (systemd then has the unit as failed). The deployment goes on all the same: the old server is down
+# either way and the players need the new one. The warning is repeated at the end, where it is seen.
+handoff_warning=
+check_server_stop() {
+    local out result status
+    out=$(systemctl show -p Result -p ExecMainStatus preferans-server.service 2>/dev/null) || return 0
+    result=$(sed -n 's/^Result=//p' <<< "$out")
+    status=$(sed -n 's/^ExecMainStatus=//p' <<< "$out")
+    [[ -n $result && $result != success ]] || return 0
+    handoff_warning="Warning: preferans-server did not stop cleanly (result: $result, exit status: ${status:-unknown}), so games in progress may not have been handed over to the new server; see journalctl -u preferans-server."
+    log "$handoff_warning"
+}
+
 stop_native() {
     local s
     for s in prefnotify prefadmin prefbuff server; do
         if systemctl is-active --quiet "preferans-$s.service"; then
             log "Stopping preferans-$s"
             svc_ctl stop "$s"
+            if [[ $s == server ]]; then check_server_stop; fi
         fi
     done
 }
@@ -1670,6 +1695,7 @@ remote_main() {
         fi
     fi
     log "Deployed $release. Services: preferans-{server,prefbuff,prefadmin,prefnotify}; logs: journalctl -u 'preferans-*'."
+    [[ -z $handoff_warning ]] || log "$handoff_warning"
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then

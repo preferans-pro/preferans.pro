@@ -2,12 +2,21 @@
 # Copyright (c) 2025 Oleksandr Kozlov
 
 import asyncio
+import importlib
+import os
 import pytest
+import re
+import signal
+import socket
 import sqlite3
+import stat
 import subprocess
+import time
 import pref_pb2
 from contextlib import AsyncExitStack
-from conftest import PASSWORD, open_client, recv_until, send_join, send_message
+from pathlib import Path
+from conftest import PASSWORD, free_port, make_database, open_client, recv_until, send_join, send_message, wait_for_port
+from conftest import client_ssl_context, wait_for_server
 from websockets import connect
 
 
@@ -543,3 +552,995 @@ async def test_server_build_and_reload(server_proc):
         assert auth.server_build == login.server_build
     finally:
         await ws_reloaded.close(code=1000)
+
+
+def _start_server(server_path, db_path, port, *options):
+    return subprocess.Popen(
+        [str(server_path), '127.0.0.1', str(port), str(db_path), *options],
+        env={**os.environ},
+    )
+
+
+def _live_state_row_count(db_path):
+    with sqlite3.connect(str(db_path)) as conn:
+        return conn.execute('SELECT count(*) FROM live_state').fetchone()[0]
+
+
+def _live_state_row(db_path):
+    """The saved tables as they are in the data: None when there are none."""
+    with sqlite3.connect(str(db_path)) as conn:
+        row = conn.execute('SELECT data FROM live_state').fetchone()
+        return row[0] if row else None
+
+
+async def _start_three_player_party_game(port, ssl=None):
+    ws0, ws1, ws2 = await asyncio.gather(
+        open_client(port, 'Player0', ssl),
+        open_client(port, 'Player1', ssl),
+        open_client(port, 'Player2', ssl),
+    )
+    logins = []
+    for ws in (ws0, ws1, ws2):
+        msg = await recv_until(ws, lambda m: m.method == 'LoginResponse', timeout=5)
+        login = pref_pb2.LoginResponse.FromString(msg.payload)
+        assert login.error == ''
+        logins.append(login)
+    ids = [login.player_id for login in logins]
+    tokens = [login.auth_token for login in logins]
+
+    # Player0 invites Player1 and Player2
+    for target_id, target_ws in zip(ids[1:], (ws1, ws2)):
+        inv = pref_pb2.PartyInvite(from_player_id=ids[0], to_player_id=target_id, kind=pref_pb2.PartyInviteKind.INVITE)
+        await send_message(ws0, 'PartyInvite', inv)
+        await recv_until(target_ws, lambda m: m.method == 'PartyInvite', timeout=5)
+        reply = pref_pb2.PartyInviteReply(
+            from_player_id=ids[0], to_player_id=target_id, state=pref_pb2.PartyInviteState.INVITE_ACCEPTED
+        )
+        await send_message(target_ws, 'PartyInviteReply', reply)
+        await recv_until(target_ws, lambda m: m.method == 'PartyState', timeout=5)
+
+    # Ready check
+    await send_message(
+        ws0, 'ReadyCheck', pref_pb2.ReadyCheck(player_id=ids[0], state=pref_pb2.ReadyCheckState.REQUESTED)
+    )
+    for ws, pid in zip((ws1, ws2), ids[1:]):
+        await recv_until(ws, lambda m: m.method == 'ReadyCheck', timeout=5)
+        await send_message(
+            ws, 'ReadyCheck', pref_pb2.ReadyCheck(player_id=pid, state=pref_pb2.ReadyCheckState.ACCEPTED)
+        )
+
+    hands = []
+    for ws in (ws0, ws1, ws2):
+        dc_msg = await recv_until(ws, lambda m: m.method == 'DealCards', timeout=5)
+        hands.append(set(pref_pb2.DealCards.FromString(dc_msg.payload).cards))
+    pt_msg = await recv_until(ws0, lambda m: m.method == 'PlayerTurn', timeout=5)
+    first_turn = pref_pb2.PlayerTurn.FromString(pt_msg.payload).player_id
+    return (ws0, ws1, ws2), ids, tokens, hands, first_turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_live_state_survives_sigint_restart(server_path, cli_path, tmp_path):
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, first_turn = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        # Send SIGINT while game is active (players keep their seats for reconnect timeout)
+        proc1.send_signal(signal.SIGINT)
+        assert proc1.wait(timeout=15) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+
+    assert _live_state_row_count(db_path) == 1
+
+    port2 = free_port()
+    proc2 = _start_server(server_path, db_path, port2)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port2, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        # a snapshot that is restored as a whole isn't kept, nor is the copy that was there while it was restored
+        assert not (tmp_path / 'game.db.live-state-not-restored').exists()
+        assert not (tmp_path / 'game.db.live-state-restoring').exists()
+
+        for pid, token, expected_hand in zip(ids, tokens, hands):
+            ws = await connect(f'ws://127.0.0.1:{port2}')
+            ws_list.append(ws)
+            await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=pid, auth_token=token))
+            auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+            auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+            assert auth.error == ''
+            assert auth.stage == pref_pb2.GameStage.BIDDING
+            dc_msg = await recv_until(ws, lambda m: m.method == 'DealCards', timeout=5)
+            assert set(pref_pb2.DealCards.FromString(dc_msg.payload).cards) == expected_hand
+
+        # Game plays on cleanly after restart
+        acting_idx = ids.index(first_turn)
+        await send_message(ws_list[acting_idx], 'Bidding', pref_pb2.Bidding(player_id=first_turn, bid='Pass'))
+        other_idx = (acting_idx + 1) % 3
+        bid_msg = await recv_until(ws_list[other_idx], lambda m: m.method == 'Bidding', timeout=5)
+        bid = pref_pb2.Bidding.FromString(bid_msg.payload)
+        assert bid.player_id == first_turn
+        assert bid.bid == 'Pass'
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        proc2.send_signal(signal.SIGINT)
+        try:
+            proc2.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_live_state_deleted_on_start_not_restored_twice(server_path, cli_path, tmp_path):
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, _, _ = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        proc1.send_signal(signal.SIGINT)
+        assert proc1.wait(timeout=15) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+
+    assert _live_state_row_count(db_path) == 1
+
+    # Start server #2 (deletes and flushes snapshot on startup) and SIGKILL it once it answers a handshake: it accepts
+    # only after the start, so the row is certainly deleted by then
+    port2 = free_port()
+    proc2 = _start_server(server_path, db_path, port2)
+    wait_for_server('127.0.0.1', port2, timeout=10.0)
+    proc2.kill()
+    proc2.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 0
+
+    # Start server #3: nothing restored twice; player lands solo in lobby
+    port3 = free_port()
+    proc3 = _start_server(server_path, db_path, port3)
+    ws = None
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0)
+        ws = await connect(f'ws://127.0.0.1:{port3}')
+        await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=ids[0], auth_token=tokens[0]))
+        auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+        auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+        assert auth.error == ''
+        assert auth.stage == pref_pb2.GameStage.UNKNOWN
+        assert len(auth.players) == 1
+    finally:
+        if ws is not None:
+            await ws.close(code=1000)
+        proc3.send_signal(signal.SIGINT)
+        try:
+            proc3.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc3.kill()
+            proc3.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_live_state_survives_sigint_then_sigterm_with_open_sockets(server_path, cli_path, tmp_path):
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    sockets = []
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, first_turn = await _start_three_player_party_game(port1)
+        # Reproduce run.sh Ctrl+C: keep WebSockets open, send SIGINT, then immediately SIGTERM.
+        proc1.send_signal(signal.SIGINT)
+        await asyncio.sleep(0.005)
+        proc1.send_signal(signal.SIGTERM)
+        assert proc1.wait(timeout=15) == 0
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+
+    assert _live_state_row_count(db_path) == 1
+
+    port2 = free_port()
+    proc2 = _start_server(server_path, db_path, port2)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port2, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+
+        for pid, token, expected_hand in zip(ids, tokens, hands):
+            ws = await connect(f'ws://127.0.0.1:{port2}')
+            ws_list.append(ws)
+            await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=pid, auth_token=token))
+            auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+            auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+            assert auth.error == ''
+            assert auth.stage == pref_pb2.GameStage.BIDDING
+            dc_msg = await recv_until(ws, lambda m: m.method == 'DealCards', timeout=5)
+            assert set(pref_pb2.DealCards.FromString(dc_msg.payload).cards) == expected_hand
+
+        acting_idx = ids.index(first_turn)
+        await send_message(ws_list[acting_idx], 'Bidding', pref_pb2.Bidding(player_id=first_turn, bid='Pass'))
+        other_idx = (acting_idx + 1) % 3
+        bid_msg = await recv_until(ws_list[other_idx], lambda m: m.method == 'Bidding', timeout=5)
+        bid = pref_pb2.Bidding.FromString(bid_msg.payload)
+        assert bid.player_id == first_turn
+        assert bid.bid == 'Pass'
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        proc2.send_signal(signal.SIGINT)
+        try:
+            proc2.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_state_survives_a_stop_before_anyone_returns(server_path, cli_path, tmp_path):
+    """Two restarts in a row (two deployments, a service restarted while it starts) must not lose the games: a server
+    stopped before any player is back saves the restored tables again. The stop signal is sent as soon as the port is
+    bound, so it may come while the server still starts, and then it must be honoured, not lost."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, first_turn = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+
+    port2 = free_port()
+    proc2 = _start_server(server_path, db_path, port2)
+    try:
+        wait_for_port('127.0.0.1', port2, timeout=10.0)  # the port is bound and no more: the server is starting
+        proc2.send_signal(signal.SIGTERM)
+        # -SIGTERM: the signal came in the few instructions between binding the port and handling signals, and killed
+        # a server that had changed nothing yet
+        assert proc2.wait(timeout=15) in (0, -signal.SIGTERM)
+    finally:
+        if proc2.poll() is None:
+            proc2.kill()
+            proc2.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+
+    port3 = free_port()
+    proc3 = _start_server(server_path, db_path, port3)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port3, ids, tokens, hands)
+        await _pass_and_see_it(ws_list, ids, first_turn)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc3.poll() is None:
+            assert _stop_server(proc3) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(90)
+async def test_live_state_survives_a_stop_while_the_tables_are_restored(server_path, cli_path, tmp_path):
+    """A stop signal that comes while the server takes the saved tables out of the data is kept: the server restores
+    the tables first, then stops as it does at any signal and saves them again. The server is held at that moment
+    here (another process has the database for writing, for less long than the server waits for it), and is there
+    once the copy of the snapshot is next to the data."""
+    db_path = tmp_path / 'game.db'
+    restoring_path = tmp_path / 'game.db.live-state-restoring'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, first_turn = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+    with sqlite3.connect(str(db_path)) as conn:
+        saved = conn.execute('SELECT data FROM live_state').fetchone()[0]
+
+    log_path = tmp_path / 'server2.log'
+    with open(log_path, 'w') as log:
+        holder = sqlite3.connect(str(db_path), isolation_level=None)
+        holder.execute('BEGIN IMMEDIATE')
+        proc2 = subprocess.Popen(
+            [str(server_path), '127.0.0.1', str(free_port()), str(db_path)], stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            try:
+                deadline = time.time() + 10.0
+                while not (restoring_path.exists() and restoring_path.read_bytes() == saved):
+                    assert proc2.poll() is None
+                    assert time.time() < deadline
+                    time.sleep(0.02)
+                proc2.send_signal(signal.SIGTERM)
+                time.sleep(0.3)
+                # the signal neither ended the server nor made it give up the database
+                assert proc2.poll() is None
+            finally:
+                holder.execute('ROLLBACK')
+                holder.close()
+            assert proc2.wait(timeout=20) == 0
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+    told = log_path.read_text(errors='replace')
+    assert 'restored tables: 1, games: 1, dropped: 0' in told
+    assert 'signal: SIGTERM' in told
+    assert [line for line in told.splitlines() if '[error]' in line] == []
+    assert _live_state_row_count(db_path) == 1
+    assert not restoring_path.exists()
+    assert not (tmp_path / 'game.db.live-state-not-restored').exists()
+
+    port3 = free_port()
+    proc3 = _start_server(server_path, db_path, port3)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port3, ids, tokens, hands)
+        await _pass_and_see_it(ws_list, ids, first_turn)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc3.poll() is None:
+            assert _stop_server(proc3) == 0
+
+
+async def _pass_and_see_it(ws_list, ids, first_turn):
+    """The game plays on: the player whose turn it was passes, and another player sees that bid."""
+    acting_idx = ids.index(first_turn)
+    await send_message(ws_list[acting_idx], 'Bidding', pref_pb2.Bidding(player_id=first_turn, bid='Pass'))
+    other_idx = (acting_idx + 1) % 3
+    bid_msg = await recv_until(ws_list[other_idx], lambda m: m.method == 'Bidding', timeout=5)
+    bid = pref_pb2.Bidding.FromString(bid_msg.payload)
+    assert bid.player_id == first_turn
+    assert bid.bid == 'Pass'
+
+
+async def _return_to_game(port, ids, tokens, hands, ssl=None):
+    """Every player of the restored game comes back and has the cards they held."""
+    ws_list = []
+    for pid, token, expected_hand in zip(ids, tokens, hands):
+        ws = await connect(f'{"ws" if ssl is None else "wss"}://127.0.0.1:{port}', ssl=ssl)
+        ws_list.append(ws)
+        await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=pid, auth_token=token))
+        auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+        auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+        assert auth.error == ''
+        assert auth.stage == pref_pb2.GameStage.BIDDING
+        dc_msg = await recv_until(ws, lambda m: m.method == 'DealCards', timeout=5)
+        assert set(pref_pb2.DealCards.FromString(dc_msg.payload).cards) == expected_hand
+    return ws_list
+
+
+def _stop_server(proc):
+    proc.send_signal(signal.SIGINT)
+    try:
+        return proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('taken', ['game', 'admin'])
+async def test_live_state_kept_when_a_port_is_taken(server_path, cli_path, tmp_path, taken):
+    """A server that can't listen stops with an error before it takes the saved tables out of the data: the next
+    start, with the port free, restores them. (It used to delete them first and then abort.)"""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, _ = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+    saved = _live_state_row(db_path)
+
+    # Twice: a service that fails is started again, and finds the port taken again
+    for _ in range(2):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+            other.bind(('127.0.0.1', 0))
+            other.listen(1)
+            busy = other.getsockname()[1]
+            if taken == 'game':
+                proc2 = _start_server(server_path, db_path, busy)
+            else:
+                proc2 = _start_server(server_path, db_path, free_port(), f'--admin-port={busy}')
+            try:
+                # an error of the start (1), not an abort (-6) and not a start
+                assert proc2.wait(timeout=15) == 1
+            finally:
+                if proc2.poll() is None:
+                    proc2.kill()
+                    proc2.wait(timeout=5)
+        # As they were saved: not taken out, put into the tables and saved again by a server that then found that
+        # it can't listen. (That leaves a row too, and every round of it takes the clocks and the waits anew.)
+        assert _live_state_row(db_path) == saved
+
+    port3 = free_port()
+    proc3 = _start_server(server_path, db_path, port3)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port3, ids, tokens, hands)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc3.poll() is None:
+            assert _stop_server(proc3) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(90)
+async def test_live_state_kept_when_the_data_cannot_be_written(server_path, cli_path, tmp_path):
+    """The saved tables are taken out of the data before they are restored. A server that can't write that doesn't
+    start (it used to start without the tables and delete them with its next write): a later start restores them."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, _ = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+
+    # another process holds the database for writing, for longer than the server waits for it
+    log_path = tmp_path / 'server2.log'
+    holder = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        holder.execute('BEGIN IMMEDIATE')
+        with open(log_path, 'w') as log:
+            proc2 = subprocess.Popen(
+                [str(server_path), '127.0.0.1', str(free_port()), str(db_path)], stdout=log, stderr=subprocess.STDOUT
+            )
+            try:
+                assert proc2.wait(timeout=45) == 1
+            finally:
+                if proc2.poll() is None:
+                    proc2.kill()
+                    proc2.wait(timeout=5)
+    finally:
+        holder.execute('ROLLBACK')
+        holder.close()
+    assert 'the live-state snapshot is kept for the next start' in log_path.read_text(errors='replace')
+    assert _live_state_row_count(db_path) == 1
+    # the snapshot is where it was, in the data: the copy that was made of it for the restore is gone
+    assert not (tmp_path / 'game.db.live-state-restoring').exists()
+    assert not (tmp_path / 'game.db.live-state-not-restored').exists()
+
+    port3 = free_port()
+    proc3 = _start_server(server_path, db_path, port3)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port3, ids, tokens, hands)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc3.poll() is None:
+            assert _stop_server(proc3) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+async def test_stop_fails_when_the_live_state_cannot_be_written(server_path, cli_path, tmp_path):
+    """A stop that can't write the tables says so and exits with an error: it used to log that they were saved and
+    exit with 0, so nothing told whoever stopped the server that the games were lost."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port = free_port()
+    log_path = tmp_path / 'server.log'
+    sockets = []
+    holder = None
+    with open(log_path, 'w') as log:
+        proc = subprocess.Popen(
+            [str(server_path), '127.0.0.1', str(port), str(db_path)], stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            wait_for_server('127.0.0.1', port, timeout=10.0)
+            sockets, _, _, _, _ = await _start_three_player_party_game(port)
+            await asyncio.sleep(2.0)  # the start of the game is written by now, a second after it
+            # another process holds the database for writing, for longer than the server waits for it
+            holder = sqlite3.connect(str(db_path), isolation_level=None)
+            holder.execute('BEGIN IMMEDIATE')
+            proc.send_signal(signal.SIGINT)
+            # the status of a server that has stopped without saving everything: not the one of a server that failed
+            assert proc.wait(timeout=90) == 3
+        finally:
+            if holder is not None:
+                holder.execute('ROLLBACK')
+                holder.close()
+            await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    text = log_path.read_text(errors='replace')
+    assert 'saved live-state snapshot' not in text
+    assert 'is not saved' in text
+    assert _live_state_row_count(db_path) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_signals_until_the_server_is_gone_do_not_kill_it(server_path, cli_path, tmp_path):
+    """After its tables are saved the server still has itself to take apart (its threads, the database). A signal
+    that came then used to kill it: it ended as killed (-15) rather than stopped (0)."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    sockets = []
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, _ = await _start_three_player_party_game(port1)
+        proc1.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 20
+        while proc1.poll() is None and time.monotonic() < deadline:
+            proc1.send_signal(signal.SIGTERM)
+            await asyncio.sleep(0.001)
+        assert proc1.wait(timeout=5) == 0
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+
+    port2 = free_port()
+    proc2 = _start_server(server_path, db_path, port2)
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port2, timeout=10.0)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port2, ids, tokens, hands)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc2.poll() is None:
+            assert _stop_server(proc2) == 0
+
+
+def _tls_options(cert, key, dh):
+    return f'--cert={cert}', f'--key={key}', f'--dh={dh}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_state_survives_a_restart_over_tls(ssl_server_path, cli_path, tmp_path, tls_files):
+    """The deployment runs the build with TLS: its players keep their game over a restart too."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+    context = client_ssl_context()
+
+    port1 = free_port()
+    proc1 = _start_server(ssl_server_path, db_path, port1, *_tls_options(*tls_files))
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0, ssl=context)
+        sockets, ids, tokens, hands, first_turn = await _start_three_player_party_game(port1, context)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+
+    port2 = free_port()
+    proc2 = _start_server(ssl_server_path, db_path, port2, *_tls_options(*tls_files))
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port2, timeout=10.0, ssl=context)
+        assert _live_state_row_count(db_path) == 0
+        assert not (tmp_path / 'game.db.live-state-not-restored').exists()
+        ws_list = await _return_to_game(port2, ids, tokens, hands, context)
+        await _pass_and_see_it(ws_list, ids, first_turn)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc2.poll() is None:
+            assert _stop_server(proc2) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_state_kept_when_the_certificate_cannot_be_read(ssl_server_path, cli_path, tmp_path, tls_files):
+    """The certificate is read before the saved tables are taken out of the data, so a server that cannot start
+    leaves them for the next start."""
+    db_path = tmp_path / 'game.db'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+    context = client_ssl_context()
+    _, key, dh = tls_files
+    bad_cert = tmp_path / 'bad-cert.pem'
+    bad_cert.write_text('not a certificate\n')
+
+    port1 = free_port()
+    proc1 = _start_server(ssl_server_path, db_path, port1, *_tls_options(*tls_files))
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0, ssl=context)
+        sockets, ids, tokens, hands, _ = await _start_three_player_party_game(port1, context)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+    saved = _live_state_row(db_path)
+
+    log_path = tmp_path / 'server2.log'
+    with open(log_path, 'w') as log:
+        proc2 = subprocess.Popen(
+            [str(ssl_server_path), '127.0.0.1', str(free_port()), str(db_path), *_tls_options(bad_cert, key, dh)],
+            stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            # an error of the start (1), not an abort (-6) and not a start
+            assert proc2.wait(timeout=15) == 1
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+    assert 'use_certificate_chain_file' in log_path.read_text(errors='replace')  # that error, not another one
+    # as they were saved: not restored and saved again by a server that then found that it can't read the certificate
+    assert _live_state_row(db_path) == saved
+
+    port3 = free_port()
+    proc3 = _start_server(ssl_server_path, db_path, port3, *_tls_options(*tls_files))
+    ws_list = []
+    try:
+        wait_for_server('127.0.0.1', port3, timeout=10.0, ssl=context)
+        assert _live_state_row_count(db_path) == 0
+        ws_list = await _return_to_game(port3, ids, tokens, hands, context)
+    finally:
+        await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+        if proc3.poll() is None:
+            assert _stop_server(proc3) == 0
+
+
+def _load_live_state_pb2():
+    """The stubs of live_state.proto, next to those of pref.proto (`conftest._load_pref_pb2`), which it imports."""
+    root = Path(__file__).resolve().parents[1]
+    gen_dir = Path(__file__).with_name('_generated')
+    subprocess.run(
+        ['protoc', f'--python_out={gen_dir}', f'--proto_path={root / "proto"}',
+         f'--proto_path={root / "common" / "deps" / "protobuf" / "src"}', str(root / 'proto' / 'live_state.proto')],
+        check=True)
+    return importlib.import_module('live_state_pb2')
+
+
+def _change_live_state(db_path, change):
+    """Changes the saved tables in the data of a stopped server; returns the row as it is afterwards."""
+    with sqlite3.connect(str(db_path)) as conn:
+        data = change(conn.execute('SELECT data FROM live_state').fetchone()[0])
+        conn.execute('UPDATE live_state SET data = ?', (data,))
+    return data
+
+
+def _changed_live_state(change):
+    def changed(data):
+        state = _load_live_state_pb2().LiveState.FromString(data)
+        change(state)
+        return state.SerializeToString()
+    return changed
+
+
+def _older(state):
+    state.saved_at -= 16 * 60
+
+
+def _of_other_data(state):
+    state.stop_event_id += 1
+
+
+def _of_another_format(state):
+    state.format += 1
+
+
+def _rename_player(message, old, new):
+    """Renames a player in every field of a message that names them, its maps and their keys included."""
+    for field, value in message.ListFields():
+        kind = field.message_type
+        if kind is not None and kind.GetOptions().map_entry:
+            has_messages = kind.fields_by_name['value'].message_type is not None
+            if has_messages:
+                for item in value.values():
+                    _rename_player(item, old, new)
+            if old in value:
+                if has_messages:
+                    value[new].CopyFrom(value[old])
+                else:
+                    value[new] = value[old]
+                del value[old]
+        elif field.is_repeated:
+            for i, item in enumerate(value):
+                if kind is not None:
+                    _rename_player(item, old, new)
+                elif item == old:
+                    value[i] = new
+        elif kind is not None:
+            _rename_player(value, old, new)
+        elif value == old:
+            setattr(message, field.name, new)
+
+
+def _with_a_player_who_is_no_user(state):
+    # everywhere in the table: one that no longer agrees with itself is refused for that, before its users are looked up
+    table = state.tables[0]
+    _rename_player(table, table.players[0].id, 'nobody')
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('change, told', [
+    (lambda data: b'\xff' * len(data), 'unparseable'),
+    (_changed_live_state(_of_another_format), 'unknown format'),
+    (_changed_live_state(_of_other_data), 'the data was changed after the server stopped'),
+    (_changed_live_state(_older), 'stale'),
+    (_changed_live_state(_with_a_player_who_is_no_user),
+     "the table of the snapshot isn't restored: user 'nobody' no longer exists"),
+], ids=['unreadable', 'another format', 'other data', 'too old', 'a table'])
+async def test_live_state_that_is_not_restored_is_told_and_kept(server_path, cli_path, tmp_path, change, told):
+    """A start takes the saved tables out of the data and then may not restore them, or not all of them: the
+    players are in the lobby, and their games are gone. The server says so as an error and keeps the snapshot in a
+    file next to the data, for its owner only: it used to warn and keep nothing to tell why."""
+    db_path = tmp_path / 'game.db'
+    kept_path = tmp_path / 'game.db.live-state-not-restored'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, _, _ = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+    assert not kept_path.exists()
+    saved = _change_live_state(db_path, change)
+
+    port2 = free_port()
+    log_path = tmp_path / 'server2.log'
+    ws = None
+    with open(log_path, 'w') as log:
+        proc2 = subprocess.Popen(
+            [str(server_path), '127.0.0.1', str(port2), str(db_path)], stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            wait_for_server('127.0.0.1', port2, timeout=10.0)
+            assert _live_state_row_count(db_path) == 0
+            # nobody has the game anymore: the player is alone, in the lobby
+            ws = await connect(f'ws://127.0.0.1:{port2}')
+            await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=ids[1], auth_token=tokens[1]))
+            auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+            auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+            assert auth.error == ''
+            assert auth.stage == pref_pb2.GameStage.UNKNOWN
+            assert len(auth.players) == 1
+        finally:
+            if ws is not None:
+                await ws.close(code=1000)
+            if proc2.poll() is None:
+                assert _stop_server(proc2) == 0
+    errors = [line for line in log_path.read_text(errors='replace').splitlines() if '[error]' in line]
+    assert any(told in line for line in errors), errors
+    assert any(f'the live-state snapshot is kept in {kept_path}' in line for line in errors), errors
+    assert kept_path.read_bytes() == saved
+    assert stat.S_IMODE(kept_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('left', ['restoring', 'before', 'stopped', 'part', 'empty', 'unreadable', 'no name'], ids=[
+    'while it was restoring', 'before it took the snapshot', 'with the tables it had restored saved',
+    'while it was making the copy', 'before it wrote the copy', 'with a copy that cannot be read',
+    'and its copy cannot be given its name'])
+async def test_live_state_copy_left_by_a_start_that_ended_early(server_path, cli_path, tmp_path, left):
+    """A start takes the saved tables out of the data before they are back in its memory, and has a copy of them next
+    to the data for that while. A start that is killed then leaves the copy and nothing in the data (made by hand
+    here: the moment can't be hit from outside). The next start has no tables to restore: it says so as an error and
+    keeps the copy, which is all that tells whose games are gone. A start that ended before it took the snapshot out
+    of the data lost nothing: the copy is the snapshot that is in the data, the next start restores the tables, and
+    no file stays. A start that stopped of an error while it was restoring saved the tables it had by then: the data
+    has those, the copy has them all, and the next start restores the ones and keeps the other (it used to write its
+    own copy over it). A start that ended while it was making the copy left a part of it, or nothing, and the snapshot
+    in the data: nothing is lost, and nothing that was kept before goes for it (the part used to take its place, with
+    an error for tables that weren't lost). A copy that can't be read is kept and told as that. A copy that is kept
+    and can't be given the name it is kept by stays where it is: this start makes no copy then, and says so (it used
+    to write its own over it, after the log had said that it was kept)."""
+    if left == 'unreadable' and os.geteuid() == 0:
+        pytest.skip('root reads every file')
+    in_data = left != 'restoring'
+    db_path = tmp_path / 'game.db'
+    restoring_path = tmp_path / 'game.db.live-state-restoring'
+    kept_path = tmp_path / 'game.db.live-state-not-restored'
+    make_database(cli_path, db_path, ['Player0', 'Player1', 'Player2'])
+
+    port1 = free_port()
+    proc1 = _start_server(server_path, db_path, port1)
+    try:
+        wait_for_server('127.0.0.1', port1, timeout=10.0)
+        sockets, ids, tokens, hands, _ = await _start_three_player_party_game(port1)
+        await asyncio.gather(*(ws.close(code=1000) for ws in sockets), return_exceptions=True)
+        assert _stop_server(proc1) == 0
+    finally:
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    assert _live_state_row_count(db_path) == 1
+    assert not restoring_path.exists()
+    with sqlite3.connect(str(db_path)) as conn:
+        saved = conn.execute('SELECT data FROM live_state').fetchone()[0]
+        if not in_data:
+            conn.execute('DELETE FROM live_state')
+    assert len(saved) > 2
+    left_copy = {'restoring': saved, 'before': saved, 'part': saved[:len(saved) // 2], 'empty': b''}.get(
+        left, b'the tables of the start that stopped of an error')
+    restoring_path.write_bytes(left_copy)
+    restoring_path.chmod(0 if left == 'unreadable' else 0o600)
+    if left in ('stopped', 'part', 'empty'):
+        # one that was kept before goes for a copy that is kept (the log tells that too), and for no other
+        kept_path.write_bytes(b'kept before')
+        kept_path.chmod(0o600)
+    if left == 'no name':
+        kept_path.mkdir()
+
+    port2 = free_port()
+    log_path = tmp_path / 'server2.log'
+    ws_list = []
+    with open(log_path, 'w') as log:
+        proc2 = subprocess.Popen(
+            [str(server_path), '127.0.0.1', str(port2), str(db_path)], stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            wait_for_server('127.0.0.1', port2, timeout=10.0)
+            assert _live_state_row_count(db_path) == 0
+            assert restoring_path.exists() == (left == 'no name')
+            if in_data:
+                ws_list = await _return_to_game(port2, ids, tokens, hands)
+            else:
+                # nobody has the game anymore: the player is alone, in the lobby
+                ws = await connect(f'ws://127.0.0.1:{port2}')
+                ws_list.append(ws)
+                await send_message(ws, 'AuthRequest', pref_pb2.AuthRequest(player_id=ids[1], auth_token=tokens[1]))
+                auth_msg = await recv_until(ws, lambda m: m.method == 'AuthResponse', timeout=5)
+                auth = pref_pb2.AuthResponse.FromString(auth_msg.payload)
+                assert auth.error == ''
+                assert auth.stage == pref_pb2.GameStage.UNKNOWN
+                assert len(auth.players) == 1
+        finally:
+            await asyncio.gather(*(ws.close(code=1000) for ws in ws_list), return_exceptions=True)
+            if proc2.poll() is None:
+                assert _stop_server(proc2) == 0
+    errors = [line for line in log_path.read_text(errors='replace').splitlines() if '[error]' in line]
+    ended = 'a start before this one ended while it was restoring the tables: the live-state snapshot is kept in '
+    if left == 'before':
+        assert errors == []
+        assert not kept_path.exists()
+    elif left in ('part', 'empty'):
+        assert errors == []
+        assert kept_path.read_bytes() == b'kept before'
+    elif left == 'no name':
+        assert len(errors) == 2, errors
+        assert errors[0].endswith(f"{ended}{restoring_path} ({kept_path} can't be its name: Is a directory)"), errors
+        assert errors[1].endswith(
+            f'no copy of the live-state snapshot is made: {restoring_path} has the one of a start before this one'
+        ), errors
+        assert restoring_path.read_bytes() == left_copy
+        assert kept_path.is_dir() and list(kept_path.iterdir()) == []
+    else:
+        told = ended + str(kept_path)
+        if left == 'unreadable':
+            told = ("a start before this one left a copy that can't be read: the live-state snapshot is kept in "
+                    f'{kept_path}')
+            kept_path.chmod(0o600)
+        replaced = ', in place of the one that was kept there before'
+        assert len(errors) == 1, errors
+        assert errors[0].endswith(told + (replaced if left == 'stopped' else '')), errors
+        assert kept_path.read_bytes() == left_copy
+        assert stat.S_IMODE(kept_path.stat().st_mode) == 0o600
+
+
+def test_a_server_that_stopped_without_saving_is_not_started_again(project_dir):
+    """A server that was told to stop and could not save its games exits with a status of its own. The unit of the
+    deployment is failed then (a deployment tells it) but isn't started again, as a server that failed is: an
+    administrator who has stopped the server to work on its data doesn't find it running again."""
+    script = (
+        'source "$1"; base=/srv/p data=/srv/p/data user=pref db=/srv/p/data/game.db cert_dir=/c dh=/d; '
+        'render_unit server')
+    unit = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh')],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    assert 'Restart=on-failure' in unit
+    main_cpp = Path(project_dir, 'server', 'src', 'main.cpp').read_text()
+    status = re.search(r'constexpr auto ExitNotSaved = (\d+);', main_cpp).group(1)
+    assert status not in ('0', '1')
+    assert f'RestartPreventExitStatus={status}' in unit
+    assert 'return ExitNotSaved;' in main_cpp
+
+
+@pytest.mark.parametrize('result, status, warned', [
+    ('success', '0', False),
+    ('exit-code', '3', True),  # the server could not save its tables
+    ('exit-code', '1', True),  # it failed
+    ('timeout', '0', True),  # it did not stop in time and was killed
+    ('signal', '6', True),  # it died
+])
+def test_deploy_tells_a_server_stop_that_did_not_save(project_dir, result, status, warned):
+    """scripts/deploy.sh stops the old server, whose exit says whether its tables are saved: a stop that failed is
+    told (and told again at the end), and the deployment goes on"""
+    script = (
+        'source "$1"; '
+        'show_result=$2 show_status=$3; '
+        'systemctl() { case $1 in '
+        'is-active) [[ $3 == preferans-server.service ]];; '
+        'show) printf "%s\\n" "Result=$show_result" "ExecMainStatus=$show_status";; '
+        '*) return 1;; esac; }; '
+        'svc_ctl() { echo "svc_ctl $*"; }; '
+        'stop_native; echo "warning: $handoff_warning"'
+    )
+    run = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh'), result,
+         status],
+        capture_output=True, text=True, check=True)
+    out = run.stdout.splitlines()
+    assert out[0] == 'svc_ctl stop server'  # only the server is running here
+    assert 'Stopping preferans-server' in run.stderr
+    if warned:
+        assert out[-1].startswith('warning: Warning: preferans-server did not stop cleanly')
+        assert f'result: {result}, exit status: {status}' in out[-1]
+        assert 'did not stop cleanly' in run.stderr
+    else:
+        assert out[-1] == 'warning: '
+        assert 'did not stop cleanly' not in run.stderr

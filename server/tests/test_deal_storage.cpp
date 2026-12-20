@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -803,7 +804,8 @@ TEST_CASE("pack real database deals", "[.deal-storage]")
 
 TEST_CASE("database version 9 upgrade and compact DealChange writes")
 {
-    const auto dir = fs::temp_directory_path() / "pref-test-deal-storage-v9";
+    // a directory of its own for every process that runs the test: several may run at once
+    const auto dir = fs::temp_directory_path() / fmt::format("pref-test-deal-storage-v9-{}", ::getpid());
     fs::remove_all(dir);
     fs::create_directories(dir);
     const auto path = dir / "game.db";
