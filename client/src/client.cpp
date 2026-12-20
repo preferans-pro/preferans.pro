@@ -2698,6 +2698,7 @@ struct Context {
     // Raylib sets document.title at startup: keep the localized title chosen by the page.
     r::Window window{windowWidth, windowHeight, emscripten_get_window_title()};
     r::RenderTexture target{static_cast<int>(VirtualW), static_cast<int>(VirtualH)};
+    r::Shader frameCopyShader;
     r::AudioDevice audio;
     CardShineShader cardShineShader;
     Sound sound;
@@ -22752,11 +22753,14 @@ auto updateDrawFrame([[maybe_unused]] void* ud) -> void
     ctx().target.EndMode();
     ctx().window.BeginDrawing();
     ctx().window.ClearBackground(getGuiColor(BACKGROUND_COLOR));
-    // the frame is of the size it is shown in, in whole pixels: copied, not resampled
+    // Use highp in both stages: raylib's mediump texture coordinates can skip or repeat pixels in a wide frame.
+    // Keep the whole-pixel destination and point sampling so the frame is copied, not resampled.
     const auto& frame = ctx().target.GetTexture();
+    ctx().frameCopyShader.BeginMode();
     frame.Draw(
         r::Rectangle{0.f, 0.f, static_cast<float>(frame.width), -static_cast<float>(frame.height)}, // flip vertically
         r::Rectangle{ctx().offsetX, ctx().offsetY, static_cast<float>(frame.width), static_cast<float>(frame.height)});
+    ctx().frameCopyShader.EndMode();
     ctx().window.EndDrawing();
     static auto requestedDeck = std::string{};
     const auto firstFrame = requestedDeck.empty();
@@ -23043,6 +23047,7 @@ int main(const int argc, const char* const argv[])
     pref::loadDeck(pref::loadFromLocalStorage("deck"));
     ctx.initialFont = GuiGetFont();
     pref::loadFonts();
+    ctx.frameCopyShader = pref::r::Shader{pref::shaders("frame_copy.vs"), pref::shaders("frame_copy.fs")};
     pref::loadCardShineShader();
     const auto resize
         = []([[maybe_unused]] const int eventType, [[maybe_unused]] const auto* e, [[maybe_unused]] void* ud) {

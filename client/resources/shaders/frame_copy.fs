@@ -1,0 +1,14 @@
+#version 100
+
+precision highp float;
+
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+
+void main()
+{
+    gl_FragColor = texture2D(texture0, fragTexCoord) * colDiffuse * fragColor;
+}
