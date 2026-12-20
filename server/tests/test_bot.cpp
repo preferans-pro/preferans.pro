@@ -2036,6 +2036,50 @@ TEST_CASE("bot whists an eight or nine only with a margin over the pass", "[bot]
     CHECK(Tuning{}.whistMargin9 == 20.0);
 }
 
+TEST_CASE("a late all-pass card mixes the rollout of independent players", "[bot]")
+{
+    const auto restore = TuningScope{};
+    REQUIRE(Tuning{}.lateAllPassMix == 0.35);
+    REQUIRE(Tuning{}.lateAllPassFrom == 3.0);
+    auto play = Play{};
+    play.stakes.contract.level = AllPass;
+    play.stakes.round = 2;
+    play.seat = 0;
+    play.position.seat = 0;
+    play.position.trickNo = 7;
+    play.taken = {2, 3, 2};
+    play.knowledge.sizes = {3, 3, 3};
+    play.knowledge.known
+        = {cards({"7_of_spades", "king_of_hearts", "9_of_clubs"}),
+           cards({"8_of_spades", "7_of_hearts", "ace_of_clubs"}),
+           cards({"ace_of_spades", "8_of_hearts", "7_of_clubs"})};
+    const auto hand = play.knowledge.known[0];
+    const auto candidates = distinctCards(hand, ~play.gone);
+    auto layout = Layout{};
+    for (auto s = 0uz; s < Seats; ++s) { layout[s] = play.knowledge.known[s]; }
+    const auto rolled = allPassCardValues(play, layout, candidates);
+    const auto best = candidates[static_cast<std::size_t>(std::ranges::max_element(rolled) - rolled.begin())];
+    tuning.lateAllPassMix = 0.0;
+    const auto off = chooseCard(play, hand, Budget{}, 1);
+    tuning.lateAllPassMix = 1.0;
+    CHECK(chooseCard(play, hand, Budget{}, 1) == best);
+    // before `lateAllPassFrom` the mix is not used
+    play.position.trickNo = 2;
+    tuning.lateAllPassMix = 0.0;
+    const auto early = chooseCard(play, hand, Budget{}, 1);
+    tuning.lateAllPassMix = 1.0;
+    CHECK(chooseCard(play, hand, Budget{}, 1) == early);
+    // other contracts are untouched
+    play.position.trickNo = 7;
+    play.stakes.contract.level = 6;
+    play.stakes.declarer = 1;
+    tuning.lateAllPassMix = 0.0;
+    const auto contract = chooseCard(play, hand, Budget{}, 1);
+    tuning.lateAllPassMix = 1.0;
+    CHECK(chooseCard(play, hand, Budget{}, 1) == contract);
+    CHECK((off >= 0 and (hand & bit(off)) != 0));
+}
+
 TEST_CASE("bot low card tie keeps the chosen suit and exact score", "[bot]")
 {
     const auto restore = TuningScope{};

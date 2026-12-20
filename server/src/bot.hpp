@@ -147,6 +147,13 @@ struct Tuning {
     double talonFinalists = 4.0; // the discards valued on all of them (at most `MaxTalonFinalists`)
     double allPassRollout = 0.0;
     double lowCardTie = 1.0; // ordinary contracts: prefer the lower equally scored card of the chosen suit
+    // From trick `lateAllPassFrom` (counted from 0) of an all-pass deal: the share of each card's value taken from the
+    // rollout of independent players (`allPassCardValues`) on the same sampled deal, the rest from the paranoid solver
+    // (0: none). Against the paranoid solver alone, 0.35 from the fourth trick gained +0.46 whists a deal on fresh
+    // deals over all scenarios weighted by their frequency (+1.5 after two all-pass deals) and +0.63 at the real time
+    // limits; 0.2 and 0.5 did worse, and so did starting from the second, fifth or sixth trick.
+    double lateAllPassMix = 0.35;
+    double lateAllPassFrom = 3.0;
     double whistSequence = 0.0;
     double whistLine = 0.0; // 1: extract one optimal defensive line from the warm search for two-whister settlement
     double openVoids = 0.0;
@@ -545,6 +552,8 @@ struct Play {
 }
 
 // An all-pass deal is played by each seat for itself (`bot_all_pass.hpp`): the card to play and the forecast of a deal
+[[nodiscard]] inline auto allPassCardValues(const Play& play, const Layout& layout, const std::vector<int>& candidates)
+    -> std::vector<double>;
 [[nodiscard]] inline auto chooseAllPassCard(
     const Play& play, const std::vector<int>& candidates, const Budget& budget, std::uint64_t seed) -> int;
 [[nodiscard]] inline auto forecastAllPass(
@@ -589,6 +598,10 @@ struct Play {
         return count(k.known[static_cast<std::size_t>(s)]) == k.sizes[static_cast<std::size_t>(s)];
     });
     const auto once = known and not(play.stakes.contract.level == AllPass and play.position.trickNo == 0);
+    const auto lateMix
+        = play.stakes.contract.level == AllPass and play.position.trickNo >= static_cast<int>(tuning.lateAllPassFrom)
+        ? std::clamp(tuning.lateAllPassMix, 0.0, 1.0)
+        : 0.0;
     auto samples = 0;
     for (auto attempts = 0; not(once and samples == 1)
          and not budget.isOver(samples)
@@ -613,6 +626,12 @@ struct Play {
                     + (isMiser ? miserTricksAfter(solver, position, candidates[i])
                                : solver.solveAfter(position, candidates[i], Tricks - before));
                 compared[i] = dealValue(play.stakes, play.position.seat, play.taken, tricks);
+            }
+            if (lateMix > 0.0) {
+                const auto rolled = allPassCardValues(play, *layout, candidates);
+                for (auto i = 0uz; i < std::size(candidates); ++i) {
+                    compared[i] = (1.0 - lateMix) * compared[i] + lateMix * rolled[i];
+                }
             }
             return true;
         });

@@ -1343,6 +1343,8 @@ namespace {
         {"talonFinalists", &Tuning::talonFinalists},
         {"allPassRollout", &Tuning::allPassRollout},
         {"lowCardTie", &Tuning::lowCardTie},
+        {"lateAllPassMix", &Tuning::lateAllPassMix},
+        {"lateAllPassFrom", &Tuning::lateAllPassFrom},
         {"whistSequence", &Tuning::whistSequence},
         {"whistLine", &Tuning::whistLine},
         {"openVoids", &Tuning::openVoids},
