@@ -109,7 +109,7 @@ Equivalent to:
 ### Deploy on Ubuntu 24.04
 
 Use `scripts/deploy.sh` from the build host. It deploys the static game server
-and both Python tools as native systemd services. New VPSes do not need Docker.
+and the Python tools as native systemd services. New VPSes do not need Docker.
 
 ```sh
 # First release on a clean VPS with DNS and SSH/sudo access ready
@@ -127,8 +127,15 @@ game, so run them when no games are active.
 The first deployment (or the first update of an older installation) needs
 interactive sudo to configure the host. After that, the deployment user
 manages releases and backups without root. A sudoers rule permits only
-starting and stopping the three Preferans services without a password.
+starting and stopping the Preferans services without a password.
 Use `--provision` if you need to reapply the system configuration.
+
+Prefnotify (`tools/prefnotify.py`) tells a Telegram chat when a player signs
+up or comes online, a game starts, or the server starts or stops. A run under
+sudo asks for its bot token (from @BotFather) and chat ID, both optional, and
+keeps them in `prefnotify.env` in the deployment directory; without that file
+the service is installed but does not run. An installation made before
+Prefnotify asks for sudo once on its next deployment to add the service.
 
 To retest provisioning on a dedicated test VPS, use
 `./scripts/deploy.sh --reset user@vps`. It asks for confirmation, takes the site

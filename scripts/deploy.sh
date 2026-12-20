@@ -6,9 +6,10 @@
 # install or update it there (packages, user, nginx, TLS, systemd units).
 # The same file runs on the VPS in the "--remote" mode, as the SSH user.
 # Routine updates need no root: the services are started and stopped through
-# six exact "sudo -n systemctl start|stop preferans-*.service" rules. The first
-# run on a host, an old layout, or --provision runs this whole script once under
-# interactive sudo (packages, nginx, TLS, units, sudoers, layout, state).
+# eight exact "sudo -n systemctl start|stop preferans-*.service" rules. The first
+# run on a host, an old layout, a missing unit (a service added to this script
+# since), or --provision runs this whole script once under interactive sudo
+# (packages, nginx, TLS, units, sudoers, layout, state).
 #
 # Notes that matter to operators:
 #  * A certificate renewal restarts preferans-server (the game needs the new
@@ -17,7 +18,7 @@
 #  * Ports 80, 443 and 8080 must be reachable (open them in the firewall yourself);
 #    8081, 9090 and 9091 stay on the loopback. Old releases and backups are never
 #    deleted automatically.
-#  * An update restarts the three services and interrupts running games.
+#  * An update restarts the services and interrupts running games.
 #  * Nothing is rolled back automatically: a new server may migrate the
 #    database. The offline backup taken before each start is in $base/backups.
 
@@ -68,13 +69,21 @@ $VPS_DEPLOY_DIR/data), PREFERANS_SERVICE_USER (default: the sudo user).
 On the first interactive setup, the VPS prompts privately for an optional
 Anthropic API key for Prefbuff. Press Enter to skip. An existing key in
 $VPS_DEPLOY_DIR/prefbuff-api-key is never overwritten.
+Every run under sudo (the first one, or --provision) also prompts for the
+optional Telegram bot token and chat ID of Prefnotify (tools/prefnotify.py),
+until $VPS_DEPLOY_DIR/prefnotify.env exists; that file is never overwritten.
+Without it preferans-prefnotify is installed but does not run. To change it,
+edit the file as the service user (more options of the tool go into its
+PREFNOTIFY_OPTIONS line) and run: sudo systemctl restart preferans-prefnotify
 EOF
 }
 
 # ---------------------------------------------------------------- shared
 
 readonly PORTS=(8080 8081 9090 9091)
-readonly SERVICES=(server prefbuff prefadmin)
+readonly SERVICES=(server prefbuff prefadmin prefnotify)
+# Not needed by the game: it runs only when its settings exist, and its failure never fails a deployment.
+readonly OPTIONAL_SERVICE=prefnotify
 readonly RELEASE_RE='^[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$'
 readonly PATH_RE='^/[a-zA-Z0-9_./-]+$'
 readonly DOMAIN_RE='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$'
@@ -360,7 +369,7 @@ for p in "$base/deploy.env" "$base/conf.d/preferans.ini" "$base/releases/current
     "$base/data/game.db-shm" "$base/data/game.db-journal" "$base/backups/imported" \
     "$base"/backups/.imported.partial.* "$base"/data/.game.db.import.* \
     /etc/systemd/system/preferans-server.service /etc/systemd/system/preferans-prefbuff.service \
-    /etc/systemd/system/preferans-prefadmin.service; do
+    /etc/systemd/system/preferans-prefadmin.service /etc/systemd/system/preferans-prefnotify.service; do
     if [ -e "$p" ] || [ -L "$p" ]; then echo "present: $p" >&2; bad=1; fi
 done
 # A link left by an interrupted first run, which points at the not yet existing releases/current, is fine.
@@ -369,7 +378,7 @@ if [ -L "$base/current" ]; then
 elif [ -e "$base/current" ]; then
     echo "present: $base/current" >&2; bad=1
 fi
-for s in server prefbuff prefadmin; do
+for s in server prefbuff prefadmin prefnotify; do
     if systemctl cat "preferans-$s.service" >/dev/null 2>&1; then echo "known unit: preferans-$s.service" >&2; bad=1; fi
 done
 exit "$bad"
@@ -606,11 +615,13 @@ ensure_user() {
     [[ -d $data ]] || install -d -o "$user" -m 0750 "$data"
     [[ -d $base/backups ]] || install -d -o "$user" -m 0700 "$base/backups"
     # An existing secret is never changed: it must already be right.
-    local key=$base/prefbuff-api-key
-    if [[ -e $key || -L $key ]]; then
-        [[ -f $key && ! -L $key && $(stat -c '%a %U' -- "$key") == "600 $user" ]] ||
-            die "$key must be a regular file (not a symlink) with mode 0600 owned by $user; fix it and rerun."
-    fi
+    local key
+    for key in "$base/prefbuff-api-key" "$base/prefnotify.env"; do
+        if [[ -e $key || -L $key ]]; then
+            [[ -f $key && ! -L $key && $(stat -c '%a %U' -- "$key") == "600 $user" ]] ||
+                die "$key must be a regular file (not a symlink) with mode 0600 owned by $user; fix it and rerun."
+        fi
+    done
 }
 
 # First setup only. Read the secret from the VPS terminal, not the command
@@ -638,6 +649,35 @@ prompt_prefbuff_key() (
     chown -- "$user" "$tmp"
     ln -T -- "$tmp" "$file" || die "$file could not be created without replacing an existing file."
     log "Saved the optional Prefbuff API key to $file"
+)
+
+# Every run as root, until the file exists. The bot and the chat that Prefnotify writes to are read from the
+# VPS terminal, as the key above; without them the unit is installed but does not run (ConditionPathExists).
+# systemd reads the file (EnvironmentFile), so the values are checked to need no quoting there.
+prompt_prefnotify() (
+    set +x
+    file=$base/prefnotify.env
+    if [[ -e $file || -L $file || ! -t 0 ]]; then return 0; fi
+
+    token= chat=
+    if ! IFS= read -r -s -p 'Telegram bot token for Prefnotify (Enter to skip): ' token < /dev/tty; then
+        printf '\n' >&2
+        die "Could not read the optional Telegram bot token."
+    fi
+    printf '\n' >&2
+    [[ -n $token ]] || return 0
+    [[ $token =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || die "That is not a Telegram bot token (<digits>:<letters, digits, _ or ->)."
+    IFS= read -r -p 'Telegram chat ID for Prefnotify: ' chat < /dev/tty || die "Could not read the Telegram chat ID."
+    [[ $chat =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ ]] || die "That is not a Telegram chat ID (a number, or @name of a channel)."
+
+    umask 077
+    tmp=$(mktemp "$base/.prefnotify.env.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_CHAT_ID=%s\nPREFNOTIFY_OPTIONS=\n' "$token" "$chat" > "$tmp"
+    unset token
+    chown -- "$user" "$tmp"
+    ln -T -- "$tmp" "$file" || die "$file could not be created without replacing an existing file."
+    log "Saved the Telegram settings of Prefnotify to $file"
 )
 
 # Runs a command as the service user: directly in a routine run, through runuser when root.
@@ -690,7 +730,7 @@ ensure_layout() {
     fi
 }
 
-# The only sudo rules routine runs get: start and stop of the three units, nothing else. Written next to the
+# The only sudo rules routine runs get: start and stop of the units, nothing else. Written next to the
 # final name under a dot name (sudo ignores those), checked by visudo, then renamed into place atomically.
 install_sudoers() {
     local tmp s cmds=() file=/etc/sudoers.d/preferans-deploy mark="# Managed by scripts/deploy.sh."
@@ -817,7 +857,7 @@ stage_release() {
     as_user chmod -R go+rX,go-w "$incoming"
     local f
     for f in client/index.html client/index.js client/index.wasm client/index.data server/server tools/prefdata.py \
-        tools/prefbuff/server.py tools/prefadmin/server.py python/pref_pb2.py python/admin_pb2.py \
+        tools/prefbuff/server.py tools/prefadmin/server.py tools/prefnotify.py python/pref_pb2.py python/admin_pb2.py \
         client/web/preferans-logo.css client/web/preferans-logo.woff2 client/resources/fonts/DejaVuSans.ttf \
         tools/prefbuff/cards/favicon.ico; do
         as_user test -s "$incoming/$f" || die "The release lacks $f."
@@ -1112,6 +1152,7 @@ render_unit() {
 Description=Preferans @NAME@
 After=network-online.target @AFTER@
 Wants=network-online.target
+@CONDITION@
 
 [Service]
 User=@USER@
@@ -1133,7 +1174,7 @@ LockPersonality=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-    local after= extra= exec_start
+    local after= extra= exec_start condition=
     case $name in
         server)
             extra="LoadCredential=fullchain.pem:$cert_dir/fullchain.pem
@@ -1153,6 +1194,14 @@ TimeoutStopSec=60"
             after=preferans-server.service
             exec_start="/usr/bin/python3 $base/current/tools/prefadmin/server.py $db --host 127.0.0.1 --port 9091 --game-server 127.0.0.1:9090"
             ;;
+        prefnotify)
+            # It runs only with its settings (see prompt_prefnotify), and before the game server, whose start it
+            # then tells. systemd reads the file and splits PREFNOTIFY_OPTIONS into the arguments.
+            condition="ConditionPathExists=$base/prefnotify.env
+Before=preferans-server.service"
+            extra="EnvironmentFile=$base/prefnotify.env"
+            exec_start="/usr/bin/python3 $base/current/tools/prefnotify.py $db \$PREFNOTIFY_OPTIONS"
+            ;;
     esac
     tpl=${tpl//@NAME@/$name}
     tpl=${tpl//@AFTER@/$after}
@@ -1160,6 +1209,7 @@ TimeoutStopSec=60"
     tpl=${tpl//@BASE@/$base}
     tpl=${tpl//@DATA@/$data}
     if [[ -n $extra ]]; then tpl=${tpl//@EXTRA@/$extra}; else tpl=${tpl//@EXTRA@$'\n'/}; fi
+    if [[ -n $condition ]]; then tpl=${tpl//@CONDITION@/$condition}; else tpl=${tpl//@CONDITION@$'\n'/}; fi
     tpl=${tpl//@EXEC@/$exec_start}
     printf '%s\n' "$tpl"
 }
@@ -1181,7 +1231,7 @@ write_units() {
 
 stop_native() {
     local s
-    for s in prefadmin prefbuff server; do
+    for s in prefnotify prefadmin prefbuff server; do
         if systemctl is-active --quiet "preferans-$s.service"; then
             log "Stopping preferans-$s"
             svc_ctl stop "$s"
@@ -1202,6 +1252,7 @@ verify_stack() {
     while :; do
         ok=1
         for s in "${SERVICES[@]}"; do
+            [[ $s != "$OPTIONAL_SERVICE" ]] || continue
             systemctl is-failed --quiet "preferans-$s.service" && die "preferans-$s failed; see journalctl -u preferans-$s. No rollback was done."
             systemctl is-active --quiet "preferans-$s.service" || ok=0
         done
@@ -1231,6 +1282,18 @@ verify_stack() {
     done
 }
 
+# The optional service, after everything else is up and checked: a warning at most.
+verify_optional() {
+    local s=$OPTIONAL_SERVICE
+    if [[ ! -e $base/$s.env ]]; then
+        log "preferans-$s is installed but not set up ($base/$s.env is missing), so it does not run."
+        return 0
+    fi
+    sleep 2   # a start that fails does so at once
+    systemctl is-active --quiet "preferans-$s.service" ||
+        log "Warning: preferans-$s is not running; see journalctl -u preferans-$s. The release is live."
+}
+
 # The downtime starts here: stop, free ports, verified backup, then (provisioning only) state and units,
 # the publish of the release, start and checks. A routine run (routine=1) writes nothing as root.
 activate() {
@@ -1250,12 +1313,18 @@ activate() {
         for u in "${SERVICES[@]}"; do unit_effective_ok "$u" || die "preferans-$u.service has drop-ins or an unexpected path/user; nothing was started and no sudo rule was installed."; done
         install_sudoers
     fi
+    # The optional service first (a unit without its settings starts as a no-op). It tells the stop and the start of
+    # the game server also when they were written before it watches (RESTART_WINDOW in tools/prefnotify.py).
+    [[ ! -e $base/$OPTIONAL_SERVICE.env ]] || log "Starting preferans-$OPTIONAL_SERVICE"
+    svc_ctl start "$OPTIONAL_SERVICE" || log "Warning: preferans-$OPTIONAL_SERVICE did not start."
     for s in "${SERVICES[@]}"; do
+        [[ $s != "$OPTIONAL_SERVICE" ]] || continue
         log "Starting preferans-$s"
         svc_ctl start "$s" || die "preferans-$s did not start. No rollback was done; the backup is in $base/backups."
     done
     verify_stack
     verify_db || die "$db is missing or empty after the start."
+    verify_optional
     if (( ! routine )); then write_state 1 2; fi
 }
 
@@ -1384,9 +1453,9 @@ reset_main() {
     {
         echo
         echo "This will DESTROY the deployment of $domain on this host (a dedicated TEST host only):"
-        echo "  stop and disable preferans-{server,prefbuff,prefadmin}, nginx and certbot.timer"
+        echo "  stop and disable preferans-{server,prefbuff,prefadmin,prefnotify}, nginx and certbot.timer"
         echo "  archive (root-only, /var/backups/preferans-reset.*) and then remove everything in $base"
-        echo "    except deploy.lock, /etc/letsencrypt, the three units, the nginx site and the sudoers rule"
+        echo "    except deploy.lock, /etc/letsencrypt, the units, the nginx site and the sudoers rule"
         echo "  apt-get purge ${RESET_PACKAGES[*]}"
         echo "The archive holds the deployment's data and configuration only, not the purged packages."
     } >&2
@@ -1395,7 +1464,7 @@ reset_main() {
     [[ $reply == "reset $domain" ]] || die "Not confirmed; nothing was changed."
 
     local arch s unit
-    for s in prefadmin prefbuff server; do
+    for s in prefnotify prefadmin prefbuff server; do
         unit=/etc/systemd/system/preferans-$s.service
         if [[ -e $unit ]]; then systemctl disable --now "preferans-$s.service"; fi
     done
@@ -1562,6 +1631,11 @@ remote_main() {
         state_present || escalate "No native install in $base yet"
         detect_install   # a first read of the marker; invalid state stops here
         [[ $S_INITIALIZED == 1 && $S_LAYOUT == 2 ]] || escalate "The install in $base needs the one-time setup"
+        # A service added to this script since the host was set up: its unit and sudo rules need root once.
+        local s
+        for s in "${SERVICES[@]}"; do
+            [[ -e /etc/systemd/system/preferans-$s.service ]] || escalate "preferans-$s.service is not installed yet"
+        done
         take_lock
         detect_install   # again, under the lock
         [[ $S_INITIALIZED == 1 && $S_LAYOUT == 2 ]] || die "The state of $base changed while waiting for the lock."
@@ -1588,13 +1662,14 @@ remote_main() {
         stage_release
         ensure_tls_and_site
         if [[ $kind == fresh ]]; then prompt_prefbuff_key; fi
+        prompt_prefnotify
         if [[ -n $import_dir ]]; then import_backups; fi
         activate
         if [[ -n ${SUDO_USER:-} && $SUDO_USER != "$user" ]]; then
             log "Routine runs need the SSH user to be $user; until then every run asks for sudo."
         fi
     fi
-    log "Deployed $release. Services: preferans-{server,prefbuff,prefadmin}; logs: journalctl -u 'preferans-*'."
+    log "Deployed $release. Services: preferans-{server,prefbuff,prefadmin,prefnotify}; logs: journalctl -u 'preferans-*'."
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then

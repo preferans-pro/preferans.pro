@@ -7,10 +7,10 @@ set -euo pipefail
 
 usage() {
   cat <<EOF
-Usage: $0 [--no-pref-server] [--no-http-server] [--no-prefbuff] [--no-prefadmin]
+Usage: $0 [--no-pref-server] [--no-http-server] [--no-prefbuff] [--no-prefadmin] [--no-prefnotify]
           [ip] [http-port] [ws-port] [prefbuff-port] [admin-api-port] [prefadmin-port] [cert key dh]
 
-Runs the game server, the HTTP server of the client, Prefbuff and Prefadmin;
+Runs the game server, the HTTP server of the client, Prefbuff, Prefadmin and Prefnotify (--dry-run);
 the --no-* options leave the named services out.
 EOF
 }
@@ -19,6 +19,7 @@ run_pref_server=1
 run_http_server=1
 run_prefbuff=1
 run_prefadmin=1
+run_prefnotify=1
 args=()
 for arg in "$@"; do
   case "$arg" in
@@ -26,6 +27,7 @@ for arg in "$@"; do
     --no-http-server) run_http_server=0 ;;
     --no-prefbuff) run_prefbuff=0 ;;
     --no-prefadmin) run_prefadmin=0 ;;
+    --no-prefnotify) run_prefnotify=0 ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "Unknown option: $arg" >&2; usage >&2; exit 1 ;;
     *) args+=("$arg") ;;
@@ -33,7 +35,7 @@ for arg in "$@"; do
 done
 set -- "${args[@]+"${args[@]}"}"
 
-if (( run_pref_server + run_http_server + run_prefbuff + run_prefadmin == 0 )); then
+if (( run_pref_server + run_http_server + run_prefbuff + run_prefadmin + run_prefnotify == 0 )); then
   echo "Nothing to run" >&2
   exit 1
 fi
@@ -82,6 +84,10 @@ fi
 if (( run_prefadmin )); then
   python3 ./tools/prefadmin/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFADMIN_PORT" \
     --game-server "127.0.0.1:$ADMIN_API_PORT" --game-port "$HTTP_PORT" --prefbuff-port "$PREFBUFF_PORT" &
+  pids+=("$!")
+fi
+if (( run_prefnotify )); then
+  python3 ./tools/prefnotify.py ./server/data/game.db --dry-run &
   pids+=("$!")
 fi
 if (( run_pref_server )); then

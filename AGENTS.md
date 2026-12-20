@@ -41,7 +41,7 @@ played in the browser and written in C++26.
 | `server/deps/` | server-only static dependency sources: Botan, SQLiteCpp and OpenSSL |
 | `common/` | shared by both: `common.hpp` (rules, constants, the envelope), `logger.hpp` |
 | `proto/` | `pref.proto` (the game), `admin.proto` (the admin API: server and tests only), the generated code |
-| `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `indexnow.py` |
+| `tools/` | `prefdata.py` (shared), `prefbuff/` (stats), `prefadmin/` (administration), `prefnotify.py` (Telegram), `indexnow.py` |
 | `tests/` | the pytest tests |
 
 ## Commands
@@ -154,10 +154,11 @@ python3 tools/prefbuff/server.py ./server/data/test.db --host 192.168.2.194 --po
 python3 tools/prefadmin/server.py ./server/data/test.db --port 9091 --game-server 127.0.0.1:9090 &
 ```
 - `./run.sh [ip] [http-port] [ws-port] [prefbuff-port] [admin-api-port] [prefadmin-port] [cert key dh]` uses the
-  existing Debug build to run all four services with `server/data/game.db`. The first six arguments default to
-  `0.0.0.0 8000 8080 8081 9090 9091`. Prefadmin listens on the selected IP and connects to the game admin API on
-  loopback. The game server uses one game thread. Ctrl+C stops all four services. `--no-pref-server`,
-  `--no-http-server`, `--no-prefbuff` and `--no-prefadmin` (anywhere among the arguments) leave that service out.
+  existing Debug build to run all five services (including Prefnotify with `--dry-run`) with `server/data/game.db`.
+  The first six arguments default to `0.0.0.0 8000 8080 8081 9090 9091`. Prefadmin listens on the selected IP and
+  connects to the game admin API on loopback. The game server uses one game thread. Ctrl+C stops all five services.
+  `--no-pref-server`, `--no-http-server`, `--no-prefbuff`, `--no-prefadmin` and `--no-prefnotify` (anywhere among the
+  arguments) leave that service out.
 - The main checkout uses 8000 (the game's files), 8080 (the game), 8081 (Prefbuff), 9090 (the admin API) and 9091
   (Prefadmin); a worktree picks others. Prefbuff's default port is 8080, the game's, so always give it `--port`.
 - Both tools listen on 127.0.0.1 by default. On the deployment, nginx serves them at `/prefbuff/` and `/prefadmin/`
@@ -213,11 +214,11 @@ PREF_BENCH_TABLES=32768 PREF_BENCH_HISTORY_GAMES=100000 ./build-bench-server/bin
 for n in 1 2 4 8; do PREF_BENCH_THREADS=$n ./build-bench-server/bin/test_server "[.benchmark]"; done
 ```
 pytest (`tests/`): `test_server.py` (the real server over its WebSocket), `test_pref_cli.py`, `test_prefbuff.py`,
-`test_prefadmin.py` and `test_web.py` (the pages of `client/web/` and the head of the game's page; it runs
-`node tests/test_game_page.js` too, skipped without `node`). They need the Debug `server` and `pref-cli`, `protoc`, the
-protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest, pytest-asyncio, pytest-timeout
-and websockets. The server tests get a temporary database (3 users,
-all friends) and a free port.
+`test_prefadmin.py`, `test_prefnotify.py` and `test_web.py` (the pages of `client/web/` and the head of the game's
+page; it runs `node tests/test_game_page.js` too, skipped without `node`). They need the Debug `server` and
+`pref-cli`, `protoc`, the protobuf submodule (for `cpp_features.proto`), and the Python packages protobuf, pytest,
+pytest-asyncio, pytest-timeout and websockets. The server tests get a temporary database (3 users, all friends) and a
+free port.
 
 ## pref-cli
 
@@ -418,4 +419,17 @@ of the game.
   the game server it shows the history and answers everything else with 503. An administrator logs in with their game
   name and password. Every POST needs the header `X-Prefadmin: 1` and the page's `Origin`. Its content security policy
   has a nonce, so the page can't use inline handlers; whatever players or administrators wrote goes through `esc()`.
+- `prefnotify.py <db>` (`-h` lists the options): tells a Telegram chat what happens in the game, with the bot and the
+  chat from the environment (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; its docstring has the setup).
+  `scripts/deploy.sh` installs it as the optional service `preferans-prefnotify`, which runs only when
+  `<deployment>/prefnotify.env` exists (asked for under sudo; more options of the tool go into its
+  `PREFNOTIFY_OPTIONS` line) and never fails a deployment. It only reads the database, every `--poll` seconds when the
+  data has changed, and tells what is new since it started: the events of `EVENT_CATEGORIES` (sign-ups, renames,
+  deleted accounts, the server's starts, stops and maintenance), the sessions (a player is offline, and then
+  online again, only after `--online-quiet` seconds without a connection, 3 minutes by default) and the games, which
+  `user_games` has from their start. When it starts, it also tells the latest stop of the server of the last 10 minutes
+  (`RESTART_WINDOW`) and the events after it: a deployment stops it before the server, and the server's start may be
+  written before it watches again.
+  A new `event_kind` that should be told goes into `EVENT_CATEGORIES` and `describe_event`; something that isn't in
+  the database when it happens needs the server to write it first.
 - `indexnow.py`: see Web pages under Rules for changes.

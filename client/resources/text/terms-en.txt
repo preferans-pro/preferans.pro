@@ -1,5 +1,5 @@
 # Terms of Use, Code of Conduct and Disclaimer
-> Version 38 of 21 December 2026
+> Version 40 of 22 December 2026
 
 Welcome to Preferans! These terms apply to every player; please read them before creating an account.
 
@@ -30,7 +30,7 @@ We store:
 - your friends, friend requests and subscription status;
 - your sessions (start, duration, app type and version) and account history (creation, previous names, changes of name, password and avatar, terms acceptance), but never your IP address;
 - administrator decisions about your account.
-We use this data only to run the game and keep it fair, and never sell it. Administrators can view it.
+We use this data only to run the game and keep it fair, and never sell it. Administrators can view it, and Telegram notices tell them when a player signs up, comes online, changes their name, deletes their account or starts a game (names and the game number only).
 Others see:
 - everyone: your name, rating, league and avatar in the lobby and at the table, and your place in the season ladder unless you turn off “Appear in ladder” in PROFILE → Privacy;
 - your party: your messages, phrases and reactions, when you are typing, and whether your messages were received and viewed. The server does not save messages;
