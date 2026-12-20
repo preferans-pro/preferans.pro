@@ -116,55 +116,57 @@
       scrollbar-gutter: stable both-edges;
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 4px;
     }
-    .nav-item, .season-select, .chip, .back-link {
+    /* Match the Prefadmin navigation without restyling the controls in the statistics views. */
+    .sidebar .nav-item {
+      display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px;
+      color: var(--soft); border: 1px solid transparent; overflow-wrap: anywhere;
+    }
+    .sidebar .nav-item svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; }
+    .sidebar .nav-item[aria-current="page"] {
+      border-color: var(--purple); background: var(--on-bg); color: var(--purple); font-weight: 700;
+    }
+    .sidebar .nav-item:is(:hover, :focus-visible) {
+      border-color: var(--accent); color: var(--accent); text-decoration: none;
+    }
+    .sidebar .nav-item:active { border-color: var(--purple); color: var(--purple); }
+    .season-select, .chip, .back-link {
       font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
       text-transform: uppercase; text-align: center;
     }
-    .nav-item {
-      padding: 9px 5px;
-      border: 1px solid var(--panel); border-radius: 8px; color: var(--text);
-    }
-    .nav-item, .chip, .back-link, .user-header button {
+    .chip, .back-link, .user-header button {
       display: inline-flex; align-items: center; justify-content: center; gap: 7px;
     }
     .back-link {
       padding: 6px 8px; border: 1px solid transparent; border-radius: 8px;
       font-size: 11px; white-space: nowrap; gap: 5px;
     }
-    .nav-item:hover, .back-link:hover { text-decoration: none; }
+    .back-link:hover { text-decoration: none; }
     .search svg {
       position: absolute; top: 9px; left: 9px; width: 15px; height: 15px;
       stroke: currentColor; fill: none; stroke-width: 1.8;
     }
-    .nav-foot { margin-top: auto; padding: 10px 6px 0; border-top: 1px solid var(--panel); overflow-wrap: anywhere; }
+    .nav-foot { margin-top: auto; padding: 10px 6px 0; border-top: 1px solid var(--panel); font-size: 12px; overflow-wrap: anywhere; }
+    .nav-foot .who-cell { color: var(--soft); font-weight: 700; }
     .main { padding: 18px 24px 72px; min-width: 0; container-type: inline-size; }
     .topbar, .toolbar, .user-header { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .topbar, .toolbar { margin-bottom: 14px; }
     .topbar h1 { margin: 0; font-size: 19px; font-weight: 750; letter-spacing: 0.015em; }
     .topbar .period { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .topbar .period:has(select[hidden]) { display: none; }
-    .app-title { margin: 0 0 10px; }
-    .app-title a {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 5px;
-      width: 100%;
-      padding: 4px 0;
-      border: 0;
-      border-radius: 4px;
-      background: none;
-      cursor: pointer;
+    .app-title {
+      display: flex; flex-direction: column; align-items: center; gap: 5px; margin: 4px 0 14px;
     }
-    .app-title a:hover { text-decoration: none; }
+    .app-title:hover { text-decoration: none; }
+    .app-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
     .app-title-sub {
-      color: var(--text);
+      color: var(--soft);
       font: 600 12px/1.25 ui-sans-serif, system-ui, sans-serif;
       letter-spacing: 0.12em;
     }
     .preferans-logo-title, .preferans-logo-pro { text-shadow: none; }
+    .preferans-logo-pro::after { background: var(--orange); }
     .search { margin-left: auto; position: relative; max-width: 100%; }
     .search input, .season-select {
       padding: 7px 10px; border-radius: 8px; border: 1px solid var(--table-border); background: var(--table-head-bg);
@@ -824,13 +826,11 @@
        purple border at rest, cyan border and green ink under the mouse, purple border and pink ink while pressed.
        A toggle: Comment border at rest, cyan under the mouse, purple with a purple tint when on. The background of a
        control never turns Current Line; the colors of the values (green, red, yellow) never change. */
-    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"]) {
+    :is(.sidebar-toggle, .scroll-top-button, .season-select, [data-action="clear-main-selection"]) {
       border-color: var(--purple); background-color: var(--bg); color: var(--text);
     }
-    .nav-item { color: var(--soft); }
-    .nav-item[aria-current] { border-color: var(--purple); background-color: var(--on-bg); color: var(--purple); }
-    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"], .back-link):is(:hover, :focus-visible) { border-color: var(--accent); color: var(--green); }
-    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"], .back-link):active { border-color: var(--purple); color: var(--pink); }
+    :is(.sidebar-toggle, .scroll-top-button, .season-select, [data-action="clear-main-selection"], .back-link):is(:hover, :focus-visible) { border-color: var(--accent); color: var(--green); }
+    :is(.sidebar-toggle, .scroll-top-button, .season-select, [data-action="clear-main-selection"], .back-link):active { border-color: var(--purple); color: var(--pink); }
     :is(.chip, button[data-action="toggle-analysis"]) {
       border-color: var(--line); background: var(--bg); color: var(--soft);
     }
@@ -859,14 +859,13 @@
       .app { grid-template-columns: minmax(0, 1fr); align-content: start; }
       .sidebar-resizer, .nav-foot { display: none; }
       .sidebar {
-        position: static; height: auto; flex-direction: row; flex-wrap: wrap; justify-content: center;
-        box-shadow: none; border-bottom: 1px solid var(--panel); padding: 10px 4px;
+        position: static; height: auto; flex-direction: row; flex-wrap: wrap;
+        box-shadow: none; border-bottom: 1px solid var(--line);
       }
-      .app-title { flex: 0 0 100%; margin-bottom: 2px; }
+      .app-title { flex: 0 0 100%; margin-bottom: 8px; }
     }
     @media (max-width: 640px) {
       .main { padding: 12px 12px 72px; }
-      .nav-item { padding: 9px 6px; font-size: 11px; letter-spacing: 0.035em; gap: 5px; }
       .heat, .months { gap: 2px; }
       .activity { gap: 26px; }
       .activity h2 { font-size: 12px; }
@@ -884,9 +883,6 @@
       .compare-table .stat-label { white-space: normal; min-width: 110px; }
     }
     @media (max-width: 430px) {
-      .sidebar { gap: 4px; }
-      .nav-item { flex: 1 1 0; flex-direction: column; padding: 7px 3px; }
-      #my-stats { flex-grow: 1.5; }
       .back-link { padding-inline: 3px; }
     }
     .summary-label, .hand-stat-label { overflow-wrap: anywhere; }
@@ -900,25 +896,31 @@
 <body>
   <div id="app" class="app">
     <nav id="sidebar" class="sidebar">
-      <div class="app-title">
-        <a id="app-title">
-          <span class="preferans-logo" role="img" aria-label="Preferans Pro">
-            <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
-          </span>
-          <span class="app-title-sub">PREFBUFF</span>
-        </a>
-      </div>
+      <a class="app-title" id="app-title">
+        <span class="preferans-logo" role="img" aria-label="Preferans Pro">
+          <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
+        </span>
+        <span class="app-title-sub">PREFBUFF</span>
+      </a>
       <a class="nav-item" id="my-stats" hidden>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
         <span>My stats</span>
       </a>
       <a class="nav-item" id="players-link" href="#/friends" hidden>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-5.5-4.5-6.5"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-5.5-4.5-6.5"/></svg>
         <span>Friends</span>
       </a>
       <a class="nav-item" id="overview-link" href="#/compare" hidden>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-6m5 6V4m5 12v-4"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-6m5 6V4m5 12v-4"/></svg>
         <span>Compare</span>
+      </a>
+      <a class="nav-item" id="prefadmin-link" href="{{PREFADMIN_HREF}}" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span>Admin</span>
+      </a>
+      <a class="nav-item" id="game-link" href="{{GAME_HREF}}">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c-3 4-8 7-8 11a4 4 0 0 0 7 2.6C11 19 10 20 9 21h6c-1-1-2-2-2-4.4A4 4 0 0 0 20 14c0-4-5-7-8-11Z"/></svg>
+        <span>Play</span>
       </a>
       <div class="nav-foot" hidden></div>
     </nav>
@@ -1060,6 +1062,8 @@
       set("#players-back span", el => { el.textContent = L("Friends", "Друзі", "Друзья"); });
       set("#my-stats span", el => { el.textContent = L("My stats", "Моя статистика", "Моя статистика"); });
       set("#overview-link span", el => { el.textContent = L("Compare", "Порівняти", "Сравнить"); });
+      set("#prefadmin-link span", el => { el.textContent = L("Admin", "Адмін", "Админ"); });
+      set("#game-link span", el => { el.textContent = L("Play", "Грати", "Играть"); });
       set("#players-query", el => {
         el.placeholder = L("Filter by name", "Фільтр за ім’ям", "Фильтр по имени");
         el.setAttribute("aria-label", el.placeholder);
@@ -2429,7 +2433,9 @@
       foot.innerHTML = viewer ? `<span class="who-cell">${avatar(viewer)}${esc(viewer.player_name)}</span>` : "";
       const section = state.comparisonMode ? "overview-link" : profile && profile === state.viewerId ? "my-stats" : "players-link";
       document.querySelectorAll(".nav-item").forEach(el => {
-        el.hidden = !signedIn || (el === myStats && !viewer);
+        if (el.id === "game-link") return;
+        el.hidden = !signedIn || (el === myStats && !viewer)
+          || (el.id === "prefadmin-link" && !state.isAdmin);
         if (el.id === section) el.setAttribute("aria-current", "page");
         else el.removeAttribute("aria-current");
       });

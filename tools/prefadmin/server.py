@@ -756,6 +756,8 @@ class Config:
     backup_dir: Path
     secure_cookies: bool = False
     trusted_proxy: bool = True  # X-Real-IP of a client on the loopback (nginx) is the address of the client
+    game_port: int | None = None
+    prefbuff_port: int | None = None
 
 
 def _fill(message: Any, params: dict[str, Any]) -> None:
@@ -926,6 +928,8 @@ def make_handler(config: Config):
         def _page(self) -> None:
             nonce = secrets.token_urlsafe(18)
             html = page_path.read_text(encoding="utf-8").replace("{{NONCE}}", nonce)
+            html = html.replace("{{GAME_HREF}}", prefdata.sidebar_href(self, "/", config.game_port))
+            html = html.replace("{{PREFBUFF_HREF}}", prefdata.sidebar_href(self, "/prefbuff/", config.prefbuff_port))
             # Keep the shared stylesheet under the same nonce as the rest of the page's CSS.
             html = html.replace("{{LOGO_CSS}}", (web_dir / "preferans-logo.css").read_text(encoding="utf-8"))
             csp = (
@@ -1167,6 +1171,8 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1", help="where to listen: the loopback, behind nginx")
     parser.add_argument("--port", type=int, default=9091)
     parser.add_argument("--game-server", default=None, help="the admin API of the game server: 127.0.0.1:<admin-port>")
+    parser.add_argument("--game-port", type=int, help="game page port for the sidebar link in a standalone setup")
+    parser.add_argument("--prefbuff-port", type=int, help="Prefbuff port for the sidebar link in a standalone setup")
     parser.add_argument("--backup-dir", default=None, help="where backups go (default: backup/ next to the database)")
     parser.add_argument("--secure-cookies", action="store_true", help="Secure cookies (https without nginx telling it)")
     parser.add_argument("--session-idle", type=float, default=3600, help="seconds a session lasts unused")
@@ -1183,6 +1189,8 @@ def main() -> int:
         limiter=LoginLimiter(failures=args.login_failures, window=args.login_window),
         backup_dir=Path(args.backup_dir).resolve() if args.backup_dir else data_path.parent / "backup",
         secure_cookies=args.secure_cookies,
+        game_port=args.game_port,
+        prefbuff_port=args.prefbuff_port,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(config))
     details = [str(data_path)] + ([f"server {args.game_server}"] if args.game_server else [])

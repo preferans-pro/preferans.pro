@@ -151,6 +151,13 @@ def test_page_title_and_shared_logo(setup, project_dir):
     assert (status, headers['Content-Type'], body) == (200, 'font/woff2', font.read_bytes())
 
 
+def test_sidebar_destinations(setup):
+    status, page, _ = setup.client().get('')
+    assert status == 200
+    assert b'href="/prefbuff/"' in page
+    assert b'href="/"' in page
+
+
 def test_login_and_what_is_shown(setup):
     client = setup.client()
     assert client.get('api/health')[0] == 200

@@ -75,11 +75,13 @@ if (( run_http_server )); then
   pids+=("$!")
 fi
 if (( run_prefbuff )); then
-  python3 ./tools/prefbuff/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFBUFF_PORT" &
+  python3 ./tools/prefbuff/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFBUFF_PORT" \
+    --game-port "$HTTP_PORT" --prefadmin-port "$PREFADMIN_PORT" &
   pids+=("$!")
 fi
 if (( run_prefadmin )); then
-  python3 ./tools/prefadmin/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFADMIN_PORT" --game-server "127.0.0.1:$ADMIN_API_PORT" &
+  python3 ./tools/prefadmin/server.py ./server/data/game.db --host "$IP_ADDRESS" --port "$PREFADMIN_PORT" \
+    --game-server "127.0.0.1:$ADMIN_API_PORT" --game-port "$HTTP_PORT" --prefbuff-port "$PREFBUFF_PORT" &
   pids+=("$!")
 fi
 if (( run_pref_server )); then

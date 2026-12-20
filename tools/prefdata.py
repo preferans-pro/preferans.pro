@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +29,12 @@ from urllib.parse import parse_qs, unquote
 ROOT = Path(__file__).resolve().parents[1]
 
 _PROTOS_LOCK = threading.Lock()
+
+
+def sidebar_href(request: BaseHTTPRequestHandler, path: str, port: int | None) -> str:
+    """Use the nginx path by default, or another port on the browser's host for run.sh."""
+    host = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]+)?", request.headers.get("Host", ""))
+    return f"//{host[1]}:{port}/" if port is not None and host else path
 
 
 def data_now() -> int:

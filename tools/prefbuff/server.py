@@ -1471,7 +1471,7 @@ _text_response = prefdata.text_response
 _binary_response = prefdata.binary_response
 
 
-def make_handler(store: DataStore):
+def make_handler(store: DataStore, *, game_port: int | None = None, prefadmin_port: int | None = None):
     index_path = Path(__file__).with_name("index.html")
     cards_dir = Path(__file__).with_name("cards")
     fonts_dir = Path(__file__).resolve().parents[2] / "client" / "resources" / "fonts"
@@ -1691,6 +1691,8 @@ def make_handler(store: DataStore):
             path = unquote(parsed.path)
             if path == "/" or path == "/index.html":
                 html = index_path.read_text(encoding="utf-8")
+                html = html.replace("{{GAME_HREF}}", prefdata.sidebar_href(self, "/", game_port))
+                html = html.replace("{{PREFADMIN_HREF}}", prefdata.sidebar_href(self, "/prefadmin/", prefadmin_port))
                 body = html.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1900,11 +1902,15 @@ def main() -> int:
     parser.add_argument("data", help="Path to the database (game.db)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--game-port", type=int, help="game page port for the sidebar link in a standalone setup")
+    parser.add_argument("--prefadmin-port", type=int, help="Prefadmin port for the sidebar link in a standalone setup")
     args = parser.parse_args()
 
     data_path = Path(args.data).resolve()
     store = DataStore(data_path=data_path)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    server = ThreadingHTTPServer(
+        (args.host, args.port), make_handler(store, game_port=args.game_port, prefadmin_port=args.prefadmin_port)
+    )
     prefdata.announce_serving("Buff", args.host, args.port, str(data_path))
     try:
         server.serve_forever()

@@ -110,6 +110,13 @@ def test_page_title_and_shared_logo(prefbuff, project_dir):
     assert prefbuff('preferans-logo.woff2') == (200, font.read_bytes())
 
 
+def test_sidebar_destinations(prefbuff):
+    status, page = prefbuff('')
+    assert status == 200
+    assert re.search(rb'<a\b[^>]*id="game-link"[^>]*href="/"[^>]*>', page)
+    assert re.search(rb'<a\b[^>]*id="prefadmin-link"[^>]*href="/prefadmin/"[^>]*\bhidden\b[^>]*>', page)
+
+
 def test_deployment_loads_prebuilt_protos(project_dir, tmp_path):
     bundle = tmp_path / 'protobuf'
     bundle.mkdir()

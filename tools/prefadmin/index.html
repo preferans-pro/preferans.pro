@@ -62,9 +62,9 @@
       grid-template-columns: var(--sidebar-width, 220px) minmax(0, 1fr);
       min-height: 100vh;
     }
-    .app.no-nav { grid-template-columns: 1fr; }
-    .app.no-nav > .nav,
-    .app.no-nav > .sidebar-resizer { display: none; }
+    .app.sidebar-hidden { grid-template-columns: minmax(0, 1fr); }
+    .app.sidebar-hidden > .nav,
+    .app.sidebar-hidden > .sidebar-resizer { display: none; }
     .sidebar-resizer {
       position: absolute;
       inset: 0 auto 0 var(--sidebar-width, 220px);
@@ -80,6 +80,17 @@
       box-shadow: -2px 0 var(--accent);
     }
     .app.is-resizing, .app.is-resizing * { cursor: col-resize !important; user-select: none; }
+    .sidebar-toggle {
+      display: inline-flex; align-items: center; justify-content: center; flex: none;
+      width: 30px; height: 30px; padding: 0; border-radius: 8px; border: 1px solid var(--purple);
+      background: var(--bg); color: var(--text); cursor: pointer;
+    }
+    .sidebar-toggle svg {
+      width: 17px; height: 17px; fill: none; stroke: currentColor;
+      stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .sidebar-toggle:is(:hover, :focus-visible) { border-color: var(--accent); color: var(--green); }
+    .sidebar-toggle:active { border-color: var(--purple); color: var(--pink); }
 
     /* the rail of the pages */
     .nav {
@@ -928,6 +939,10 @@ function tableKind(table) {
 // ---- the layout ------------------------------------------------------------------------------------------------
 
 const ADMIN_TITLE = document.title;
+const SIDEBAR_HIDDEN_KEY = "prefadmin_sidebar_hidden";
+let sidebarHidden = false;
+try { sidebarHidden = localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1"; } catch {}
+
 const BRAND = `<span class="preferans-logo" role="img" aria-label="Preferans Pro">
     <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
   </span>
@@ -982,13 +997,18 @@ document.addEventListener("submit", async (event) => {
 
 function renderShell() {
   if ($("#shell")) return;
-  $("#root").innerHTML = `<div class="app" id="shell">
+  $("#root").innerHTML = `<div class="app${sidebarHidden ? " sidebar-hidden" : ""}" id="shell">
     <nav class="nav" id="nav"></nav>
     <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="nav"
          aria-label="Navigation width" aria-valuemin="160" aria-valuemax="240" aria-valuenow="220"
          aria-valuetext="220 pixels" title="Drag to resize the sidebar (or use the Left and Right arrow keys)"></div>
     <main class="main">
-      <div class="topbar"><h1 id="title"></h1><span class="sub" id="subtitle"></span><span class="spacer"></span>
+      <div class="topbar">
+        <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-controls="nav" aria-expanded="${!sidebarHidden}"
+                aria-label="Toggle sidebar" title="Toggle sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+        <h1 id="title"></h1><span class="sub" id="subtitle"></span><span class="spacer"></span>
         <div class="search"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><input id="search" type="text" aria-label="Find a player by name or ID" placeholder="Find a player by name or ID" autocomplete="off"><div class="results" id="search-results" hidden></div></div>
         <span class="kbd" title="Press / to search">/</span>
       </div>
@@ -996,7 +1016,14 @@ function renderShell() {
       <div id="page"></div>
     </main>
   </div>`;
-  wireSidebarResize($("#shell"));
+  const shell = $("#shell");
+  wireSidebarResize(shell);
+  const sidebarToggle = $("#sidebar-toggle");
+  sidebarToggle.addEventListener("click", () => {
+    sidebarHidden = shell.classList.toggle("sidebar-hidden");
+    sidebarToggle.setAttribute("aria-expanded", !sidebarHidden);
+    try { localStorage.setItem(SIDEBAR_HIDDEN_KEY, sidebarHidden ? "1" : "0"); } catch {}
+  });
 }
 
 function wireSidebarResize(appEl) {
@@ -1047,6 +1074,8 @@ function renderNav() {
       const current = state.route.page === page || (page === "players" && state.route.page === "player");
       return `<a class="item ${current ? "active" : ""}" ${current ? 'aria-current="page"' : ""} href="#/${page}"><svg aria-hidden="true" viewBox="0 0 24 24">${icon}</svg>${label}${count}</a>`;
     }).join("")}
+    <a class="item" href="{{PREFBUFF_HREF}}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-6m5 6V4m5 12v-4"/></svg>Prefbuff</a>
+    <a class="item" href="{{GAME_HREF}}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3c-3 4-8 7-8 11a4 4 0 0 0 7 2.6C11 19 10 20 9 21h6c-1-1-2-2-2-4.4A4 4 0 0 0 20 14c0-4-5-7-8-11Z"/></svg>Play</a>
     <div class="nav-foot"><span class="who">${esc(state.me?.player_name)}</span>
       <span class="row" style="gap:6px"><span class="dot ${live ? "on" : ""}"></span>${live ? `server up ${fmtDuration(live.uptime_sec)}` : "server offline"}</span>
       <div style="margin-top:8px"><button class="btn small" data-act="logout"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 3H4v18h6M10 12h11m-5-5 5 5-5 5"/></svg>Log out</button></div></div>`;
