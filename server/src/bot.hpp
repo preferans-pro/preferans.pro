@@ -162,6 +162,12 @@ struct Tuning {
     // -8 alike). The smallest that keeps the gain: with -6 a noisy valuation at times made a bid the bot itself held 8
     // to 12 whists worse than the pass
     double talonBidMargin = -3.0;
+    // What the cards of the others in an all-pass deal tell, as hard facts of the sampled deals (of such cards of the
+    // bots, 1.4% and 1.6% break them). 1: who followed below the winning card has no card between the two; 2: also,
+    // who discarded has no higher card of the suit discarded (+0.13 a deal at the speed of the server, +0.2 to +0.4
+    // after all-pass deals). 0: nothing is read. Reading also "who followed above the winning card has no higher card
+    // of the suit" (broken 7.6% of the time) adds nothing
+    double allPassRead = 2.0;
     double talonDeclare = 0.0; // 1: the declaration is screened on a few deals, the finalists valued on more
     double talonOuter = 12.0; // the talons drawn for a bid (at most `MaxTalonGroups`)
     double talonInner = 6.0; // the hidden deals each finalist is valued on, in each talon (at most `MaxTalonInner`)

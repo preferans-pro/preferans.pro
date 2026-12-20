@@ -395,6 +395,52 @@ struct Turn {
              .played = played,
              .tricks = declarerClaimsTricks(turn.contract.level)});
     }
+    // what the cards played in an all-pass deal tell about the hands they came from
+    if (state.isAllPass and tuning.allPassRead > 0.0) {
+        auto read = std::array<Cards, Seats>{};
+        const auto above = [](const int c) { return ~((bit(c) << 1) - 1) & suitCards(suitOf(c)); };
+        const auto below = [](const int c) { return (bit(c) - 1) & suitCards(suitOf(c)); };
+        const auto readTrick = [&](const auto& trick, const int talonCard) {
+            auto lead = talonCard >= 0 ? suitOf(talonCard) : NoSuit;
+            auto best = -1;
+            for (const auto& c : trick) {
+                if (c.seat < 0) { continue; }
+                if (lead == NoSuit) { lead = suitOf(c.card); }
+                auto& mine = read[static_cast<std::size_t>(c.seat)];
+                if (suitOf(c.card) != lead) {
+                    if (tuning.allPassRead >= 2.0) { mine |= above(c.card); }
+                } else if (best >= 0 and c.card < best) {
+                    mine |= above(c.card) & below(best);
+                }
+                if (suitOf(c.card) == lead and (best < 0 or c.card > best)) { best = c.card; }
+            }
+        };
+        for (const auto& trick : state.history) {
+            auto talonCard = -1;
+            for (const auto& c : trick) {
+                if (c.seat < 0) { talonCard = c.card; }
+            }
+            readTrick(trick, talonCard);
+        }
+        readTrick(state.trick, state.talonCard);
+        // a card that every slot with room would then refuse is one the reading got wrong: it is left alone
+        for (auto rest = k.unknown; rest != 0; rest &= rest - 1) {
+            const auto card = rest & (~rest + 1);
+            auto room = k.restSize > 0 and (k.excluded[3] & card) == 0;
+            for (auto s = 0uz; s < Seats; ++s) {
+                room = room
+                    or (s != static_cast<std::size_t>(me)
+                        and k.sizes[s] > std::popcount(k.known[s])
+                        and ((k.excluded[s] | read[s]) & card) == 0);
+            }
+            if (not room) {
+                for (auto& r : read) { r &= ~card; }
+            }
+        }
+        for (auto s = 0uz; s < Seats; ++s) {
+            if (s != static_cast<std::size_t>(me) and k.known[s] == 0) { k.excluded[s] |= read[s] & k.unknown; }
+        }
+    }
 
     // the trick being played
     auto& p = play.position;

@@ -811,6 +811,54 @@ TEST_CASE("a bot sees only what its seat may see", "[bot]")
     }
 }
 
+TEST_CASE("a bot reads the cards the others play in an all-pass deal", "[bot]")
+{
+    auto state = playingState();
+    state.bids = {PREF_PASS, PREF_PASS, PREF_PASS};
+    state.whisting = {"", "", ""};
+    state.isAllPass = true;
+    state.isTalonShown = false;
+    state.discarded = 0;
+    state.toMove = state.controller = 0;
+    state.talonCard = encode("7_of_hearts");
+    const auto give = [&](const std::size_t from, const std::size_t to, const Cards moved) {
+        state.hands[from] &= ~moved;
+        state.hands[to] |= moved;
+    };
+    const auto has = [](const Cards set, const std::string_view name) { return (set & bit(encode(name))) != 0; };
+    SECTION("who follows below the winning card has no card between the two")
+    {
+        // seat 1 holds every heart from the nine to the king, seat 2 only the eight
+        give(2, 1, cards({"jack_of_hearts", "10_of_hearts", "9_of_hearts"}));
+        give(1, 2, cards({"queen_of_diamonds", "jack_of_diamonds", "10_of_diamonds"}));
+        state.trick = {{1, encode("king_of_hearts")}, {2, encode("8_of_hearts")}};
+        state.hands[1] &= ~bit(encode("king_of_hearts"));
+        state.hands[2] &= ~bit(encode("8_of_hearts"));
+        const auto turn = makeTurn(state, 1);
+        const auto& excluded = turn.play.knowledge.excluded;
+        for (const auto name : {"9_of_hearts", "10_of_hearts", "jack_of_hearts", "queen_of_hearts"}) {
+            CHECK(has(excluded[2], name));
+            CHECK_FALSE(has(excluded[1], name));
+        }
+        CHECK_FALSE(has(excluded[2], "9_of_clubs")); // nothing is told of the other suits
+    }
+    SECTION("who discards has no higher card of the suit discarded")
+    {
+        // seat 2 has no hearts and lets go of its highest club
+        give(2, 1, cards({"jack_of_hearts", "10_of_hearts", "9_of_hearts", "8_of_hearts"}));
+        give(1, 2, cards({"queen_of_diamonds", "jack_of_diamonds", "10_of_diamonds", "10_of_clubs"}));
+        state.trick = {{1, encode("8_of_hearts")}, {2, encode("10_of_clubs")}};
+        state.hands[1] &= ~bit(encode("8_of_hearts"));
+        state.hands[2] &= ~bit(encode("10_of_clubs"));
+        const auto turn = makeTurn(state, 1);
+        const auto& excluded = turn.play.knowledge.excluded;
+        CHECK(has(excluded[2], "jack_of_clubs"));
+        CHECK(has(excluded[2], "queen_of_clubs"));
+        CHECK_FALSE(has(excluded[2], "9_of_clubs"));
+        CHECK_FALSE(has(excluded[1], "jack_of_clubs"));
+    }
+}
+
 namespace {
 
 [[nodiscard]] auto decision(const Turn& turn) -> Message
