@@ -1171,8 +1171,13 @@
       handStats: null,
       handStatsCacheKey: "",
       handStatsLoading: false,
+      handStatsLoadingKey: "",
+      handStatsRequestId: 0,
       handStatsError: "",
-      handMatches: { hands: [], akq: [], akqj: [], aces3: [], miser: [], declarer: [], pass: [], passing: [], passingZero: [], whist: [] },
+      handMatches: {},
+      handMatchesLoading: false,
+      handMatchesError: "",
+      handMatchesRequestId: 0,
       activeHandFilter: "",
       pendingGameScrollId: null,
       opponentHandStats: {},
@@ -1187,6 +1192,7 @@
       comparisonLoading: false,
       comparisonError: "",
       comparisonCacheKey: "",
+      comparisonRequestId: 0,
       signedOut: false,
       isAdmin: false,
       hasSubscription: false,
@@ -1687,17 +1693,6 @@
       return (text === "" || text === "-") ? "Pass" : text;
     }
 
-    function isMiserContract(contract) {
-      const key = String(contract ?? "").trim().toLowerCase().replaceAll(" ", "");
-      return (
-        key.includes("misère") ||
-        key.includes("miser") ||
-        key.includes("мизер") ||
-        key.includes("mis.wt") ||
-        key.includes("miswt")
-      );
-    }
-
     function isPassDecision(value) {
       const text = String(value ?? "").trim();
       const key = text.toLowerCase();
@@ -1848,112 +1843,13 @@
       state.handStats = null;
       state.handStatsCacheKey = "";
       state.handStatsLoading = false;
+      state.handStatsLoadingKey = "";
+      state.handStatsRequestId = (state.handStatsRequestId || 0) + 1;
       state.handStatsError = "";
-      state.handMatches = { hands: [], akq: [], akqj: [], aces3: [], miser: [], declarer: [], pass: [], passing: [], passingZero: [], whist: [] };
-    }
-
-    function hasSuitedRanksInHand(cards, requiredRanks) {
-      const bySuit = { "♠": [], "♦": [], "♣": [], "♥": [] };
-      for (const c of (Array.isArray(cards) ? cards : [])) {
-        const n = normalizeCard(c);
-        if (bySuit[n.suit]) bySuit[n.suit].push(n.rank);
-      }
-      return Object.values(bySuit).some(ranks => requiredRanks.every(r => ranks.includes(r)));
-    }
-
-    function collectAkqMatchesForPlayer(playerId, gameDetailsList) {
-      const gameMetaById = new Map(state.games.map(g => [Number(g.id), g]));
-      const gameRowsById = new Map(buildScoreRows(state.games).map(r => [Number(r.id), r]));
-      const decisionPlayerName = nameByPlayerId(playerId);
-      const matches = [];
-      for (const game of gameDetailsList) {
-        const gameId = Number(game?.id || 0);
-        const gameMeta = gameMetaById.get(gameId);
-        const gameRow = gameRowsById.get(gameId);
-        const dt = formatDateTime(gameMeta?.timestamp || 0);
-        const deals = Array.isArray(game?.deals) ? game.deals : [];
-        for (const deal of deals) {
-          const cards = deal?.hands?.[playerId];
-          if (!Array.isArray(cards) || cards.length === 0) continue;
-          if (!hasSuitedRanksInHand(cards, ["A", "K", "Q"])) continue;
-          const rawDecision = deal?.decisions?.[playerId] ?? (deal?.declarer_id === playerId ? deal?.contract : "");
-          matches.push({
-            gameId,
-            gameDisplayId: Number(gameRow?.displayId || gameId),
-            dealId: Number(deal?.id || 0),
-            date: dt.date,
-            time: dt.time,
-            contract: deal?.contract || "",
-            declarerId: String(deal?.declarer_id || ""),
-            declarerName: deal?.declarer_name || deal?.declarer_id || "-",
-            decision: normalizeContract(rawDecision),
-            decisionPlayerName,
-            tricks: Number(deal?.tricks?.[playerId] || 0),
-            dump: Number(deal?.scores?.[playerId]?.dump || 0),
-            pool: Number(deal?.scores?.[playerId]?.pool || 0),
-            whists: Number(deal?.scores?.[playerId]?.whists || 0),
-            dpw: `${Number(deal?.scores?.[playerId]?.dump || 0)}/${Number(deal?.scores?.[playerId]?.pool || 0)}/${Number(deal?.scores?.[playerId]?.whists || 0)}`,
-            mmr: Number(deal?.scores?.[playerId]?.mmr || 0),
-            cards,
-            talon: Array.isArray(deal?.talon) ? deal.talon : [],
-            discardedCards: Array.isArray(deal?.discarded_cards) ? deal.discarded_cards : [],
-            decisionText: String(rawDecision ?? "").trim()
-          });
-        }
-      }
-      return matches.sort((a, b) => {
-        if (b.gameId !== a.gameId) return b.gameId - a.gameId;
-        return b.dealId - a.dealId;
-      });
-    }
-
-    function collectMatchesForPlayer(playerId, gameDetailsList, matchFn) {
-      const gameMetaById = new Map(state.games.map(g => [Number(g.id), g]));
-      const gameRowsById = new Map(buildScoreRows(state.games).map(r => [Number(r.id), r]));
-      const decisionPlayerName = nameByPlayerId(playerId);
-      const matches = [];
-      for (const game of gameDetailsList) {
-        const gameId = Number(game?.id || 0);
-        const gameMeta = gameMetaById.get(gameId);
-        const gameRow = gameRowsById.get(gameId);
-        const dt = formatDateTime(gameMeta?.timestamp || 0);
-        const deals = Array.isArray(game?.deals) ? game.deals : [];
-        for (const deal of deals) {
-          const cards = deal?.hands?.[playerId];
-          if (!Array.isArray(cards) || cards.length === 0) continue;
-          if (!matchFn(cards, deal, playerId)) continue;
-          const rawDecision = deal?.decisions?.[playerId] ?? (deal?.declarer_id === playerId ? deal?.contract : "");
-          const decisionText = String(rawDecision ?? "").trim();
-          const decisionKey = decisionText.toLowerCase();
-          matches.push({
-            gameId,
-            gameDisplayId: Number(gameRow?.displayId || gameId),
-            dealId: Number(deal?.id || 0),
-            date: dt.date,
-            time: dt.time,
-            contract: deal?.contract || "",
-            declarerId: String(deal?.declarer_id || ""),
-            declarerName: deal?.declarer_name || deal?.declarer_id || "-",
-            decision: normalizeContract(rawDecision),
-            decisionPlayerName,
-            decisionText,
-            decisionKey,
-            tricks: Number(deal?.tricks?.[playerId] || 0),
-            dump: Number(deal?.scores?.[playerId]?.dump || 0),
-            pool: Number(deal?.scores?.[playerId]?.pool || 0),
-            whists: Number(deal?.scores?.[playerId]?.whists || 0),
-            dpw: `${Number(deal?.scores?.[playerId]?.dump || 0)}/${Number(deal?.scores?.[playerId]?.pool || 0)}/${Number(deal?.scores?.[playerId]?.whists || 0)}`,
-            mmr: Number(deal?.scores?.[playerId]?.mmr || 0),
-            cards,
-            talon: Array.isArray(deal?.talon) ? deal.talon : [],
-            discardedCards: Array.isArray(deal?.discarded_cards) ? deal.discarded_cards : []
-          });
-        }
-      }
-      return matches.sort((a, b) => {
-        if (b.gameId !== a.gameId) return b.gameId - a.gameId;
-        return b.dealId - a.dealId;
-      });
+      state.handMatches = {};
+      state.handMatchesLoading = false;
+      state.handMatchesError = "";
+      state.handMatchesRequestId = (state.handMatchesRequestId || 0) + 1;
     }
 
     function noDealDataText(game) {
@@ -1979,299 +1875,212 @@
       }
     }
 
-    function percentText(value, total) {
-      if (!total) return "0.0%";
-      return `${((value * 100) / total).toFixed(1)}%`;
-    }
-
     function profitabilityRateText(positiveMmr, negativeAbsMmr) {
       const totalAbsMmr = positiveMmr + negativeAbsMmr;
       if (!totalAbsMmr) return "0.0%";
       return `${((positiveMmr * 100) / totalAbsMmr).toFixed(1)}%`;
     }
 
-    function computeHandStatsForPlayer(playerId, gameDetailsList) {
-      const suitOrder = ["♠", "♦", "♣", "♥"];
-      let handsCount = 0;
-      let dealsCount = 0;
-      let decisiveHandsCount = 0;
-      let dealsPositive = 0;
-      let dealsNegative = 0;
-      let dealsMmrSum = 0;
-      let hcpTotal = 0;
-      let cardPointsTotal = 0;
-      const mkCat = () => ({ count: 0, positive: 0, negative: 0, mmrSum: 0, positiveMmr: 0, negativeAbsMmr: 0 });
-      const addCat = (b, mmr) => {
-        b.count += 1;
-        b.mmrSum += mmr;
-        if (mmr > 0) {
-          b.positive += 1;
-          b.positiveMmr += mmr;
-        } else if (mmr < 0) {
-          b.negative += 1;
-          b.negativeAbsMmr += Math.abs(mmr);
-        }
-      };
-      const declarer = mkCat();
-      const miser = mkCat();
-      const pass = mkCat();
-      const whist = mkCat();
-      const passing = mkCat();
-      const passingZero = mkCat();
-      const akq = mkCat();
-      const akqj = mkCat();
-      const aces3 = mkCat();
-      let declarerTalonHcpTotal = 0;
-      let decisionSamples = 0;
-      const declaredByLevel = { 6: 0, 7: 0, 8: 0, 9: 0, 10: 0 };
-      const declaredCategoryByLevel = { 6: mkCat(), 7: mkCat(), 8: mkCat(), 9: mkCat(), 10: mkCat() };
-
-      const contractLevelDigit = (contract) => {
-        const text = String(contract ?? "").trim();
-        if (text.startsWith("10")) return 10;
-        if (text.startsWith("9")) return 9;
-        if (text.startsWith("8")) return 8;
-        if (text.startsWith("7")) return 7;
-        if (text.startsWith("6")) return 6;
-        return 0;
-      };
-
-      const hcpByRank = { A: 4, K: 3, Q: 2, J: 1 };
-      const cardPointsByRank = { A: 8, K: 7, Q: 6, J: 5, "10": 4, "9": 3, "8": 2, "7": 1 };
-      for (const game of gameDetailsList) {
-        const deals = Array.isArray(game?.deals) ? game.deals : [];
-        for (const deal of deals) {
-          const cards = deal?.hands?.[playerId];
-          const hasHand = Array.isArray(cards) && cards.length > 0;
-          const hasScore = Object.hasOwn(deal?.scores || {}, playerId);
-          if (!hasHand && !hasScore) continue;
-          dealsCount += 1;
-          const dealMmr = Number(deal?.scores?.[playerId]?.mmr || 0);
-          dealsMmrSum += dealMmr;
-          if (dealMmr > 0) {
-            dealsPositive += 1;
-          } else if (dealMmr < 0) {
-            dealsNegative += 1;
-          }
-          if (!hasHand) continue;
-          handsCount += 1;
-          if (dealMmr !== 0) decisiveHandsCount += 1;
-          if (deal?.declarer_id === playerId) {
-            addCat(declarer, dealMmr);
-            if (isMiserContract(deal?.contract)) addCat(miser, dealMmr);
-            const talon = Array.isArray(deal?.talon) ? deal.talon : [];
-            let talonHcp = 0;
-            for (const tc of talon) {
-              const rank = normalizeCard(tc).rank;
-              talonHcp += Number(hcpByRank[rank] || 0);
-            }
-            declarerTalonHcpTotal += talonHcp;
-            const level = contractLevelDigit(deal?.contract);
-            if (level >= 6 && level <= 10) {
-              declaredByLevel[level] += 1;
-              addCat(declaredCategoryByLevel[level], dealMmr);
-            }
-          }
-          const rawDecision = deal?.decisions?.[playerId] ?? (deal?.declarer_id === playerId ? deal?.contract : "");
-          const decisionText = String(rawDecision ?? "").trim();
-          if (decisionText !== "") {
-            decisionSamples += 1;
-            const decisionKey = decisionText.toLowerCase();
-            if (isPassDecision(rawDecision)) addCat(pass, dealMmr);
-            if (decisionKey.includes("whist")) addCat(whist, dealMmr);
-          }
-          if (allPlayersPassed(deal)) {
-            addCat(passing, dealMmr);
-            if (Number(deal?.tricks?.[playerId] || 0) === 0) addCat(passingZero, dealMmr);
-          }
-
-          const bySuit = { "♠": [], "♦": [], "♣": [], "♥": [] };
-          let aces = 0;
-          let hcp = 0;
-          let cardPoints = 0;
-          for (const c of cards) {
-            const n = normalizeCard(c);
-            const suit = n.suit;
-            const rank = n.rank;
-            if (bySuit[suit]) bySuit[suit].push(rank);
-            if (rank === "A") aces += 1;
-            hcp += Number(hcpByRank[rank] || 0);
-            cardPoints += Number(cardPointsByRank[rank] || 0);
-          }
-          hcpTotal += hcp;
-          cardPointsTotal += cardPoints;
-
-          const hasSuitRanks = (ranks, required) => required.every(r => ranks.includes(r));
-          let handHasAKQ = false;
-          let handHasAKQJ = false;
-          for (const suit of suitOrder) {
-            const ranks = bySuit[suit];
-            if (hasSuitRanks(ranks, ["A", "K", "Q"])) {
-              handHasAKQ = true;
-            }
-            if (hasSuitRanks(ranks, ["A", "K", "Q", "J"])) {
-              handHasAKQJ = true;
-            }
-          }
-          if (handHasAKQ) addCat(akq, dealMmr);
-          if (handHasAKQJ) addCat(akqj, dealMmr);
-          if (aces >= 3) addCat(aces3, dealMmr);
-        }
-      }
-
+    function emptyHandStats() {
+      const zeroCat = () => ({ count: 0, positive: 0, negative: 0, mmrSum: 0, positiveMmr: 0, negativeAbsMmr: 0 });
       return {
-        handsCount,
-        dealsCount,
-        decisiveHandsCount,
-        dealsPositive,
-        dealsNegative,
-        dealsMmrSum,
-        avgHcp: handsCount ? (hcpTotal / handsCount) : 0,
-        avgCardPoints: handsCount ? (cardPointsTotal / handsCount) : 0,
-        avgDeclarerTalonHcp: declarer.count ? (declarerTalonHcpTotal / declarer.count) : 0,
-        suitedAKQRate: handsCount ? ((akq.count * 100) / handsCount) : 0,
-        suitedAKQJRate: handsCount ? ((akqj.count * 100) / handsCount) : 0,
-        threePlusAcesRate: handsCount ? ((aces3.count * 100) / handsCount) : 0,
-        suitedAKQPct: percentText(akq.count, handsCount),
-        suitedAKQJPct: percentText(akqj.count, handsCount),
-        threePlusAcesPct: percentText(aces3.count, handsCount),
-        suitedAKQCategory: akq,
-        suitedAKQJCategory: akqj,
-        threePlusAcesCategory: aces3,
-        declarerPct: percentText(declarer.count, handsCount),
-        declarerMadePct: profitabilityRateText(declarer.positiveMmr, declarer.negativeAbsMmr),
-        declarerCategory: declarer,
-        miserCount: miser.count,
-        miserPct: percentText(miser.count, handsCount),
-        miserMadePct: profitabilityRateText(miser.positiveMmr, miser.negativeAbsMmr),
-        miserCategory: miser,
-        passRatePct: percentText(pass.count, decisionSamples),
-        passMadePct: profitabilityRateText(pass.positiveMmr, pass.negativeAbsMmr),
-        passCategory: pass,
-        passingRatePct: percentText(passing.count, handsCount),
-        passingMadePct: profitabilityRateText(passing.positiveMmr, passing.negativeAbsMmr),
-        passingCategory: passing,
-        whistRatePct: percentText(whist.count, decisionSamples),
-        whistMadePct: profitabilityRateText(whist.positiveMmr, whist.negativeAbsMmr),
-        whistCategory: whist,
-        declared6Count: declaredByLevel[6],
-        declared7Count: declaredByLevel[7],
-        declared8Count: declaredByLevel[8],
-        declared9Count: declaredByLevel[9],
-        declared10Count: declaredByLevel[10],
-        declared6Pct: percentText(declaredByLevel[6], handsCount),
-        declared7Pct: percentText(declaredByLevel[7], handsCount),
-        declared8Pct: percentText(declaredByLevel[8], handsCount),
-        declared9Pct: percentText(declaredByLevel[9], handsCount),
-        declared10Pct: percentText(declaredByLevel[10], handsCount),
-        declared6MadePct: profitabilityRateText(declaredCategoryByLevel[6].positiveMmr, declaredCategoryByLevel[6].negativeAbsMmr),
-        declared7MadePct: profitabilityRateText(declaredCategoryByLevel[7].positiveMmr, declaredCategoryByLevel[7].negativeAbsMmr),
-        declared8MadePct: profitabilityRateText(declaredCategoryByLevel[8].positiveMmr, declaredCategoryByLevel[8].negativeAbsMmr),
-        declared9MadePct: profitabilityRateText(declaredCategoryByLevel[9].positiveMmr, declaredCategoryByLevel[9].negativeAbsMmr),
-        declared10MadePct: profitabilityRateText(declaredCategoryByLevel[10].positiveMmr, declaredCategoryByLevel[10].negativeAbsMmr),
-        declared6Category: declaredCategoryByLevel[6],
-        declared7Category: declaredCategoryByLevel[7],
-        declared8Category: declaredCategoryByLevel[8],
-        declared9Category: declaredCategoryByLevel[9],
-        declared10Category: declaredCategoryByLevel[10],
-        passingZeroTricksCount: passingZero.count,
-        passingZeroTricksPct: percentText(passingZero.count, passing.count),
-        passingZeroCategory: passingZero,
+        handsCount: 0,
+        dealsCount: 0,
+        decisiveHandsCount: 0,
+        dealsPositive: 0,
+        dealsNegative: 0,
+        dealsMmrSum: 0,
+        avgHcp: 0,
+        avgCardPoints: 0,
+        avgDeclarerTalonHcp: 0,
+        suitedAKQRate: 0,
+        suitedAKQJRate: 0,
+        threePlusAcesRate: 0,
+        suitedAKQPct: "0.0%",
+        suitedAKQJPct: "0.0%",
+        threePlusAcesPct: "0.0%",
+        suitedAKQCategory: zeroCat(),
+        suitedAKQJCategory: zeroCat(),
+        threePlusAcesCategory: zeroCat(),
+        declarerPct: "0.0%",
+        declarerMadePct: "0.0%",
+        declarerCategory: zeroCat(),
+        miserCount: 0,
+        miserPct: "0.0%",
+        miserMadePct: "0.0%",
+        miserCategory: zeroCat(),
+        passRatePct: "0.0%",
+        passMadePct: "0.0%",
+        passCategory: zeroCat(),
+        passingRatePct: "0.0%",
+        passingMadePct: "0.0%",
+        passingCategory: zeroCat(),
+        whistRatePct: "0.0%",
+        whistMadePct: "0.0%",
+        whistCategory: zeroCat(),
+        declared6Count: 0,
+        declared7Count: 0,
+        declared8Count: 0,
+        declared9Count: 0,
+        declared10Count: 0,
+        declared6Pct: "0.0%",
+        declared7Pct: "0.0%",
+        declared8Pct: "0.0%",
+        declared9Pct: "0.0%",
+        declared10Pct: "0.0%",
+        declared6MadePct: "0.0%",
+        declared7MadePct: "0.0%",
+        declared8MadePct: "0.0%",
+        declared9MadePct: "0.0%",
+        declared10MadePct: "0.0%",
+        declared6Category: zeroCat(),
+        declared7Category: zeroCat(),
+        declared8Category: zeroCat(),
+        declared9Category: zeroCat(),
+        declared10Category: zeroCat(),
+        passingZeroTricksCount: 0,
+        passingZeroTricksPct: "0.0%",
+        passingZeroCategory: zeroCat(),
       };
+    }
+
+    function handStatsKeyFor(season, scope, userId, gamesCount, latestGameId, hasSub) {
+      return `${season}:${scope}:${userId}:${gamesCount}:${latestGameId}:${hasSub}`;
     }
 
     function handStatsKey() {
-      return `${seasonKey()}:${state.selectedUserId}:${state.games.length}:${state.games[0]?.id || 0}:${state.hasSubscription}`;
+      return handStatsKeyFor(
+        seasonKey(),
+        state.playersScope,
+        state.selectedUserId,
+        state.games.length,
+        state.games[0]?.id || 0,
+        state.hasSubscription
+      );
     }
 
-    async function loadHandStatsIfNeeded() {
+    async function loadHandStatsIfNeeded(options = {}) {
+      const eager = Boolean(options?.eager);
       if (!state.selectedUserId) return;
-      const cacheKey = handStatsKey();
-      if (state.handStatsCacheKey === cacheKey || state.handStatsLoading) return;
+      if (!eager && state.games.length === 0) return;
+      const cacheKey = eager
+        ? `eager:${seasonKey()}:${state.playersScope}:${state.selectedUserId}:${state.hasSubscription}`
+        : handStatsKey();
+      if (!eager && state.handStatsCacheKey === cacheKey) return;
+      if (state.handStatsLoading && state.handStatsLoadingKey === cacheKey) return;
+      const requestId = (state.handStatsRequestId || 0) + 1;
+      state.handStatsRequestId = requestId;
       state.handStatsLoading = true;
+      state.handStatsLoadingKey = cacheKey;
       state.handStatsError = "";
-      renderMain();
+      if (!eager) renderMain();
       const userIdAtRequestStart = state.selectedUserId;
       const seasonAtRequestStart = seasonKey();
-      const seasonQueryAtRequestStart = seasonQuery();
+      const scopeAtRequestStart = state.playersScope;
+      const hasSubAtRequestStart = state.hasSubscription;
+      const queryAtRequestStart = usersQuery();
+      let succeeded = false;
       try {
-        const fetchWithTimeout = (path, ms) => new Promise(resolve => {
-          let done = false;
-          const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ms);
-          api(path).then(v => { if (!done) { done = true; clearTimeout(timer); resolve(v); } })
-                   .catch(() => { if (!done) { done = true; clearTimeout(timer); resolve(null); } });
-        });
-        const allGameDetails = await Promise.all(
-          state.games.map(g => fetchWithTimeout(`api/games/${g.id}`, 15000))
+        const data = await api(`api/users/${encodeURIComponent(userIdAtRequestStart)}/stats${queryAtRequestStart}`);
+        if (state.handStatsRequestId !== requestId
+            || state.selectedUserId !== userIdAtRequestStart
+            || seasonKey() !== seasonAtRequestStart
+            || state.playersScope !== scopeAtRequestStart) {
+          return;
+        }
+        state.handStats = data?.stats || null;
+        state.opponentHandStats = data?.opponents || {};
+        state.handMatches = {};
+        state.handMatchesLoading = false;
+        state.handMatchesError = "";
+        state.handStatsCacheKey = handStatsKeyFor(
+          seasonAtRequestStart,
+          scopeAtRequestStart,
+          userIdAtRequestStart,
+          Number(data?.games_count ?? state.games.length),
+          Number(data?.latest_game_id ?? (state.games[0]?.id || 0)),
+          hasSubAtRequestStart
         );
-        if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
-        const valid = allGameDetails.filter(Boolean);
-        state.handStats = computeHandStatsForPlayer(state.selectedUserId, valid);
-        state.opponentHandStats = {};
-        if (state.hasSubscription && !isPracticeView()) {
-          const allPlayerIds = new Set();
-          for (const g of valid) {
-            for (const d of (g?.deals || [])) {
-              for (const pid of Object.keys(d?.hands || {})) allPlayerIds.add(pid);
-            }
-          }
-          const visibleIds = new Set(state.users.map(u => u.player_id));
-          const opponentIds = [...allPlayerIds].filter(pid => pid !== state.selectedUserId && visibleIds.has(pid));
-          const opponentGamesLists = await Promise.all(
-            opponentIds.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtRequestStart}`, 15000))
-          );
-          if (state.selectedUserId !== userIdAtRequestStart || seasonKey() !== seasonAtRequestStart) return;
-          opponentIds.forEach((pid, i) => {
-            const opponentUser = state.users.find(u => u.player_id === pid);
-            const opponentGames = Array.isArray(opponentGamesLists[i]) ? opponentGamesLists[i] : [];
-            state.opponentHandStats[pid] = {
-              player_name: opponentUser?.player_name || pid,
-              stats: computeHandStatsForPlayer(pid, valid),
-              gameTotals: buildTotals(opponentGames),
-            };
-          });
-        }
-        state.handMatches = {
-          hands: collectMatchesForPlayer(state.selectedUserId, valid, () => true),
-          akq: collectAkqMatchesForPlayer(state.selectedUserId, valid),
-          akqj: collectMatchesForPlayer(state.selectedUserId, valid, cards => hasSuitedRanksInHand(cards, ["A", "K", "Q", "J"])),
-          aces3: collectMatchesForPlayer(state.selectedUserId, valid, cards => {
-            let aces = 0;
-            for (const c of cards) {
-              if (normalizeCard(c).rank === "A") aces += 1;
-            }
-            return aces >= 3;
-          }),
-          miser: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal, playerId) => {
-            if (deal?.declarer_id !== playerId) return false;
-            return isMiserContract(deal?.contract);
-          }),
-          declarer: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal, playerId) => deal?.declarer_id === playerId),
-          pass: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal, playerId) => {
-            const rawDecision = deal?.decisions?.[playerId] ?? (deal?.declarer_id === playerId ? deal?.contract : "");
-            return isPassDecision(rawDecision);
-          }),
-          passing: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal) => {
-            return allPlayersPassed(deal);
-          }),
-          passingZero: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal, playerId) => {
-            return allPlayersPassed(deal) && Number(deal?.tricks?.[playerId] || 0) === 0;
-          }),
-          whist: collectMatchesForPlayer(state.selectedUserId, valid, (_cards, deal, playerId) => {
-            const rawDecision = deal?.decisions?.[playerId] ?? (deal?.declarer_id === playerId ? deal?.contract : "");
-            const decisionKey = String(rawDecision ?? "").trim().toLowerCase();
-            return decisionKey.includes("whist");
-          }),
-        };
+        succeeded = true;
       } catch (err) {
-        if (state.selectedUserId === userIdAtRequestStart) {
-          state.handStatsError = String(err?.message || err || L("Failed to load hand stats.", "Не вдалося завантажити статистику роздач.",
-            "Не удалось загрузить статистику раздач."));
+        if (state.handStatsRequestId !== requestId
+            || state.selectedUserId !== userIdAtRequestStart
+            || seasonKey() !== seasonAtRequestStart
+            || state.playersScope !== scopeAtRequestStart) {
+          return;
         }
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          return;
+        }
+        state.handStatsError = String(err?.message || err || L("Failed to load hand stats.", "Не вдалося завантажити статистику роздач.",
+          "Не удалось загрузить статистику раздач."));
+        state.handStatsCacheKey = (!eager || state.games.length > 0) ? handStatsKey() : cacheKey;
       } finally {
-        state.handStatsCacheKey = cacheKey;
-        state.handStatsLoading = false;
-        if (state.selectedUserId === userIdAtRequestStart) renderMain();
+        if (state.handStatsRequestId === requestId) {
+          state.handStatsLoading = false;
+          state.handStatsLoadingKey = "";
+          if (state.selectedUserId === userIdAtRequestStart) renderMain();
+        }
+      }
+      if (succeeded && state.activeHandFilter && !Object.hasOwn(state.handMatches, state.activeHandFilter)) {
+        loadFilteredDealsIfNeeded(state.activeHandFilter).catch(() => {});
+      }
+    }
+
+    async function loadFilteredDealsIfNeeded(filter) {
+      if (!filter || !state.selectedUserId) return;
+      if (Object.hasOwn(state.handMatches, filter)) return;
+      const requestId = (state.handMatchesRequestId || 0) + 1;
+      state.handMatchesRequestId = requestId;
+      state.handMatchesLoading = true;
+      state.handMatchesError = "";
+      renderMain();
+      const userIdAtStart = state.selectedUserId;
+      const seasonAtStart = seasonKey();
+      const params = new URLSearchParams();
+      if (state.selectedSeason !== CURRENT_SEASON) params.set("season", String(state.selectedSeason));
+      params.set("filter", filter);
+      try {
+        const rows = await api(`api/users/${encodeURIComponent(userIdAtStart)}/deals?${params.toString()}`);
+        if (state.handMatchesRequestId !== requestId
+            || state.selectedUserId !== userIdAtStart
+            || seasonKey() !== seasonAtStart) {
+          return;
+        }
+        state.handMatches[filter] = Array.isArray(rows) ? rows : [];
+      } catch (err) {
+        if (state.handMatchesRequestId !== requestId
+            || state.selectedUserId !== userIdAtStart
+            || seasonKey() !== seasonAtStart) {
+          return;
+        }
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          return;
+        }
+        state.handMatchesError = String(err?.message || err || L("Failed to load deals.", "Не вдалося завантажити роздачі.",
+          "Не удалось загрузить раздачи."));
+      } finally {
+        if (state.handMatchesRequestId === requestId) {
+          state.handMatchesLoading = false;
+          if (state.selectedUserId === userIdAtStart) renderMain();
+        }
+      }
+    }
+
+    function toggleHandFilter(filter) {
+      const next = state.activeHandFilter === filter ? "" : filter;
+      state.activeHandFilter = next;
+      state.selectedGameId = null;
+      state.selectedGameDisplayId = null;
+      state.gameDetails = null;
+      state.gameDetailsMessage = "";
+      state.handMatchesError = "";
+      saveViewState();
+      renderMain();
+      if (next && !Object.hasOwn(state.handMatches, next)) {
+        loadFilteredDealsIfNeeded(next).catch(() => {});
       }
     }
 
@@ -2593,6 +2402,10 @@
             state.gameDetailsMessage = "";
             resetHandStats();
             exitComparisonMode();
+            const clickedUser = state.users.find(u => u.player_id === state.selectedUserId);
+            if (Number(clickedUser?.games_count || 0) > 0) {
+              loadHandStatsIfNeeded({ eager: true }).catch(() => {});
+            }
             await loadGames();
             saveViewState();
             render();
@@ -2605,6 +2418,10 @@
           state.gameDetails = null;
           state.gameDetailsMessage = "";
           resetHandStats();
+          const clickedUser = state.users.find(u => u.player_id === state.selectedUserId);
+          if (Number(clickedUser?.games_count || 0) > 0) {
+            loadHandStatsIfNeeded({ eager: true }).catch(() => {});
+          }
           await loadGames();
           saveViewState();
           render();
@@ -3228,7 +3045,7 @@
     }
 
     function comparisonKey(ids) {
-      return `cmp:${seasonKey()}:${[...ids].sort().join(",")}:${lastDataVersion || 0}`;
+      return `cmp:${seasonKey()}:${state.playersScope}:${[...ids].sort().join(",")}:${lastDataVersion || 0}`;
     }
 
     async function loadComparisonIfNeeded() {
@@ -3241,55 +3058,51 @@
       }
       const cacheKey = comparisonKey(ids);
       if (state.comparisonCacheKey === cacheKey || state.comparisonLoading) return;
+      const requestId = (state.comparisonRequestId || 0) + 1;
+      state.comparisonRequestId = requestId;
       state.comparisonLoading = true;
       state.comparisonError = "";
       renderMain();
       const idsAtStart = ids.join("|");
       const seasonAtStart = seasonKey();
-      const seasonQueryAtStart = seasonQuery();
-      const isStale = () => !state.comparisonMode
+      const scopeAtStart = state.playersScope;
+      const queryAtStart = usersQuery();
+      const isStale = () => state.comparisonRequestId !== requestId
+        || !state.comparisonMode
         || visibleUsers().map(u => u.player_id).join("|") !== idsAtStart
-        || seasonKey() !== seasonAtStart;
+        || seasonKey() !== seasonAtStart
+        || state.playersScope !== scopeAtStart;
       try {
-        const fetchWithTimeout = (path, ms) => new Promise(resolve => {
-          let done = false;
-          const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ms);
-          api(path).then(v => { if (!done) { done = true; clearTimeout(timer); resolve(v); } })
-                   .catch(() => { if (!done) { done = true; clearTimeout(timer); resolve(null); } });
-        });
-        const gamesLists = await Promise.all(
-          ids.map(pid => fetchWithTimeout(`api/users/${encodeURIComponent(pid)}/games${seasonQueryAtStart}`, 15000))
-        );
+        const data = await api(`api/overview${queryAtStart}`);
         if (isStale()) return;
-        const uniqueGameIds = new Set();
-        gamesLists.forEach(list => {
-          (Array.isArray(list) ? list : []).forEach(g => uniqueGameIds.add(Number(g.id)));
-        });
-        const details = await Promise.all(
-          [...uniqueGameIds].map(id => fetchWithTimeout(`api/games/${id}`, 15000))
-        );
-        if (isStale()) return;
-        // A friend's games can include the same bots without belonging to the viewer's bot histories.
-        const detailsById = new Map(details.filter(Boolean).map(game => [Number(game.id), game]));
+        const overviewByUser = (data && typeof data.by_user === "object" && data.by_user !== null)
+          ? data.by_user
+          : {};
         const byUser = {};
-        ids.forEach((pid, i) => {
+        for (const pid of ids) {
           const user = state.users.find(u => u.player_id === pid);
-          const games = Array.isArray(gamesLists[i]) ? gamesLists[i] : [];
+          const entry = overviewByUser[pid];
           byUser[pid] = {
             user,
-            games,
-            stats: computeHandStatsForPlayer(pid, games.map(g => detailsById.get(Number(g.id))).filter(Boolean)),
-            totals: buildTotals(games),
+            stats: entry?.stats || emptyHandStats(),
+            totals: entry?.totals || buildTotals([]),
           };
-        });
+        }
         state.comparisonData = { byUser, userIds: [...ids] };
         state.comparisonCacheKey = cacheKey;
       } catch (err) {
+        if (isStale()) return;
+        if (isUnauthorized(err)) {
+          showSignedOut();
+          return;
+        }
         state.comparisonError = String(err?.message || err || L("Failed to load group view.", "Не вдалося завантажити огляд.",
           "Не удалось загрузить обзор."));
       } finally {
-        state.comparisonLoading = false;
-        if (state.comparisonMode) renderMain();
+        if (state.comparisonRequestId === requestId) {
+          state.comparisonLoading = false;
+          if (state.comparisonMode) renderMain();
+        }
       }
     }
 
@@ -3685,7 +3498,7 @@
       const totals = buildTotals(state.games);
       const trendWidth = Math.max(320, Math.round((content.clientWidth || mainEl?.clientWidth || 560) - 4));
       const trend = buildMmrTrendSvg(state.games, trendWidth);
-      if (!state.handStatsLoading && state.games.length > 0 && state.handStatsCacheKey !== handStatsKey()) {
+      if (!state.handStatsLoading && !state.handStatsError && state.games.length > 0 && state.handStatsCacheKey !== handStatsKey()) {
         loadHandStatsIfNeeded().catch(() => {});
       }
 
@@ -3782,10 +3595,26 @@
                     </div>
                   `))}
           </div>
-          ${state.activeHandFilter ? `
+          ${state.activeHandFilter ? (() => {
+            const activeFilter = state.activeHandFilter;
+            const filterLoaded = Object.hasOwn(state.handMatches, activeFilter);
+            if (!filterLoaded) {
+              if (!state.handStatsLoading && !state.handMatchesLoading && !state.handMatchesError) {
+                queueMicrotask(() => { loadFilteredDealsIfNeeded(activeFilter).catch(() => {}); });
+              }
+              return `
           <div class="section">
-            <h2>${handFilterTitle(state.activeHandFilter)} • ${formatDealSplit(state.handMatches[state.activeHandFilter], state.activeHandFilter)}</h2>
-            ${(state.handMatches[state.activeHandFilter]?.length || 0) === 0 ? `<div class="empty">${L("No matching deals found.", "Таких роздач не було.", "Таких раздач не было.")}</div>` : `
+            <h2>${handFilterTitle(activeFilter)}</h2>
+            <div class="empty">${state.handMatchesError
+              ? esc(state.handMatchesError)
+              : L("Loading deals...", "Завантаження роздач...", "Загрузка раздач...")}</div>
+          </div>
+              `;
+            }
+            return `
+          <div class="section">
+            <h2>${handFilterTitle(activeFilter)} • ${formatDealSplit(state.handMatches[activeFilter], activeFilter)}</h2>
+            ${(state.handMatches[activeFilter]?.length || 0) === 0 ? `<div class="empty">${L("No matching deals found.", "Таких роздач не було.", "Таких раздач не было.")}</div>` : `
               <div class="filtered-table-wrap">
                 <table class="filtered-deals-table">
                   <colgroup>
@@ -3833,7 +3662,8 @@
               </div>
             `}
           </div>
-          ` : ""}
+            `;
+          })() : ""}
           <div class="trend-panel" data-mmr-values="${trend.cumulative.join(",")}" data-view-width="${trend.width}" data-view-height="${trend.height}" data-pad-x="${trend.padX}">
             ${trend.svg}
           </div>
@@ -3930,116 +3760,22 @@
         el.addEventListener("mousemove", showTrendTooltip);
         el.addEventListener("mouseleave", hideTrendTooltip);
       });
-      content.querySelectorAll("[data-action='filter-akq']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "akq" ? "" : "akq";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
+      for (const [action, filter] of [
+        ["filter-hands", "hands"],
+        ["filter-akq", "akq"],
+        ["filter-akqj", "akqj"],
+        ["filter-aces3", "aces3"],
+        ["filter-miser", "miser"],
+        ["filter-declarer", "declarer"],
+        ["filter-pass", "pass"],
+        ["filter-passing", "passing"],
+        ["filter-passing-zero", "passingZero"],
+        ["filter-whist", "whist"],
+      ]) {
+        content.querySelectorAll(`[data-action='${action}']`).forEach(el => {
+          el.addEventListener("click", () => toggleHandFilter(filter));
         });
-      });
-      content.querySelectorAll("[data-action='filter-hands']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "hands" ? "" : "hands";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-akqj']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "akqj" ? "" : "akqj";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-aces3']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "aces3" ? "" : "aces3";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-miser']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "miser" ? "" : "miser";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-declarer']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "declarer" ? "" : "declarer";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-pass']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "pass" ? "" : "pass";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-passing-zero']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "passingZero" ? "" : "passingZero";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-passing']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "passing" ? "" : "passing";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
-      content.querySelectorAll("[data-action='filter-whist']").forEach(el => {
-        el.addEventListener("click", () => {
-          state.activeHandFilter = state.activeHandFilter === "whist" ? "" : "whist";
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          saveViewState();
-          renderMain();
-        });
-      });
+      }
       content.querySelectorAll("[data-sort-key]").forEach(el => {
         el.addEventListener("click", () => {
           const key = String(el.dataset.sortKey || "");
@@ -4402,7 +4138,13 @@
         await loadViewer();
         await loadSeasons();
         await loadUsers();
-        if (state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)) {
+        const selectedBootUser = state.selectedUserId
+          ? visibleUsers().find(u => u.player_id === state.selectedUserId)
+          : null;
+        if (selectedBootUser) {
+          if (Number(selectedBootUser.games_count || 0) > 0) {
+            loadHandStatsIfNeeded({ eager: true }).catch(() => {});
+          }
           await loadGames();
           if (urlSelection.selectedUserFromUrl
               && urlSelection.selectLatestGame

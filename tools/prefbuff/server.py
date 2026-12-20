@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -15,7 +17,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 
@@ -149,6 +151,713 @@ BOT_NAMES = {"bot-1": "Dealina", "bot-2": "Vistera"}
 PLAYERS_SCOPE_ALL = "all"
 PLAYERS_SCOPE_FRIENDS = "friends"
 
+VALID_HAND_FILTERS = frozenset({
+    "hands",
+    "akq",
+    "akqj",
+    "aces3",
+    "miser",
+    "declarer",
+    "pass",
+    "passing",
+    "passingZero",
+    "whist",
+})
+DEAL_SUMMARY_CACHE_SIZE = 32768
+_SQL_ID_CHUNK_SIZE = 500
+
+_CARD_ID_TO_NAME = tuple(
+    f"{rank}_of_{suit}" for suit in prefdata.DEAL_STORAGE_SUITS for rank in prefdata.DEAL_STORAGE_RANKS
+)
+_CARD_ID_HCP = tuple(max(0, (i & 7) - 3) for i in range(32))  # 7..10 -> 0, J -> 1, Q -> 2, K -> 3, A -> 4
+_CARD_ID_CP = tuple((i & 7) + 1 for i in range(32))           # 7 -> 1 .. A -> 8
+
+_NORMALIZE_RANK_MAP = {
+    "ace": "A", "a": "A",
+    "king": "K", "k": "K",
+    "queen": "Q", "q": "Q",
+    "jack": "J", "j": "J",
+    "ten": "10", "10": "10", "t": "10",
+    "nine": "9", "9": "9",
+    "eight": "8", "8": "8",
+    "seven": "7", "7": "7",
+}
+_NORMALIZE_SUIT_MAP = {
+    "spades": "♠", "spade": "♠", "s": "♠", "♠": "♠",
+    "diamonds": "♦", "diamond": "♦", "d": "♦", "♦": "♦",
+    "clubs": "♣", "club": "♣", "c": "♣", "♣": "♣",
+    "hearts": "♥", "heart": "♥", "h": "♥", "♥": "♥",
+}
+_HCP_BY_RANK = {"A": 4, "K": 3, "Q": 2, "J": 1}
+_CP_BY_RANK = {"A": 8, "K": 7, "Q": 6, "J": 5, "10": 4, "9": 3, "8": 2, "7": 1}
+_SUIT_ORDER = ("♠", "♦", "♣", "♥")
+
+
+def _normalize_card_str(raw: str) -> tuple[str, str]:
+    text = raw.strip()
+    parts = text.split("_of_")
+    rank_raw = parts[0] if parts else ""
+    suit_raw = parts[1] if len(parts) > 1 else ""
+    rank = _NORMALIZE_RANK_MAP.get(rank_raw.lower(), rank_raw)
+    suit = _NORMALIZE_SUIT_MAP.get(suit_raw.lower(), suit_raw)
+    return rank, suit
+
+
+def _normalize_contract(contract: str) -> str:
+    text = contract.strip()
+    return "Pass" if text in ("", "-") else text
+
+
+def _is_miser_contract(contract: str) -> bool:
+    key = contract.strip().lower().replace(" ", "")
+    return any(token in key for token in ("misère", "miser", "мизер", "mis.wt", "miswt"))
+
+
+def _is_pass_decision(value: str) -> bool:
+    text = value.strip()
+    return text == "-" or text.lower() == "pass"
+
+
+def _is_whist_decision(value: str) -> bool:
+    return "whist" in value.strip().lower()
+
+
+def _contract_level_digit(contract: str) -> int:
+    text = contract.strip()
+    if text.startswith("10"):
+        return 10
+    if text.startswith("9"):
+        return 9
+    if text.startswith("8"):
+        return 8
+    if text.startswith("7"):
+        return 7
+    if text.startswith("6"):
+        return 6
+    return 0
+
+
+_CHOICE_IS_MISER = tuple(_is_miser_contract(c) for c in prefdata.DEAL_STORAGE_CHOICES)
+_CHOICE_IS_PASS = tuple(_is_pass_decision(c) for c in prefdata.DEAL_STORAGE_CHOICES)
+_CHOICE_IS_WHIST = tuple(_is_whist_decision(c) for c in prefdata.DEAL_STORAGE_CHOICES)
+_CHOICE_LEVEL = tuple(_contract_level_digit(c) for c in prefdata.DEAL_STORAGE_CHOICES)
+
+
+def _percent_text(value: int, total: int) -> str:
+    if not total:
+        return "0.0%"
+    tenths = math.floor(((value * 100.0) / total) * 10.0 + 0.5)
+    return f"{tenths // 10}.{tenths % 10}%"
+
+
+def _profitability_rate_text(positive_mmr: int, negative_abs_mmr: int) -> str:
+    return _percent_text(positive_mmr, positive_mmr + negative_abs_mmr)
+
+
+def _format_compact_number(value: int) -> str:
+    if abs(value) < 10000:
+        sign = "-" if value < 0 else ""
+        tenths = math.floor((abs(value) / 1000.0) * 10.0 + 0.5)
+        return f"{sign}{tenths // 10}.{tenths % 10}k"
+    rounded = math.floor(value / 1000.0 + 0.5)
+    return f"{rounded}k"
+
+
+def _format_duration(total_sec: int) -> str:
+    sec = max(0, int(total_sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _build_game_totals(
+    total_games: int,
+    total_mmr: int,
+    positive_mmr: int,
+    negative_abs_mmr: int,
+    total_pool: int,
+    total_dump: int,
+    total_whists: int,
+    total_duration_sec: int,
+) -> dict[str, Any]:
+    profitability_rate = _profitability_rate_text(positive_mmr, negative_abs_mmr)
+    avg_duration_sec = math.floor(total_duration_sec / total_games + 0.5) if total_games > 0 else 0
+    dump_s = _format_compact_number(total_dump).replace("k", "")
+    pool_s = _format_compact_number(total_pool).replace("k", "")
+    whists_s = _format_compact_number(total_whists)
+    return {
+        "totalGames": total_games,
+        "profitabilityRate": profitability_rate,
+        "totalMmr": total_mmr,
+        "totalPool": total_pool,
+        "totalDump": total_dump,
+        "totalWhists": total_whists,
+        "totalDurationSec": total_duration_sec,
+        "avgDurationSec": avg_duration_sec,
+        "totalDPW": f"{dump_s}/{pool_s}/{whists_s}",
+        "totalDuration": _format_duration(total_duration_sec),
+        "avgDuration": _format_duration(avg_duration_sec),
+        "resultText": f"{profitability_rate} PROFITABILITY RATE",
+    }
+
+
+def _cards_to_sorted_names(cards: bytes | tuple[str, ...]) -> list[str]:
+    return sorted(_CARD_ID_TO_NAME[c] for c in cards) if isinstance(cards, bytes) else sorted(cards)
+
+
+class _PlayerDealSummary(NamedTuple):
+    in_hands: bool
+    has_hand: bool
+    has_score: bool
+    pool: int
+    dump: int
+    whists: int
+    mmr: int
+    tricks: int
+    raw_decision: str
+    has_decision: bool
+    is_pass: bool
+    is_whist: bool
+    hcp: int
+    card_points: int
+    has_akq: bool
+    has_akqj: bool
+    has_aces3: bool
+    cards: bytes | tuple[str, ...]
+
+
+class _DealSummary(NamedTuple):
+    deal_id: int
+    declarer_id: str
+    contract: str
+    contract_level: int
+    is_miser: bool
+    all_passed: bool
+    talon_hcp: int
+    talon: bytes | tuple[str, ...]
+    discarded: bytes | tuple[str, ...]
+    players: dict[str, _PlayerDealSummary]
+
+
+def _summarize_legacy_deal(deal: Any) -> _DealSummary:
+    declarer_id = deal.declarer_id
+    contract = deal.contract
+    decisions = deal.decisions
+    hands = deal.hands
+    scores = deal.scores
+    tricks_map = deal.tricks
+
+    def raw_dec(pid: str) -> str:
+        if pid in decisions:
+            return decisions[pid]
+        if pid == declarer_id:
+            return contract
+        return ""
+
+    hand_pids = list(hands.keys())
+    all_passed = bool(hand_pids) and all(_is_pass_decision(raw_dec(pid)) for pid in hand_pids)
+    talon = tuple(deal.talon)
+    discarded = tuple(deal.discarded_cards)
+    talon_hcp = sum(_HCP_BY_RANK.get(_normalize_card_str(c)[0], 0) for c in talon)
+
+    player_summaries: dict[str, _PlayerDealSummary] = {}
+    for pid in set(hands.keys()) | set(scores.keys()):
+        in_hands = pid in hands
+        cards_tuple = tuple(hands[pid].cards) if in_hands else ()
+        has_hand = bool(cards_tuple)
+        has_score = pid in scores
+        if has_score:
+            sc = scores[pid]
+            pool = int(sc.pool)
+            dump = int(sc.dump)
+            whists = int(sc.whists)
+            mmr = int(sc.mmr)
+        else:
+            pool = dump = whists = mmr = 0
+        tricks = int(tricks_map[pid]) if pid in tricks_map else 0
+        raw_decision = raw_dec(pid)
+        dec_text = raw_decision.strip()
+        has_decision = dec_text != ""
+        is_pass = has_decision and _is_pass_decision(raw_decision)
+        is_whist = has_decision and _is_whist_decision(raw_decision)
+
+        hcp = 0
+        card_points = 0
+        has_akq = False
+        has_akqj = False
+        has_aces3 = False
+        if has_hand:
+            by_suit: dict[str, list[str]] = {s: [] for s in _SUIT_ORDER}
+            aces = 0
+            for c in cards_tuple:
+                rank, suit = _normalize_card_str(c)
+                if suit in by_suit:
+                    by_suit[suit].append(rank)
+                if rank == "A":
+                    aces += 1
+                hcp += _HCP_BY_RANK.get(rank, 0)
+                card_points += _CP_BY_RANK.get(rank, 0)
+            for suit in _SUIT_ORDER:
+                ranks = by_suit[suit]
+                if "A" in ranks and "K" in ranks and "Q" in ranks:
+                    has_akq = True
+                    if "J" in ranks:
+                        has_akqj = True
+            has_aces3 = aces >= 3
+
+        player_summaries[pid] = _PlayerDealSummary(
+            in_hands=in_hands,
+            has_hand=has_hand,
+            has_score=has_score,
+            pool=pool,
+            dump=dump,
+            whists=whists,
+            mmr=mmr,
+            tricks=tricks,
+            raw_decision=raw_decision,
+            has_decision=has_decision,
+            is_pass=is_pass,
+            is_whist=is_whist,
+            hcp=hcp,
+            card_points=card_points,
+            has_akq=has_akq,
+            has_akqj=has_akqj,
+            has_aces3=has_aces3,
+            cards=cards_tuple,
+        )
+
+    return _DealSummary(
+        deal_id=int(deal.id),
+        declarer_id=declarer_id,
+        contract=contract,
+        contract_level=_contract_level_digit(contract),
+        is_miser=_is_miser_contract(contract),
+        all_passed=all_passed,
+        talon_hcp=talon_hcp,
+        talon=talon,
+        discarded=discarded,
+        players=player_summaries,
+    )
+
+
+@functools.lru_cache(maxsize=DEAL_SUMMARY_CACHE_SIZE)
+def _summarize_deal_blob(is_compact: bool, blob: bytes) -> _DealSummary:
+    if not is_compact:
+        deal = PREF_PB2.Deal()
+        deal.ParseFromString(blob)
+        return _summarize_legacy_deal(deal)
+
+    stored = PREF_PB2.StoredDeal()
+    stored.ParseFromString(blob)
+    if stored.HasField("legacy"):
+        if len(stored.ListFields()) != 1:
+            raise ValueError("StoredDeal has both legacy and compact fields set")
+        deal = PREF_PB2.Deal()
+        deal.ParseFromString(stored.legacy)
+        return _summarize_legacy_deal(deal)
+
+    raw_players = stored.players
+    if len(raw_players) > prefdata.DEAL_STORAGE_MAX_PLAYERS:
+        raise ValueError(f"StoredDeal has too many players: {len(raw_players)}")
+    players = [prefdata._decode_deal_player_id(raw) for raw in raw_players]
+    player_count = len(players)
+    if len(set(players)) != player_count:
+        raise ValueError("duplicate player ID in StoredDeal")
+    player_table = ("", *players)
+    choices = prefdata.DEAL_STORAGE_CHOICES
+    n_choices = len(choices)
+
+    deal_id = int(stored.id) if stored.HasField("id") else 0
+    declarer_ref = 0
+    if stored.HasField("declarer"):
+        declarer_ref = stored.declarer
+        if declarer_ref > player_count:
+            raise ValueError(f"declarer player ref {declarer_ref} out of range ({player_count})")
+    contract_id = 0
+    if stored.HasField("contract"):
+        contract_id = stored.contract
+        if contract_id >= n_choices:
+            raise ValueError(f"invalid contract choice id {contract_id}")
+
+    talon = bytes(stored.talon)
+    if talon and max(talon) >= 32:
+        raise ValueError(f"invalid card id {max(talon)}")
+    discarded = bytes(stored.discarded)
+    if discarded and max(discarded) >= 32:
+        raise ValueError(f"invalid card id {max(discarded)}")
+    talon_hcp = 0
+    for c in talon:
+        talon_hcp += _CARD_ID_HCP[c]
+
+    hands_by_ref: list[bytes | None] = [None] * (player_count + 1)
+    hand_cards = stored.hand_cards
+    if hand_cards:
+        hand_refs = prefdata._decode_map_player_refs(stored.hand_players, len(hand_cards), player_count, "hand_players")
+        for ref, hb in zip(hand_refs, hand_cards):
+            if hb and max(hb) >= 32:
+                raise ValueError(f"invalid card id {max(hb)}")
+            hands_by_ref[ref] = bytes(hb)
+    elif stored.hand_players:
+        raise ValueError("hand_players size does not match 0 entries")
+
+    decisions_by_ref: list[int] = [-1] * (player_count + 1)
+    decisions_bytes = stored.decisions
+    if decisions_bytes:
+        decision_refs = prefdata._decode_map_player_refs(
+            stored.decision_players, len(decisions_bytes), player_count, "decision_players"
+        )
+        if max(decisions_bytes) >= n_choices:
+            raise ValueError(f"invalid choice id {max(decisions_bytes)}")
+        for ref, choice_id in zip(decision_refs, decisions_bytes):
+            decisions_by_ref[ref] = choice_id
+    elif stored.decision_players:
+        raise ValueError("decision_players size does not match 0 entries")
+
+    tricks_by_ref: list[int] = [0] * (player_count + 1)
+    trick_counts = stored.trick_counts
+    if trick_counts:
+        trick_refs = prefdata._decode_map_player_refs(
+            stored.trick_count_players, len(trick_counts), player_count, "trick_count_players"
+        )
+        for ref, count in zip(trick_refs, trick_counts):
+            tricks_by_ref[ref] = int(count)
+    elif stored.trick_count_players:
+        raise ValueError("trick_count_players size does not match 0 entries")
+
+    scores_by_ref: list[tuple[int, int, int, int] | None] = [None] * (player_count + 1)
+    raw_scores = stored.scores
+    if raw_scores:
+        if len(raw_scores) % 4 != 0:
+            raise ValueError(f"scores count {len(raw_scores)} is not a multiple of 4")
+        score_refs = prefdata._decode_map_player_refs(
+            stored.score_players, len(raw_scores) >> 2, player_count, "score_players"
+        )
+        for index, ref in enumerate(score_refs):
+            base = index << 2
+            scores_by_ref[ref] = (
+                int(raw_scores[base]),
+                int(raw_scores[base + 1]),
+                int(raw_scores[base + 2]),
+                int(raw_scores[base + 3]),
+            )
+    elif stored.score_players:
+        raise ValueError("score_players size does not match 0 entries")
+
+    any_in_hands = False
+    all_passed = True
+    for ref in range(1, player_count + 1):
+        if hands_by_ref[ref] is not None:
+            any_in_hands = True
+            dec_id = decisions_by_ref[ref]
+            eff = dec_id if dec_id >= 0 else (contract_id if ref == declarer_ref else 0)
+            if not _CHOICE_IS_PASS[eff]:
+                all_passed = False
+                break
+    if not any_in_hands:
+        all_passed = False
+
+    card_hcp = _CARD_ID_HCP
+    card_cp = _CARD_ID_CP
+    player_summaries: dict[str, _PlayerDealSummary] = {}
+    for ref in range(1, player_count + 1):
+        hand_bytes = hands_by_ref[ref]
+        sc = scores_by_ref[ref]
+        if hand_bytes is None and sc is None:
+            continue
+        in_hands = hand_bytes is not None
+        has_hand = bool(hand_bytes)
+        has_score = sc is not None
+        pool, dump, whists, mmr = sc if sc is not None else (0, 0, 0, 0)
+        dec_id = decisions_by_ref[ref]
+        eff = dec_id if dec_id >= 0 else (contract_id if ref == declarer_ref else 0)
+        has_decision = eff != 0
+        raw_decision = choices[eff]
+        is_pass = has_decision and _CHOICE_IS_PASS[eff]
+        is_whist = has_decision and _CHOICE_IS_WHIST[eff]
+
+        hcp = 0
+        card_points = 0
+        has_akq = False
+        has_akqj = False
+        has_aces3 = False
+        if hand_bytes:
+            mask = 0
+            aces = 0
+            for c in hand_bytes:
+                mask |= 1 << c
+                hcp += card_hcp[c]
+                card_points += card_cp[c]
+                if (c & 7) == 7:
+                    aces += 1
+            has_akq = bool(
+                (mask & 0xE0) == 0xE0
+                or (mask & 0xE000) == 0xE000
+                or (mask & 0xE00000) == 0xE00000
+                or (mask & 0xE0000000) == 0xE0000000
+            )
+            has_akqj = bool(
+                (mask & 0xF0) == 0xF0
+                or (mask & 0xF000) == 0xF000
+                or (mask & 0xF00000) == 0xF00000
+                or (mask & 0xF0000000) == 0xF0000000
+            )
+            has_aces3 = aces >= 3
+
+        player_summaries[player_table[ref]] = _PlayerDealSummary(
+            in_hands=in_hands,
+            has_hand=has_hand,
+            has_score=has_score,
+            pool=pool,
+            dump=dump,
+            whists=whists,
+            mmr=mmr,
+            tricks=tricks_by_ref[ref],
+            raw_decision=raw_decision,
+            has_decision=has_decision,
+            is_pass=is_pass,
+            is_whist=is_whist,
+            hcp=hcp,
+            card_points=card_points,
+            has_akq=has_akq,
+            has_akqj=has_akqj,
+            has_aces3=has_aces3,
+            cards=hand_bytes if hand_bytes is not None else b"",
+        )
+
+    return _DealSummary(
+        deal_id=deal_id,
+        declarer_id=player_table[declarer_ref],
+        contract=choices[contract_id],
+        contract_level=_CHOICE_LEVEL[contract_id],
+        is_miser=_CHOICE_IS_MISER[contract_id],
+        all_passed=all_passed,
+        talon_hcp=talon_hcp,
+        talon=talon,
+        discarded=discarded,
+        players=player_summaries,
+    )
+
+
+class _Cat:
+    __slots__ = ("count", "positive", "negative", "mmr_sum", "positive_mmr", "negative_abs_mmr")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.positive = 0
+        self.negative = 0
+        self.mmr_sum = 0
+        self.positive_mmr = 0
+        self.negative_abs_mmr = 0
+
+    def add(self, mmr: int) -> None:
+        self.count += 1
+        self.mmr_sum += mmr
+        if mmr > 0:
+            self.positive += 1
+            self.positive_mmr += mmr
+        elif mmr < 0:
+            self.negative += 1
+            self.negative_abs_mmr += -mmr
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "count": self.count,
+            "positive": self.positive,
+            "negative": self.negative,
+            "mmrSum": self.mmr_sum,
+            "positiveMmr": self.positive_mmr,
+            "negativeAbsMmr": self.negative_abs_mmr,
+        }
+
+
+class _HandStatsAccumulator:
+    __slots__ = (
+        "hands_count",
+        "deals_count",
+        "decisive_hands_count",
+        "deals_positive",
+        "deals_negative",
+        "deals_mmr_sum",
+        "hcp_total",
+        "card_points_total",
+        "declarer_talon_hcp_total",
+        "decision_samples",
+        "declarer",
+        "miser",
+        "pass_cat",
+        "whist",
+        "passing",
+        "passing_zero",
+        "akq",
+        "akqj",
+        "aces3",
+        "declared_by_level",
+        "declared_cat_by_level",
+    )
+
+    def __init__(self) -> None:
+        self.hands_count = 0
+        self.deals_count = 0
+        self.decisive_hands_count = 0
+        self.deals_positive = 0
+        self.deals_negative = 0
+        self.deals_mmr_sum = 0
+        self.hcp_total = 0
+        self.card_points_total = 0
+        self.declarer_talon_hcp_total = 0
+        self.decision_samples = 0
+        self.declarer = _Cat()
+        self.miser = _Cat()
+        self.pass_cat = _Cat()
+        self.whist = _Cat()
+        self.passing = _Cat()
+        self.passing_zero = _Cat()
+        self.akq = _Cat()
+        self.akqj = _Cat()
+        self.aces3 = _Cat()
+        self.declared_by_level = {6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
+        self.declared_cat_by_level = {level: _Cat() for level in (6, 7, 8, 9, 10)}
+
+    def add(self, player_id: str, summary: _DealSummary) -> None:
+        p = summary.players.get(player_id)
+        if p is None or (not p.has_hand and not p.has_score):
+            return
+        self.deals_count += 1
+        mmr = p.mmr
+        self.deals_mmr_sum += mmr
+        if mmr > 0:
+            self.deals_positive += 1
+        elif mmr < 0:
+            self.deals_negative += 1
+        if not p.has_hand:
+            return
+        self.hands_count += 1
+        if mmr != 0:
+            self.decisive_hands_count += 1
+        if summary.declarer_id == player_id:
+            self.declarer.add(mmr)
+            if summary.is_miser:
+                self.miser.add(mmr)
+            self.declarer_talon_hcp_total += summary.talon_hcp
+            level = summary.contract_level
+            if 6 <= level <= 10:
+                self.declared_by_level[level] += 1
+                self.declared_cat_by_level[level].add(mmr)
+        if p.has_decision:
+            self.decision_samples += 1
+            if p.is_pass:
+                self.pass_cat.add(mmr)
+            if p.is_whist:
+                self.whist.add(mmr)
+        if summary.all_passed:
+            self.passing.add(mmr)
+            if p.tricks == 0:
+                self.passing_zero.add(mmr)
+        self.hcp_total += p.hcp
+        self.card_points_total += p.card_points
+        if p.has_akq:
+            self.akq.add(mmr)
+        if p.has_akqj:
+            self.akqj.add(mmr)
+        if p.has_aces3:
+            self.aces3.add(mmr)
+
+    def finish(self) -> dict[str, Any]:
+        h = self.hands_count
+        return {
+            "handsCount": h,
+            "dealsCount": self.deals_count,
+            "decisiveHandsCount": self.decisive_hands_count,
+            "dealsPositive": self.deals_positive,
+            "dealsNegative": self.deals_negative,
+            "dealsMmrSum": self.deals_mmr_sum,
+            "avgHcp": (self.hcp_total / h) if h else 0,
+            "avgCardPoints": (self.card_points_total / h) if h else 0,
+            "avgDeclarerTalonHcp": (self.declarer_talon_hcp_total / self.declarer.count) if self.declarer.count else 0,
+            "suitedAKQRate": ((self.akq.count * 100.0) / h) if h else 0,
+            "suitedAKQJRate": ((self.akqj.count * 100.0) / h) if h else 0,
+            "threePlusAcesRate": ((self.aces3.count * 100.0) / h) if h else 0,
+            "suitedAKQPct": _percent_text(self.akq.count, h),
+            "suitedAKQJPct": _percent_text(self.akqj.count, h),
+            "threePlusAcesPct": _percent_text(self.aces3.count, h),
+            "suitedAKQCategory": self.akq.to_dict(),
+            "suitedAKQJCategory": self.akqj.to_dict(),
+            "threePlusAcesCategory": self.aces3.to_dict(),
+            "declarerPct": _percent_text(self.declarer.count, h),
+            "declarerMadePct": _profitability_rate_text(self.declarer.positive_mmr, self.declarer.negative_abs_mmr),
+            "declarerCategory": self.declarer.to_dict(),
+            "miserCount": self.miser.count,
+            "miserPct": _percent_text(self.miser.count, h),
+            "miserMadePct": _profitability_rate_text(self.miser.positive_mmr, self.miser.negative_abs_mmr),
+            "miserCategory": self.miser.to_dict(),
+            "passRatePct": _percent_text(self.pass_cat.count, self.decision_samples),
+            "passMadePct": _profitability_rate_text(self.pass_cat.positive_mmr, self.pass_cat.negative_abs_mmr),
+            "passCategory": self.pass_cat.to_dict(),
+            "passingRatePct": _percent_text(self.passing.count, h),
+            "passingMadePct": _profitability_rate_text(self.passing.positive_mmr, self.passing.negative_abs_mmr),
+            "passingCategory": self.passing.to_dict(),
+            "whistRatePct": _percent_text(self.whist.count, self.decision_samples),
+            "whistMadePct": _profitability_rate_text(self.whist.positive_mmr, self.whist.negative_abs_mmr),
+            "whistCategory": self.whist.to_dict(),
+            "declared6Count": self.declared_by_level[6],
+            "declared7Count": self.declared_by_level[7],
+            "declared8Count": self.declared_by_level[8],
+            "declared9Count": self.declared_by_level[9],
+            "declared10Count": self.declared_by_level[10],
+            "declared6Pct": _percent_text(self.declared_by_level[6], h),
+            "declared7Pct": _percent_text(self.declared_by_level[7], h),
+            "declared8Pct": _percent_text(self.declared_by_level[8], h),
+            "declared9Pct": _percent_text(self.declared_by_level[9], h),
+            "declared10Pct": _percent_text(self.declared_by_level[10], h),
+            "declared6MadePct": _profitability_rate_text(
+                self.declared_cat_by_level[6].positive_mmr, self.declared_cat_by_level[6].negative_abs_mmr
+            ),
+            "declared7MadePct": _profitability_rate_text(
+                self.declared_cat_by_level[7].positive_mmr, self.declared_cat_by_level[7].negative_abs_mmr
+            ),
+            "declared8MadePct": _profitability_rate_text(
+                self.declared_cat_by_level[8].positive_mmr, self.declared_cat_by_level[8].negative_abs_mmr
+            ),
+            "declared9MadePct": _profitability_rate_text(
+                self.declared_cat_by_level[9].positive_mmr, self.declared_cat_by_level[9].negative_abs_mmr
+            ),
+            "declared10MadePct": _profitability_rate_text(
+                self.declared_cat_by_level[10].positive_mmr, self.declared_cat_by_level[10].negative_abs_mmr
+            ),
+            "declared6Category": self.declared_cat_by_level[6].to_dict(),
+            "declared7Category": self.declared_cat_by_level[7].to_dict(),
+            "declared8Category": self.declared_cat_by_level[8].to_dict(),
+            "declared9Category": self.declared_cat_by_level[9].to_dict(),
+            "declared10Category": self.declared_cat_by_level[10].to_dict(),
+            "passingZeroTricksCount": self.passing_zero.count,
+            "passingZeroTricksPct": _percent_text(self.passing_zero.count, self.passing.count),
+            "passingZeroCategory": self.passing_zero.to_dict(),
+        }
+
+
+def _matches_filter(filter_name: str, player_id: str, p: _PlayerDealSummary, summary: _DealSummary) -> bool:
+    if filter_name == "hands":
+        return True
+    if filter_name == "akq":
+        return p.has_akq
+    if filter_name == "akqj":
+        return p.has_akqj
+    if filter_name == "aces3":
+        return p.has_aces3
+    if filter_name == "miser":
+        return summary.declarer_id == player_id and summary.is_miser
+    if filter_name == "declarer":
+        return summary.declarer_id == player_id
+    if filter_name == "pass":
+        return p.is_pass
+    if filter_name == "passing":
+        return summary.all_passed
+    if filter_name == "passingZero":
+        return summary.all_passed and p.tricks == 0
+    if filter_name == "whist":
+        return p.is_whist
+    return False
+
 
 def _parse_scope(query: str) -> tuple[bool, str]:
     """Returns (ok, scope): 'all' (the default) or 'friends'."""
@@ -265,13 +974,14 @@ class Database(prefdata.DataView):
             f"WHERE g.player_id = ? AND {prefdata.PRACTICE_GAME} ORDER BY g.game_id DESC",
             (viewer_id,),
         )
-        version = self.version()
+        is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
         seasons = self.seasons()
         result: dict[str, list[dict[str, Any]]] = {}
         for game_id, timestamp, duration, data in rows:
-            deal = prefdata.deal_from_row(PREF_PB2, version, data)
+            summary = _summarize_deal_blob(is_compact, data)
             for bot_id in BOT_NAMES:
-                if bot_id not in deal.scores:
+                p = summary.players.get(bot_id)
+                if p is None or not p.has_score:
                     continue
                 games = result.setdefault(bot_id, [])
                 if not games or games[-1]["id"] != game_id:
@@ -280,10 +990,314 @@ class Database(prefdata.DataView):
                         "game_type": "PRACTICE_GAME", "timestamp": timestamp, "duration": duration,
                         "pool": 0, "dump": 0, "whists": 0, "mmr": 0,
                     })
-                score = deal.scores[bot_id]
-                for field in ("pool", "dump", "whists", "mmr"):
-                    games[-1][field] += getattr(score, field)
+                entry = games[-1]
+                entry["pool"] += p.pool
+                entry["dump"] += p.dump
+                entry["whists"] += p.whists
+                entry["mmr"] += p.mmr
         return result
+
+    def _iter_bot_game_summaries(
+        self, viewer_id: str, bot_id: str
+    ) -> Iterable[tuple[int, list[_DealSummary]]]:
+        """Yield (game_id, summaries) in descending game_id order for viewer's practice games scored by `bot_id`."""
+        rows = self.db.execute(
+            "SELECT g.game_id, d.data FROM user_games g "
+            "JOIN deals d ON d.game_id = g.game_id "
+            f"WHERE g.player_id = ? AND {prefdata.PRACTICE_GAME} ORDER BY g.game_id DESC",
+            (viewer_id,),
+        )
+        is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
+        current_game_id: int | None = None
+        current_deals: list[_DealSummary] = []
+        has_bot_score = False
+        for game_id, data in rows:
+            if current_game_id is not None and game_id != current_game_id:
+                if has_bot_score:
+                    yield current_game_id, current_deals
+                current_deals = []
+                has_bot_score = False
+            current_game_id = game_id
+            summary = _summarize_deal_blob(is_compact, data)
+            current_deals.append(summary)
+            p = summary.players.get(bot_id)
+            if p is not None and p.has_score:
+                has_bot_score = True
+        if current_game_id is not None and has_bot_score:
+            yield current_game_id, current_deals
+
+    def user_hand_stats(
+        self,
+        player_id: str,
+        season_id: int | None,
+        practice: bool,
+        viewer_id: str,
+        opponent_visible_ids: set[str] | None,
+    ) -> dict[str, Any]:
+        accum = _HandStatsAccumulator()
+        if practice and player_id in BOT_NAMES:
+            games_count = 0
+            latest_game_id = 0
+            for game_id, summaries in self._iter_bot_game_summaries(viewer_id, player_id):
+                if games_count == 0:
+                    latest_game_id = game_id
+                games_count += 1
+                for summary in summaries:
+                    accum.add(player_id, summary)
+            return {
+                "games_count": games_count,
+                "latest_game_id": latest_game_id,
+                "stats": accum.finish(),
+                "opponents": {},
+            }
+
+        is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
+        first_game, last_game = self.games_of(season_id)
+        games_count, latest_game_id = self.db.execute(
+            "SELECT count(*), coalesce(max(game_id), 0) FROM user_games "
+            f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {_game_kind(practice)}",
+            (player_id, first_game, last_game),
+        ).fetchone()
+        if not games_count:
+            return {
+                "games_count": 0,
+                "latest_game_id": 0,
+                "stats": accum.finish(),
+                "opponents": {},
+            }
+
+        rows = self.db.execute(
+            "SELECT d.data FROM user_games g JOIN deals d ON d.game_id = g.game_id "
+            f"WHERE g.player_id = ? AND g.game_id >= ? AND g.game_id < ? AND g.{_game_kind(practice)}",
+            (player_id, first_game, last_game),
+        )
+        opp_accums: dict[str, _HandStatsAccumulator] = {}
+        opp_seen_in_hands: set[str] = set()
+        for (data,) in rows:
+            summary = _summarize_deal_blob(is_compact, data)
+            accum.add(player_id, summary)
+            if opponent_visible_ids is not None:
+                for opp_id, p in summary.players.items():
+                    if opp_id != player_id and opp_id in opponent_visible_ids:
+                        if p.in_hands:
+                            opp_seen_in_hands.add(opp_id)
+                        opp_acc = opp_accums.get(opp_id)
+                        if opp_acc is None:
+                            opp_acc = _HandStatsAccumulator()
+                            opp_accums[opp_id] = opp_acc
+                        opp_acc.add(opp_id, summary)
+
+        opponents: dict[str, dict[str, Any]] = {}
+        if opp_seen_in_hands:
+            opp_ids = sorted(opp_seen_in_hands)
+            opp_names = self.user_names(opp_ids)
+            totals_by_opp: dict[str, dict[str, Any]] = {}
+            for offset in range(0, len(opp_ids), _SQL_ID_CHUNK_SIZE):
+                chunk = opp_ids[offset : offset + _SQL_ID_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(chunk))
+                for (
+                    opp_id,
+                    o_games,
+                    o_mmr,
+                    o_pos_mmr,
+                    o_neg_abs_mmr,
+                    o_pool,
+                    o_dump,
+                    o_whists,
+                    o_dur,
+                ) in self.db.execute(
+                    "SELECT player_id, count(*), coalesce(sum(mmr), 0), "
+                    "coalesce(sum(CASE WHEN mmr > 0 THEN mmr ELSE 0 END), 0), "
+                    "coalesce(sum(CASE WHEN mmr < 0 THEN -mmr ELSE 0 END), 0), "
+                    "coalesce(sum(pool), 0), coalesce(sum(dump), 0), "
+                    "coalesce(sum(whists), 0), coalesce(sum(duration), 0) "
+                    f"FROM user_games WHERE player_id IN ({placeholders}) "
+                    f"AND game_id >= ? AND game_id < ? AND {prefdata.RANKED_GAME} GROUP BY player_id",
+                    (*chunk, first_game, last_game),
+                ):
+                    totals_by_opp[opp_id] = _build_game_totals(
+                        o_games, o_mmr, o_pos_mmr, o_neg_abs_mmr, o_pool, o_dump, o_whists, o_dur
+                    )
+            empty_totals = _build_game_totals(0, 0, 0, 0, 0, 0, 0, 0)
+            for opp_id in opp_ids:
+                opponents[opp_id] = {
+                    "player_name": opp_names.get(opp_id, opp_id),
+                    "stats": opp_accums[opp_id].finish(),
+                    "gameTotals": totals_by_opp.get(opp_id, empty_totals),
+                }
+
+        return {
+            "games_count": games_count,
+            "latest_game_id": latest_game_id,
+            "stats": accum.finish(),
+            "opponents": opponents,
+        }
+
+    def user_filtered_deals(
+        self,
+        player_id: str,
+        season_id: int | None,
+        practice: bool,
+        viewer_id: str,
+        filter_name: str,
+    ) -> list[dict[str, Any]]:
+        matched: list[tuple[int, _DealSummary, _PlayerDealSummary]] = []
+        if practice and player_id in BOT_NAMES:
+            bot_game_ids: list[int] = []
+            for game_id, summaries in self._iter_bot_game_summaries(viewer_id, player_id):
+                bot_game_ids.append(game_id)
+                for summary in summaries:
+                    p = summary.players.get(player_id)
+                    if p is not None and p.has_hand and _matches_filter(filter_name, player_id, p, summary):
+                        matched.append((game_id, summary, p))
+            total = len(bot_game_ids)
+            display_id_by_game = {gid: total - idx for idx, gid in enumerate(bot_game_ids)}
+        else:
+            is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
+            first_game, last_game = self.games_of(season_id)
+            game_ids = [
+                gid
+                for (gid,) in self.db.execute(
+                    "SELECT game_id FROM user_games "
+                    f"WHERE player_id = ? AND game_id >= ? AND game_id < ? AND {_game_kind(practice)} "
+                    "ORDER BY game_id DESC",
+                    (player_id, first_game, last_game),
+                )
+            ]
+            total = len(game_ids)
+            display_id_by_game = {gid: total - idx for idx, gid in enumerate(game_ids)}
+            if game_ids:
+                rows = self.db.execute(
+                    "SELECT g.game_id, d.data FROM user_games g JOIN deals d ON d.game_id = g.game_id "
+                    f"WHERE g.player_id = ? AND g.game_id >= ? AND g.game_id < ? AND g.{_game_kind(practice)}",
+                    (player_id, first_game, last_game),
+                )
+                for game_id, data in rows:
+                    summary = _summarize_deal_blob(is_compact, data)
+                    p = summary.players.get(player_id)
+                    if p is not None and p.has_hand and _matches_filter(filter_name, player_id, p, summary):
+                        matched.append((game_id, summary, p))
+
+        if not matched:
+            return []
+
+        declarer_ids = {summary.declarer_id for _, summary, _ in matched if summary.declarer_id}
+        names = self.user_names(declarer_ids) if declarer_ids else {}
+        matched.sort(key=lambda item: (-item[0], -item[1].deal_id))
+        result: list[dict[str, Any]] = []
+        for game_id, summary, p in matched:
+            declarer_id = summary.declarer_id
+            declarer_name = names.get(declarer_id, BOT_NAMES.get(declarer_id, declarer_id)) or "-"
+            decision_text = p.raw_decision.strip()
+            result.append({
+                "gameId": game_id,
+                "gameDisplayId": display_id_by_game.get(game_id, game_id),
+                "dealId": summary.deal_id,
+                "contract": summary.contract,
+                "declarerId": declarer_id,
+                "declarerName": declarer_name,
+                "decision": _normalize_contract(p.raw_decision),
+                "decisionText": decision_text,
+                "decisionKey": decision_text.lower(),
+                "tricks": p.tricks,
+                "dump": p.dump,
+                "pool": p.pool,
+                "whists": p.whists,
+                "dpw": f"{p.dump}/{p.pool}/{p.whists}",
+                "mmr": p.mmr,
+                "cards": _cards_to_sorted_names(p.cards),
+                "talon": _cards_to_sorted_names(summary.talon),
+                "discardedCards": _cards_to_sorted_names(summary.discarded),
+            })
+        return result
+
+    def overview_stats(
+        self,
+        listed_visible: frozenset[str] | None,
+        season_id: int | None,
+        practice: bool,
+        viewer_id: str,
+    ) -> dict[str, Any]:
+        is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
+        first_game, last_game = self.games_of(season_id)
+        if listed_visible is None:
+            names = {
+                pid: name for pid, name in self.all_user_names().items() if pid not in EXCLUDED_PLAYER_IDS
+            }
+        else:
+            names = self.user_names(pid for pid in listed_visible if pid not in EXCLUDED_PLAYER_IDS)
+
+        # Accumulators: [games, mmr, pos_mmr, neg_abs_mmr, pool, dump, whists, duration]
+        raw_totals: dict[str, list[int]] = {pid: [0, 0, 0, 0, 0, 0, 0, 0] for pid in names}
+        game_to_players: dict[int, list[str]] = {}
+
+        def note_game(pid: str, gid: int, mmr: int, pool: int, dump: int, whists: int, duration: int) -> None:
+            t = raw_totals[pid]
+            t[0] += 1
+            t[1] += mmr
+            if mmr > 0:
+                t[2] += mmr
+            elif mmr < 0:
+                t[3] += -mmr
+            t[4] += pool
+            t[5] += dump
+            t[6] += whists
+            t[7] += duration
+            owners = game_to_players.get(gid)
+            if owners is None:
+                game_to_players[gid] = [pid]
+            else:
+                owners.append(pid)
+
+        if listed_visible is None:
+            for pid, gid, mmr, pool, dump, whists, duration in self.db.execute(
+                "SELECT player_id, game_id, mmr, pool, dump, whists, duration FROM user_games "
+                f"WHERE game_id >= ? AND game_id < ? AND {_game_kind(practice)}",
+                (first_game, last_game),
+            ):
+                if pid in raw_totals:
+                    note_game(pid, gid, mmr, pool, dump, whists, duration)
+        elif names:
+            human_ids = sorted(names)
+            for offset in range(0, len(human_ids), _SQL_ID_CHUNK_SIZE):
+                chunk = human_ids[offset : offset + _SQL_ID_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(chunk))
+                for pid, gid, mmr, pool, dump, whists, duration in self.db.execute(
+                    f"SELECT player_id, game_id, mmr, pool, dump, whists, duration FROM user_games "
+                    f"WHERE player_id IN ({placeholders}) AND game_id >= ? AND game_id < ? "
+                    f"AND {_game_kind(practice)}",
+                    (*chunk, first_game, last_game),
+                ):
+                    note_game(pid, gid, mmr, pool, dump, whists, duration)
+
+        if practice:
+            for bot_id, games in self.bot_games(viewer_id).items():
+                raw_totals[bot_id] = [0, 0, 0, 0, 0, 0, 0, 0]
+                for g in games:
+                    note_game(bot_id, g["id"], g["mmr"], g["pool"], g["dump"], g["whists"], g["duration"])
+
+        accums = {pid: _HandStatsAccumulator() for pid in raw_totals}
+        game_ids = list(game_to_players.keys())
+        for offset in range(0, len(game_ids), _SQL_ID_CHUNK_SIZE):
+            chunk = game_ids[offset : offset + _SQL_ID_CHUNK_SIZE]
+            placeholders = ", ".join("?" * len(chunk))
+            for gid, data in self.db.execute(
+                f"SELECT game_id, data FROM deals WHERE game_id IN ({placeholders})",
+                chunk,
+            ):
+                summary = _summarize_deal_blob(is_compact, data)
+                for pid in game_to_players[gid]:
+                    accums[pid].add(pid, summary)
+
+        return {
+            "by_user": {
+                pid: {
+                    "totals": _build_game_totals(*raw_totals[pid]),
+                    "stats": accums[pid].finish(),
+                }
+                for pid in raw_totals
+            }
+        }
 
     def user_totals(self, player_id: str, season_id: int | None, practice: bool = False) -> tuple[int, int]:
         """How many games the player has in the season, and the MMR they made in them; the practice games, which are
@@ -462,7 +1476,8 @@ def make_handler(store: DataStore):
             viewer_id, visible, has_subscription = auth
             is_admin = visible is None
             listed_visible = visible
-            if path in ("/api/me", "/api/users"):
+            is_stats_path = path.startswith("/api/users/") and path.endswith("/stats")
+            if path in ("/api/me", "/api/users", "/api/overview") or is_stats_path:
                 scope_ok, scope = _parse_scope(query)
                 if not scope_ok:
                     _json_response(self, {"error": "Unknown scope"}, status=400)
@@ -535,6 +1550,57 @@ def make_handler(store: DataStore):
                     )
                 users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
                 _json_response(self, users)
+                return
+
+            if path == "/api/overview":
+                _json_response(self, database.overview_stats(listed_visible, season_id, is_practice, viewer_id))
+                return
+
+            if is_stats_path:
+                player_id = path[len("/api/users/") : -len("/stats")].strip("/")
+                if is_practice and player_id in BOT_NAMES:
+                    _json_response(
+                        self, database.user_hand_stats(player_id, season_id, is_practice, viewer_id, None)
+                    )
+                    return
+                if visible is not None and player_id not in visible:
+                    _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
+                    return
+                if player_id in EXCLUDED_PLAYER_IDS or not database.user_names([player_id]):
+                    _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
+                    return
+                if has_subscription and not is_practice:
+                    opponent_visible: set[str] | None = (
+                        set(database.all_user_names()) if listed_visible is None else set(listed_visible)
+                    ) - EXCLUDED_PLAYER_IDS
+                else:
+                    opponent_visible = None
+                _json_response(
+                    self,
+                    database.user_hand_stats(player_id, season_id, is_practice, viewer_id, opponent_visible),
+                )
+                return
+
+            if path.startswith("/api/users/") and path.endswith("/deals"):
+                filter_name = parse_qs(query).get("filter", [""])[0].strip()
+                if filter_name not in VALID_HAND_FILTERS:
+                    _json_response(self, {"error": "Unknown filter"}, status=400)
+                    return
+                player_id = path[len("/api/users/") : -len("/deals")].strip("/")
+                if is_practice and player_id in BOT_NAMES:
+                    _json_response(
+                        self, database.user_filtered_deals(player_id, season_id, is_practice, viewer_id, filter_name)
+                    )
+                    return
+                if visible is not None and player_id not in visible:
+                    _json_response(self, {"error": "Only friends can see each other's stats"}, status=403)
+                    return
+                if player_id in EXCLUDED_PLAYER_IDS or not database.user_names([player_id]):
+                    _json_response(self, {"error": f"Unknown user: {player_id}"}, status=404)
+                    return
+                _json_response(
+                    self, database.user_filtered_deals(player_id, season_id, is_practice, viewer_id, filter_name)
+                )
                 return
 
             if path.startswith("/api/users/") and path.endswith("/games"):

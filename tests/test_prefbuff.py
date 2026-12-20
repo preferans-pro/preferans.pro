@@ -1502,3 +1502,460 @@ function makeHarness({ initialState = {}, storage = {}, apiImpl } = {}) {
 """
     result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_hand_stats_deals_and_overview_api(prefbuff):
+    """Verify /stats, /deals, and /overview accuracy, auth, bot isolation, legacy deals, and live cache freshness."""
+    alice, bob, carol = prefbuff.ids
+
+    def make_deal(
+        deal_id,
+        declarer_id,
+        contract,
+        hands,
+        decisions,
+        tricks,
+        scores,
+        talon=(),
+        discarded=(),
+        force_legacy=False,
+    ):
+        d = pref_pb2.Deal()
+        d.id = deal_id
+        if declarer_id is not None:
+            d.declarer_id = declarer_id
+        if contract is not None:
+            d.contract = contract
+        d.talon.extend(talon)
+        d.discarded_cards.extend(discarded)
+        for pid, cards in hands.items():
+            d.hands[pid].cards.extend(cards)
+        for pid, choice in decisions.items():
+            d.decisions[pid] = choice
+        for pid, tr in tricks.items():
+            d.tricks[pid] = tr
+        for pid, (pool, dump, whists, mmr) in scores.items():
+            sc = d.scores[pid]
+            sc.pool, sc.dump, sc.whists, sc.mmr = pool, dump, whists, mmr
+        if force_legacy:
+            stored = pref_pb2.StoredDeal()
+            stored.legacy = d.SerializeToString(deterministic=True)
+            return stored.SerializeToString(deterministic=True)
+        return prefdata.deal_to_row(pref_pb2, d)
+
+    # Clear fixture deals/games so we can assert exact stats across all 10 filters and edge cases.
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('DELETE FROM user_games')
+        conn.execute('DELETE FROM games')
+        conn.execute('DELETE FROM deals')
+
+        # Ranked game 10: Alice, Bob, Carol + dealer sitting out (4-player game)
+        # Deal 1: Alice declares 6♠ with AKQJ of spades (AKQ + AKQJ) + 2 other aces (3 aces total)
+        d1 = make_deal(
+            1, alice, '6♠',
+            hands={
+                alice: ['ace_of_spades', 'king_of_spades', 'queen_of_spades', 'jack_of_spades',
+                        'ace_of_hearts', 'ace_of_clubs', '7_of_diamonds', '8_of_diamonds',
+                        '9_of_diamonds', '10_of_diamonds'],
+                bob: ['10_of_spades', '9_of_spades', '8_of_spades', '7_of_spades',
+                      'king_of_hearts', 'queen_of_hearts', 'jack_of_hearts', '10_of_hearts',
+                      '9_of_hearts', '8_of_hearts'],
+                carol: [],  # sitting out (dealer)
+            },
+            decisions={alice: '6♠', bob: 'Whist'},
+            tricks={alice: 7, bob: 3},
+            scores={alice: (2, 0, 10, 12), bob: (0, 1, 2, -8), carol: (0, 0, 4, -4)},
+            talon=('ace_of_diamonds', '7_of_clubs'),
+            discarded=('7_of_diamonds', '8_of_diamonds'),
+        )
+        # Deal 2: All pass (bob takes 0 tricks, alice takes 4 tricks)
+        d2 = make_deal(
+            2, None, 'Pass',
+            hands={
+                alice: ['7_of_spades', '8_of_spades', '9_of_spades', '10_of_spades',
+                        '7_of_hearts', '8_of_hearts', '9_of_hearts', '10_of_hearts',
+                        '7_of_clubs', '8_of_clubs'],
+                bob: ['7_of_diamonds', '8_of_diamonds', '9_of_diamonds', '10_of_diamonds',
+                      'jack_of_clubs', 'queen_of_clubs', 'king_of_clubs', '9_of_clubs',
+                      '10_of_clubs', 'jack_of_spades'],
+            },
+            decisions={alice: 'Pass', bob: 'Pass'},
+            tricks={alice: 4, bob: 0},
+            scores={alice: (0, 4, 0, -6), bob: (2, 0, 0, 6)},
+            talon=('queen_of_spades', 'king_of_spades'),
+        )
+        # Deal 3: Legacy-wrapped Misère by Alice (explicitly stored via StoredDeal.legacy)
+        d3 = make_deal(
+            3, alice, 'Misère',
+            hands={
+                alice: ['7_of_spades', '8_of_spades', '7_of_hearts', '8_of_hearts',
+                        '7_of_clubs', '8_of_clubs', '7_of_diamonds', '8_of_diamonds',
+                        '9_of_diamonds', '9_of_clubs'],
+                bob: ['ace_of_spades', 'king_of_spades', 'queen_of_spades', 'jack_of_spades',
+                      'ace_of_hearts', 'king_of_hearts', 'queen_of_hearts', 'ace_of_clubs',
+                      'king_of_clubs', 'queen_of_clubs'],
+            },
+            decisions={alice: 'Misère', bob: 'Pass'},
+            tricks={alice: 0, bob: 10},
+            scores={alice: (10, 0, 0, 20), bob: (0, 0, 0, -20)},
+            talon=('10_of_spades', '9_of_spades'),
+            force_legacy=True,
+        )
+        # Deal 4: Alice declares 10♠ (check level 10 parsing & declarer fallback when decision absent)
+        d4 = make_deal(
+            4, alice, '10♠',
+            hands={
+                alice: ['ace_of_spades', 'king_of_spades', 'queen_of_spades', '10_of_spades',
+                        'ace_of_hearts', 'king_of_hearts', 'ace_of_diamonds', 'king_of_diamonds',
+                        'ace_of_clubs', 'king_of_clubs'],
+                bob: ['7_of_spades', '8_of_spades', '9_of_spades', '7_of_hearts',
+                      '8_of_hearts', '9_of_hearts', '7_of_diamonds', '8_of_diamonds',
+                      '7_of_clubs', '8_of_clubs'],
+            },
+            decisions={bob: 'Pass'},
+            tricks={alice: 10, bob: 0},
+            scores={alice: (10, 0, 0, 14), bob: (0, 0, 0, -14)},
+            talon=('jack_of_hearts', 'queen_of_hearts'),
+        )
+        conn.execute('INSERT INTO games VALUES (10)')
+        for did, blob in ((1, d1), (2, d2), (3, d3), (4, d4)):
+            conn.execute('INSERT INTO deals VALUES (10, ?, ?)', (did, blob))
+        # Voided game for Carol (Carol's row removed, Alice & Bob keep theirs)
+        conn.execute('INSERT INTO user_games VALUES (?, 10, 1, 1700000010, 1200, 22, 4, 10, 40)', (alice,))
+        conn.execute('INSERT INTO user_games VALUES (?, 10, 1, 1700000010, 1200, 2, 1, 2, -36)', (bob,))
+
+        # Practice game 20: Alice + Dealina (bot-1); Bob has no practice game.
+        p1 = make_deal(
+            1, 'bot-1', '7♥',
+            hands={
+                alice: ['7_of_spades', '8_of_spades', '9_of_spades', '7_of_hearts',
+                        '8_of_hearts', '9_of_hearts', '7_of_diamonds', '8_of_diamonds',
+                        '7_of_clubs', '8_of_clubs'],
+                'bot-1': ['ace_of_hearts', 'king_of_hearts', 'queen_of_hearts', 'jack_of_hearts',
+                          'ace_of_spades', 'ace_of_clubs', '10_of_hearts', '9_of_hearts',
+                          '8_of_clubs', '7_of_clubs'],
+            },
+            decisions={alice: 'Whist', 'bot-1': '7♥'},
+            tricks={alice: 3, 'bot-1': 7},
+            scores={alice: (0, 2, 4, -8), 'bot-1': (4, 0, 0, 8)},
+            talon=('ace_of_diamonds', 'king_of_diamonds'),
+        )
+        conn.execute('INSERT INTO games VALUES (20)')
+        conn.execute('INSERT INTO deals VALUES (20, 1, ?)', (p1,))
+        conn.execute('INSERT INTO user_games VALUES (?, 20, 2, 1700000020, 900, 0, 2, 4, -8)', (alice,))
+
+    # Auth and validation errors
+    assert prefbuff(f'api/users/{alice}/stats')[0] == 401
+    assert prefbuff(f'api/users/{alice}/deals?filter=hands')[0] == 401
+    assert prefbuff('api/overview')[0] == 401
+    assert prefbuff(f'api/users/{carol}/stats', as_player=alice)[0] == 403
+    assert prefbuff(f'api/users/{carol}/deals?filter=hands', as_player=alice)[0] == 403
+    assert prefbuff(f'api/users/{alice}/deals?filter=bogus', as_player=alice)[0] == 400
+    assert prefbuff(f'api/users/{alice}/stats?scope=bogus', as_player=alice)[0] == 400
+    assert prefbuff('api/overview?scope=bogus', as_player=alice)[0] == 400
+    assert prefbuff(f'api/users/{alice}/stats?season=99', as_player=alice)[0] == 400
+
+    # Alice has subscription -> opponents includes Bob (friend) and excludes Carol (not friend)
+    status, body = prefbuff(f'api/users/{alice}/stats', as_player=alice)
+    assert status == 200
+    payload = json.loads(body)
+    assert payload['games_count'] == 1 and payload['latest_game_id'] == 10
+    s = payload['stats']
+    assert s['handsCount'] == 4 and s['dealsCount'] == 4
+    assert s['dealsPositive'] == 3 and s['dealsNegative'] == 1 and s['dealsMmrSum'] == 40
+    assert s['declarerCategory']['count'] == 3 and s['miserCount'] == 1
+    assert s['declared6Count'] == 1 and s['declared10Count'] == 1
+    assert s['suitedAKQCategory']['count'] == 2 and s['suitedAKQJCategory']['count'] == 1
+    assert s['threePlusAcesCategory']['count'] == 2
+    assert s['passingCategory']['count'] == 1 and s['passingZeroTricksCount'] == 0
+    assert s['passCategory']['count'] == 1
+    assert s['avgDeclarerTalonHcp'] == pytest.approx((4 + 0 + 3) / 3)
+    assert set(payload['opponents'].keys()) == {bob}
+    assert payload['opponents'][bob]['player_name'] == 'Bob'
+    assert payload['opponents'][bob]['gameTotals']['totalMmr'] == -36
+
+    # Bob has NO subscription -> opponents is empty
+    status, body = prefbuff(f'api/users/{bob}/stats', as_player=bob)
+    assert status == 200
+    bob_payload = json.loads(body)
+    assert bob_payload['opponents'] == {}
+    assert bob_payload['stats']['whistCategory']['count'] == 1
+    assert bob_payload['stats']['passingZeroTricksCount'] == 1
+    assert bob_payload['stats']['passingZeroTricksPct'] == '100.0%'
+    assert bob_payload['stats']['suitedAKQCategory']['count'] == 1
+    assert bob_payload['stats']['suitedAKQJCategory']['count'] == 1
+
+    # Grant admin to Bob & check Carol's voided game is excluded from Carol's Overview entry
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE users SET admin = 1 WHERE player_id = ?', (bob,))
+    assert prefbuff(f'api/users/{carol}/stats', as_player=bob)[0] == 200
+    overview = json.loads(prefbuff('api/overview', as_player=bob)[1])['by_user']
+    assert overview[alice]['totals']['totalGames'] == 1
+    assert overview[bob]['totals']['totalGames'] == 1
+    assert overview[carol]['totals']['totalGames'] == 0
+    assert overview[carol]['stats']['handsCount'] == 0
+    assert overview[carol]['stats']['dealsCount'] == 0
+
+    # scope=friends narrows Overview for admin
+    friends_overview = json.loads(prefbuff('api/overview?scope=friends', as_player=bob)[1])['by_user']
+    assert set(friends_overview.keys()) == {alice, bob}
+
+    # Unknown user returns 404 for admin
+    assert prefbuff('api/users/does-not-exist/stats', as_player=bob)[0] == 404
+    assert prefbuff('api/users/does-not-exist/deals?filter=hands', as_player=bob)[0] == 404
+
+    # All 10 filters on /deals
+    expected_counts = {
+        'hands': 4, 'akq': 2, 'akqj': 1, 'aces3': 2, 'miser': 1,
+        'declarer': 3, 'pass': 1, 'passing': 1, 'passingZero': 0, 'whist': 0,
+    }
+    for flt, count in expected_counts.items():
+        rows = json.loads(prefbuff(f'api/users/{alice}/deals?filter={flt}', as_player=alice)[1])
+        assert len(rows) == count, f'filter {flt}: expected {count}, got {len(rows)}'
+    akqj_row = json.loads(prefbuff(f'api/users/{alice}/deals?filter=akqj', as_player=alice)[1])[0]
+    assert akqj_row['gameId'] == 10 and akqj_row['gameDisplayId'] == 1 and akqj_row['dealId'] == 1
+    assert akqj_row['declarerName'] == 'Alice' and akqj_row['mmr'] == 12
+    assert 'ace_of_spades' in akqj_row['cards'] and 'ace_of_diamonds' in akqj_row['talon']
+    miser_row = json.loads(prefbuff(f'api/users/{alice}/deals?filter=miser', as_player=alice)[1])[0]
+    assert miser_row['dealId'] == 3 and miser_row['contract'] == 'Misère'
+    bob_p0 = json.loads(prefbuff(f'api/users/{bob}/deals?filter=passingZero', as_player=bob)[1])
+    assert len(bob_p0) == 1 and bob_p0[0]['dealId'] == 2
+
+    # Practice bot isolation: Alice sees Dealina (1 game), Bob does not.
+    alice_bot_stats = json.loads(prefbuff('api/users/bot-1/stats?season=practice', as_player=alice)[1])
+    assert alice_bot_stats['games_count'] == 1 and alice_bot_stats['stats']['handsCount'] == 1
+    assert alice_bot_stats['stats']['declared7Count'] == 1
+    assert alice_bot_stats['stats']['suitedAKQJCategory']['count'] == 1
+    alice_bot_deals = json.loads(prefbuff('api/users/bot-1/deals?season=practice&filter=declarer', as_player=alice)[1])
+    assert len(alice_bot_deals) == 1 and alice_bot_deals[0]['declarerName'] == 'Dealina'
+    bob_bot_stats = json.loads(prefbuff('api/users/bot-1/stats?season=practice', as_player=bob)[1])
+    assert bob_bot_stats['games_count'] == 0 and bob_bot_stats['stats']['handsCount'] == 0
+    assert json.loads(prefbuff('api/users/bot-1/deals?season=practice&filter=hands', as_player=bob)[1]) == []
+    # Bots are not accessible outside practice view.
+    assert prefbuff('api/users/bot-1/stats', as_player=bob)[0] == 404
+    assert prefbuff('api/users/bot-1/deals?filter=hands', as_player=bob)[0] == 404
+
+    # Overview in practice view includes bots for Alice only.
+    alice_p_ov = json.loads(prefbuff('api/overview?season=practice', as_player=alice)[1])['by_user']
+    assert alice_p_ov['bot-1']['totals']['totalMmr'] == 8 and alice_p_ov['bot-1']['stats']['handsCount'] == 1
+    bob_p_ov = json.loads(prefbuff('api/overview?season=practice', as_player=bob)[1])['by_user']
+    assert 'bot-1' not in bob_p_ov
+
+    # Content-addressed cache reflects modified deal blob immediately.
+    d4_updated = make_deal(
+        4, alice, '9♠',
+        hands={
+            alice: ['ace_of_spades', 'king_of_spades', 'queen_of_spades', '10_of_spades',
+                    'ace_of_hearts', 'king_of_hearts', 'ace_of_diamonds', 'king_of_diamonds',
+                    'ace_of_clubs', 'king_of_clubs'],
+            bob: ['7_of_spades', '8_of_spades', '9_of_spades', '7_of_hearts',
+                  '8_of_hearts', '9_of_hearts', '7_of_diamonds', '8_of_diamonds',
+                  '7_of_clubs', '8_of_clubs'],
+        },
+        decisions={bob: 'Pass'},
+        tricks={alice: 9, bob: 1},
+        scores={alice: (8, 0, 0, 14), bob: (0, 0, 0, -14)},
+        talon=('jack_of_hearts', 'queen_of_hearts'),
+    )
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE deals SET data = ? WHERE game_id = 10 AND deal_id = 4', (d4_updated,))
+    after = json.loads(prefbuff(f'api/users/{alice}/stats', as_player=alice)[1])['stats']
+    assert after['declared10Count'] == 0 and after['declared9Count'] == 1
+
+
+def test_hand_stats_and_overview_client_flow(project_dir):
+    """Frontend uses single-request /stats, /overview, and cached on-demand /deals with stale-response cancellation."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+assert(!html.includes('function computeHandStatsForPlayer('), 'dead computeHandStatsForPlayer should be removed');
+assert(!html.includes('function collectMatchesForPlayer('), 'dead collectMatchesForPlayer should be removed');
+
+function extractFn(name) {
+  const start = html.search(new RegExp(`(?:async )?function ${name}\\(`));
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const code = [
+  'const CURRENT_SEASON = "current";',
+  'const ALL_SEASONS = "all";',
+  'const PRACTICE = "practice";',
+  'const PLAYERS_SCOPE_ALL = "all";',
+  'const PLAYERS_SCOPE_FRIENDS = "friends";',
+  'let lastDataVersion = 7;',
+  extractFn('L'),
+  extractFn('isUnauthorized'),
+  extractFn('isPracticeView'),
+  extractFn('currentSeason'),
+  extractFn('selectedSeasonInfo'),
+  extractFn('seasonKey'),
+  extractFn('usersQuery'),
+  extractFn('visibleUsers'),
+  extractFn('resetHandStats'),
+  extractFn('profitabilityRateText'),
+  extractFn('formatCompactNumber'),
+  extractFn('formatDuration'),
+  extractFn('buildTotals'),
+  extractFn('emptyHandStats'),
+  extractFn('handStatsKeyFor'),
+  extractFn('handStatsKey'),
+  extractFn('loadHandStatsIfNeeded'),
+  extractFn('loadFilteredDealsIfNeeded'),
+  extractFn('toggleHandFilter'),
+  extractFn('comparisonKey'),
+  extractFn('loadComparisonIfNeeded'),
+  'return { resetHandStats, handStatsKey, loadHandStatsIfNeeded, loadFilteredDealsIfNeeded, toggleHandFilter, comparisonKey, loadComparisonIfNeeded };',
+].join('\n');
+
+const factory = new Function('state', 'api', 'renderMain', 'saveViewState', 'showSignedOut', code);
+
+function makeHarness(apiImpl, initialState = {}) {
+  const calls = { api: [], renderMain: 0, signedOut: 0, saved: 0 };
+  const state = {
+    users: [{ player_id: 'alice', player_name: 'Alice', games_count: 2 }, { player_id: 'bob', player_name: 'Bob', games_count: 0 }],
+    seasons: [{ id: 1, current: true }],
+    selectedSeason: 'current',
+    selectedUserId: 'alice',
+    selectedGameId: null,
+    selectedGameDisplayId: null,
+    games: [{ id: 12 }, { id: 10 }],
+    gameDetails: null,
+    gameDetailsMessage: '',
+    handStats: null,
+    handStatsCacheKey: '',
+    handStatsLoading: false,
+    handStatsLoadingKey: '',
+    handStatsRequestId: 0,
+    handStatsError: '',
+    handMatches: {},
+    handMatchesLoading: false,
+    handMatchesError: '',
+    handMatchesRequestId: 0,
+    activeHandFilter: '',
+    opponentHandStats: {},
+    comparisonMode: false,
+    comparisonSelectedUserIds: [],
+    comparisonData: null,
+    comparisonLoading: false,
+    comparisonError: '',
+    comparisonCacheKey: '',
+    comparisonRequestId: 0,
+    playersScope: 'all',
+    hasSubscription: true,
+    hideZeroGameUsers: false,
+    hideBots: false,
+    ...initialState,
+  };
+  const api = async path => {
+    calls.api.push(path);
+    return apiImpl(path);
+  };
+  const renderMain = () => { calls.renderMain += 1; };
+  const saveViewState = () => { calls.saved += 1; };
+  const showSignedOut = () => { calls.signedOut += 1; };
+  const fns = factory(state, api, renderMain, saveViewState, showSignedOut);
+  return { state, calls, fns };
+}
+
+(async () => {
+  // 1. Eager /stats load resolves exact handStatsCacheKey and does not re-fetch after loadGames.
+  {
+    const h = makeHarness(
+      path => {
+        if (path === 'api/users/alice/stats') {
+          return { games_count: 2, latest_game_id: 12, stats: { handsCount: 15 }, opponents: { bob: { player_name: 'Bob' } } };
+        }
+        if (path === 'api/users/alice/deals?filter=akq') {
+          return [{ gameId: 12, dealId: 3, mmr: 4 }];
+        }
+        throw new Error(`unexpected ${path}`);
+      },
+      { games: [] },
+    );
+    await h.fns.loadHandStatsIfNeeded({ eager: true });
+    assert.deepEqual(h.state.handStats, { handsCount: 15 });
+    assert.deepEqual(h.state.opponentHandStats, { bob: { player_name: 'Bob' } });
+    h.state.games = [{ id: 12 }, { id: 10 }];
+    assert.equal(h.state.handStatsCacheKey, h.fns.handStatsKey());
+    await h.fns.loadHandStatsIfNeeded();
+    assert.deepEqual(h.calls.api, ['api/users/alice/stats']);
+
+    // Filter loads on demand and is cached on repeat toggle.
+    h.fns.toggleHandFilter('akq');
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(h.calls.api, ['api/users/alice/stats', 'api/users/alice/deals?filter=akq']);
+    assert.equal(h.state.handMatches.akq.length, 1);
+    h.fns.toggleHandFilter('akq');
+    assert.equal(h.state.activeHandFilter, '');
+    h.fns.toggleHandFilter('akq');
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(h.calls.api, ['api/users/alice/stats', 'api/users/alice/deals?filter=akq']);
+  }
+
+  // 2. Rapid user switch discards stale /stats response.
+  {
+    let releaseAlice;
+    const alicePromise = new Promise(resolve => { releaseAlice = resolve; });
+    const h = makeHarness(path => {
+      if (path === 'api/users/alice/stats') return alicePromise;
+      if (path === 'api/users/bob/stats') return { games_count: 1, latest_game_id: 5, stats: { handsCount: 9 }, opponents: {} };
+      throw new Error(`unexpected ${path}`);
+    });
+    const p1 = h.fns.loadHandStatsIfNeeded();
+    h.fns.resetHandStats();
+    h.state.selectedUserId = 'bob';
+    h.state.games = [{ id: 5 }];
+    const p2 = h.fns.loadHandStatsIfNeeded();
+    await p2;
+    releaseAlice({ games_count: 2, latest_game_id: 12, stats: { handsCount: 99 }, opponents: {} });
+    await p1;
+    assert.equal(h.state.handStats.handsCount, 9);
+  }
+
+  // 3. Overview makes a single api/overview call and fills missing 0-game users cleanly.
+  {
+    const h = makeHarness(
+      path => {
+        if (path === 'api/overview?season=practice&scope=friends') {
+          return { by_user: { alice: { totals: { totalGames: 2, totalMmr: 10 }, stats: { handsCount: 20 } } } };
+        }
+        throw new Error(`unexpected ${path}`);
+      },
+      { comparisonMode: true, selectedSeason: 'practice', playersScope: 'friends' },
+    );
+    await h.fns.loadComparisonIfNeeded();
+    assert.deepEqual(h.calls.api, ['api/overview?season=practice&scope=friends']);
+    assert.equal(h.state.comparisonData.byUser.alice.stats.handsCount, 20);
+    assert.equal(h.state.comparisonData.byUser.bob.stats.handsCount, 0);
+    assert.equal(h.state.comparisonData.byUser.bob.totals.totalGames, 0);
+  }
+
+  // 4. 401 from /stats, /deals, or /overview calls showSignedOut.
+  {
+    const h = makeHarness(() => {
+      const err = new Error('HTTP 401');
+      err.status = 401;
+      throw err;
+    });
+    await h.fns.loadHandStatsIfNeeded();
+    assert.equal(h.calls.signedOut, 1);
+    await h.fns.loadFilteredDealsIfNeeded('hands');
+    assert.equal(h.calls.signedOut, 2);
+    h.state.comparisonMode = true;
+    await h.fns.loadComparisonIfNeeded();
+    assert.equal(h.calls.signedOut, 3);
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(['node', '-e', script], cwd=project_dir, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
