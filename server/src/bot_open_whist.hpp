@@ -185,7 +185,11 @@ struct OpenWhistForecast {
     k.restSize = talon == 0 ? 2 : 0;
     k.unknown = ~(hand | talon);
     k.claims.push_back(
-        {.seat = declarer, .trump = contract.trump, .atLeast = contract.level - tuning.declarerSlack, .played = 0});
+        {.seat = declarer,
+         .trump = contract.trump,
+         .atLeast = contract.level - declarerSlack(contract.level),
+         .played = 0,
+         .tricks = declarerClaimsTricks(contract.level)});
     auto rng = std::mt19937_64{seed};
     auto whist = std::array<Whist, Seats>{};
     whist[static_cast<std::size_t>(seat)] = Whist::Whist;

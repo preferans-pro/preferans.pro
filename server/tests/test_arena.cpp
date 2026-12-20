@@ -1345,6 +1345,8 @@ namespace {
         {"lowCardTie", &Tuning::lowCardTie},
         {"lateAllPassMix", &Tuning::lateAllPassMix},
         {"claimClosest", &Tuning::claimClosest},
+        {"declarerTricks", &Tuning::declarerTricks},
+        {"declarerTrickSlack", &Tuning::declarerTrickSlack},
         {"lateAllPassFrom", &Tuning::lateAllPassFrom},
         {"whistSequence", &Tuning::whistSequence},
         {"whistLine", &Tuning::whistLine},

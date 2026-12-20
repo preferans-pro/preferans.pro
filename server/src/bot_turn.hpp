@@ -390,8 +390,9 @@ struct Turn {
         k.claims.push_back(
             {.seat = turn.declarer,
              .trump = turn.contract.trump,
-             .atLeast = turn.contract.level - tuning.declarerSlack,
-             .played = played});
+             .atLeast = turn.contract.level - declarerSlack(turn.contract.level),
+             .played = played,
+             .tricks = declarerClaimsTricks(turn.contract.level)});
     }
 
     // the trick being played

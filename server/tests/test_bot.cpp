@@ -2013,6 +2013,32 @@ TEST_CASE("bot whists an eight or nine only with a margin over the pass", "[bot]
     CHECK(Tuning{}.whistMargin9 == 20.0);
 }
 
+TEST_CASE("the trick strength counts ruffs and length", "[bot]")
+{
+    // seven spades without the ace, a void in clubs: a nine of spades that `strength` takes for a weak hand
+    const auto hand = cards(
+        {"king_of_spades",
+         "queen_of_spades",
+         "jack_of_spades",
+         "10_of_spades",
+         "9_of_spades",
+         "8_of_spades",
+         "7_of_spades",
+         "ace_of_hearts",
+         "king_of_hearts",
+         "ace_of_diamonds"});
+    CHECK(strength(hand, 0) < 8.5);
+    CHECK(trickStrength(hand, 0) > 8.5);
+    CHECK(trickStrength(hand, 0) > trickStrength(hand, 1)); // clubs, of which it has none, are no trump for it
+    // only the declarer of a seven is judged by it
+    CHECK(Tuning{}.declarerTricks == 7.0);
+    CHECK(declarerClaimsTricks(7));
+    CHECK_FALSE(declarerClaimsTricks(6));
+    CHECK_FALSE(declarerClaimsTricks(9));
+    CHECK(declarerSlack(7) == Tuning{}.declarerTrickSlack);
+    CHECK(declarerSlack(9) == Tuning{}.declarerSlack);
+}
+
 TEST_CASE("a sample that can't keep to a claim is the closest one", "[bot]")
 {
     const auto restore = TuningScope{};

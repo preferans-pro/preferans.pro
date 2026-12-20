@@ -65,6 +65,13 @@ struct Tuning {
     double openingPass = 0.0; // 1: model unanswered opponents in an opening pass; 0: fixed allPassChance
     double bidSlack = 2.5; // a bidder of a contract has the strength of its level less this
     double declarerSlack = 0.5; // the declarer has the strength of the contract less this (1.5 before the arena)
+    // The level (6 to 9; 1: every level, 0: none) at which the declarer's claim is in `trickStrength`, with
+    // `declarerTrickSlack` below the level, rather than in `strength`. At seven, on fresh deals, it gained +0.19 whists
+    // a deal over all scenarios weighted by frequency (+0.5 after two all-pass deals) and +0.18 at the real time
+    // limits: a seven is declared on long trumps and voids, which `strength` takes for a weak hand. At eight and nine
+    // it lost: there the forecast with every hand seen flatters the defence, and `strength` errs the helpful way.
+    double declarerTricks = 7.0;
+    double declarerTrickSlack = 1.0;
     double whistShift = 0.0; // added to the strength a defender needs to whist
     // The strength a defender of a six, a seven, an eight or nine needs to whist, as the bots guess it of another
     // (below 0: 2, 1.5 and 1, as on `main`)
@@ -197,6 +204,32 @@ inline thread_local auto tuning = Tuning{};
     return result;
 }
 
+// The tricks a declarer's ten cards take in `trump` (no trump: `NoSuit`), as a fit to the declared contracts of the
+// bots played with every hand seen: unlike `strength`, it counts the voids and singletons a trump ruffs in, the length
+// of the longest side suit and the top trumps (in 2018 contracts its error is 0.52 tricks against 0.68, 0.47 against
+// 0.64 at eight and above)
+[[nodiscard]] inline auto trickStrength(const Cards hand, const int trump) -> double
+{
+    auto result = -2.29;
+    auto longest = 0;
+    for (auto suit = 0; suit < 4; ++suit) {
+        const auto cards = hand & suitCards(suit);
+        const auto length = count(cards);
+        const auto has = [&](const int rank) { return (cards & bit(suit * 8 + rank)) != 0; };
+        if (suit == trump) {
+            result += 0.59 * length + (has(7) ? 1.24 : 0.0) + (has(6) ? 0.86 : 0.0) + (has(5) ? 0.38 : 0.0);
+            continue;
+        }
+        result += (has(7) ? 1.10 : 0.0)
+            + (has(6) and length >= 2 ? 0.58 : 0.0)
+            + (has(5) and length >= 3 ? 0.39 : 0.0)
+            + (has(7) and has(6) ? 0.45 : 0.0);
+        if (trump >= 0) { result += length == 0 ? 1.08 : length == 1 ? 0.54 : 0.0; }
+        longest = std::max(longest, length);
+    }
+    return result + 0.36 * longest;
+}
+
 // What a seat's bid or declaration tells of its cards: their strength for a contract (with the cards it has played
 // already). Soft evidence: `sample` prefers the deals that keep to it, and doesn't rule the others out.
 struct Claim {
@@ -204,6 +237,7 @@ struct Claim {
     int trump = NoSuit;
     double atLeast{};
     Cards played{}; // add to the hand dealt to the seat
+    bool tricks = false; // the strength is `declarerTricks` (`trickStrength`) rather than `strength`
     // The strength is that of the best strain, whatever `trump` says. The bots bid the cheapest step of the auction, so
     // the suit a bid names is only the next rung and tells nothing of the cards in it; the contract is named in the
     // declaration, whose claim keeps its suit.
@@ -253,12 +287,31 @@ inline thread_local auto samplingStats = SampleStats{};
 inline thread_local auto inWhistForecast = false;
 inline constexpr auto MaxClaimDraws = 400;
 
+[[nodiscard]] inline auto discardCandidates(Cards twelve, int trump, bool miser, std::size_t many)
+    -> std::vector<Cards>;
+
+// `trickStrength` of the ten cards a declarer plays with: of twelve (the talon taken, nothing discarded yet), those
+// left after the discard a declarer would make
+[[nodiscard]] inline auto declarerTricks(const Cards hand, const int trump) -> double
+{
+    if (count(hand) <= 10) { return trickStrength(hand, trump); }
+    return trickStrength(hand & ~discardCandidates(hand, trump, false, 1).front(), trump);
+}
+
+// Whether the claim of the declarer of a contract of `level` is in `trickStrength` (`Tuning::declarerTricks`)
+[[nodiscard]] inline auto declarerClaimsTricks(const int level) -> bool
+{ return tuning.declarerTricks == 1.0 or tuning.declarerTricks == static_cast<double>(level); }
+
+// What the declarer of a contract of `level` is taken to have below it
+[[nodiscard]] inline auto declarerSlack(const int level) -> double
+{ return declarerClaimsTricks(level) ? tuning.declarerTrickSlack : tuning.declarerSlack; }
+
 // Whether a deal of the unknown cards to the seat of a claim keeps to it
 [[nodiscard]] inline auto keeps(const Claim& claim, const Cards dealt) -> bool
 {
     const auto hand = dealt | claim.played;
     if (not claim.anyStrain) {
-        const auto value = strength(hand, claim.trump);
+        const auto value = claim.tricks ? declarerTricks(hand, claim.trump) : strength(hand, claim.trump);
         return value >= claim.atLeast and value <= claim.atMost;
     }
     if (claim.ranked) {
@@ -279,7 +332,7 @@ inline constexpr auto MaxClaimDraws = 400;
     if (keeps(claim, dealt)) { return 0.0; }
     const auto hand = dealt | claim.played;
     if (not claim.anyStrain) {
-        const auto value = strength(hand, claim.trump);
+        const auto value = claim.tricks ? declarerTricks(hand, claim.trump) : strength(hand, claim.trump);
         return std::max(0.0, claim.atLeast - value) + std::max(0.0, value - claim.atMost);
     }
     const auto rank = [](const int trump) { return trump == NoSuit ? 4 : trump == 2 ? 3 : trump == 3 ? 2 : trump; };
@@ -1064,7 +1117,11 @@ inline constexpr auto WhistLineNodes = std::uint64_t{1'000'000};
     // the declarer can about make the contract
     if (contract.level >= 6) {
         knowledge.claims.push_back(
-            {.seat = declarer, .trump = contract.trump, .atLeast = contract.level - tuning.declarerSlack, .played = 0});
+            {.seat = declarer,
+             .trump = contract.trump,
+             .atLeast = contract.level - declarerSlack(contract.level),
+             .played = 0,
+             .tricks = declarerClaimsTricks(contract.level)});
     }
     // what the other defender's answer tells of their hand (`Tuning::partnerWhistClaims`)
     if (const auto margin = tuning.partnerWhistClaims;
