@@ -117,7 +117,7 @@ browser objects.
   there; `build.sh` without arguments would make `build-dbg-client` a client of `ws://0.0.0.0:8080`.
 - The server and the client each generate their own C++ protobuf code into `<build>/generated/proto/`, so neither
   needs the other built first, to be configured, built or regenerated after a `.proto` change:
-  - The server generates `{pref,admin}.pb.{h,cc}` with the pinned native `protoc` in every mode, the
+  - The server generates `{pref,admin,live_state}.pb.{h,cc}` with the pinned native `protoc` in every mode, the
     sanitizer builds included.
   - The client generates `pref.pb.{h,cc}` with a native `protoc` matching `common/deps/protobuf`, which
     `scripts/host-protoc.sh` finds in `.cache/static-deps/` or builds there at configure time (from a worktree, it also
@@ -306,6 +306,9 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
   Since version 9, `deals.data` stores a serialized `StoredDeal` (`server/src/deal_storage.hpp`, mirrored byte-for-byte
   in `tools/prefdata.py`); any field added to `Deal` must be added to `StoredDeal` and both codecs, and the lookup
   tables are append-only.
+- **Live-state codec**: every field of `Table` and `Player` (`server/src/server.hpp`) must either be serialized in
+  `server/src/live_state.{hpp,cpp}` (`proto/live_state.proto`, server-only) or explicitly listed in `live_state.hpp`
+  as not restored.
 - **Web pages** (`client/web/`): a new page goes into `sitemap.xml` with its hreflang set, and a change of the rules
   of the game goes into all three rules pages (`ru/rules/`, `ua/rules/`, `en/rules/`); `tests/test_web.py` checks
   them. A sitemap entry has a `<lastmod>`, changed only when what the page says changes; links to the game are

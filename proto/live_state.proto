@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Oleksandr Kozlov
+
+// Snapshot of live table and lobby state written on a clean server stop and restored on the next start.
+// Server-only (not compiled into the client).
+
+edition = "2024";
+
+import "pref.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+package pref;
+
+message LiveState {
+  uint32 format = 1;
+  string server_build = 2;
+  int64 saved_at = 3; // unix seconds (clock of the data)
+  int64 stop_event_id = 4;
+  uint64 last_table_id = 5;
+  int32 last_game_id = 6;
+  repeated LiveTable tables = 7;
+}
+
+message LiveTable {
+  // identity and kind
+  uint64 id = 1;
+  PartyKind kind = 2;
+  bool is_match_played = 3;
+  bool legacy_practice = 4;
+  bool decision_odds_enabled = 5;
+  bool is_odds_game = 6;
+  int64 created = 7;
+  int64 kind_since = 8;
+  uint32 bot_count = 9;
+
+  // seating
+  repeated string seating_roster = 10;
+  uint64 seating_games = 11;
+  uint64 roster_generation = 12;
+  repeated string table_order = 13;
+  string forehand_id = 14;
+  repeated LivePlayer players = 15;
+
+  // game
+  int32 game_id = 16;
+  int32 deal_id = 17;
+  int64 game_started = 18;
+  int32 game_duration = 19;
+  GameStage stage = 20;
+  string whose_turn_player_id = 21;
+  bool between_deals = 22;
+  map<string, LiveScoreEntry> score_sheet = 23;
+  map<string, LiveScoreEntry> last_deal_score_sheet = 24;
+  map<string, int32> last_deal_mmr = 25;
+  map<string, UserGame> practice_user_games = 26;
+  LivePassGame pass_game = 27;
+
+  // deal
+  LiveTalon talon = 28;
+  repeated LivePlayedCard trick = 29;
+  repeated string last_trick = 30;
+  repeated LiveDealTrickEntry trick_history = 31;
+  LiveDealRecord deal_record = 32;
+  repeated LivePendingHand pending_deal_hands = 33;
+  repeated string pending_deal_talon = 34;
+  string trump = 35;
+  bool is_declarer_first_miser_turn = 36;
+  bool is_trust_check_tie_break_pending = 37;
+
+  // offers
+  uint64 next_offer_id = 38;
+  uint64 pending_offer_id = 39;
+  uint32 offered_tricks_mask = 40;
+  bool countered_offer = 41;
+  bool declarer_offers_blocked = 42;
+  bool defender_offers_blocked = 43;
+  LivePracticeOffer practice_offer = 44;
+  string practice_revealed_player = 45;
+
+  // pause and turn clock (durations relative to saved_at)
+  LiveGamePause pause = 46;
+  LiveTurnClock turn_clock = 47;
+
+  // party message ID counter (history/receipts are never saved)
+  uint64 last_party_message_id = 48;
+}
+
+message LivePlayer {
+  string id = 1;
+  string name = 2;
+  bool is_bot = 3;
+  uint64 seat_generation = 4;
+  uint64 party_message_at_join = 5;
+  int64 seated_since = 6;
+  repeated string hand = 7;
+  repeated string played_cards = 8;
+  string bid = 9;
+  string whisting_choice = 10;
+  string how_to_play_choice = 11;
+  int32 tricks_taken = 12;
+  Offer offer = 13;
+  int32 offer_tricks = 14;
+  bool offered_this_turn = 15;
+  bool hand_revealed = 16;
+}
+
+message LiveWhistColumn {
+  repeated int32 values = 1;
+}
+
+message LiveScoreEntry {
+  repeated int32 dump = 1;
+  repeated int32 pool = 2;
+  map<string, LiveWhistColumn> whists = 3;
+}
+
+message LivePassGame {
+  int32 round = 1;
+  bool now = 2;
+}
+
+message LiveTalon {
+  uint64 open = 1;
+  string current = 2;
+  repeated string cards = 3;
+  repeated string discarded_cards = 4;
+}
+
+message LivePlayedCard {
+  string player_id = 1;
+  string name = 2;
+}
+
+message LiveDealTrickEntry {
+  repeated LivePlayedCard plays = 1;
+  string winner_player_id = 2;
+}
+
+message LiveStringPair {
+  string player_id = 1;
+  string value = 2;
+}
+
+message LiveDealRecord {
+  repeated LiveStringPair bids = 1;
+  repeated LiveStringPair whisting = 2;
+  DealEnd end = 3;
+  string offer_player_id = 4;
+  int32 offer_tricks = 5;
+}
+
+message LivePendingHand {
+  string player_id = 1;
+  repeated string cards = 2;
+}
+
+message LivePracticeOffer {
+  MakeOffer request = 1;
+  repeated int32 tricks = 2;
+  repeated string waiting = 3;
+  repeated MakeOffer accepted = 4;
+}
+
+message LiveGamePause {
+  uint64 id = 1;
+  string by = 2;
+  uint32 count = 3;
+  map<string, uint32> used = 4;
+  int64 played_ms = 5;
+  int64 lockout_left_ms = 6;
+}
+
+message LiveTurnClock {
+  string player_id = 1;
+  int64 turn_left_ms = 2;
+  map<string, int64> bonus_left_ms = 3;
+}

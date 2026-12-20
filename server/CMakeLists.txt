@@ -95,7 +95,12 @@ endif()
 set(PREF_PROTO_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/proto)
 file(MAKE_DIRECTORY ${PREF_PROTO_OUT_DIR})
 
-add_library(proto-objects OBJECT ${PROJECT_SOURCE_DIR}/../proto/pref.proto ${PROJECT_SOURCE_DIR}/../proto/admin.proto)
+add_library(
+    proto-objects OBJECT
+    ${PROJECT_SOURCE_DIR}/../proto/pref.proto
+    ${PROJECT_SOURCE_DIR}/../proto/admin.proto
+    ${PROJECT_SOURCE_DIR}/../proto/live_state.proto
+)
 target_link_libraries(proto-objects PRIVATE protobuf::libprotobuf-lite)
 target_include_directories(proto-objects PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_include_directories(proto-objects PRIVATE ${PREF_PROTO_OUT_DIR})
@@ -117,6 +122,8 @@ protobuf_generate(
 set_source_files_properties(
     ${PREF_PROTO_OUT_DIR}/pref.pb.cc
     ${PREF_PROTO_OUT_DIR}/admin.pb.cc
+    ${PREF_PROTO_OUT_DIR}/live_state.pb.cc
+    PROPERTIES COMPILE_OPTIONS -w
 )
 protobuf_generate(
     TARGET
@@ -136,6 +143,7 @@ protobuf_generate(
 add_library(
     serverlib STATIC
     src/admin.cpp
+    src/live_state.cpp
     src/main.cpp
     src/pref_cli.cpp
     src/server.cpp
@@ -189,7 +197,16 @@ add_executable(pref-cli src/pref_cli.cpp)
 target_link_libraries(pref-cli serverlib)
 
 if(CMAKE_BUILD_TYPE STREQUAL Debug OR CMAKE_BUILD_TYPE STREQUAL RelWithDebInfo)
-    add_executable(test_server tests/test_admin.cpp tests/test_arena.cpp tests/test_bot.cpp tests/test_deal_storage.cpp tests/test_lobby.cpp tests/test_server.cpp)
+    add_executable(
+        test_server
+        tests/test_admin.cpp
+        tests/test_arena.cpp
+        tests/test_bot.cpp
+        tests/test_deal_storage.cpp
+        tests/test_live_state.cpp
+        tests/test_lobby.cpp
+        tests/test_server.cpp
+    )
     target_link_libraries(test_server PRIVATE Catch2::Catch2WithMain serverlib)
     # The arena's frozen control, a pinned older bot built beside the current one (opt-in, see tests/frozen_bot.cmake)
     include(${PROJECT_SOURCE_DIR}/tests/frozen_bot.cmake)
