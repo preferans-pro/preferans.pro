@@ -54,7 +54,7 @@ constexpr auto UuidD = "fedcba98-7654-3210-fedc-ba9876543210"sv;
     deal.set_declarer_id(UuidA);
     deal.set_contract("7♠");
     deal.set_end(DealEnd::DEAL_END_PLAYED);
-    deal.set_server_version("91bc367");
+    deal.set_server_version("4a69452");
 
     const auto hands = std::vector<std::pair<std::string_view, std::vector<std::string_view>>>{
         {UuidA,

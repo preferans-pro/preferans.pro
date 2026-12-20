@@ -39,7 +39,7 @@ def make_full_uuid_deal():
         declarer_id=UUID_A,
         contract="7♠",
         end=pref_pb2.DEAL_END_PLAYED,
-        server_version="91bc367",
+        server_version="4a69452",
     )
     deal.table_order.extend([UUID_B, UUID_C, UUID_A])
     hands = {
@@ -363,7 +363,7 @@ def test_cross_language_v8_upgrade_and_byte_identity(cli_path, tmp_path):
 
     short = pref_pb2.Deal(
         id=2, declarer_id=alice, contract="Misère", end=pref_pb2.DEAL_END_OFFER,
-        offer_player_id=alice, offer_tricks=5, server_version="91bc367",
+        offer_player_id=alice, offer_tricks=5, server_version="4a69452",
     )
     short.table_order.extend([alice, bob, carol])
     short.hands[alice].cards.append("7_of_hearts")
