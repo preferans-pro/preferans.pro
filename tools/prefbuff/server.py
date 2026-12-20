@@ -147,7 +147,18 @@ _parse_season = prefdata.parse_season
 # given where a season is (`?season=practice`), and it covers all the practice games ever played. The bots are no
 # users, and they are in the deals only, by these IDs (`BotSeats` of server.cpp).
 PRACTICE_VIEW = "practice"
+# Every game: those of all the seasons and the practice ones (`?season=everything`)
+EVERYTHING_VIEW = "everything"
 BOT_NAMES = {"bot-1": "Dealina", "bot-2": "Vistera"}
+# The pictures of the bots, the ones the game shows (playerAvatarOf in client/src/client.cpp)
+BOT_AVATARS = {"bot-1": "Girl_with_a_Pearl_Earring.jpg", "bot-2": "Boy_in_a_Turban_holding_a_Nosegay.jpg"}
+BOT_AVATAR_DIR = ROOT / "client" / "resources" / "avatars"
+
+
+def _bot_avatar(bot_id: str) -> bytes | None:
+    """The picture of the bot, None when the release has none."""
+    path = BOT_AVATAR_DIR / BOT_AVATARS.get(bot_id, "")
+    return path.read_bytes() if bot_id in BOT_AVATARS and path.is_file() else None
 PLAYERS_SCOPE_ALL = "all"
 PLAYERS_SCOPE_FRIENDS = "friends"
 
@@ -878,8 +889,10 @@ _wal_path = prefdata.wal_path
 _open_database = prefdata.open_database
 
 
-def _game_kind(practice: bool) -> str:
-    """The condition on `user_games.game_type`: the games of the seasons, or the practice games."""
+def _game_kind(practice: bool | None) -> str:
+    """The condition on `user_games.game_type`: the games of the seasons, the practice games, or both for None."""
+    if practice is None:
+        return "game_type IS NOT NULL"  # a condition on the column, as the queries may name its table (`g.`)
     return prefdata.PRACTICE_GAME if practice else prefdata.RANKED_GAME
 
 
@@ -929,7 +942,21 @@ class Database(prefdata.DataView):
         """The names of all users, in the order of the users."""
         return dict(self.db.execute("SELECT player_id, player_name FROM users ORDER BY id"))
 
-    def season_totals(self, season_id: int | None, practice: bool = False) -> dict[str, tuple[int, int]]:
+    def avatar_versions(self) -> dict[str, int]:
+        if self.version() < 5:
+            return {}
+        return dict(self.db.execute("SELECT player_id, version FROM avatars"))
+
+    def avatar(self, player_id: str) -> bytes | None:
+        if self.version() < 5:
+            return None
+        row = self.db.execute(
+            "SELECT a.image FROM avatars a JOIN users u ON u.player_id = a.player_id WHERE a.player_id = ?",
+            (player_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def season_totals(self, season_id: int | None, practice: bool | None = False) -> dict[str, tuple[int, int]]:
         """How many games each player has in the season and the MMR they made in them; practice games when `practice`."""
         return {
             player_id: (games_count, total_mmr)
@@ -1030,12 +1057,12 @@ class Database(prefdata.DataView):
         self,
         player_id: str,
         season_id: int | None,
-        practice: bool,
+        practice: bool | None,
         viewer_id: str,
         opponent_visible_ids: set[str] | None,
     ) -> dict[str, Any]:
         accum = _HandStatsAccumulator()
-        if practice and player_id in BOT_NAMES:
+        if practice is not False and player_id in BOT_NAMES:
             games_count = 0
             latest_game_id = 0
             for game_id, summaries in self._iter_bot_game_summaries(viewer_id, player_id):
@@ -1137,12 +1164,12 @@ class Database(prefdata.DataView):
         self,
         player_id: str,
         season_id: int | None,
-        practice: bool,
+        practice: bool | None,
         viewer_id: str,
         filter_name: str,
     ) -> list[dict[str, Any]]:
         matched: list[tuple[int, _DealSummary, _PlayerDealSummary]] = []
-        if practice and player_id in BOT_NAMES:
+        if practice is not False and player_id in BOT_NAMES:
             bot_game_ids: list[int] = []
             for game_id, summaries in self._iter_bot_game_summaries(viewer_id, player_id):
                 bot_game_ids.append(game_id)
@@ -1215,7 +1242,7 @@ class Database(prefdata.DataView):
         self,
         listed_visible: frozenset[str] | None,
         season_id: int | None,
-        practice: bool,
+        practice: bool | None,
         viewer_id: str,
     ) -> dict[str, Any]:
         is_compact = self.version() >= prefdata.COMPACT_DEALS_DATABASE_VERSION
@@ -1270,7 +1297,7 @@ class Database(prefdata.DataView):
                 ):
                     note_game(pid, gid, mmr, pool, dump, whists, duration)
 
-        if practice:
+        if practice is not False:  # the bots play only practice games
             for bot_id, games in self.bot_games(viewer_id).items():
                 raw_totals[bot_id] = [0, 0, 0, 0, 0, 0, 0, 0]
                 for g in games:
@@ -1299,7 +1326,7 @@ class Database(prefdata.DataView):
             }
         }
 
-    def user_totals(self, player_id: str, season_id: int | None, practice: bool = False) -> tuple[int, int]:
+    def user_totals(self, player_id: str, season_id: int | None, practice: bool | None = False) -> tuple[int, int]:
         """How many games the player has in the season, and the MMR they made in them; the practice games, which are
         of no season, when `practice` (`season_id` is None then)."""
         return self.db.execute(
@@ -1308,7 +1335,7 @@ class Database(prefdata.DataView):
             (player_id, *self.games_of(season_id)),
         ).fetchone()
 
-    def user_games(self, player_id: str, season_id: int | None, practice: bool = False) -> list[dict[str, Any]]:
+    def user_games(self, player_id: str, season_id: int | None, practice: bool | None = False) -> list[dict[str, Any]]:
         """The games of the player in the season, the latest first; the practice games when `practice`."""
         seasons = self.seasons()
         return [
@@ -1474,6 +1501,26 @@ def make_handler(store: DataStore):
             if auth is None or database is None:
                 return
             viewer_id, visible, has_subscription = auth
+            if path.startswith("/api/avatar/"):
+                player_id = path.removeprefix("/api/avatar/")
+                headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+                if player_id in BOT_AVATARS:  # the same pictures for everyone
+                    bot_picture = _bot_avatar(player_id)
+                    if bot_picture:
+                        _binary_response(self, bot_picture, "image/jpeg", headers=headers)
+                    else:
+                        _text_response(self, "Not found", status=404, headers=headers)
+                    return
+                if visible is not None and player_id not in visible:
+                    _text_response(self, "Forbidden", status=403, headers=headers)
+                    return
+                image = None if player_id in EXCLUDED_PLAYER_IDS else database.avatar(player_id)
+                if image:
+                    _binary_response(self, image, "image/png", headers=headers)
+                else:
+                    _text_response(self, "Not found", status=404, headers=headers)
+                return
+
             is_admin = visible is None
             listed_visible = visible
             is_stats_path = path.startswith("/api/users/") and path.endswith("/stats")
@@ -1512,14 +1559,17 @@ def make_handler(store: DataStore):
                 _json_response(self, result)
                 return
 
-            is_practice = parse_qs(query).get("season", [""])[0].strip() == PRACTICE_VIEW
-            season_ok, season_id = (True, None) if is_practice else _parse_season(seasons, query)
+            # True: the practice games, None: every game (EVERYTHING_VIEW), False: the games of the seasons
+            view = parse_qs(query).get("season", [""])[0].strip()
+            is_practice = True if view == PRACTICE_VIEW else None if view == EVERYTHING_VIEW else False
+            season_ok, season_id = (True, None) if is_practice is not False else _parse_season(seasons, query)
             if not season_ok:
                 _json_response(self, {"error": "Unknown season"}, status=400)
                 return
 
             if path == "/api/users":
                 awards = _finished_seasons(database)["awards"]
+                avatar_versions = database.avatar_versions()
                 users = []
                 if listed_visible is None:
                     names = {
@@ -1529,7 +1579,7 @@ def make_handler(store: DataStore):
                 else:
                     names = database.user_names(pid for pid in listed_visible if pid not in EXCLUDED_PLAYER_IDS)
                     totals = {pid: database.user_totals(pid, season_id, is_practice) for pid in names}
-                if is_practice:
+                if is_practice is not False:
                     for bot_id, games in database.bot_games(viewer_id).items():
                         names[bot_id] = BOT_NAMES[bot_id]
                         totals[bot_id] = len(games), sum(game["mmr"] for game in games)
@@ -1546,6 +1596,9 @@ def make_handler(store: DataStore):
                             "league": prefdata.latest_league(player_awards),
                             "champion_titles": prefdata.champion_titles(player_awards),
                             "awards": player_awards,
+                            "avatar_version": (1 if _bot_avatar(player_id) else 0)
+                            if player_id in BOT_AVATARS
+                            else avatar_versions.get(player_id, 0),
                         }
                     )
                 users.sort(key=lambda u: (-u["total_mmr"], u["player_name"].lower()))
@@ -1558,7 +1611,7 @@ def make_handler(store: DataStore):
 
             if is_stats_path:
                 player_id = path[len("/api/users/") : -len("/stats")].strip("/")
-                if is_practice and player_id in BOT_NAMES:
+                if is_practice is not False and player_id in BOT_NAMES:
                     _json_response(
                         self, database.user_hand_stats(player_id, season_id, is_practice, viewer_id, None)
                     )
@@ -1587,7 +1640,7 @@ def make_handler(store: DataStore):
                     _json_response(self, {"error": "Unknown filter"}, status=400)
                     return
                 player_id = path[len("/api/users/") : -len("/deals")].strip("/")
-                if is_practice and player_id in BOT_NAMES:
+                if is_practice is not False and player_id in BOT_NAMES:
                     _json_response(
                         self, database.user_filtered_deals(player_id, season_id, is_practice, viewer_id, filter_name)
                     )
@@ -1605,7 +1658,7 @@ def make_handler(store: DataStore):
 
             if path.startswith("/api/users/") and path.endswith("/games"):
                 player_id = path[len("/api/users/") : -len("/games")].strip("/")
-                if is_practice and player_id in BOT_NAMES:
+                if is_practice is not False and player_id in BOT_NAMES:
                     _json_response(self, database.bot_games(viewer_id).get(player_id, []))
                     return
                 if visible is not None and player_id not in visible:

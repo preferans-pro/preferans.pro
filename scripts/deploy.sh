@@ -286,9 +286,9 @@ build_archive() {
     mkdir -p "$rel/client" "$rel/server"
     cp -a build-client/bin/. "$rel/client/"
     install -m 0755 build-server/bin/server "$rel/server/server"
-    # The Python tools take the logo and the fonts from the release root.
+    # The Python tools take the logo, the fonts and the pictures of the bots from the release root.
     git archive "$commit" tools proto client/web/preferans-logo.css client/web/preferans-logo.woff2 \
-        client/resources/fonts | tar -xf - -C "$rel"
+        client/resources/fonts client/resources/avatars | tar -xf - -C "$rel"
     make_python_bundle "$rel/python" "$protoc" "$work"
     printf '%s\nprotobuf %s\n' "$commit" "$protobuf_commit" > "$rel/RELEASE"
     archive=$work/$release.tar.gz

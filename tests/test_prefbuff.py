@@ -3,6 +3,7 @@
 
 """Prefbuff, the viewer of the stats: who may see what, read of a database the way the server writes it."""
 
+import base64
 import hashlib
 import datetime as dt
 import json
@@ -180,6 +181,35 @@ def test_who_may_see_what(prefbuff):
     assert game['player_names'][alice] == 'Alice'
 
 
+def test_avatars_follow_player_visibility(prefbuff, cli_path):
+    alice, bob, carol = prefbuff.ids
+    image = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+    )
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.executemany('INSERT INTO avatars (player_id, version, image) VALUES (?, ?, ?)',
+                         [(alice, 7, image), (carol, 8, image)])
+
+    def avatar(player_id, viewer=None):
+        return prefbuff(f'api/avatar/{player_id}?v=7', as_player=viewer)
+
+    users = json.loads(prefbuff('api/users', as_player=bob)[1])
+    assert {u['player_id']: u['avatar_version'] for u in users} == {alice: 7, bob: 0}
+    assert avatar(alice)[0] == 401
+    assert avatar(alice, alice) == avatar(alice, bob) == (200, image)
+    assert avatar(bob, alice)[0] == 404
+    assert avatar(carol, bob)[0] == 403
+
+    subprocess.run([str(cli_path), str(prefbuff.db), 'add', '--admin', bob], check=True, capture_output=True)
+    assert avatar(carol, bob) == (200, image)
+    users = json.loads(prefbuff('api/users?scope=friends', as_player=bob)[1])
+    assert {u['player_id'] for u in users} == {alice, bob}
+
+    with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('DELETE FROM avatars WHERE player_id = ?', (alice,))
+    assert avatar(alice, bob)[0] == 404
+
+
 def test_practice_games_are_shown_apart(prefbuff):
     """Games against bots (user_games.game_type 2) are kept for Prefbuff only: the seasons, the standings, the totals
     and the games of a player don't have them, and a view of their own (`?season=practice`) has nothing else."""
@@ -223,6 +253,20 @@ def test_practice_games_are_shown_apart(prefbuff):
     assert json.loads(prefbuff(f'api/users/{bob}/games?season=practice', as_player=alice)[1])[0]['id'] == 3
     assert prefbuff(f'api/users/{carol}/games?season=practice', as_player=alice)[0] == 403
     assert prefbuff('api/games/4', as_player=alice)[0] == 403
+
+    # every game (`?season=everything`): the seasons' and the practice ones together, the bots with them
+    users = json.loads(prefbuff('api/users?season=everything', as_player=alice)[1])
+    assert {user['player_name']: (user['games_count'], user['total_mmr']) for user in users} == {
+        'Alice': (3, 502), 'Bob': (3, -502), 'Dealina': (1, 5), 'Vistera': (1, 5)}
+    games = json.loads(prefbuff(f'api/users/{alice}/games?season=everything', as_player=alice)[1])
+    assert [(game['id'], game['game_type']) for game in games] == [
+        (3, 'PRACTICE_GAME'), (2, 'RANKED_GAME'), (1, 'RANKED_GAME')]
+    assert [g['id'] for g in json.loads(prefbuff('api/users/bot-1/games?season=everything', as_player=alice)[1])] == [3]
+    assert prefbuff(f'api/users/{carol}/games?season=everything', as_player=alice)[0] == 403
+    stats = json.loads(prefbuff(f'api/users/{alice}/stats?season=everything', as_player=alice)[1])
+    assert stats['games_count'] == 3
+    overview = json.loads(prefbuff('api/overview?season=everything', as_player=alice)[1])['by_user']
+    assert {'bot-1', 'bot-2', alice, bob} <= set(overview)
 
     # the game of the viewer, with the bots, whom the page names
     game = json.loads(prefbuff('api/games/3', as_player=bob)[1])
@@ -328,6 +372,14 @@ def test_practice_bot_scores_and_scope(prefbuff):
         assert (alice_admin['bot-2']['games_count'], alice_admin['bot-2']['total_mmr']) == (1, 5)
         assert [g['id'] for g in games(f'api/users/bot-1/games{query}', viewer=alice)] == [4, 3]
         assert [g['id'] for g in games(f'api/users/bot-2/games{query}', viewer=alice)] == [4]
+
+    # The bots have the pictures the game shows them with, for any viewer who is logged in.
+    pictures = Path(__file__).resolve().parents[1] / 'client' / 'resources' / 'avatars'
+    practice = users('api/users?season=practice', viewer=bob)
+    assert practice['bot-1']['avatar_version'] == 1
+    for bot_id, name in (('bot-1', 'Girl_with_a_Pearl_Earring.jpg'), ('bot-2', 'Boy_in_a_Turban_holding_a_Nosegay.jpg')):
+        assert prefbuff(f'api/avatar/{bot_id}?v=1', as_player=bob) == (200, (pictures / name).read_bytes())
+        assert prefbuff(f'api/avatar/{bot_id}?v=1')[0] == 401
 
 
 def test_admin_sees_every_player_and_game(prefbuff):
@@ -699,11 +751,12 @@ const code = [
   'const CURRENT_SEASON = "current";',
   'const ALL_SEASONS = "all";',
   'const PRACTICE = "practice";',
+  'const EVERYTHING = "everything";',
   'let seasonSelectSignature = "";',
-  'const lang = "en";',
   extractFn('L'),
   extractFn('currentSeason'),
   extractFn('isPracticeView'),
+  extractFn('isEverythingView'),
   extractFn('selectedSeasonInfo'),
   extractFn('seasonRangeParts'),
   extractFn('hasSeveralSeasons'),
@@ -714,9 +767,9 @@ const code = [
   'return { applySelectedUserIdFromUrl, loadSeasons, renderSeasonSelect };',
 ].join('\n');
 
-const factory = new Function('state', 'window', 'api', 'document', code);
+const factory = new Function('state', 'window', 'api', 'document', 'lang', code);
 
-async function run({ url, saved = {}, hasPractice = false, seasons = [{ id: 1, current: true }] }) {
+async function run({ url, lang = 'en', saved = {}, hasPractice = false, seasons = [{ id: 1, current: true }] }) {
   const replaced = [];
   const state = {
     selectedUserId: saved.selectedUserId ?? null,
@@ -734,7 +787,7 @@ async function run({ url, saved = {}, hasPractice = false, seasons = [{ id: 1, c
   const select = {};
   const range = {};
   const document = { getElementById: id => ({ 'season-select': select, 'season-range': range })[id] };
-  const { applySelectedUserIdFromUrl, loadSeasons, renderSeasonSelect } = factory(state, window, api, document);
+  const { applySelectedUserIdFromUrl, loadSeasons, renderSeasonSelect } = factory(state, window, api, document, lang);
   const urlSelection = applySelectedUserIdFromUrl();
   await loadSeasons();
   await loadSeasons(); // Refresh after the URL parameters have been consumed.
@@ -766,8 +819,12 @@ async function run({ url, saved = {}, hasPractice = false, seasons = [{ id: 1, c
     assert.equal(r.urlSelection.selectLatestGame, false);
     assert.equal(r.select.hidden, false);
     assert.equal(r.select.value, 'practice');
-    assert.match(r.select.innerHTML, /<option value="practice">Practice<\/option>/);
     assert.deepEqual(r.replaced, ['/prefbuff/']);
+
+    for (const [lang, label] of [['en', 'PRACTICE'], ['ua', 'ТРЕНУВАННЯ'], ['ru', 'ТРЕНИРОВКА']]) {
+      const { select } = await run({ url: '?season=practice', lang, hasPractice: true });
+      assert(select.innerHTML.includes(`<option value="practice">${label}</option>`));
+    }
 
     const savedOnly = await run({ url: '', saved: { selectedSeason: 'practice' } });
     assert.equal(savedOnly.state.selectedSeason, 'current');
@@ -835,6 +892,129 @@ async function run({ url, saved = {}, hasPractice = false, seasons = [{ id: 1, c
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+def test_player_directory_routes(project_dir):
+    """Profile links resolve only visible players and discard the previous player's game state."""
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+
+function extractFn(name) {
+  const start = html.indexOf(`function ${name}(`);
+  assert(start >= 0, `missing function ${name}`);
+  const end = html.indexOf('\n    }', start);
+  assert(end > start, `unterminated function ${name}`);
+  return html.slice(start, end + '\n    }'.length);
+}
+
+const link = html.match(/^\s*const playerHref = .*;$/m);
+assert(link, 'missing profile link helper');
+const location = { hash: '#/players/alice' }; // an older address
+const alice = { player_id: 'alice', games_count: 2 };
+const bot = { player_id: 'bot/one', games_count: 1, is_bot: true };
+const viewer = { player_id: 'viewer', games_count: 0 };
+const state = {
+  users: [alice, bot, viewer], viewerId: viewer.player_id, hideZeroGameUsers: true, hideBots: true,
+  selectedUserId: 'other', selectedGameId: 7,
+  games: [{ id: 7 }], gameDetails: { id: 7 }, activeHandFilter: 'some-hand',
+};
+let resets = 0;
+const { playerHref, readRoute } = new Function('state', 'location', 'resetHandStats', [
+  link[0], extractFn('canonicalRoute'), extractFn('visibleUsers'), extractFn('readRoute'), 'return { playerHref, readRoute };',
+].join('\n'))(state, location, () => { resets++; });
+
+assert.equal(readRoute(), alice);
+assert.equal(state.selectedUserId, 'alice');
+assert.equal(state.selectedGameId, null);
+assert.deepEqual(state.games, []);
+assert.equal(state.gameDetails, null);
+assert.equal(state.activeHandFilter, '');
+assert.equal(resets, 1);
+
+location.hash = '#/friends/not-in-scope';
+assert.equal(readRoute(), undefined);
+assert.equal(state.selectedUserId, null);
+location.hash = playerHref(bot.player_id);
+assert.equal(location.hash, '#/friends/bot%2Fone');
+assert.equal(readRoute(), undefined);
+state.hideBots = false;
+assert.equal(readRoute(), bot);
+
+location.hash = playerHref(viewer.player_id);
+assert.equal(readRoute(), viewer);
+assert.equal(state.selectedUserId, viewer.player_id);
+
+location.hash = '#/overview';
+assert.equal(readRoute(), undefined);
+assert.equal(state.selectedUserId, null);
+assert.equal(state.comparisonMode, true);
+location.hash = '#/players';
+readRoute();
+assert.equal(state.comparisonMode, false);
+assert.equal(state.selectedUserId, null);
+
+// My stats is #/me and the page without an address; the viewer's own friends link leads there too.
+assert.equal(playerHref(viewer.player_id), '#/me');
+for (const hash of ['', '#', '#/me', `#/friends/${viewer.player_id}`, `#/players/${viewer.player_id}`]) {
+  location.hash = hash;
+  assert.equal(readRoute(), viewer, hash);
+  assert.equal(state.comparisonMode, false);
+}
+location.hash = '#/compare';
+assert.equal(readRoute(), undefined);
+assert.equal(state.comparisonMode, true);
+location.hash = '#/friends';
+assert.equal(readRoute(), undefined);
+assert.equal(state.comparisonMode, false);
+assert.equal(state.selectedUserId, null);
+"""
+    subprocess.run(['node', '-e', script], cwd=project_dir, check=True)
+
+
+def test_game_activity_uses_local_days_and_weeks(project_dir):
+    if shutil.which('node') is None:
+        pytest.skip('node is not installed')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const html = fs.readFileSync('tools/prefbuff/index.html', 'utf8');
+const start = html.indexOf('function gameActivity(');
+const end = html.indexOf('\n    }', start);
+assert(start >= 0 && end > start);
+const gameActivity = new Function(
+  `const SEC_PER_DAY = 86400;\n${html.slice(start, end + 6)}\nreturn gameActivity;`,
+)();
+
+process.env.TZ = 'America/New_York';
+const game = iso => ({ timestamp: Date.parse(iso) / 1000 });
+const ordinal = date => Date.parse(`${date}T00:00:00Z`) / 86400000;
+assert.equal(gameActivity([{ timestamp: 0 }, {}]), null);
+const activity = gameActivity([
+  game('2026-03-09T04:30:00Z'), // Monday 00:30 EDT
+  { ...game('2026-03-09T03:30:00Z'), duration: 1200 }, // still Sunday in New York
+  { ...game('2026-03-08T06:30:00Z'), duration: 300 }, // Sunday 01:30 EST, before the clock change
+  game('2026-02-16T15:00:00Z'), // earlier Monday, with a quiet week after it
+  game('2024-01-02T15:00:00Z'), // Tuesday, outside the displayed calendar
+  {},
+]);
+assert.equal(activity.last, ordinal('2026-03-09'));
+assert.equal(activity.days.get(ordinal('2026-03-08')), 2);
+assert.equal(activity.days.get(ordinal('2026-03-09')), 1);
+assert.equal(activity.seconds.get(ordinal('2026-03-08')), 1500);
+assert.equal(activity.seconds.get(ordinal('2026-03-09')), 0);
+assert.equal(activity.hours[6][1], 1);
+assert.equal(activity.hours[6][23], 1);
+assert.equal(activity.hours[0][0], 1);
+assert.equal(activity.hours[1][10], 1);
+assert.equal(activity.weeks.length, 26);
+assert.deepEqual(activity.weeks.slice(-4), [1, 0, 2, 1]);
+assert.equal(activity.weeks.reduce((sum, n) => sum + n, 0), 4);
+"""
+    subprocess.run(['node', '-e', script], cwd=project_dir, check=True)
+
+
 def test_admin_players_scope_toggle(project_dir):
     """Prefbuff renders an admin-only All/Friends toggle, persists it in localStorage, and handles switching cleanly."""
     if shutil.which('node') is None:
@@ -860,6 +1040,7 @@ const code = [
   'const CURRENT_SEASON = "current";',
   'const ALL_SEASONS = "all";',
   'const PRACTICE = "practice";',
+  'const EVERYTHING = "everything";',
   'const PLAYERS_SCOPE_ALL = "all";',
   'const PLAYERS_SCOPE_FRIENDS = "friends";',
   'const VIEW_STATE_KEY = "prefbuff_view_state_v1";',
@@ -870,6 +1051,7 @@ const code = [
   extractFn('playersScopeQuery'),
   extractFn('usersQuery'),
   extractFn('isPracticeView'),
+  extractFn('isEverythingView'),
   extractFn('hasSeveralSeasons'),
   extractFn('normalizeSelectedSeason'),
   extractFn('showSignedOut'),
@@ -1187,6 +1369,7 @@ const code = [
   'const CURRENT_SEASON = "current";',
   'const ALL_SEASONS = "all";',
   'const PRACTICE = "practice";',
+  'const EVERYTHING = "everything";',
   'const PLAYERS_SCOPE_ALL = "all";',
   'const PLAYERS_SCOPE_FRIENDS = "friends";',
   'const VIEW_STATE_KEY = "prefbuff_view_state_v1";',
@@ -1196,6 +1379,7 @@ const code = [
   extractFn('playersScopeQuery'),
   extractFn('usersQuery'),
   extractFn('isPracticeView'),
+  extractFn('isEverythingView'),
   extractFn('normalizeSelectedSeason'),
   extractFn('visibleUsers'),
   extractFn('showSignedOut'),
@@ -1787,12 +1971,14 @@ const code = [
   'const CURRENT_SEASON = "current";',
   'const ALL_SEASONS = "all";',
   'const PRACTICE = "practice";',
+  'const EVERYTHING = "everything";',
   'const PLAYERS_SCOPE_ALL = "all";',
   'const PLAYERS_SCOPE_FRIENDS = "friends";',
   'let lastDataVersion = 7;',
   extractFn('L'),
   extractFn('isUnauthorized'),
   extractFn('isPracticeView'),
+  extractFn('isEverythingView'),
   extractFn('currentSeason'),
   extractFn('selectedSeasonInfo'),
   extractFn('seasonKey'),

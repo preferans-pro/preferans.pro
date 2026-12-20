@@ -8,36 +8,60 @@
   <title>PREFBUFF · Player statistics | Preferans Pro</title>
   <style>
     :root {
-      --bg: #282a36;
-      --panel: #44475a;
-      --panel-2: #6272a4;
-      --text: #f8f8f2;
-      --muted: #6272a4;
-      --accent: #8be9fd;
-      --red: #ff5555;
-      --line: #6272a4;
+      color-scheme: dark;
+      /* Dracula, the scheme of the game (client/resources/styles/style_dracula.rgs) */
+      --bg: #282a36;          /* Background */
+      --panel: #44475a;       /* Current Line, Selection */
+      --text: #f8f8f2;        /* Foreground */
+      --comment: #6272a4;     /* Comment */
+      --accent: #8be9fd;      /* Cyan: links, hover, focus */
       --green: #50fa7b;
       --orange: #ffb86c;
+      --pink: #ff79c6;        /* pressed */
+      --purple: #bd93f9;      /* borders of the controls, what is on or sorted */
+      --red: #ff5555;
       --yellow: #f1fa8c;
-      --pink: #ff79c6;
-      --purple: #bd93f9;
-      --table-border: #7e8aa8;
-      --table-bg: #2e3448;
-      --table-bg-alt: #2b3043;
-      --table-head-bg: #252b3c;
-      --table-total-bg: #3a415a;
+      /* Text by importance: Foreground, then tints of it toward Comment (both read on the background) */
+      --soft: color-mix(in srgb, var(--text) 78%, var(--comment));
+      --muted: color-mix(in srgb, var(--text) 38%, var(--comment));
+      /* Surfaces and lines: tints of Current Line over the background */
+      --surface: color-mix(in srgb, var(--panel) 32%, var(--bg));
+      --line: var(--comment);   /* the border of a field or a toggle at rest, as in the game */
+      --table-border: color-mix(in srgb, var(--panel) 80%, var(--bg));
+      --table-bg: var(--bg);
+      --table-bg-alt: var(--surface);
+      --table-head-bg: var(--bg);
+      --table-total-bg: color-mix(in srgb, var(--panel) 60%, var(--bg));
+      --chart-bg: var(--bg);
+      /* A row under the mouse, a toggle that is on */
+      --hover-bg: color-mix(in srgb, var(--accent) 8%, var(--bg));
+      --on-bg: color-mix(in srgb, var(--purple) 16%, var(--bg));
     }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; scrollbar-color: var(--line) var(--bg); }
     html { scrollbar-gutter: stable; }
+    ::selection { background: var(--accent); color: var(--bg); }
     body {
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
-      background: radial-gradient(1200px 800px at 10% 10%, #44475a 0%, var(--bg) 55%);
+      background: var(--bg);
       color: var(--text);
+      font-size: 14px;
     }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { color: var(--green); text-decoration: underline; }
+    a:active { color: var(--pink); }
+    button, input, select { font: inherit; color: inherit; }
+    .icon {
+      width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor;
+      stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+    }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    [hidden] { display: none !important; }
     .app {
       display: grid;
       position: relative;
+      max-width: 1760px;
+      margin-inline: auto;
       grid-template-columns: var(--sidebar-width, 220px) minmax(0, 1fr);
       min-height: 100vh;
     }
@@ -56,31 +80,15 @@
       cursor: col-resize;
       touch-action: none;
     }
-    .sidebar-resizer:hover, .is-resizing > .sidebar-resizer {
+    .sidebar-resizer:hover {
       box-shadow: -1px 0 var(--accent);
     }
+    .is-resizing > .sidebar-resizer { box-shadow: -2px 0 var(--pink); }
     .sidebar-resizer:focus-visible {
       outline: none;
       box-shadow: -2px 0 var(--accent);
     }
     .app.is-resizing, .app.is-resizing * { cursor: col-resize !important; user-select: none; }
-    .user-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: baseline;
-      gap: 8px;
-      min-height: 32px;
-      margin-bottom: 8px;
-    }
-    .user-header .player-analysis-inline { display: contents !important; }
-    .user-header .player-analysis-inline > button { flex: 0 0 auto; }
-    .user-header .analysis-row { flex: 0 0 100%; min-width: 0; }
-    .user-header h2 {
-      display: flex;
-      align-items: center;
-      margin: 0;
-      line-height: 1.1;
-    }
     .sidebar-toggle {
       display: inline-flex;
       align-items: center;
@@ -97,21 +105,48 @@
       line-height: 1;
       padding: 0;
     }
-    .sidebar-toggle:hover { border-color: var(--accent); }
     .sidebar {
-      box-shadow: inset -1px 0 var(--line);
-      background: rgba(40, 42, 54, 0.8);
-      backdrop-filter: blur(3px);
-      /* Leave room below the last player card for the fixed scroll-to-top button (44px + 16px bottom) */
-      padding: 14px 12px 66px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      box-shadow: inset -1px 0 var(--panel);
+      background: var(--bg);
+      padding: 14px 12px;
       overflow: auto;
       scrollbar-gutter: stable both-edges;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
     }
-    .main {
-      padding: 16px;
+    .nav-item, .season-select, .chip, .back-link {
+      font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
+      text-transform: uppercase; text-align: center;
     }
+    .nav-item {
+      padding: 9px 5px;
+      border: 1px solid var(--panel); border-radius: 8px; color: var(--text);
+    }
+    .nav-item, .chip, .back-link, .user-header button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    }
+    .back-link {
+      padding: 6px 8px; border: 1px solid transparent; border-radius: 8px;
+      font-size: 11px; white-space: nowrap; gap: 5px;
+    }
+    .nav-item:hover, .back-link:hover { text-decoration: none; }
+    .search svg {
+      position: absolute; top: 9px; left: 9px; width: 15px; height: 15px;
+      stroke: currentColor; fill: none; stroke-width: 1.8;
+    }
+    .nav-foot { margin-top: auto; padding: 10px 6px 0; border-top: 1px solid var(--panel); overflow-wrap: anywhere; }
+    .main { padding: 18px 24px 72px; min-width: 0; container-type: inline-size; }
+    .topbar, .toolbar, .user-header { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .topbar, .toolbar { margin-bottom: 14px; }
+    .topbar h1 { margin: 0; font-size: 19px; font-weight: 750; letter-spacing: 0.015em; }
+    .topbar .period { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .topbar .period:has(select[hidden]) { display: none; }
     .app-title { margin: 0 0 10px; }
-    .app-title button {
+    .app-title a {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -123,60 +158,132 @@
       background: none;
       cursor: pointer;
     }
-    .app-title button:focus-visible { outline: 2px solid var(--accent); }
+    .app-title a:hover { text-decoration: none; }
     .app-title-sub {
-      color: #b6b9c8;
+      color: var(--text);
       font: 600 12px/1.25 ui-sans-serif, system-ui, sans-serif;
       letter-spacing: 0.12em;
     }
-    .sub { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
-    .list-item {
-      border: 1px solid var(--table-border);
-      border-radius: 10px;
-      padding: 10px;
-      margin-bottom: 10px;
-      background: var(--table-bg-alt);
-      cursor: pointer;
+    .preferans-logo-title, .preferans-logo-pro { text-shadow: none; }
+    .search { margin-left: auto; position: relative; max-width: 100%; }
+    .search input, .season-select {
+      padding: 7px 10px; border-radius: 8px; border: 1px solid var(--table-border); background: var(--table-head-bg);
     }
-    .list-item:hover { border-color: var(--accent); }
-    .list-item.active { outline: 2px solid var(--accent); }
-    .name { font-weight: 700; }
-    .meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
-    .section {
-      border: 1px solid var(--table-border);
-      border-radius: 12px;
-      background: var(--table-bg);
-      padding: 12px;
-      margin-bottom: 14px;
+    .search input { width: 220px; max-width: 100%; padding-left: 30px; }
+    .search input::placeholder { color: var(--muted); opacity: 1; }
+    .search input:hover { border-color: var(--accent); }
+    .search input:focus { outline: none; border-color: var(--purple); caret-color: var(--purple); }
+    .who-cell { display: inline-flex; gap: 8px; align-items: center; }
+    .avatar {
+      flex: none; position: relative; overflow: hidden; display: inline-grid; place-items: center; width: 26px; height: 26px;
+      border-radius: 50%; border: 1px solid var(--table-border);
+      color: var(--soft); background: var(--panel); font-size: 12px; font-weight: 700;
     }
-    .section h2 { margin: 0 0 8px; font-size: 18px; }
-    .section h2.clearable {
-      cursor: pointer;
+    .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: var(--panel); }
+    .table-wrap {
+      overflow: auto; max-height: 70vh; border: 1px solid var(--table-border); border-radius: 10px;
     }
-    .summary-cards,
-    .hand-stats-grid {
+    .table-wrap table { border: none; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+    /* The friends, then the bots: two tables of the same columns */
+    .user-tables .table-wrap table { width: 100%; table-layout: fixed; }
+    .user-tables .col-player { width: 46%; }
+    .user-tables .table-wrap td:first-child { overflow: hidden; text-overflow: ellipsis; }
+    .table-title { margin: 18px 0 8px; font-size: 13px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.055em; }
+    .table-wrap th, .table-wrap td { padding: 7px 10px; white-space: nowrap; }
+    .table-wrap th { position: sticky; top: 0; z-index: 2; font-size: 11px; }
+    .table-wrap th button {
+      padding: 0; border: none; background: none; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.05em; cursor: pointer;
+    }
+    .table-wrap th[aria-sort] { color: var(--purple); }
+    .table-wrap tr[data-user-id] { cursor: pointer; }
+    .table-wrap .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .table-wrap .empty { text-align: center; padding: 16px; }
+    .user-header .avatar { width: 56px; height: 56px; font-size: 24px; border-width: 2px; }
+    .user-header .identity { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+    .user-header .identity h2 { font-size: 24px; margin: 0; }
+    .user-header button {
+      border-width: 1px; border-style: solid; border-radius: 8px; font-size: 13px; cursor: pointer; padding: 6px 10px;
+    }
+    .analysis-row { flex: 0 0 100%; color: var(--soft); line-height: 1.5; }
+    .section { margin-bottom: 16px; }
+    .user-header { padding: 16px 0; border-block: 1px solid var(--panel); }
+    .section h2 { margin: 0 0 10px; font-size: 15px; }
+    .toolbar h2 { margin: 0; }
+    .toolbar .muted { font-size: 12px; font-weight: 400; }
+    .activity {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px;
+      padding: 22px 0; margin: 16px 0; border-block: 1px solid var(--panel);
+    }
+    .activity .section { min-width: 0; margin: 0; }
+    .activity h2 { font-size: 13px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.055em; margin: 0; }
+    .activity .caption {
+      display: block; font-size: 12px; line-height: 1.5; margin: 4px 0 12px;
+      background: transparent; padding: 0; width: 100%; border: none; cursor: default;
+    }
+    .activity .caption { caret-color: transparent; }
+    .activity :is(.heat, .weekly, .months) { user-select: none; -webkit-user-select: none; }
+    .activity .caption:focus-visible { outline: 1px solid var(--purple); outline-offset: 3px; border-radius: 2px; }
+    .heat {
+      display: grid; grid-template-columns: 30px repeat(24, minmax(0, 1fr));
+      grid-auto-rows: 15px; gap: 3px; font-size: 11px; text-align: center;
+    }
+    .heat .weekday { text-align: left; }
+    .cell { background: var(--surface); border-radius: 3px; }
+    /* Green tints of the activity: more games, more green */
+    .cell.l1, .bar.l1 { background: color-mix(in srgb, var(--green) 25%, var(--bg)); }
+    .cell.l2, .bar.l2 { background: color-mix(in srgb, var(--green) 45%, var(--bg)); }
+    .cell.l3, .bar.l3 { background: color-mix(in srgb, var(--green) 70%, var(--bg)); }
+    .cell.l4, .bar.l4 { background: var(--green); }
+    .activity-head, .activity-key { display: flex; align-items: center; gap: 6px; }
+    .activity-head { justify-content: space-between; flex-wrap: wrap; }
+    .activity-key { font-size: 11px; gap: 4px; }
+    .activity-key .cell { width: 10px; height: 10px; }
+    .activity-key { gap: 3px; }
+    .calendar { grid-template-columns: 30px repeat(26, minmax(0, 1fr)); }
+    .months { display: grid; grid-template-columns: repeat(26, minmax(0, 1fr)); gap: 3px; font-size: 11px; }
+    .months span { text-align: left; overflow: hidden; white-space: nowrap; }
+    .calendar .months { grid-column: 2 / -1; }
+    .weekly {
+      display: flex; gap: 3px; height: 126px; border-bottom: 1px solid var(--panel); padding-top: 15px;
+    }
+    .weekly .bin { flex: 1; min-width: 0; display: flex; align-items: end; }
+    .weekly .bar {
+      position: relative; width: 100%; min-height: 2px; border-radius: 3px 3px 0 0;
+    }
+    .weekly .peak { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); font-size: 10px; }
+    .weekly + .months { margin-top: 3px; }
+    .activity [data-detail] { cursor: pointer; }
+    .activity [data-detail]:hover { outline: 1px solid var(--accent); outline-offset: 1px; }
+    .activity [data-detail]:active, .activity [data-selected] { outline: 1px solid var(--purple); outline-offset: 1px; }
+    @container (max-width: 975px) {
+      .activity { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .activity .section:last-child { grid-column: 1 / -1; }
+    }
+    @container (max-width: 650px) {
+      .activity { grid-template-columns: minmax(0, 1fr); }
+    }
+    .summary-cards, .hand-stats-grid {
       display: grid;
-      grid-template-columns: repeat(10, minmax(0, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 8px;
       margin-bottom: 8px;
     }
-    .summary-card {
+    @container (min-width: 1400px) {
+      .summary-cards, .hand-stats-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+    }
+    @container (max-width: 670px) {
+      .summary-cards, .hand-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    /* The tiles of Prefadmin: a bordered box on the raised surface */
+    .summary-card, .hand-stat-card {
       border: 1px solid var(--table-border);
       border-radius: 10px;
-      background: var(--table-bg-alt);
-      padding: 7px 8px;
+      background: var(--surface);
+      padding: 8px 10px;
       min-width: 0;
     }
-    .summary-card[data-action] {
-      cursor: pointer;
-    }
-    .summary-card[data-action]:hover {
-      border-color: var(--accent);
-    }
-    .summary-card.is-active {
-      border-color: var(--accent);
-      box-shadow: inset 0 0 0 1px rgba(139, 233, 253, 0.35);
-    }
+    .summary-card[data-action], .hand-stat-card[data-action] { cursor: pointer; }
     .summary-label {
       color: var(--muted);
       font-size: 10px;
@@ -190,8 +297,9 @@
       flex-wrap: wrap;
       align-items: baseline;
       gap: 0 6px;
-      font-size: clamp(15px, 1.2vw, 18px);
+      font-size: 20px;
       font-weight: 700;
+      font-variant-numeric: tabular-nums;
       line-height: 1.2;
       white-space: normal;
       overflow: visible;
@@ -201,10 +309,6 @@
     .summary-subvalue {
       font-size: 12px;
       font-weight: 700;
-      opacity: 0.92;
-    }
-    .games-block {
-      margin-bottom: 14px;
     }
     .trend-panel {
       border: 0;
@@ -227,24 +331,24 @@
       font-weight: 700;
       color: var(--muted);
     }
-    .trend-value { font-size: 12px; color: #d7def5; }
+    .trend-value { font-size: 12px; color: var(--soft); }
     .trend-svg {
       width: 100%;
       height: 96px;
       display: block;
       border-radius: 8px;
-      background: #252b3c;
-      border: 1px solid rgba(126, 138, 168, 0.45);
+      background: var(--bg);
+      border: none;
     }
     .trend-point {
-      fill: #252b3c;
+      fill: var(--bg);
       stroke-width: 1.6;
     }
     .trend-label {
       font-size: 9px;
       font-weight: 700;
       paint-order: stroke;
-      stroke: rgba(37, 43, 60, 0.95);
+      stroke: var(--bg);
       stroke-width: 2px;
       stroke-linejoin: round;
     }
@@ -262,23 +366,6 @@
       padding: 0;
       margin-bottom: 10px;
     }
-    .hand-stat-card {
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      background: var(--table-bg);
-      padding: 8px;
-      min-width: 0;
-    }
-    .hand-stat-card[data-action]:hover {
-      border-color: var(--accent);
-    }
-    .hand-stat-card[data-action] {
-      cursor: pointer;
-    }
-    .hand-stat-card.is-active {
-      border-color: var(--accent);
-      box-shadow: inset 0 0 0 1px rgba(139, 233, 253, 0.35);
-    }
     .hand-stat-label {
       color: var(--muted);
       font-size: 10px;
@@ -292,9 +379,10 @@
       flex-wrap: wrap;
       align-items: baseline;
       gap: 0 6px;
-      color: #d7def5;
-      font-size: clamp(14px, 1.05vw, 16px);
+      color: var(--text);
+      font-size: 20px;
       font-weight: 700;
+      line-height: 1.2;
       white-space: normal;
       overflow: visible;
       text-overflow: clip;
@@ -323,16 +411,15 @@
       position: fixed;
       z-index: 60;
       pointer-events: none;
-      max-width: none;
-      border: 1px solid var(--table-border);
+      max-width: min(460px, calc(100vw - 24px));
+      border: 1px solid var(--purple);
       border-radius: 8px;
-      background: rgba(37, 43, 60, 0.96);
-      color: #d7def5;
+      background: var(--surface);
+      color: var(--text);
       font-size: 12px;
       line-height: 1.35;
       white-space: pre-line;
       padding: 8px 9px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
       display: none;
     }
     .stat-tooltip p {
@@ -343,20 +430,21 @@
     }
     .stat-tooltip.score-good {
       color: var(--green);
-      border-color: rgba(80, 250, 123, 0.55);
+      border-color: var(--green);
     }
     .stat-tooltip.score-bad {
       color: var(--red);
-      border-color: rgba(255, 85, 85, 0.55);
+      border-color: var(--red);
     }
     .stat-tooltip.score-mid {
       color: var(--yellow);
-      border-color: rgba(241, 250, 140, 0.55);
+      border-color: var(--yellow);
     }
     table {
       width: 100%;
       border-collapse: collapse;
       font-size: 13px;
+      font-variant-numeric: tabular-nums;
       border: 1px solid var(--table-border);
       background: var(--table-bg);
     }
@@ -400,31 +488,25 @@
     }
     th, td {
       border-bottom: 1px solid var(--table-border);
-      padding: 6px 8px;
+      padding: 8px 10px;
       text-align: left;
       vertical-align: middle;
     }
     th {
-      color: #d7def5;
-      font-weight: 600;
-      font-size: 12px;
+      color: var(--soft);
+      font-weight: 700;
+      font-size: 11px;
+      letter-spacing: 0.045em;
       background: var(--table-head-bg);
     }
     tbody tr { background: var(--table-bg); }
-    tbody tr:nth-child(even) { background: var(--table-bg-alt); }
     .clickable { cursor: pointer; color: var(--accent); }
     .clickable:hover { text-decoration: underline; }
     .game-row { cursor: pointer; }
-    .game-row:hover td { background: rgba(139, 233, 253, 0.08); }
-    .game-row.selected td {
-      background: rgba(139, 233, 253, 0.18);
-      box-shadow: inset 0 1px 0 rgba(139, 233, 253, 0.22), inset 0 -1px 0 rgba(139, 233, 253, 0.22);
-    }
-    .game-row.selected td:first-child {
-      box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 rgba(139, 233, 253, 0.22), inset 0 -1px 0 rgba(139, 233, 253, 0.22);
-    }
-    .deal { margin-bottom: 12px; border: 1px solid var(--table-border); border-radius: 10px; overflow: hidden; background: var(--table-bg); }
-    .deal-head { background: var(--table-head-bg); padding: 8px 10px; font-weight: 700; }
+    .deal { margin-bottom: 24px; border-top: 1px solid var(--panel); }
+    .deal-head { padding: 14px 0; font-weight: 700; }
+    /* Only the results table scrolls sideways. Tricks below it always fit the page. */
+    .deal-table-wrap { overflow-x: auto; }
     .deals-table {
       width: max-content;
       min-width: 100%;
@@ -435,15 +517,13 @@
     .deals-table .cards { white-space: nowrap; }
     .filtered-deals-table .cards .cards-list,
     .deals-table .cards .cards-list {
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
     }
     .deal-tricks {
-      border-top: 1px solid var(--table-border);
-      padding: 6px 8px 8px;
-      background: rgba(37, 43, 60, 0.35);
+      padding-top: 14px;
     }
     .deal-tricks-title {
-      margin: 0 0 6px;
+      margin: 0 0 12px;
       font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 0.06em;
@@ -451,52 +531,61 @@
       font-weight: 700;
     }
     .deal-tricks-grid {
-      display: flex;
-      flex-wrap: nowrap;
-      gap: 8px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+      row-gap: 18px;
     }
     .trick-card {
-      flex: 1 1 0;
-      min-width: 0;
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      background: var(--table-bg-alt);
-      padding: 6px;
+      padding: 0 9px;
+      border-left: 1px solid var(--panel);
+    }
+    .trick-card:first-child { border-left-color: transparent; }
+    @container (min-width: 1300px) {
+      .deal-tricks-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+    }
+    @container (650px <= width < 1300px) {
+      .deal-tricks-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      .trick-card:nth-child(6) { border-left-color: transparent; }
+    }
+    @container (280px <= width < 650px) {
+      .deal-tricks-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .deal-tricks-grid .trick-card { padding: 0 6px; }
+      .trick-card:nth-child(odd) { border-left-color: transparent; }
+      .deal-tricks-grid .trick-play-label { font-size: 12px; }
+      .deal-tricks-grid .card-img { width: 26px; height: 38px; }
     }
     .trick-head {
-      margin-bottom: 6px;
-      font-size: 11px;
+      margin-bottom: 8px;
+      font-size: 12px;
       font-weight: 700;
     }
     .trick-plays {
       display: grid;
-      gap: 4px;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2px;
     }
     .trick-play {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      gap: 6px;
+      gap: 4px;
       align-items: center;
-      padding: 4px 6px;
-      border: 1px solid rgba(126, 138, 168, 0.35);
-      border-radius: 6px;
-      background: rgba(255, 255, 255, 0.03);
+      padding: 3px 5px 3px 19px;
+      border-radius: 5px;
     }
-    .trick-play.is-winner {
-      border-color: rgba(139, 233, 253, 0.75);
-      background: rgba(139, 233, 253, 0.12);
-      box-shadow: inset 0 0 0 1px rgba(139, 233, 253, 0.18);
-    }
+    /* As the rows of the tables: the first play and every other one a shade lighter than the title */
+    .trick-play:nth-child(odd) { background: var(--table-bg-alt); }
     .trick-play-label {
       min-width: 0;
+      position: relative;
       font-size: 11px;
-      color: #d7def5;
+      color: var(--soft);
       overflow-wrap: anywhere;
     }
     .trick-play.is-winner .trick-play-label {
-      color: var(--accent);
+      color: var(--yellow);
       font-weight: 700;
     }
+    .trick-play .winner-mark { position: absolute; left: -15px; top: 1px; width: 13px; height: 13px; stroke-width: 3; }
     .trick-play-card {
       display: inline-flex;
       align-items: center;
@@ -514,10 +603,10 @@
       align-items: center;
       justify-content: center;
       padding: 2px;
-      border: 1px solid rgba(139, 233, 253, 0.65);
+      border: 1px solid var(--accent);
       border-style: dashed;
       border-radius: 6px;
-      background: rgba(139, 233, 253, 0.08);
+      background: var(--bg);
     }
     .discarded-card {
       display: inline-flex;
@@ -531,8 +620,8 @@
       opacity: 0.5;
     }
     .talon-card.discarded-card {
-      border-color: rgba(139, 233, 253, 0.65);
-      background: rgba(139, 233, 253, 0.08);
+      border-color: var(--accent);
+      background: var(--bg);
     }
     .card-img {
       width: 22px;
@@ -543,16 +632,16 @@
     .card-text-fallback {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12px;
-      color: #d7def5;
+      color: var(--soft);
       padding: 2px 4px;
-      border: 1px solid rgba(126, 138, 168, 0.35);
+      border: 1px solid var(--line);
       border-radius: 4px;
-      background: rgba(255, 255, 255, 0.03);
+      background: var(--panel);
       white-space: nowrap;
     }
     .heart, .diamond { color: var(--red); font-weight: 700; }
     .muted { color: var(--muted); }
-    .empty { color: var(--muted); font-style: italic; padding: 10px 2px; }
+    .empty { color: var(--muted); padding: 16px; text-align: center; }
     .pill {
       display: inline-block;
       padding: 2px 6px;
@@ -569,7 +658,7 @@
     }
     .score-header th { white-space: nowrap; }
     th.sortable { cursor: pointer; user-select: none; }
-    th.sortable.active { color: var(--accent); }
+    th.sortable.active { color: var(--purple); }
     .col-game { white-space: nowrap; }
     .col-center { text-align: center; white-space: nowrap; }
     .col-decision { text-align: left; white-space: nowrap; width: 120px; }
@@ -580,9 +669,8 @@
     .score-even { color: var(--yellow); font-weight: 700; }
     .scroll-top-button {
       position: fixed;
-      left: calc(var(--sidebar-width, 220px) / 2);
-      bottom: 16px;
-      transform: translateX(-50%);
+      right: max(16px, env(safe-area-inset-right));
+      bottom: max(16px, env(safe-area-inset-bottom));
       z-index: 70;
       width: 44px;
       height: 44px;
@@ -591,9 +679,8 @@
       justify-content: center;
       border: 1px solid var(--table-border);
       border-radius: 999px;
-      background: rgba(37, 43, 60, 0.94);
+      background: var(--bg);
       color: var(--accent);
-      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.3);
       cursor: pointer;
       padding: 0;
       font-size: 20px;
@@ -603,177 +690,40 @@
     .scroll-top-button[hidden] {
       display: none;
     }
-    .app.sidebar-hidden > .scroll-top-button {
-      left: 38px;
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--table-border);
+      background: var(--bg); cursor: pointer; font-size: 11px; color: var(--soft);
     }
-    .compare-controls {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin: 10px 0 14px;
-    }
-    .compare-toggle {
-      width: 100%;
-      padding: 6px 10px;
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      background: var(--table-bg-alt);
-      color: var(--text);
-      font-weight: 700;
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      cursor: pointer;
-    }
-    .compare-toggle:hover { border-color: var(--accent); }
-    .players-scope-toggle {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      width: 100%;
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      background: var(--table-bg-alt);
-      overflow: hidden;
-    }
-    .players-scope-toggle:hover { border-color: var(--accent); }
-    .players-scope-toggle[hidden] { display: none; }
-    .players-scope-option {
-      min-width: 0;
-      padding: 6px 4px;
-      border: 0;
-      background: transparent;
-      color: #b6b9c8;
-      font: inherit;
-      font-weight: 700;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      cursor: pointer;
-    }
-    .players-scope-option + .players-scope-option {
-      border-left: 1px solid var(--table-border);
-    }
-    .players-scope-option:not(.is-active):hover { color: var(--text); }
-    .players-scope-option.is-active {
-      background: rgba(139, 233, 253, 0.12);
-      color: var(--accent);
-    }
-    .players-scope-option:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: -2px;
-    }
-    .filter-toggle {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      width: 100%;
-      padding: 6px 8px;
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      background: var(--table-bg-alt);
-      color: #b6b9c8;
-      font: inherit;
-      font-weight: 700;
-      font-size: 11px;
-      line-height: 1.2;
-      text-align: left;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      cursor: pointer;
-    }
-    .filter-toggle:hover { border-color: var(--accent); color: var(--text); }
-    .filter-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-    .filter-toggle[hidden] { display: none; }
-    .filter-toggle.is-active {
-      border-color: var(--accent);
-      background: rgba(139, 233, 253, 0.12);
-      color: var(--accent);
-    }
-    .filter-switch {
-      position: relative;
-      flex: none;
-      width: 24px;
-      height: 14px;
-      border-radius: 999px;
-      background: var(--panel);
-      border: 1px solid var(--table-border);
-      transition: background 0.15s, border-color 0.15s;
-    }
-    .filter-switch::after {
-      content: "";
-      position: absolute;
-      top: 1px;
-      left: 1px;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: #b6b9c8;
-      transition: transform 0.15s, background 0.15s;
-    }
-    .filter-toggle.is-active .filter-switch {
-      background: rgba(139, 233, 253, 0.25);
-      border-color: var(--accent);
-    }
-    .filter-toggle.is-active .filter-switch::after {
-      transform: translateX(10px);
-      background: var(--accent);
-    }
+    .chip .icon, .back-link .icon, .user-header button .icon { width: 15px; height: 15px; }
+    .scroll-top-button .icon { width: 22px; height: 22px; }
     .season-select {
-      width: 100%;
-      /* The sidebar is narrow: a small custom arrow instead of the native one and a compact font
-         leave enough room for the longest label, "ALL SEASONS" */
-      padding: 6px 15px 6px 5px;
-      border: 1px solid var(--table-border);
-      border-radius: 8px;
-      appearance: none;
-      -webkit-appearance: none;
-      background: var(--table-bg-alt) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23f8f8f2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 5px center / 8px auto;
-      color: var(--text);
-      font: inherit;
-      font-weight: 700;
-      font-size: 11px;
-      text-transform: uppercase;
-      text-align: center;
-      text-align-last: center;
-      cursor: pointer;
+      /* Chromium copies only the leading inset into the native popup; its trailing inset is 2px. */
+      min-width: 154px; padding: 8px 2px; cursor: pointer; text-align-last: center;
+      appearance: none; background-color: var(--panel);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23f8f8f2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      background-repeat: no-repeat; background-size: 9px auto; background-position: right 10px center;
     }
-    .season-select:hover,
-    .season-select:focus-visible { border-color: var(--accent); outline: none; }
-    .season-select[hidden],
-    .season-range[hidden] { display: none; }
-    /* The same look as the other secondary notes, e.g., "No games" */
-    .season-range {
-      color: var(--muted);
-      font-size: 11px;
-      font-style: italic;
-      line-height: 1.25;
-      text-align: center;
-    }
-    /* The sidebar is narrow: a line may break between the dates and the duration, but not inside them */
+    .season-range { color: var(--muted); font-size: 12px; }
     .season-range span { white-space: nowrap; }
-    .season-chip, .bot-badge {
-      flex: none;
-      align-self: center;
-      padding: 2px 8px;
-      border: 1px solid var(--table-border);
-      border-radius: 999px;
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      white-space: nowrap;
-    }
+    /* As the badge of a league: a robot and the word in cyan, the bots' color */
     .bot-badge {
-      display: inline-block;
-      padding: 1px 5px;
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 7px 1px 5px;
+      border: 1px solid var(--accent);
+      border-radius: 999px;
+      background: var(--bg);
       color: var(--accent);
-      font-size: 10px;
+      font-size: max(11px, 0.72em);
+      font-weight: 700;
+      line-height: 1.3;
+      white-space: nowrap;
       vertical-align: middle;
     }
-    th .bot-badge { margin-left: 6px; }
-    .compare-title .season-chip { margin-left: 8px; vertical-align: middle; }
+    .bot-emblem { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
     /* The league of the latest finished season the player was ranked in, and a crown with the seasons they won,
        as the badge of the game: the emblem and the rim in the color of the league on the background color. */
     .league {
@@ -792,101 +742,31 @@
       line-height: 1.3;
       white-space: nowrap;
       vertical-align: middle;
-      /* The same cursor wherever the badge is, never the text selection one */
-      cursor: pointer;
     }
-    .league-bronze { --league: #cd7f32; }
-    .league-silver { --league: #a5afbe; }
-    .league-gold { --league: #f0be14; }
-    .league-platinum { --league: #26beb4; }
-    .league-diamond { --league: #6ea0ff; }
+    .league-bronze { --league: var(--orange); }
+    .league-silver { --league: var(--text); }
+    .league-gold { --league: var(--yellow); }
+    .league-platinum { --league: var(--green); }
+    .league-diamond { --league: var(--accent); }
     .league-champion { --league: var(--orange); }
     .league .titles { color: var(--orange); display: inline-flex; align-items: center; gap: 2px; }
-    /* Next to the title, not inside it: the title has a tooltip and a click action of its own */
-    .user-header .league {
-      flex: none;
-      align-self: center;
-      margin-left: 0;
-      font-size: 13px;
-    }
+    .user-header .league, .who-cell .league { margin-left: 0; font-size: 12px; }
     .emblem {
       flex: none;
       width: 1em;
       height: 1em;
       fill: currentColor;
     }
-    /* The sidebar is narrow: the badge always goes under the name */
-    .list-item .name .league,
-    .list-item .name .bot-badge {
-      display: flex;
-      width: fit-content;
-      margin: 4px 0 0;
-    }
-    .compare-toggle.is-active {
-      border-color: var(--accent);
-      background: rgba(139, 233, 253, 0.12);
-      color: var(--accent);
-    }
-    .compare-view-header {
-      display: flex;
-      align-items: center;
-      justify-content: flex-start;
-      gap: 10px;
-      margin-bottom: 10px;
-    }
-    .compare-view-header h2 { margin: 0; font-size: 18px; }
-    .compare-title-row {
-      padding-top: 8px;
-      margin-bottom: 10px;
-    }
-    .compare-title {
-      margin: 0;
-      text-align: center;
-      font-size: 20px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: var(--accent);
-    }
-    .compare-close {
-      margin-left: auto;
-      width: 44px;
-      height: 44px;
-      padding: 0;
-      border: 1px solid var(--table-border);
-      border-radius: 999px;
-      background: rgba(37, 43, 60, 0.94);
-      color: var(--accent);
-      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.3);
-      font-size: 13px;
-      font-weight: 700;
-      cursor: pointer;
-      line-height: 1;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .compare-close.compare-floating-close {
-      position: fixed;
-      z-index: 80;
-      margin-left: 0;
-    }
-    .compare-close:hover { border-color: var(--accent); }
-    .compare-table-outer {
-      text-align: center;
-    }
     .compare-table-wrap {
-      overflow: visible;
+      overflow: auto;
+      max-height: 75vh;
       border: 1px solid var(--table-border);
       border-radius: 8px;
-      display: inline-block;
-      max-width: 100%;
-      vertical-align: top;
-      text-align: left;
     }
     .compare-table {
-      width: auto;
-      border-collapse: collapse;
+      border-collapse: separate;
+      border-spacing: 0;
+      border: none;
       font-size: 13px;
       background: var(--table-bg);
     }
@@ -903,15 +783,17 @@
     }
     .compare-table thead th {
       background: var(--table-head-bg);
-      color: #d7def5;
+      color: var(--soft);
       font-weight: 600;
       font-size: 12px;
       position: sticky;
       top: 0;
       z-index: 1;
     }
-    .compare-table tbody tr:nth-child(even) { background: var(--table-bg-alt); }
     .compare-table .stat-label {
+      position: sticky;
+      left: 0;
+      background: inherit;
       color: var(--muted);
       font-size: 11px;
       text-transform: uppercase;
@@ -920,7 +802,7 @@
       white-space: nowrap;
       width: 1%;
     }
-    .compare-table thead th:first-child { width: 1%; white-space: nowrap; }
+    .compare-table thead th:first-child { width: 1%; white-space: nowrap; left: 0; z-index: 2; }
     .compare-table .section-row td {
       background: var(--table-total-bg);
       color: var(--accent);
@@ -938,68 +820,155 @@
     .compare-table td.compare-worst {
       box-shadow: inset 3px 0 0 var(--red);
     }
-    .compare-empty {
-      color: var(--muted);
-      font-style: italic;
-      padding: 14px 2px 14px 56px;
+    /* The states of the controls, as the game has them (style_dracula.rgs: DEFAULT, TOGGLE, LISTVIEW). A button:
+       purple border at rest, cyan border and green ink under the mouse, purple border and pink ink while pressed.
+       A toggle: Comment border at rest, cyan under the mouse, purple with a purple tint when on. The background of a
+       control never turns Current Line; the colors of the values (green, red, yellow) never change. */
+    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"]) {
+      border-color: var(--purple); background-color: var(--bg); color: var(--text);
     }
-    .compare-empty.compare-empty-inline {
-      padding: 0;
+    .nav-item { color: var(--soft); }
+    .nav-item[aria-current] { border-color: var(--purple); background-color: var(--on-bg); color: var(--purple); }
+    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"], .back-link):is(:hover, :focus-visible) { border-color: var(--accent); color: var(--green); }
+    :is(.sidebar-toggle, .scroll-top-button, .nav-item, .season-select, [data-action="clear-main-selection"], .back-link):active { border-color: var(--purple); color: var(--pink); }
+    :is(.chip, button[data-action="toggle-analysis"]) {
+      border-color: var(--line); background: var(--bg); color: var(--soft);
     }
+    :is(.chip.is-active, [data-action="toggle-analysis"][aria-expanded="true"]) {
+      border-color: var(--purple); background: var(--on-bg); color: var(--purple);
+    }
+    :is(.chip, [data-action="toggle-analysis"]):is(:hover, :focus-visible) { border-color: var(--accent); color: var(--accent); }
+    :is(.chip, [data-action="toggle-analysis"]):active { border-color: var(--purple); color: var(--purple); }
+    /* A card that filters the deals: a ring, never a change of its numbers */
+    :is(.summary-card, .hand-stat-card)[data-action]:is(:hover, :focus-visible) { border-color: var(--accent); }
+    :is(.summary-card, .hand-stat-card).is-active { border-color: var(--purple); background: var(--on-bg); }
+    :is(.summary-card, .hand-stat-card)[data-action]:active { border-color: var(--purple); }
+    :is(th.sortable, .table-wrap th button):is(:hover, :focus-visible) {
+      color: var(--green); box-shadow: inset 0 -2px var(--accent);
+    }
+    :is(th.sortable, .table-wrap th button):active {
+      color: var(--pink); box-shadow: inset 0 -2px var(--purple);
+    }
+    /* Rows, as the game's lists: the first and every other one a shade lighter than the title row, the one under the mouse tinted cyan, the selected
+       one Current Line with a cyan bar. The text keeps its colors. */
+    tbody tr:nth-child(odd) td { background: var(--table-bg-alt); }
+    :is(tr[data-user-id], .game-row):hover td { background: var(--hover-bg); }
+    :is(tr[data-user-id], .game-row):active td, tr.game-row.selected td { background: var(--panel); }
+    :is(tr[data-user-id], .game-row):is(:active, .selected) td:first-child { box-shadow: inset 3px 0 var(--accent); }
     @media (max-width: 980px) {
-      .app { grid-template-columns: minmax(0, 1fr); }
-      .sidebar-resizer { display: none; }
-      .sidebar { box-shadow: none; border-bottom: 1px solid var(--line); max-height: 36vh; padding-bottom: 14px; }
-      .scroll-top-button { left: 38px; }
-      .summary-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .app { grid-template-columns: minmax(0, 1fr); align-content: start; }
+      .sidebar-resizer, .nav-foot { display: none; }
+      .sidebar {
+        position: static; height: auto; flex-direction: row; flex-wrap: wrap; justify-content: center;
+        box-shadow: none; border-bottom: 1px solid var(--panel); padding: 10px 4px;
+      }
+      .app-title { flex: 0 0 100%; margin-bottom: 2px; }
     }
     @media (max-width: 640px) {
-      .summary-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .main { padding: 12px 12px 72px; }
+      .nav-item { padding: 9px 6px; font-size: 11px; letter-spacing: 0.035em; gap: 5px; }
+      .heat, .months { gap: 2px; }
+      .activity { gap: 26px; }
+      .activity h2 { font-size: 12px; }
+      .activity .caption { font-size: 11px; }
+      .search, .search input { width: 100%; }
+      .topbar .period { flex-basis: 100%; }
+      .table-wrap table { font-size: 13px; }
+      .table-wrap td, .table-wrap th { padding: 8px 5px; }
+      .table-wrap th { white-space: normal; font-size: 10px; }
+      .table-wrap th button { text-align: inherit; }
+      .table-wrap .who-cell { flex-wrap: wrap; gap: 4px; }
+      .table-wrap .who-cell a { white-space: normal; overflow-wrap: anywhere; }
+      .table-wrap .league-name { display: none; }
+      .table-wrap .league { padding: 2px 4px; }
+      .compare-table .stat-label { white-space: normal; min-width: 110px; }
     }
-    @media (max-width: 460px) {
-      .summary-cards { grid-template-columns: 1fr; }
+    @media (max-width: 430px) {
+      .sidebar { gap: 4px; }
+      .nav-item { flex: 1 1 0; flex-direction: column; padding: 7px 3px; }
+      #my-stats { flex-grow: 1.5; }
+      .back-link { padding-inline: 3px; }
     }
+    .summary-label, .hand-stat-label { overflow-wrap: anywhere; }
+    /* A value of several numbers (dump/pool/whists, the declared games) stays on one line: its text takes the width
+       of the tile, no larger than the others */
+    :is(.summary-card, .hand-stat-card).fit { container-type: inline-size; }
+    .fit :is(.summary-label, .hand-stat-label) { white-space: nowrap; font-size: min(10px, 6cqi); }
+    .fit :is(.summary-value, .hand-stat-value) { flex-wrap: nowrap; white-space: nowrap; font-size: min(20px, 12.5cqi); }
   </style>
 </head>
 <body>
   <div id="app" class="app">
-    <aside id="sidebar" class="sidebar">
-      <h1 class="app-title">
-        <button id="app-title" type="button" title="Clear selection" aria-label="Preferans Pro Prefbuff: clear selection">
+    <nav id="sidebar" class="sidebar">
+      <div class="app-title">
+        <a id="app-title">
           <span class="preferans-logo" role="img" aria-label="Preferans Pro">
             <span class="preferans-logo-title">PREFERANS</span> <span class="preferans-logo-pro">PRO</span>
           </span>
           <span class="app-title-sub">PREFBUFF</span>
-        </button>
-      </h1>
-      <div class="compare-controls">
-        <select id="season-select" class="season-select" aria-label="Season" title="Season" hidden></select>
-        <div id="season-range" class="season-range" hidden></div>
-        <button id="compare-toggle" class="compare-toggle" type="button">Overview</button>
-        <div id="players-scope-toggle" class="players-scope-toggle" role="group" aria-label="Players shown" hidden>
-          <button type="button" class="players-scope-option" data-players-scope="all" aria-pressed="true" title="Show all players">All</button>
-          <button type="button" class="players-scope-option" data-players-scope="friends" aria-pressed="false" title="Show only friends">Friends</button>
-        </div>
-        <button id="hide-zero-games-toggle" class="filter-toggle" type="button" role="switch" aria-checked="false" title="Hide players with 0 games in the selected view" hidden>
-          <span>Hide 0 games</span>
-          <span class="filter-switch" aria-hidden="true"></span>
-        </button>
-        <button id="hide-bots-toggle" class="filter-toggle" type="button" role="switch" aria-checked="false" title="Hide bots in the player list and overview" hidden>
-          <span>Hide bots</span>
-          <span class="filter-switch" aria-hidden="true"></span>
-        </button>
+        </a>
       </div>
-      <div id="users"></div>
-    </aside>
+      <a class="nav-item" id="my-stats" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+        <span>My stats</span>
+      </a>
+      <a class="nav-item" id="players-link" href="#/friends" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-5.5-4.5-6.5"/></svg>
+        <span>Friends</span>
+      </a>
+      <a class="nav-item" id="overview-link" href="#/compare" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-6m5 6V4m5 12v-4"/></svg>
+        <span>Compare</span>
+      </a>
+      <div class="nav-foot" hidden></div>
+    </nav>
     <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="sidebar"
          aria-label="Player sidebar width" aria-valuemin="160" aria-valuemax="240" aria-valuenow="220"
          aria-valuetext="220 pixels" title="Drag to resize the sidebar (or use the Left and Right arrow keys)"></div>
     <main class="main">
-      <div id="content" class="section">
-        <div class="empty">Select a user to view games and deals.</div>
+      <header class="topbar">
+        <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-controls="sidebar" aria-expanded="true">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+        <h1 id="page-title"></h1>
+        <a id="players-back" class="back-link" href="#/friends" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12H3m8-8-8 8 8 8"/></svg>
+          <span>Friends</span>
+        </a>
+        <div class="period">
+          <select id="season-select" class="season-select" hidden></select>
+          <div id="season-range" class="season-range" hidden></div>
+        </div>
+      </header>
+      <div id="directory" class="section" hidden>
+        <div class="toolbar">
+          <h2 id="player-count" aria-live="polite"></h2>
+          <div id="players-scope-toggle" class="chips" role="group" hidden>
+            <button type="button" class="chip" data-players-scope="all" aria-pressed="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9"/></svg><span>All</span></button>
+            <button type="button" class="chip" data-players-scope="friends" aria-pressed="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-5.5-4.5-6.5"/></svg><span>Friends</span></button>
+          </div>
+          <div class="chips">
+            <button id="hide-zero-games-toggle" class="chip" type="button" role="switch" aria-checked="false" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="6" width="12" height="16" rx="2"/><path d="M6 17H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2M15 11l2 3-2 3-2-3z"/></svg>
+              <span>Hide 0 games</span>
+            </button>
+            <button id="hide-bots-toggle" class="chip" type="button" role="switch" aria-checked="false" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg>
+              <span>Hide bots</span>
+            </button>
+          </div>
+          <label class="search" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+            <input id="players-query" type="search" autocomplete="off">
+          </label>
+        </div>
+        <div id="users" class="user-tables"></div>
       </div>
+      <div id="content"></div>
     </main>
-    <button id="scroll-top-button" class="scroll-top-button" type="button" aria-label="Scroll to top" title="Scroll to top" hidden>⬆</button>
+    <button id="scroll-top-button" class="scroll-top-button" type="button" aria-label="Scroll to top" title="Scroll to top" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21V4m-8 8 8-8 8 8"/></svg>
+    </button>
   </div>
   <div id="stat-tooltip" class="stat-tooltip"></div>
 
@@ -1079,12 +1048,7 @@
         const el = document.querySelector(selector);
         if (el) apply(el);
       };
-      set("#app-title", el => {
-        el.title = L("Clear selection", "Скинути вибір", "Сбросить выбор");
-        el.setAttribute("aria-label", L(
-          "Preferans Pro Prefbuff: clear selection", "Преферанс Про Prefbuff: скинути вибір",
-          "Преферанс Про Prefbuff: сбросить выбор"));
-      });
+      set("#app-title", el => { el.title = L("My stats", "Моя статистика", "Моя статистика"); });
       // The logo as on the pages of the language (client/web/<language>/)
       set(".preferans-logo", el => { el.setAttribute("aria-label", L("Preferans Pro", "Преферанс Про", "Преферанс Про")); });
       set(".preferans-logo-title", el => { el.textContent = L("PREFERANS", "ПРЕФЕРАНС", "ПРЕФЕРАНС"); });
@@ -1092,16 +1056,27 @@
         el.title = L("Season", "Сезон", "Сезон");
         el.setAttribute("aria-label", el.title);
       });
-      set("#compare-toggle", el => { el.textContent = L("Overview", "Огляд", "Обзор"); });
+      set("#players-link span", el => { el.textContent = L("Friends", "Друзі", "Друзья"); });
+      set("#players-back span", el => { el.textContent = L("Friends", "Друзі", "Друзья"); });
+      set("#my-stats span", el => { el.textContent = L("My stats", "Моя статистика", "Моя статистика"); });
+      set("#overview-link span", el => { el.textContent = L("Compare", "Порівняти", "Сравнить"); });
+      set("#players-query", el => {
+        el.placeholder = L("Filter by name", "Фільтр за ім’ям", "Фильтр по имени");
+        el.setAttribute("aria-label", el.placeholder);
+      });
+      set("#sidebar-toggle", el => {
+        el.title = L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель");
+        el.setAttribute("aria-label", el.title);
+      });
       set("#players-scope-toggle", el => {
         el.setAttribute("aria-label", L("Players shown", "Які гравці показані", "Какие игроки показаны"));
       });
       set("[data-players-scope='all']", el => {
-        el.textContent = L("All", "Усі", "Все");
+        el.querySelector("span").textContent = L("All", "Усі", "Все");
         el.title = L("Show all players", "Показати всіх гравців", "Показать всех игроков");
       });
       set("[data-players-scope='friends']", el => {
-        el.textContent = L("Friends", "Друзі", "Друзья");
+        el.querySelector("span").textContent = L("Friends", "Друзі", "Друзья");
         el.title = L("Show only friends", "Показати лише друзів", "Показать только друзей");
       });
       set("#hide-zero-games-toggle", el => {
@@ -1110,17 +1085,17 @@
           "Скрыть игроков, которые не играли за выбранный период");
       });
       set("#hide-zero-games-toggle span", el => {
-        el.textContent = L("Hide 0 games", "Сховати без ігор", "Скрыть без игр");
+        el.textContent = L("With games", "З іграми", "С играми");
       });
       set("#hide-bots-toggle", el => {
-        el.title = L("Hide bots in the player list and overview", "Сховати ботів у списку гравців та огляді",
-          "Скрыть ботов в списке игроков и обзоре");
+        el.title = L("Hide bots in Friends and Compare", "Сховати ботів у списку друзів і в порівнянні",
+          "Скрыть ботов в списке друзей и в сравнении");
       });
       set("#hide-bots-toggle span", el => {
         el.textContent = L("Hide bots", "Сховати ботів", "Скрыть ботов");
       });
       set(".sidebar-resizer", el => {
-        el.setAttribute("aria-label", L("Player sidebar width", "Ширина панелі гравців", "Ширина панели игроков"));
+        el.setAttribute("aria-label", L("Sidebar width", "Ширина бічної панелі", "Ширина боковой панели"));
         el.setAttribute("aria-valuetext", sidebarWidthText(Number(el.getAttribute("aria-valuenow"))));
         el.title = L(
           "Drag to resize the sidebar (or use the Left and Right arrow keys)",
@@ -1151,10 +1126,16 @@
     const ALL_SEASONS = "all";
     // The games against bots: of no season, shown apart (the server's `?season=practice`)
     const PRACTICE = "practice";
+    const EVERYTHING = "everything"; // every game: of all the seasons and the practice ones
     const PLAYERS_SCOPE_ALL = "all";
     const PLAYERS_SCOPE_FRIENDS = "friends";
     const state = {
       users: [],
+      viewerId: null,
+      playerSortKey: "total_mmr",
+      playerSortDir: "desc",
+      profileLoading: false,
+      profileError: false,
       seasons: [],
       // CURRENT_SEASON follows the newest season, ALL_SEASONS is the whole history, a number is a finished season
       selectedSeason: CURRENT_SEASON,
@@ -1222,7 +1203,7 @@
     const statTooltipEl = document.getElementById("stat-tooltip");
 
     function esc(v) {
-      return String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      return String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
     }
 
     function renderInlineMarkdown(line) {
@@ -1432,7 +1413,9 @@
                       const isWinner = winnerId !== "" && playerId === winnerId;
                       return `
                         <div class="trick-play ${isWinner ? "is-winner" : ""}">
-                          <div class="trick-play-label">${esc(trickPlayLabel(playerId, deal))}</div>
+                          <div class="trick-play-label">${isWinner
+                            ? `<svg class="icon winner-mark" viewBox="0 0 24 24" role="img" aria-label="${L("Won the trick", "Взяв взятку", "Взял взятку")}"><path d="m4 12 5 5L20 6"/></svg>`
+                            : ""}${esc(trickPlayLabel(playerId, deal))}</div>
                           <div class="trick-play-card">${cardImageHtml(play?.card || "")}</div>
                         </div>
                       `;
@@ -1536,15 +1519,19 @@
       return state.selectedSeason === PRACTICE;
     }
 
+    function isEverythingView() {
+      return state.selectedSeason === EVERYTHING;
+    }
+
     function selectedSeasonInfo() {
-      if (state.selectedSeason === ALL_SEASONS || isPracticeView()) return null;
+      if (state.selectedSeason === ALL_SEASONS || isPracticeView() || isEverythingView()) return null;
       if (state.selectedSeason === CURRENT_SEASON) return currentSeason();
       return state.seasons.find(s => s.id === state.selectedSeason) || null;
     }
 
     // Resolves CURRENT_SEASON to the season number, so that cached stats do not outlive a season.
     function seasonKey() {
-      if (state.selectedSeason === ALL_SEASONS || isPracticeView()) return state.selectedSeason;
+      if (state.selectedSeason === ALL_SEASONS || isPracticeView() || isEverythingView()) return state.selectedSeason;
       const season = selectedSeasonInfo();
       return season ? String(season.id) : CURRENT_SEASON;
     }
@@ -1571,17 +1558,6 @@
 
     function hasSeveralSeasons() {
       return state.seasons.length > 1;
-    }
-
-    function seasonLabel() {
-      if (state.selectedSeason === ALL_SEASONS) return L("All seasons", "Усі сезони", "Все сезоны");
-      if (isPracticeView()) return L("Practice", "Тренування", "Тренировка");
-      const season = selectedSeasonInfo();
-      return season ? L(`Season ${season.id}`, `Сезон ${season.id}`, `Сезон ${season.id}`) : "";
-    }
-
-    function seasonChipHtml() {
-      return hasSeveralSeasons() || isPracticeView() ? `<span class="season-chip">${esc(seasonLabel())}</span>` : "";
     }
 
     function formatSeasonDate(epochSec) {
@@ -1634,7 +1610,7 @@
     }
 
     function normalizeSelectedSeason(value) {
-      if (value === CURRENT_SEASON || value === ALL_SEASONS || value === PRACTICE) return value;
+      if ([CURRENT_SEASON, ALL_SEASONS, PRACTICE, EVERYTHING].includes(value)) return value;
       const id = Number(value);
       return Number.isInteger(id) && id > 0 ? id : CURRENT_SEASON;
     }
@@ -1661,8 +1637,8 @@
     // The badge of the game: the league of the latest finished season the player was ranked in (a shield, a gem for
     // Diamond, a crown for Champion) and a crown with the number of the seasons they won. Nothing when the player
     // hasn't been ranked in a finished season. Hovering it lists every season: "Season 3: Gold, 12 of 340".
-    function playerBadgeHtml(user) {
-      if (user?.is_bot) return `<span class="bot-badge">${L("Bot", "Бот", "Бот")}</span>`;
+    function playerBadgeHtml(user, showName = false) {
+      if (user?.is_bot) return `<span class="bot-badge"><svg class="emblem bot-emblem" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg>${L("Bot", "Бот", "Бот")}</span>`;
       const league = String(user?.league || "");
       if (!Object.hasOwn(LEAGUE_NAMES, league)) return "";
       const titles = Math.max(0, Number(user?.champion_titles) || 0);
@@ -1681,7 +1657,8 @@
       const count = titles > 1 ? `<span>×${titles}</span>` : "";
       const extra = crown || count ? `<span class="titles">${crown}${count}</span>` : "";
       const label = `${leagueName(league)}${titles > 0 ? `, ${L("champion", "чемпіон", "чемпион")} ×${titles}` : ""}`;
-      return `<span class="league league-${league}" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${emblem}${extra}</span>`;
+      const name = showName ? `<span class="league-name">${leagueName(league)}</span>` : "";
+      return `<span class="league league-${league}" role="img" aria-label="${esc(label)}" data-tip="${esc(awards || label)}">${emblem}${name}${extra}</span>`;
     }
 
     function MMR() {
@@ -1744,10 +1721,11 @@
       render();
     }
 
-    function visibleUsers() {
+    // The games filter applies to the directory and comparison, not to the link to your own profile.
+    function visibleUsers(includeSelf = false) {
       if (!state.hideZeroGameUsers && !state.hideBots) return state.users;
       return state.users.filter(u => (!state.hideBots || !u.is_bot)
-        && (!state.hideZeroGameUsers || Number(u.games_count || 0) > 0));
+        && (!state.hideZeroGameUsers || Number(u.games_count || 0) > 0 || (includeSelf && u.player_id === state.viewerId)));
     }
 
     function saveViewState() {
@@ -2092,7 +2070,7 @@
 
     async function generatePlayerAnalysis() {
       const userId = state.selectedUserId;
-      if (isPracticeView() || !state.hasSubscription || !userId || !state.handStats || state.handStatsLoading ||
+      if (isPracticeView() || isEverythingView() || !state.hasSubscription || !userId || !state.handStats || state.handStatsLoading ||
           state.handStatsCacheKey !== handStatsKey()) return;
       const user = state.users.find(u => u.player_id === userId);
       const season = seasonKey();
@@ -2205,7 +2183,8 @@
         selectEl.innerHTML = newestFirst.map(s =>
           `<option value="${s.current ? CURRENT_SEASON : Number(s.id)}">${L("Season", "Сезон", "Сезон")} ${Number(s.id)}</option>`
         ).join("") + `<option value="${ALL_SEASONS}">${L("All seasons", "Усі сезони", "Все сезоны")}</option>`
-          + (showPractice ? `<option value="${PRACTICE}">${L("Practice", "Тренування", "Тренировка")}</option>` : "");
+          + (showPractice ? `<option value="${PRACTICE}">${L("PRACTICE", "ТРЕНУВАННЯ", "ТРЕНИРОВКА")}</option>`
+            + `<option value="${EVERYTHING}">${L("ALL", "УСЕ", "ВСЁ")}</option>` : "");
       }
       selectEl.value = String(state.selectedSeason);
       const rangeParts = visible ? seasonRangeParts(selectedSeasonInfo()) : [];
@@ -2231,7 +2210,7 @@
       saveViewState();
       try {
         await loadUsers();
-        if (state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)) {
+        if (state.selectedUserId && visibleUsers(true).some(u => u.player_id === state.selectedUserId)) {
           await loadGames();
         } else if (state.selectedUserId) {
           state.selectedUserId = null;
@@ -2282,7 +2261,7 @@
         if (requestId !== playersScopeRequestId) return;
         const seasonChanged = state.selectedSeason !== prevSeason;
         const selectedUserStillVisible = Boolean(
-          state.selectedUserId && visibleUsers().some(u => u.player_id === state.selectedUserId)
+          state.selectedUserId && visibleUsers(true).some(u => u.player_id === state.selectedUserId)
         );
         if (!selectedUserStillVisible) {
           state.selectedUserId = null;
@@ -2324,7 +2303,7 @@
     function renderPlayerFilters() {
       for (const [id, active, visible] of [
         ["hide-zero-games-toggle", state.hideZeroGameUsers, true],
-        ["hide-bots-toggle", state.hideBots, isPracticeView()],
+        ["hide-bots-toggle", state.hideBots, isPracticeView() || isEverythingView()],
       ]) {
         const btn = document.getElementById(id);
         if (!btn) continue;
@@ -2341,7 +2320,7 @@
       state.comparisonData = null;
       state.comparisonError = "";
       state.comparisonCacheKey = "";
-      if (state.selectedUserId && !visibleUsers().some(u => u.player_id === state.selectedUserId)) {
+      if (state.selectedUserId && !visibleUsers(true).some(u => u.player_id === state.selectedUserId)) {
         state.selectedUserId = null;
         state.selectedGameId = null;
         state.selectedGameDisplayId = null;
@@ -2356,102 +2335,161 @@
       render();
     }
 
+    // The pages: #/me (the default), #/friends, #/friends/<id>, #/compare
+    const playerHref = id => (id === state.viewerId ? "#/me" : `#/friends/${encodeURIComponent(id)}`);
+
+    // The page an address names; the older addresses (#/players, #/players/<id>, #/overview) still lead there.
+    function canonicalRoute(hash) {
+      if (!hash || hash === "#" || hash === "#/") return "#/me";
+      if (hash === "#/players") return "#/friends";
+      if (hash === "#/overview") return "#/compare";
+      if (hash.startsWith("#/players/")) return `#/friends/${hash.slice("#/players/".length)}`;
+      return hash;
+    }
+
+    function avatar(user) {
+      const initial = Array.from(user.player_name)[0] || "";
+      const version = Number(user.avatar_version);
+      const image = version > 0
+        ? `<img loading="lazy" alt="" src="api/avatar/${encodeURIComponent(user.player_id)}?v=${version}">` : "";
+      return `<span class="avatar" aria-hidden="true">${esc(initial.toLocaleUpperCase(locale()))}${image}</span>`;
+    }
+
     function renderUsers() {
-      renderSeasonSelect();
-      renderPlayersScopeToggle();
-      renderPlayerFilters();
-      const usersEl = document.getElementById("users");
-      const compareToggle = document.getElementById("compare-toggle");
-      if (compareToggle) {
-        compareToggle.classList.toggle("is-active", state.comparisonMode);
-        compareToggle.textContent = L("Overview", "Огляд", "Обзор");
-      }
-      // The hovered element is about to be replaced and will never report that the mouse left it
-      if (usersEl.querySelector("[data-tip]:hover")) hideStatTooltip();
-      const users = visibleUsers();
-      if (users.length === 0 && state.hideZeroGameUsers && state.users.length > 0) {
-        usersEl.innerHTML = `<div class="empty">${L("No players with games.", "Ніхто ще не грав.", "Никто ещё не играл.")}</div>`;
-        return;
-      }
-      usersEl.innerHTML = users.map(u => {
-        const mmrText = String(u.total_mmr);
-        if (state.comparisonMode) {
-          return `
-          <div class="list-item" data-user-id="${esc(u.player_id)}">
-            <div class="name">${esc(u.player_name)}${playerBadgeHtml(u)}</div>
-            <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
-          </div>
-          `;
-        }
-        return `
-        <div class="list-item ${u.player_id === state.selectedUserId ? "active" : ""}" data-user-id="${esc(u.player_id)}">
-          <div class="name">${esc(u.player_name)}${playerBadgeHtml(u)}</div>
-          <div class="meta">${MMR()}: <span class="${scoreClass(mmrText)}">${esc(mmrText)}</span></div>
-        </div>
-        `;
-      }).join("");
-      wireStatTooltips(usersEl);
-      usersEl.querySelectorAll("[data-user-id]").forEach(el => {
-        el.addEventListener("click", async (e) => {
-          if (state.comparisonMode) {
-            e.preventDefault();
-            state.selectedUserId = el.dataset.userId;
-            state.selectedGameId = null;
-            state.selectedGameDisplayId = null;
-            state.gameDetails = null;
-            state.gameDetailsMessage = "";
-            resetHandStats();
-            exitComparisonMode();
-            const clickedUser = state.users.find(u => u.player_id === state.selectedUserId);
-            if (Number(clickedUser?.games_count || 0) > 0) {
-              loadHandStatsIfNeeded({ eager: true }).catch(() => {});
-            }
-            await loadGames();
-            saveViewState();
-            render();
-            loadHandStatsIfNeeded().catch(() => {});
-            return;
-          }
-          state.selectedUserId = el.dataset.userId;
-          state.selectedGameId = null;
-          state.selectedGameDisplayId = null;
-          state.gameDetails = null;
-          state.gameDetailsMessage = "";
-          resetHandStats();
-          const clickedUser = state.users.find(u => u.player_id === state.selectedUserId);
-          if (Number(clickedUser?.games_count || 0) > 0) {
-            loadHandStatsIfNeeded({ eager: true }).catch(() => {});
-          }
-          await loadGames();
-          saveViewState();
-          render();
-          loadHandStatsIfNeeded().catch(() => {});
-        });
+      const table = document.getElementById("users");
+      const query = document.getElementById("players-query").value.trim().toLocaleLowerCase(locale());
+      const listed = u => state.comparisonMode || u.player_id !== state.viewerId;
+      const users = visibleUsers().filter(u => listed(u) && (state.comparisonMode || u.player_name.toLocaleLowerCase(locale()).includes(query)));
+      // Everyone listed is counted, the bots too; the bots, in practice, have a table of their own after the friends.
+      const n = users.length;
+      const total = state.users.filter(listed).length;
+      const count = L(`${n} ${n === 1 ? "player" : "players"}`, `${n} ${plural(n, "гравець", "гравці", "гравців")}`,
+        `${n} ${plural(n, "игрок", "игрока", "игроков")}`);
+      document.getElementById("player-count").innerHTML = count + (n === total ? "" :
+        ` <span class="muted">${L(`of ${total}`, `з ${total}`, `из ${total}`)}</span>`);
+      if (state.comparisonMode) return;
+
+      const key = state.playerSortKey;
+      const dir = state.playerSortDir;
+      const average = u => u.games_count ? u.total_mmr / u.games_count : null;
+      const names = new Intl.Collator(locale(), { sensitivity: "base" });
+      users.sort((a, b) => {
+        let diff;
+        if (key === "player_name") diff = names.compare(a.player_name, b.player_name);
+        else if (key === "average") {
+          if (!a.games_count || !b.games_count) return b.games_count - a.games_count;
+          diff = average(a) - average(b);
+        } else diff = a[key] - b[key];
+        return (dir === "asc" ? diff : -diff) || names.compare(a.player_name, b.player_name);
       });
+      const columns = [
+        ["player_name", L("Player", "Гравець", "Игрок")],
+        ["games_count", L("Games", "Ігри", "Игры")],
+        ["total_mmr", MMR()],
+        ["average", L("MMR per game", "Рейтинг за гру", "Рейтинг за игру")],
+      ];
+      const headers = columns.map(([id, label]) => {
+        const sort = id === key ? `aria-sort="${dir === "asc" ? "ascending" : "descending"}"` : "";
+        return `<th scope="col" class="${id === "player_name" ? "" : "num"}" ${sort}>
+          <button type="button" data-player-sort="${id}">${label}${sortIndicator(id, key, dir)}</button></th>`;
+      });
+      const perGame = new Intl.NumberFormat(locale(), { maximumFractionDigits: 2, signDisplay: "exceptZero" });
+      const rows = users.map(u => `
+        <tr data-user-id="${esc(u.player_id)}">
+          <td><span class="who-cell">${avatar(u)}<a href="${playerHref(u.player_id)}">${esc(u.player_name)}</a>
+            ${playerBadgeHtml(u, true)}</span></td>
+          <td class="num">${u.games_count}</td>
+          <td class="num ${scoreClass(u.total_mmr)}">${formatSignedInteger(u.total_mmr)}</td>
+          <td class="num">${u.games_count ? perGame.format(average(u)) : "—"}</td>
+        </tr>`);
+      const empty = L("No matching players", "Гравців не знайдено", "Игроки не найдены");
+      // The same widths in both tables, so that their columns line up
+      const cols = `<colgroup><col class="col-player">${"<col>".repeat(columns.length - 1)}</colgroup>`;
+      const tableOf = list => `<div class="table-wrap"><table>${cols}<thead><tr>${headers.join("")}</tr></thead><tbody>
+        ${list.map(u => rows[users.indexOf(u)]).join("")
+          || `<tr><td class="empty" colspan="${columns.length}">${empty}</td></tr>`}</tbody></table></div>`;
+      const people = users.filter(u => !u.is_bot);
+      const bots = users.filter(u => u.is_bot);
+      table.innerHTML = tableOf(people) + (bots.length ? `<h3 class="table-title">${L("Bots", "Боти", "Боты")}</h3>${tableOf(bots)}` : "");
+      wireStatTooltips(table);
     }
 
-    function enterComparisonMode() {
-      state.comparisonMode = true;
-      state.comparisonSelectedUserIds = visibleUsers().map(u => u.player_id);
-      state.comparisonData = null;
-      state.comparisonError = "";
-      state.comparisonCacheKey = "";
-      saveViewState();
-      render();
-    }
-
-    function exitComparisonMode() {
-      state.comparisonMode = false;
-      state.comparisonData = null;
-      state.comparisonError = "";
-      state.comparisonCacheKey = "";
-      saveViewState();
-      render();
-      const mainEl = document.querySelector("main.main");
-      if (mainEl) {
-        mainEl.scrollTop = 0;
+    function renderNavigation() {
+      const signedIn = !state.signedOut;
+      const profile = signedIn && !state.comparisonMode ? state.selectedUserId : null;
+      const viewer = state.users.find(u => u.player_id === state.viewerId);
+      const myStats = document.getElementById("my-stats");
+      const logo = document.getElementById("app-title");
+      for (const link of [myStats, logo]) {
+        if (viewer) link.href = playerHref(viewer.player_id);
+        else link.removeAttribute("href");
       }
+      const foot = document.querySelector(".nav-foot");
+      foot.hidden = !viewer;
+      foot.innerHTML = viewer ? `<span class="who-cell">${avatar(viewer)}${esc(viewer.player_name)}</span>` : "";
+      const section = state.comparisonMode ? "overview-link" : profile && profile === state.viewerId ? "my-stats" : "players-link";
+      document.querySelectorAll(".nav-item").forEach(el => {
+        el.hidden = !signedIn || (el === myStats && !viewer);
+        if (el.id === section) el.setAttribute("aria-current", "page");
+        else el.removeAttribute("aria-current");
+      });
+      document.getElementById("page-title").textContent = !signedIn ? "PREFBUFF" : profile && profile !== state.viewerId
+        ? L("Player statistics", "Статистика гравця", "Статистика игрока")
+        : document.querySelector(`#${section} span`).textContent;
+      // Back to Friends only from a friend's profile: My stats and Compare are pages of their own.
+      document.getElementById("players-back").hidden = !signedIn || !profile || profile === state.viewerId;
+      document.getElementById("directory").hidden = !signedIn || Boolean(profile);
+      document.querySelector(".search").hidden = state.comparisonMode;
+      document.getElementById("users").hidden = state.comparisonMode;
+      if (signedIn && !profile) renderUsers();
+      else document.getElementById("users").replaceChildren();
+      // A filter or a new season can remove the player from this view.
+      const route = profile ? playerHref(profile) : state.comparisonMode ? "#/compare" : "#/friends";
+      if (signedIn && location.hash !== route) history.replaceState(null, "", route);
+    }
+
+    // Resolve links only against the players the viewer can see, never fetch a profile by an arbitrary URL ID.
+    function readRoute() {
+      const hash = canonicalRoute(location.hash);
+      const user = visibleUsers(true).find(u => [playerHref(u.player_id), `#/friends/${encodeURIComponent(u.player_id)}`]
+        .includes(hash));
+      if ((user?.player_id ?? null) !== state.selectedUserId) {
+        state.selectedUserId = user?.player_id ?? null;
+        state.selectedGameId = null;
+        state.selectedGameDisplayId = null;
+        state.gameDetails = null;
+        state.gameDetailsMessage = "";
+        state.games = [];
+        state.activeHandFilter = "";
+        state.pendingGameScrollId = null;
+        resetHandStats();
+      }
+      state.comparisonMode = hash === "#/compare";
+      state.comparisonError = "";
+      return user;
+    }
+
+    async function navigate() {
+      if (state.signedOut) return;
+      const user = readRoute();
+      saveViewState();
       window.scrollTo(0, 0);
+      state.profileLoading = Boolean(user);
+      state.profileError = false;
+      if (user) {
+        render();
+        if (user.games_count) loadHandStatsIfNeeded({ eager: true }).catch(() => {});
+        try {
+          await loadGames();
+        } catch (err) {
+          if (isUnauthorized(err)) return showSignedOut();
+          if (state.selectedUserId !== user.player_id) return;
+          state.profileError = true;
+        }
+        if (state.selectedUserId !== user.player_id) return;
+        state.profileLoading = false;
+      }
+      render();
     }
 
     function dealRows(deal) {
@@ -2559,7 +2597,7 @@
           gameType: g.game_type === "RANKED_GAME"
             ? L("Ranked", "Рейтингова", "Рейтинговая")
             : g.game_type === "PRACTICE_GAME"
-              ? L("Practice", "Тренувальна", "Тренировочная")
+              ? L("PRACTICE", "ТРЕНУВАННЯ", "ТРЕНИРОВКА")
               : L("Unknown", "Невідома", "Неизвестная"),
         };
       });
@@ -2664,6 +2702,107 @@
         avgDuration: formatDuration(avgDurationSec),
         resultText: `${profitabilityRate} PROFITABILITY RATE`,
       };
+    }
+
+    // Game starts use the same local clock as the games table. Give each local date an ordinal
+    // before counting days: subtracting timestamps would get the weeks containing a DST change wrong.
+    function gameActivity(games) {
+      const hours = Array.from({ length: 7 }, () => Array(24).fill(0));
+      const days = new Map();
+      const seconds = new Map(); // the time played each day: the durations of its games
+      const dayMs = SEC_PER_DAY * 1000;
+      let last = -Infinity;
+      for (const game of games) {
+        const date = new Date(Number(game.timestamp) * 1000);
+        if (!(date.getTime() > 0)) continue;
+        const day = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / dayMs;
+        last = Math.max(last, day);
+        hours[(date.getDay() + 6) % 7][date.getHours()]++;
+        days.set(day, (days.get(day) || 0) + 1);
+        seconds.set(day, (seconds.get(day) || 0) + Math.max(0, Number(game.duration) || 0));
+      }
+      if (!days.size) return null;
+
+      // Include quiet weeks. Anchor the calendar to the last game in the selection, not today:
+      // even a season that ended years ago should show that season's activity.
+      const weeks = Array(26).fill(0);
+      const first = last - (new Date(last * dayMs).getUTCDay() + 6) % 7 - (weeks.length - 1) * 7;
+      for (const [day, count] of days) {
+        if (day >= first) weeks[Math.floor((day - first) / 7)] += count;
+      }
+      return { hours, days, seconds, weeks, first, last };
+    }
+
+    function activityHtml(games) {
+      const activity = gameActivity(games);
+      if (!activity) return "";
+      const { hours, days, seconds, weeks, first, last } = activity;
+      const formatter = options => new Intl.DateTimeFormat(locale(), { ...options, timeZone: "UTC" });
+      const date = formatter({ day: "numeric", month: "short", year: "numeric" });
+      const month = formatter({ month: "short" });
+      const weekday = formatter({ weekday: "short" });
+      const at = day => new Date(day * SEC_PER_DAY * 1000);
+      const range = (start, end) => date.formatRange(at(start), at(end));
+      const detail = (label, n, extra = "") => esc(`${label} · ${L("Games", "Ігри", "Игры")}: ${n}${extra}`);
+      // The time played in a day, in hours and minutes
+      const played = sec => {
+        const minutes = Math.round(sec / 60);
+        if (!minutes) return "";
+        const h = Math.floor(minutes / 60);
+        const m = minutes % 60;
+        const time = h
+          ? L(`${h} h ${m} min`, `${h} год ${m} хв`, `${h} ч ${m} мин`)
+          : L(`${m} min`, `${m} хв`, `${m} мин`);
+        return ` · ${L("Time", "Час", "Время")}: ${time}`;
+      };
+      const maxHour = Math.max(...hours.flat());
+      const maxDay = Math.max(...Array.from({ length: last - first + 1 }, (_, i) => days.get(first + i) || 0));
+      const maxWeek = Math.max(...weeks);
+      // Four tints of green.
+      // Each chart has its own scale: the busiest hour of the week is not the busiest day.
+      const tint = (value, max) => (value ? `l${Math.min(4, Math.max(1, Math.ceil(value * 4 / Math.max(max, 1))))}` : "");
+      const key = max => `<span class="activity-key">0<span class="cell"></span><span class="cell l1"></span>`
+        + `<span class="cell l2"></span><span class="cell l3"></span><span class="cell l4"></span>${max}</span>`;
+      const cell = (label, value, max, extra = "") => {
+        const level = tint(value, max);
+        const text = detail(label, value, extra);
+        return `<span class="cell ${level}" data-detail="${text}" role="img" aria-label="${text}"></span>`;
+      };
+      let heat = `<span></span>` + hours[0].map((_, h) => `<span>${h % 3 ? "" : h}</span>`).join("");
+      let bars = "";
+      let axis = "";
+      weeks.forEach((value, i) => {
+        const start = first + i * 7;
+        const end = Math.min(start + 6, last);
+        const text = detail(range(start, end), value);
+        if (at(start).getUTCDate() <= 7 && i <= weeks.length - 4) {
+          const label = esc(month.format(at(start)));
+          axis += `<span style="grid-column:${i + 1}/span 4">${label}</span>`;
+        }
+        const peak = i === weeks.indexOf(maxWeek) ? `<span class="peak">${value}</span>` : "";
+        bars += `<span class="bin" data-detail="${text}" role="img" aria-label="${text}">${
+          value ? `<span class="bar ${tint(value, maxWeek)}" style="height:${value * 100 / maxWeek}%">${peak}</span>` : ""}</span>`;
+      });
+      let calendar = `<span></span><div class="months">${axis}</div>`;
+      hours.forEach((row, d) => {
+        const name = weekday.format(at(first + d));
+        const label = `<span class="weekday">${esc(name)}</span>`;
+        heat += label + row.map((n, h) => cell(`${name} ${String(h).padStart(2, "0")}:00`, n, maxHour)).join("");
+        calendar += label + weeks.map((_, w) => {
+          const day = first + 7 * w + d;
+          return day > last ? "<span></span>" : cell(date.format(at(day)), days.get(day) || 0, maxDay, played(seconds.get(day) || 0));
+        }).join("");
+      });
+      const panel = (title, caption, chart, legend = "") => `<section class="section">
+        <div class="activity-head"><h2>${title}</h2>${legend}</div>
+        <input class="caption" type="text" readonly aria-label="${esc(title)}" value="${esc(caption)}">${chart}</section>`;
+      const local = L("Game starts · local time", "Початок ігор · місцевий час", "Начало игр · местное время");
+      return `<div class="activity">
+        ${panel(L("Playing hours", "Години гри", "Часы игры"), local, `<div class="heat">${heat}</div>`, key(maxHour))}
+        ${panel(L("Days played", "Дні гри", "Дни игры"), range(first, last), `<div class="heat calendar">${calendar}</div>`, key(maxDay))}
+        ${panel(L("Games per week", "Ігор за тиждень", "Игр за неделю"), range(first, last),
+          `<div class="weekly">${bars}</div><div class="months">${axis}</div>`)}
+      </div>`;
     }
 
     function buildMmrTrendSvg(games, width = 560) {
@@ -3096,8 +3235,8 @@
           showSignedOut();
           return;
         }
-        state.comparisonError = String(err?.message || err || L("Failed to load group view.", "Не вдалося завантажити огляд.",
-          "Не удалось загрузить обзор."));
+        state.comparisonError = String(err?.message || err || L("Failed to load comparison.", "Не вдалося завантажити порівняння.",
+          "Не удалось загрузить сравнение."));
       } finally {
         if (state.comparisonRequestId === requestId) {
           state.comparisonLoading = false;
@@ -3126,7 +3265,7 @@
           "Скільки роздач зіграв гравець (не рахуючи тих, де він був без карт).",
           "Сколько раздач сыграл игрок (не считая тех, где он был без карт)."),
         mmr: L("Net MMR change.", "На скільки змінився рейтинг.", "На сколько изменился рейтинг."),
-        dpw: L("Total dump/pool/whist across all games.", "Гора, пуля й вісти за всі ігри.", "Гора, пуля и висты за все игры."),
+        dpw: L("Total dump, pool and whists across all games.", "Гора, пуля й вісти за всі ігри.", "Гора, пуля и висты за все игры."),
         totalDuration: L("Combined duration of all games.", "Скільки часу тривали всі ігри разом.",
           "Сколько времени заняли все игры вместе."),
         avgDuration: L("Average duration per game.", "Скільки в середньому триває гра.", "Сколько в среднем длится игра."),
@@ -3177,7 +3316,7 @@
       return {
         games: L("Games", "Ігри", "Игры"),
         profitability: L("Profitability", "Прибутковість", "Прибыльность"),
-        dpw: L("D/P/W", "Г/П/В", "Г/П/В"),
+        dpw: L("Dump/Pool/Whists", "Гора/Пуля/Вісти", "Гора/Пуля/Висты"),
         totalDuration: L("Total Dur.", "Усього часу", "Всего времени"),
         avgDuration: L("Avg Dur.", "Сер. тривалість", "Ср. длительность"),
         avgCp: L("Avg CP", "Сер. сила карт", "Ср. сила карт"),
@@ -3194,7 +3333,7 @@
         contract: L("CONTRACT", "КОНТРАКТ", "КОНТРАКТ"),
         decision: L("DECISION", "РІШЕННЯ", "РЕШЕНИЕ"),
         tricks: L("TRICKS", "ВЗЯТКИ", "ВЗЯТКИ"),
-        dpw: L("D/P/W", "Г/П/В", "Г/П/В"),
+        dpw: L("Dump/Pool/Whists", "Гора/Пуля/Вісти", "Гора/Пуля/Висты"),
         mmr: L("MMR", "РЕЙТИНГ", "РЕЙТИНГ"),
         talon: L("TALON", "ПРИКУП", "ПРИКУП"),
         cards: L("CARDS", "КАРТИ", "КАРТЫ"),
@@ -3344,54 +3483,16 @@
       ];
     }
 
-    function exitOverviewText() {
-      return L("Exit overview", "Закрити огляд", "Закрыть обзор");
-    }
-
     function renderComparisonView(content) {
-      const ids = visibleUsers().map(u => u.player_id);
-      if (ids.length < 2) {
-        content.innerHTML = `
-          <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
-            <div class="compare-empty compare-empty-inline">${L("At least 2 players are needed to show the overview.",
-              "Для огляду потрібно хоча б 2 гравці.", "Для обзора нужно хотя бы 2 игрока.")}</div>
-          </div>
-        `;
-        wireComparisonHandlers(content);
-        return;
-      }
-      if (state.comparisonLoading && !state.comparisonData) {
-        content.innerHTML = `
-          <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
-            <div class="compare-empty compare-empty-inline">${L("Loading group view...", "Завантаження огляду...",
-              "Загрузка обзора...")}</div>
-          </div>
-        `;
-        wireComparisonHandlers(content);
-        return;
-      }
-      if (state.comparisonError) {
-        content.innerHTML = `
-          <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
-            <div class="compare-empty compare-empty-inline">${esc(state.comparisonError)}</div>
-          </div>
-        `;
-        wireComparisonHandlers(content);
+      if (visibleUsers().length < 2) {
+        content.innerHTML = `<div class="section empty">${L("At least 2 players are needed for comparison.",
+          "Для порівняння потрібно хоча б 2 гравці.", "Для сравнения нужно хотя бы 2 игрока.")}</div>`;
         return;
       }
       const data = state.comparisonData;
-      if (!data) {
-        content.innerHTML = `
-          <div class="compare-view-header">
-            <button type="button" class="compare-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
-            <div class="compare-empty compare-empty-inline">${L("Loading group view...", "Завантаження огляду...",
-              "Загрузка обзора...")}</div>
-          </div>
-        `;
-        wireComparisonHandlers(content);
+      if (state.comparisonError || !data) {
+        content.innerHTML = `<div class="section empty">${esc(state.comparisonError) ||
+          L("Loading comparison…", "Завантаження порівняння…", "Загрузка сравнения…")}</div>`;
         return;
       }
       const orderedIds = [...data.userIds].sort((a, b) => {
@@ -3402,7 +3503,7 @@
       const rows = comparisonRowDefs();
       const headerCells = orderedIds.map(pid => {
         const user = data.byUser[pid]?.user;
-        return `<th>${esc(user?.player_name || pid)}${playerBadgeHtml(user)}</th>`;
+        return `<th><span class="who-cell">${avatar(user)}<a href="${playerHref(pid)}">${esc(user.player_name)}</a>${playerBadgeHtml(user)}</span></th>`;
       }).join("");
       const bodyRows = rows.map(row => {
         if (row.section) {
@@ -3424,11 +3525,7 @@
         return `<tr${tipAttr}><td class="stat-label">${esc(row.label)}</td>${cells}</tr>`;
       }).join("");
       content.innerHTML = `
-        <div class="compare-title-row">
-          <h2 class="compare-title">${L("Overview", "Огляд", "Обзор")}${seasonChipHtml()}</h2>
-          <button type="button" class="compare-close compare-floating-close" data-action="compare-exit" aria-label="${exitOverviewText()}" title="${exitOverviewText()}">⬅</button>
-        </div>
-        <div class="compare-table-outer">
+        <div class="section">
           <div class="compare-table-wrap">
             <table class="compare-table">
               <thead>
@@ -3439,23 +3536,7 @@
           </div>
         </div>
       `;
-      wireComparisonHandlers(content);
-    }
-
-    function wireComparisonHandlers(content) {
-      content.querySelectorAll("[data-action='compare-exit']").forEach(el => {
-        el.addEventListener("click", () => exitComparisonMode());
-      });
       wireStatTooltips(content);
-    }
-
-    function updateOverviewFloatingButton() {
-      const btn = document.querySelector(".compare-close.compare-floating-close");
-      const content = document.getElementById("content");
-      if (!btn || !content) return;
-      const rect = content.getBoundingClientRect();
-      btn.style.left = `${Math.round(rect.left + 24)}px`;
-      btn.style.top = `${Math.round(Math.max(rect.top + 24, 24))}px`;
     }
 
     function renderMain() {
@@ -3465,7 +3546,7 @@
       const prevGamesScrollTop = content.querySelector(".games-table-wrap")?.scrollTop ?? 0;
       const prevFilteredScrollTop = content.querySelector(".filtered-table-wrap")?.scrollTop ?? 0;
       if (state.signedOut) {
-        content.innerHTML = `<div class="empty">${L("Log in to the game to view stats.",
+        content.innerHTML = `<div class="section empty">${L("Log in to the game to view stats.",
           "Увійдіть у гру, щоб побачити статистику.", "Войдите в игру, чтобы увидеть статистику.")}</div>`;
         return;
       }
@@ -3473,20 +3554,24 @@
         renderComparisonView(content);
         const overviewIds = visibleUsers().map(u => u.player_id);
         if (overviewIds.length >= 2
-            && !state.comparisonLoading
+            && !state.comparisonLoading && !state.comparisonError
             && state.comparisonCacheKey !== comparisonKey(overviewIds)) {
           loadComparisonIfNeeded().catch(() => {});
         }
         if (mainEl) mainEl.scrollTop = prevMainScrollTop;
-        updateOverviewFloatingButton();
         return;
       }
       if (!state.selectedUserId) {
-        content.innerHTML = `<div class="empty">${L("Select a user to view games and deals.",
-          "Виберіть гравця, щоб побачити ігри та роздачі.", "Выберите игрока, чтобы увидеть игры и раздачи.")}</div>`;
+        content.replaceChildren();
         return;
       }
-      const user = visibleUsers().find(u => u.player_id === state.selectedUserId);
+      if (state.profileLoading || state.profileError) {
+        content.innerHTML = `<div class="section empty">${state.profileError
+          ? L("Could not load games.", "Не вдалося завантажити ігри.", "Не удалось загрузить игры.")
+          : L("Loading games…", "Завантаження ігор…", "Загрузка игр…")}</div>`;
+        return;
+      }
+      const user = visibleUsers(true).find(u => u.player_id === state.selectedUserId);
       if (!user) {
         content.innerHTML = `<div class="empty">${L("Selected user is not available.", "Вибраний гравець недоступний.",
           "Выбранный игрок недоступен.")}</div>`;
@@ -3505,7 +3590,7 @@
       const analysisInline = (state.handStats && state.handStats.handsCount > 0) ? (() => {
         const collapsed = state.analysisCollapsed;
         let inner = "";
-        if (isPracticeView()) {
+        if (isPracticeView() || isEverythingView()) {
           return ""; // the analysis is of the games of a season, not of the ones against bots
         } else if (!state.hasSubscription) {
           inner = `<span class="muted">${L("AI analysis requires a subscription.", "Розбір від ШІ доступний за підпискою.",
@@ -3522,15 +3607,24 @@
           inner = collapsed ? "" : (analysisText ? `<span class="analysis-body">${esc(analysisText.replace(/\s+/g, " ").trim())}</span>` : (isLoading ? `<span class="muted">${L("Generating player analysis with AI...", "ШІ розбирає стиль гри...",
             "ИИ разбирает стиль игры...")}</span>` : ""));
         }
-        return `<div class="player-analysis-inline" style="line-height:1.3;font-weight:normal;opacity:0.85;"><button type="button" data-action="toggle-analysis" title="${collapsed ? L("Show analysis", "Показати розбір", "Показать разбор") : L("Hide analysis", "Сховати розбір", "Скрыть разбор")}" style="background:none;border:none;color:inherit;cursor:pointer;font-size:1em;padding:0;line-height:1;">${collapsed ? "▸" : "▾"}<span class="muted" style="font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;opacity:0.6;">${L("AI", "ШІ", "ИИ")}</span></button>${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}</div>`;
+        return `<button type="button" data-action="toggle-analysis" aria-expanded="${!collapsed}">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${collapsed ? "m9 6 6 6-6 6" : "m6 9 6 6 6-6"}"/></svg>
+          ${L("AI analysis", "Розбір від ШІ", "Разбор от ИИ")}</button>
+          ${collapsed ? "" : `<div class="analysis-row">${inner}</div>`}`;
       })() : "";
       const tips = statTips();
       const labels = statLabels();
       const headers = columnHeaders();
       const withArrow = tip => esc(`${tip}\n${tips.profitArrow}`);
       const gamesTable = `
-        <div class="games-block">
-          <div class="user-header"><button id="sidebar-toggle-inline" class="sidebar-toggle" type="button" aria-label="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}" title="${L("Toggle sidebar", "Показати або сховати панель", "Показать или скрыть панель")}">☰</button><h2 class="clearable" data-action="clear-main-selection" title="${L("Clear selected game and stat filters", "Скинути вибрану гру та фільтри", "Сбросить выбранную игру и фильтры")}">${esc(user.player_name)}</h2>${playerBadgeHtml(user)}${seasonChipHtml()}${analysisInline}</div>
+        <div class="section user-header">
+          ${avatar(user)}
+          <div class="identity"><h2>${esc(user.player_name)}</h2>${playerBadgeHtml(user, true)}</div>
+          ${state.selectedGameId !== null || state.activeHandFilter ? `<button type="button" data-action="clear-main-selection">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            ${L("Clear selection", "Скинути вибір", "Сбросить выбор")}</button>` : ""}
+          ${analysisInline}
+        </div>
           <div class="summary-cards">
             <div class="summary-card" data-tip="${esc(tips.games)}">
               <div class="summary-label">${labels.games}</div>
@@ -3560,7 +3654,7 @@
               <div class="summary-label">${L("Misère", "Мізер", "Мизер")}</div>
               <div class="summary-value">${state.handStatsLoading ? "..." : (state.handStats ? state.handStats.miserPct : "-")}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats?.miserMadePct || "")}">${state.handStats ? state.handStats.miserMadePct : "-"}</span></span></div>
             </div>
-            <div class="summary-card" data-tip="${esc(tips.dpw)}">
+            <div class="summary-card fit" data-tip="${esc(tips.dpw)}">
               <div class="summary-label">${labels.dpw}</div>
               <div class="summary-value">${esc(totals.totalDPW)}</div>
             </div>
@@ -3585,7 +3679,7 @@
                       <div class="hand-stat-card ${state.activeHandFilter === "pass" ? "is-active" : ""}" data-action="filter-pass" data-tip="${withArrow(tips.pass)}"><div class="hand-stat-label">${L("Pass", "Пас", "Пас")}</div><div class="hand-stat-value">${state.handStats.passRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.passMadePct)}">${state.handStats.passMadePct}</span></span></div></div>
                       <div class="hand-stat-card ${state.activeHandFilter === "whist" ? "is-active" : ""}" data-action="filter-whist" data-tip="${withArrow(tips.whist)}"><div class="hand-stat-label">${L("Whist", "Віст", "Вист")}</div><div class="hand-stat-value">${state.handStats.whistRatePct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.whistMadePct)}">${state.handStats.whistMadePct}</span></span></div></div>
                       <div class="hand-stat-card ${state.activeHandFilter === "declarer" ? "is-active" : ""}" data-action="filter-declarer" data-tip="${withArrow(tips.declarer)}"><div class="hand-stat-label">${L("Declarer", "Розігрувач", "Разыгрывающий")}</div><div class="hand-stat-value">${state.handStats.declarerPct}<span class="hand-stat-delta"><span class="hand-stat-prefix">↑ </span><span class="${profitabilityClass(state.handStats.declarerMadePct)}">${state.handStats.declarerMadePct}</span></span></div></div>
-                      <div class="hand-stat-card" data-tip="${esc(tips.declaredLevels)}"><div class="hand-stat-label">${L("Declared 6/7/8/9/10", "Ігри на 6/7/8/9/10", "Игры на 6/7/8/9/10")}</div><div class="hand-stat-value">${state.handStats.declared6Count}/${state.handStats.declared7Count}/${state.handStats.declared8Count}/${state.handStats.declared9Count}/${state.handStats.declared10Count}</div></div>
+                      <div class="hand-stat-card fit" data-tip="${esc(tips.declaredLevels)}"><div class="hand-stat-label">${L("Declared 6/7/8/9/10", "Ігри на 6/7/8/9/10", "Игры на 6/7/8/9/10")}</div><div class="hand-stat-value">${state.handStats.declared6Count}/${state.handStats.declared7Count}/${state.handStats.declared8Count}/${state.handStats.declared9Count}/${state.handStats.declared10Count}</div></div>
                       <div class="hand-stat-card ${state.activeHandFilter === "akq" ? "is-active" : ""}" data-action="filter-akq" data-tip="${esc(tips.akq)}"><div class="hand-stat-label">${L("AKQ Suited", "ТКД однієї масті", "ТКД одной масти")}</div><div class="hand-stat-value">${state.handStats.suitedAKQPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385))}">${formatSignedPpDelta(state.handStats.suitedAKQRate - 9.5385)}</span></div></div>
                       <div class="hand-stat-card ${state.activeHandFilter === "akqj" ? "is-active" : ""}" data-action="filter-akqj" data-tip="${esc(tips.akqj)}"><div class="hand-stat-label">${L("AKQJ Suited", "ТКДВ однієї масті", "ТКДВ одной масти")}</div><div class="hand-stat-value">${state.handStats.suitedAKQJPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334))}">${formatSignedPpDelta(state.handStats.suitedAKQJRate - 2.3334)}</span></div></div>
                       <div class="hand-stat-card ${state.activeHandFilter === "aces3" ? "is-active" : ""}" data-action="filter-aces3" data-tip="${esc(tips.aces3)}"><div class="hand-stat-label">${L("3+ Aces", "3+ тузи", "3+ туза")}</div><div class="hand-stat-value">${state.handStats.threePlusAcesPct}<span class="hand-stat-delta ${scoreClass(formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255))}">${formatSignedPpDelta(state.handStats.threePlusAcesRate - 7.9255)}</span></div></div>
@@ -3595,6 +3689,7 @@
                     </div>
                   `))}
           </div>
+          ${activityHtml(state.games)}
           ${state.activeHandFilter ? (() => {
             const activeFilter = state.activeHandFilter;
             const filterLoaded = Object.hasOwn(state.handMatches, activeFilter);
@@ -3664,7 +3759,8 @@
           </div>
             `;
           })() : ""}
-          <div class="trend-panel" data-mmr-values="${trend.cumulative.join(",")}" data-view-width="${trend.width}" data-view-height="${trend.height}" data-pad-x="${trend.padX}">
+        <div class="section">
+          <div class="trend-panel" ${state.games.length > 1 ? "" : "hidden"} data-mmr-values="${trend.cumulative.join(",")}" data-view-width="${trend.width}" data-view-height="${trend.height}" data-pad-x="${trend.padX}">
             ${trend.svg}
           </div>
           <div class="games-table-wrap ${state.selectedGameId !== null ? "limited" : ""}">
@@ -3711,6 +3807,7 @@
           ${[...state.gameDetails.deals].sort((a, b) => Number(b.id) - Number(a.id)).map(deal => `
             <div class="deal">
               <div class="deal-head">${L("Deal", "Роздача", "Раздача")} ${deal.id} • ${L("Declarer", "Розігрувач", "Разыгрывающий")}: ${esc(deal.declarer_name || deal.declarer_id || "-")} • ${L("Contract", "Контракт", "Контракт")}: ${bidHtml(deal.contract)}</div>
+              <div class="deal-table-wrap">
               <table class="deals-table">
                 <colgroup>
                   <col style="width:14.2857%">
@@ -3735,6 +3832,7 @@
                   </tr>
                 </tbody>
               </table>
+              </div>
               ${dealTricksHtml(deal)}
             </div>
           `).join("")}
@@ -3746,6 +3844,47 @@
       }
 
       content.innerHTML = gamesTable + dealsSection;
+      // Hover previews a value. Click or tap to keep it selected for copying, even after the pointer moves.
+      content.querySelectorAll(".activity section").forEach(panel => {
+        const caption = panel.querySelector(".caption");
+        let selected = null;
+        const display = cell => {
+          caption.value = cell ? cell.dataset.detail : caption.defaultValue;
+          caption.toggleAttribute("data-active", Boolean(cell));
+        };
+        const select = cell => {
+          selected?.removeAttribute("data-selected");
+          selected = cell;
+          display(cell);
+          if (!cell) return;
+          cell.setAttribute("data-selected", "");
+          caption.focus({ preventScroll: true });
+          caption.select();
+        };
+        panel.addEventListener("pointerover", event => {
+          if (!selected && document.activeElement !== caption) display(event.target.closest("[data-detail]"));
+        });
+        panel.addEventListener("pointerleave", event => {
+          if (!selected && event.pointerType === "mouse" && document.activeElement !== caption) display(null);
+        });
+        panel.addEventListener("click", event => {
+          const cell = event.target.closest("[data-detail]");
+          if (cell) select(cell);
+        });
+        caption.addEventListener("blur", () => select(null));
+        caption.addEventListener("keydown", event => {
+          if (event.key === "Escape") {
+            select(null);
+            caption.blur();
+            return;
+          }
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          const cells = Array.from(panel.querySelectorAll("[data-detail]"));
+          const next = cells.indexOf(selected) + (event.key === "ArrowDown" ? 1 : -1);
+          select(cells[next] || (next < 0 ? cells.at(-1) : cells[0]));
+        });
+      });
       syncGamesTableViewport(content);
       syncFilteredTableViewport(content);
       const gamesWrap = content.querySelector(".games-table-wrap");
@@ -3899,7 +4038,11 @@
     }
 
     function render() {
-      renderUsers();
+      hideStatTooltip();
+      renderSeasonSelect();
+      renderPlayersScopeToggle();
+      renderPlayerFilters();
+      renderNavigation();
       renderMain();
     }
 
@@ -3907,6 +4050,7 @@
       const scopeAtStart = state.playersScope;
       const me = await api(`api/me${playersScopeQuery()}`);
       if (state.playersScope !== scopeAtStart) return;
+      state.viewerId = me?.player_id;
       state.isAdmin = Boolean(me?.admin);
       state.hasSubscription = Boolean(me?.subscription);
       state.hasPractice = Boolean(me?.practice);
@@ -3920,6 +4064,8 @@
         || state.seasons.some(s => s.id === state.selectedSeason && !s.current);
       if (isPracticeView()) {
         if (!state.hasPractice && !state.practiceLinked) state.selectedSeason = CURRENT_SEASON;
+      } else if (isEverythingView()) {
+        if (!state.hasPractice) state.selectedSeason = CURRENT_SEASON; // without practice games it is All seasons
       } else if (!isKnown || !hasSeveralSeasons()) {
         state.selectedSeason = CURRENT_SEASON;
       }
@@ -3934,7 +4080,13 @@
     }
 
     async function loadGames() {
-      state.games = await api(`api/users/${encodeURIComponent(state.selectedUserId)}/games${seasonQuery()}`);
+      const id = state.selectedUserId;
+      const season = state.selectedSeason;
+      const games = await api(`api/users/${encodeURIComponent(id)}/games${seasonQuery()}`);
+      if (id === state.selectedUserId && season === state.selectedSeason) {
+        state.games = games;
+        state.profileError = false;
+      }
     }
 
     async function refreshData() {
@@ -3956,7 +4108,7 @@
           return;
         }
         state.signedOut = false;
-        if (state.selectedUserId && !visibleUsers().some(u => u.player_id === state.selectedUserId)) {
+        if (state.selectedUserId && !visibleUsers(true).some(u => u.player_id === state.selectedUserId)) {
           state.selectedUserId = null;
           state.selectedGameId = null;
           state.selectedGameDisplayId = null;
@@ -4020,9 +4172,7 @@
         appEl.classList.add("is-resizing");
       });
       handle.addEventListener("pointermove", (event) => {
-        if (drag?.id === event.pointerId && setWidth(drag.width + event.clientX - drag.x)) {
-          updateOverviewFloatingButton();
-        }
+        if (drag?.id === event.pointerId) setWidth(drag.width + event.clientX - drag.x);
       });
       handle.addEventListener("lostpointercapture", (event) => {
         if (drag?.id !== event.pointerId) return;
@@ -4042,7 +4192,6 @@
     async function boot() {
       applyStaticTexts();
       try {
-        const appTitle = document.getElementById("app-title");
         const scrollTopButton = document.getElementById("scroll-top-button");
         let resizeFrame = 0;
         const updateScrollTopButton = () => {
@@ -4056,43 +4205,47 @@
           if (scrollTopButton) {
             scrollTopButton.hidden = scrollTop <= 4;
           }
-          updateOverviewFloatingButton();
         };
         const appEl = document.getElementById("app");
+        // A missing or no-longer-visible avatar leaves the initial underneath.
+        appEl.addEventListener("error", event => {
+          if (event.target.matches(".avatar img")) event.target.remove();
+        }, true);
         wireSidebarResize(appEl);
         const SIDEBAR_HIDDEN_KEY = "prefbuff_sidebar_hidden";
-        if (appEl && localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1") {
-          appEl.classList.add("sidebar-hidden");
-        }
-        document.addEventListener("click", (e) => {
-          const btn = e.target.closest("#sidebar-toggle-inline");
-          if (!btn || !appEl) return;
-          e.stopPropagation();
+        const sidebarToggle = document.getElementById("sidebar-toggle");
+        try {
+          if (localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1") appEl.classList.add("sidebar-hidden");
+        } catch (_) {}
+        sidebarToggle.setAttribute("aria-expanded", !appEl.classList.contains("sidebar-hidden"));
+        sidebarToggle.addEventListener("click", () => {
           const hidden = appEl.classList.toggle("sidebar-hidden");
+          sidebarToggle.setAttribute("aria-expanded", !hidden);
           try { localStorage.setItem(SIDEBAR_HIDDEN_KEY, hidden ? "1" : "0"); } catch (_) {}
+          renderMain();
         });
-        if (appTitle) {
-          appTitle.addEventListener("click", () => {
-            if (state.comparisonMode) {
-              exitComparisonMode();
-              return;
-            }
-            state.selectedUserId = null;
-            state.selectedGameId = null;
-            state.selectedGameDisplayId = null;
-            state.gameDetails = null;
-            state.gameDetailsMessage = "";
-            saveViewState();
-            render();
-          });
-        }
-        const compareToggleBtn = document.getElementById("compare-toggle");
-        if (compareToggleBtn) {
-          compareToggleBtn.addEventListener("click", () => {
-            if (state.comparisonMode) exitComparisonMode();
-            else enterComparisonMode();
-          });
-        }
+        const users = document.getElementById("users");
+        document.getElementById("players-query").addEventListener("input", () => {
+          users.scrollTop = 0;
+          renderUsers();
+        });
+        users.addEventListener("click", e => {
+          const sort = e.target.closest("[data-player-sort]");
+          if (sort) {
+            const key = sort.dataset.playerSort;
+            state.playerSortDir = key === state.playerSortKey
+              ? (state.playerSortDir === "asc" ? "desc" : "asc")
+              : (key === "player_name" ? "asc" : "desc");
+            state.playerSortKey = key;
+            users.scrollTop = 0;
+            renderUsers();
+            users.querySelector("[aria-sort] button").focus({ preventScroll: true });
+            return;
+          }
+          const row = e.target.closest("tr[data-user-id]");
+          if (row && !e.target.closest("a")) location.hash = playerHref(row.dataset.userId);
+        });
+        window.addEventListener("hashchange", navigate);
         if (scrollTopButton) {
           scrollTopButton.addEventListener("click", () => {
             const mainEl = document.querySelector(".main");
@@ -4138,8 +4291,10 @@
         await loadViewer();
         await loadSeasons();
         await loadUsers();
+        if (urlSelection.selectedUserFromUrl) state.comparisonMode = false;
+        else readRoute(); // without a page in the address: My stats
         const selectedBootUser = state.selectedUserId
-          ? visibleUsers().find(u => u.player_id === state.selectedUserId)
+          ? visibleUsers(true).find(u => u.player_id === state.selectedUserId)
           : null;
         if (selectedBootUser) {
           if (Number(selectedBootUser.games_count || 0) > 0) {
