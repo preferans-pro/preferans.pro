@@ -25,6 +25,10 @@
 #    error: the update goes on and ends with a warning that says so.
 #  * Nothing is rolled back automatically: a new server may migrate the
 #    database. The offline backup taken before each start is in $base/backups.
+#  * The systemd units and the certificate renewal hook are written only under
+#    sudo: after an update of this script that changes them, run it once with
+#    --provision (a routine update keeps the ones that are installed, and
+#    warns when they are not as this script writes them).
 
 set -euo pipefail
 # Bash 5.2 would read '&' in a replacement text as the matched text.
@@ -910,18 +914,50 @@ ensure_dh() {
 # The exact first comment of the renewal hook; reset recognizes the hook by this whole line.
 hook_line() { printf '# Installed by scripts/deploy.sh. Only the lineage of %s matters here.' "$domain"; }
 
-install_renew_hook() {
-    local hook=/etc/letsencrypt/renewal-hooks/deploy/preferans.sh tmp
-    install -d -m 0755 "$(dirname "$hook")"
-    tmp=$(mktemp)
-    cat > "$tmp" <<EOF
+render_renew_hook() {
+    cat <<EOF
 #!/bin/sh
 $(hook_line)
 # Restarting the game server preserves active games across the restart; players reconnect automatically.
 [ "\$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$domain" ] || exit 0
-nginx -t && systemctl reload nginx
-systemctl restart preferans-server.service
+# Nobody watches a renewal: what fails is told here (certbot's log) and in the journal, the rest is done all the same,
+# and the hook fails at its end, which certbot reports.
+status=0
+failed() {
+    status=1
+    echo "\$1" >&2
+    logger -t preferans-server -p daemon.err "\$1" 2>/dev/null || true
+}
+if ! { nginx -t && systemctl reload nginx; }; then
+    failed "nginx did not reload for the renewed certificate and serves the one before; see nginx -t and journalctl -u nginx"
+fi
+# A server that is not running is left as it is: one that was stopped (or that stopped without saving its games, which
+# the unit does not start again) stays stopped, and reads the renewed certificate when it is started.
+if ! systemctl is-active --quiet preferans-server.service; then
+    echo "preferans-server is not running: it is left as it is and reads the renewed certificate when it starts"
+    exit \$status
+fi
+# Stopped and started apart: systemd has the result of the stop only until the unit starts again. A server that could
+# not save its games is told, and the next one is started all the same.
+if ! systemctl stop preferans-server.service; then
+    failed "preferans-server could not be stopped for the renewed certificate: a server that still runs has the one before; see journalctl -u preferans-server"
+fi
+result=\$(systemctl show -p Result preferans-server.service 2>/dev/null | sed -n 's/^Result=//p')
+if [ "\$result" != success ]; then
+    failed "preferans-server did not stop cleanly for the renewed certificate (result: \${result:-unknown}): games in progress may not have been handed over to the new server; see journalctl -u preferans-server"
+fi
+if ! systemctl start preferans-server.service; then
+    failed "preferans-server did not start with the renewed certificate; see journalctl -u preferans-server"
+fi
+exit \$status
 EOF
+}
+
+install_renew_hook() {
+    local hook=/etc/letsencrypt/renewal-hooks/deploy/preferans.sh tmp
+    install -d -m 0755 "$(dirname "$hook")"
+    tmp=$(mktemp)
+    render_renew_hook > "$tmp"
     if ! cmp -s "$tmp" "$hook" 2>/dev/null; then install -m 0755 "$tmp" "$hook"; fi
     rm -f -- "$tmp"
 }
@@ -1237,6 +1273,28 @@ write_units() {
     for s in "${SERVICES[@]}"; do systemctl enable "preferans-$s.service" >/dev/null 2>&1; done
 }
 
+# A routine run writes nothing as root: the units and the certificate renewal hook stay as the last run under sudo
+# wrote them. When this script writes one of them differently by now, the run says so and goes on: a warning,
+# repeated at the end. (The arguments are for the tests.)
+provision_warning=
+check_provisioned() {
+    local units=${1:-/etc/systemd/system} hook=${2:-/etc/letsencrypt/renewal-hooks/deploy/preferans.sh}
+    local s tmp stale=() cert_dir=${cert_dir:-/etc/letsencrypt/live/$domain}
+    tmp=$(mktemp)
+    for s in "${SERVICES[@]}"; do
+        render_unit "$s" > "$tmp"
+        cmp -s "$tmp" "$units/preferans-$s.service" 2>/dev/null || stale+=("preferans-$s.service")
+    done
+    render_renew_hook > "$tmp"
+    cmp -s "$tmp" "$hook" 2>/dev/null || stale+=("the certificate renewal hook")
+    rm -f -- "$tmp"
+    (( ${#stale[@]} )) || return 0
+    local list=${stale[0]} i
+    for (( i = 1; i < ${#stale[@]}; i++ )); do list+=", ${stale[i]}"; done
+    provision_warning="Warning: not as this script writes them now (or not readable): $list. A routine update changes neither the units nor the hook, so what this release changes in them is not in effect: run ./scripts/deploy.sh --provision once."
+    log "$provision_warning"
+}
+
 # ---- stop, start, verify
 
 # The game server saves its tables as it stops, for the next one to go on with, and exits with an error when it
@@ -1245,11 +1303,16 @@ write_units() {
 handoff_warning=
 check_server_stop() {
     local out result status
-    out=$(systemctl show -p Result -p ExecMainStatus preferans-server.service 2>/dev/null) || return 0
+    out=$(systemctl show -p Result -p ExecMainStatus preferans-server.service 2>/dev/null) || out=
     result=$(sed -n 's/^Result=//p' <<< "$out")
     status=$(sed -n 's/^ExecMainStatus=//p' <<< "$out")
-    [[ -n $result && $result != success ]] || return 0
-    handoff_warning="Warning: preferans-server did not stop cleanly (result: $result, exit status: ${status:-unknown}), so games in progress may not have been handed over to the new server; see journalctl -u preferans-server."
+    [[ $result != success ]] || return 0
+    if [[ -z $result ]]; then
+        # no answer is not a clean stop: it is told as what it is
+        handoff_warning="Warning: systemd did not tell how preferans-server stopped, so it is not known whether games in progress were handed over to the new server; see journalctl -u preferans-server."
+    else
+        handoff_warning="Warning: preferans-server did not stop cleanly (result: $result, exit status: ${status:-unknown}), so games in progress may not have been handed over to the new server; see journalctl -u preferans-server."
+    fi
     log "$handoff_warning"
 }
 
@@ -1667,6 +1730,7 @@ remote_main() {
         check_routine
         routine=1
         log "Routine update: $kind, domain $domain, data $data, user $user"
+        check_provisioned
         verify_db || die "$db is missing or empty; refusing to create a new database."
         stage_release
         activate
@@ -1696,6 +1760,7 @@ remote_main() {
     fi
     log "Deployed $release. Services: preferans-{server,prefbuff,prefadmin,prefnotify}; logs: journalctl -u 'preferans-*'."
     [[ -z $handoff_warning ]] || log "$handoff_warning"
+    [[ -z $provision_warning ]] || log "$provision_warning"
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then

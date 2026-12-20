@@ -1492,6 +1492,63 @@ async def test_live_state_copy_left_by_a_start_that_ended_early(server_path, cli
         assert stat.S_IMODE(kept_path.stat().st_mode) == 0o600
 
 
+def _render_units_and_hook(project_dir, tmp_path):
+    """What scripts/deploy.sh installs under sudo, as it writes it now: the units in a directory and the hook"""
+    units = tmp_path / 'units'
+    units.mkdir()
+    hook = tmp_path / 'preferans.sh'
+    setup = ('source "$1"; base=/srv/p data=/srv/p/data user=pref db=/srv/p/data/game.db dh=/d domain=example.org; '
+             'cert_dir=/etc/letsencrypt/live/$domain; ')
+    script = setup + 'for s in "${SERVICES[@]}"; do render_unit "$s" > "$2/preferans-$s.service"; done; render_renew_hook > "$3"'
+    subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh'), str(units),
+         str(hook)], capture_output=True, text=True, check=True)
+    return units, hook
+
+
+@pytest.mark.parametrize('stale, named', [
+    ([], None),
+    # as a release before this one wrote them
+    (['unit'], 'preferans-server.service.'),
+    (['hook'], 'the certificate renewal hook.'),
+    (['unit', 'hook'], 'preferans-server.service, the certificate renewal hook.'),
+    (['no hook'], 'the certificate renewal hook.'),
+    (['no unit'], 'preferans-prefnotify.service.'),
+])
+def test_routine_deploy_tells_units_and_a_hook_that_need_provisioning(project_dir, tmp_path, stale, named):
+    """A routine run of scripts/deploy.sh writes nothing as root, so the units and the certificate renewal hook stay
+    as the last run under sudo wrote them: what a release changes in them (that a server which stopped without saving
+    isn't started again, that the hook tells a stop that failed) wasn't in effect, and nothing said so. A routine run
+    tells which of them aren't as the script writes them, and to run it with --provision. (In a routine run the
+    directory of the certificate isn't set: it is the one of the domain.)"""
+    units, hook = _render_units_and_hook(project_dir, tmp_path)
+    server_unit = units / 'preferans-server.service'
+    if 'unit' in stale:
+        lines = server_unit.read_text().splitlines(keepends=True)
+        assert sum(line.startswith('RestartPreventExitStatus=') for line in lines) == 1
+        server_unit.write_text(''.join(line for line in lines if not line.startswith('RestartPreventExitStatus=')))
+    if 'hook' in stale:
+        written = hook.read_text()
+        assert written.count('exit $status\n') == 2
+        hook.write_text(written.replace('exit $status\n', ''))
+    if 'no hook' in stale:
+        hook.unlink()
+    if 'no unit' in stale:
+        (units / 'preferans-prefnotify.service').unlink()
+    script = ('source "$1"; base=/srv/p data=/srv/p/data user=pref db=/srv/p/data/game.db dh=/d domain=example.org; '
+              'check_provisioned "$2" "$3"; echo "warning: $provision_warning"')
+    run = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh'), str(units),
+         str(hook)], capture_output=True, text=True, check=True)
+    if named is None:
+        assert run.stdout == 'warning: \n'
+        assert run.stderr == ''
+    else:
+        assert f'(or not readable): {named} ' in run.stdout
+        assert run.stdout.rstrip().endswith('run ./scripts/deploy.sh --provision once.')
+        assert f'(or not readable): {named} ' in run.stderr
+
+
 def test_a_server_that_stopped_without_saving_is_not_started_again(project_dir):
     """A server that was told to stop and could not save its games exits with a status of its own. The unit of the
     deployment is failed then (a deployment tells it) but isn't started again, as a server that failed is: an
@@ -1544,3 +1601,96 @@ def test_deploy_tells_a_server_stop_that_did_not_save(project_dir, result, statu
     else:
         assert out[-1] == 'warning: '
         assert 'did not stop cleanly' not in run.stderr
+
+
+@pytest.mark.parametrize('show', [
+    'printf "%s\\n" "Result=" "ExecMainStatus="',  # it answers with nothing
+    'return 1',  # it doesn't answer
+])
+def test_deploy_tells_a_server_stop_whose_result_is_not_known(project_dir, show):
+    """A stop that systemd tells nothing about isn't taken for a clean one: it is told as what it is"""
+    script = (
+        'source "$1"; '
+        'systemctl() { case $1 in '
+        'is-active) [[ $3 == preferans-server.service ]];; '
+        f'show) {show};; '
+        '*) return 1;; esac; }; '
+        'svc_ctl() { echo "svc_ctl $*"; }; '
+        'stop_native; echo "warning: $handoff_warning"'
+    )
+    run = subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', script, '_', os.path.join(project_dir, 'scripts', 'deploy.sh')],
+        capture_output=True, text=True, check=True)
+    out = run.stdout.splitlines()
+    assert out[0] == 'svc_ctl stop server'
+    assert out[-1].startswith('warning: Warning: systemd did not tell how preferans-server stopped')
+    assert 'did not tell how preferans-server stopped' in run.stderr
+
+
+@pytest.mark.parametrize('active, result, lineage, fails, calls, warned', [
+    # the server is stopped, asked how it went, and started
+    (True, 'success', 'example.org', '', ['is-active', 'stop', 'show', 'start'], []),
+    # it could not save its games: told, and the next one is started all the same
+    (True, 'exit-code', 'example.org', '', ['is-active', 'stop', 'show', 'start'], ['did not stop cleanly']),
+    (True, '', 'example.org', '', ['is-active', 'stop', 'show', 'start'], ['did not stop cleanly']),
+    # A server that wasn't running is left as it is: one that was stopped, or that stopped without saving its games
+    # (the unit doesn't start it again), stays stopped. It used to be started.
+    (False, 'exit-code', 'example.org', '', ['is-active'], []),
+    (False, 'success', 'example.org', '', ['is-active'], []),
+    # the certificate of another site
+    (True, 'exit-code', 'other.example', '', [], []),
+    # What fails is told, each for what it is, and the rest is done all the same. (nginx that didn't reload used to
+    # be told by nothing but what the command itself printed, with the hook a success; a server that couldn't be
+    # stopped went on with the certificate it had, and nothing said so.)
+    (True, 'success', 'example.org', 'nginx', ['is-active', 'stop', 'show', 'start'], ['nginx did not reload']),
+    (True, 'success', 'example.org', 'reload', ['is-active', 'stop', 'show', 'start'], ['nginx did not reload']),
+    (False, 'success', 'example.org', 'reload', ['is-active'], ['nginx did not reload']),
+    (True, 'success', 'example.org', 'stop', ['is-active', 'stop', 'show', 'start'], ['could not be stopped']),
+    (True, 'success', 'example.org', 'start', ['is-active', 'stop', 'show', 'start'], ['did not start']),
+    (True, 'timeout', 'example.org', 'reload start', ['is-active', 'stop', 'show', 'start'],
+     ['nginx did not reload', 'did not stop cleanly', 'did not start']),
+])
+def test_renewal_hook_tells_what_failed(project_dir, tmp_path, active, result, lineage, fails, calls, warned):
+    """The hook of a certificate renewal restarts the game server with nobody there to look: it stops and starts it
+    apart, since systemd has the result of the stop only until the unit starts again, and whatever fails (the reload
+    of nginx, the stop, a stop that didn't save the games, the start) is told in what certbot keeps of the hook and
+    in the journal, and by the exit status of the hook"""
+    hook = tmp_path / 'hook.sh'
+    hook.write_text(subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', 'source "$1"; domain=example.org; render_renew_hook', '_',
+         os.path.join(project_dir, 'scripts', 'deploy.sh')],
+        capture_output=True, text=True, check=True).stdout)
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    log = tmp_path / 'calls'
+    log.write_text('')
+    fails = fails.split()
+    (tools / 'systemctl').write_text(
+        '#!/bin/sh\n'
+        f'[ "$1" = reload ] || echo "$1" >> "{log}"\n'
+        'case $1 in\n'
+        f'is-active) exit {0 if active else 3};;\n'
+        f'show) echo "Result={result}";;\n'
+        f'reload) exit {1 if "reload" in fails else 0};;\n'
+        f'stop) exit {1 if "stop" in fails else 0};;\n'
+        f'start) exit {1 if "start" in fails else 0};;\n'
+        'esac\n')
+    (tools / 'nginx').write_text(f'#!/bin/sh\nexit {1 if "nginx" in fails else 0}\n')
+    (tools / 'logger').write_text(f'#!/bin/sh\necho "logger $*" >> "{log}"\n')
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    run = subprocess.run(
+        ['sh', str(hook)], capture_output=True, text=True,
+        env={'PATH': f'{tools}:{os.environ["PATH"]}', 'RENEWED_LINEAGE': f'/etc/letsencrypt/live/{lineage}'})
+    called = log.read_text().splitlines()
+    assert [line for line in called if not line.startswith('logger')] == calls
+    journal = [line for line in called if line.startswith('logger')]
+    told = run.stderr.splitlines()
+    assert run.returncode == (1 if warned else 0)
+    # one line each, in the order they happened, here and in the journal
+    assert len(told) == len(warned) and all(text in line for text, line in zip(warned, told)), run.stderr
+    assert len(journal) == len(warned) and all(text in line for text, line in zip(warned, journal)), journal
+    if 'did not stop cleanly' in warned:
+        assert f'result: {result or "unknown"}' in run.stderr
+    # told where certbot keeps what the hook says
+    assert ('is not running: it is left as it is' in run.stdout) == (not active and lineage == 'example.org')

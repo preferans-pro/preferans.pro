@@ -433,7 +433,16 @@ After the restore the scopes of the server hold waits, so every way out of `runS
 (`keepSignalsHandled`). Restored seats carry `awaitsReturn` (cleared in `prepareNewSession`, never serialized): they
 expire without the abandonment penalty, hold the turn clock and between-deals wait until all awaited seats return, and
 are not held by pauses. Every field of `Table` and `Player` must either be serialized in the codec or listed in
-`live_state.hpp` as not restored.
+`live_state.hpp` as not restored. No game starts once the shared state is frozen, a game against bots included
+(`startBotParty`, `startPracticeGame`): the snapshot has the last game ID by then, and the table tells nobody of
+that refusal (`refuseGame`). The logins that come once the stop has begun, and every message once the tables freeze,
+aren't taken; the stop logs how many they were (`droppedMessages`). The hook of a certificate renewal
+(`render_renew_hook` in `scripts/deploy.sh`) stops and starts the server apart, since systemd has the result of a stop
+only until the unit starts again. Whatever fails in it (the reload of nginx, the stop, a stop that didn't save, the
+start) is told in certbot's log and in the journal, the rest is done all the same, and the hook exits 1; a server
+that isn't running it leaves as it is.
+The installed units and hook change only with `--provision`: a routine run warns when they aren't as the script
+writes them (`check_provisioned`).
 
 ## Client (`client/src/`)
 
