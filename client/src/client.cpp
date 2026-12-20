@@ -22018,12 +22018,15 @@ auto drawClocks() -> void
     static constexpr auto dividerGap = ToolbarButtonSize * 0.24f;
     static constexpr auto dividerW = 2.f;
     const auto gameIcon = isPaused ? PauseIcon : StopwatchIcon;
-    // the width of a clock: its icon, the gap, its time
-    const auto clockWidth = [&](const char* icon, const std::string& text) {
-        return icons.MeasureText(icon, iconSize, 0.f).x + iconGap + font.MeasureText(text, fontSize, FontSpacing).x;
+    const auto iconWidth = [&](const char* icon) { return icons.MeasureText(icon, iconSize, 0.f).x; };
+    // the stopwatch and the pause sign share a place as wide as the wider of them, so that a pause moves nothing
+    const auto gameIconW = std::max(iconWidth(StopwatchIcon), iconWidth(PauseIcon));
+    // the width of a clock: the place of its icon, the gap, its time
+    const auto clockWidth = [&](const float iconW, const std::string& text) {
+        return iconW + iconGap + font.MeasureText(text, fontSize, FontSpacing).x;
     };
-    const auto timeW = showsTime ? clockWidth(ClockIcon, timeText) : 0.f;
-    const auto gameW = showsGame ? clockWidth(gameIcon, gameText) : 0.f;
+    const auto timeW = showsTime ? clockWidth(iconWidth(ClockIcon), timeText) : 0.f;
+    const auto gameW = showsGame ? clockWidth(gameIconW, gameText) : 0.f;
     const auto hasDivider = showsTime and showsGame;
     const auto width = padX * 2.f + timeW + gameW + (hasDivider ? dividerGap * 2.f + dividerW : 0.f);
     // After the voice controls, chat and pause (at the table, until the end of the game).
@@ -22045,16 +22048,18 @@ auto drawClocks() -> void
     drawRoundedButtonSurface(box, fill, border, RoundedButtonRadius, box.height * 0.5f);
 
     const auto centerY = box.y + box.height * 0.5f;
-    // one clock from `x`, its parts centered on the middle of the chip; returns where it ends
-    const auto drawClock =
-        [&](const float x, const char* icon, const r::Color iconColor, const std::string& text, const r::Color color) {
-            const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
-            icons.DrawText(icon, {x, centerY - iconExtent.y * 0.5f}, iconSize, 0.f, iconColor);
-            const auto textX = x + iconExtent.x + iconGap;
-            const auto textExtent = font.MeasureText(text, fontSize, FontSpacing);
-            font.DrawText(text, {textX, centerY - textExtent.y * 0.5f}, fontSize, FontSpacing, color);
-            return textX + textExtent.x;
-        };
+    // one clock from `x`, its icon in the color of its time and in the middle of its place, `iconW` wide, its parts
+    // centered on the middle of the chip; returns where it ends
+    const auto drawClock
+        = [&](const float x, const char* icon, const float iconW, const std::string& text, const r::Color color) {
+              const auto iconExtent = icons.MeasureText(icon, iconSize, 0.f);
+              const auto iconPos = r::Vector2{x + (iconW - iconExtent.x) * 0.5f, centerY - iconExtent.y * 0.5f};
+              icons.DrawText(icon, iconPos, iconSize, 0.f, color);
+              const auto textX = x + iconW + iconGap;
+              const auto textExtent = font.MeasureText(text, fontSize, FontSpacing);
+              font.DrawText(text, {textX, centerY - textExtent.y * 0.5f}, fontSize, FontSpacing, color);
+              return textX + textExtent.x;
+          };
     const auto mouse = r::Mouse::GetPosition();
     const auto hovers = [&](const float left, const float right) {
         return sceneOwnsMouse() and mouse.CheckCollision(r::Rectangle{left, box.y, right - left, box.height});
@@ -22066,24 +22071,19 @@ auto drawClocks() -> void
     auto gameHoverLeft = box.x;
     const auto isDracula = isDraculaScheme();
     if (showsTime) {
-        const auto timeIconColor = isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.7f)};
-        const auto timeRight = drawClock(contentX, ClockIcon, timeIconColor, timeText, textColor);
+        const auto timeRight = drawClock(contentX, ClockIcon, iconWidth(ClockIcon), timeText, textColor);
         if (hovers(box.x, showsGame ? timeRight + dividerGap : box.x + box.width)) {
             ctx().tooltip = ctx().localizeText(GameText::TimeOfDay);
         }
         if (not showsGame) { return; }
         const auto dividerX = timeRight + dividerGap;
-        const auto dividerColor = isDracula ? r::Color{dracula::Comment} : r::Color{Fade(border, 0.8f)};
-        r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(dividerColor);
+        r::Rectangle{dividerX, box.y + box.height * 0.25f, dividerW, box.height * 0.5f}.Draw(border);
         gameLeft = dividerX + dividerW + dividerGap;
         gameHoverLeft = dividerX;
     }
     const auto gameColor
         = isPaused ? (isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.55f)}) : textColor;
-    // paused: the sign in the full ink of the chip, the time dimmed
-    const auto gameIconColor
-        = isPaused ? textColor : (isDracula ? r::Color{dracula::Purple} : r::Color{Fade(textColor, 0.7f)});
-    std::ignore = drawClock(gameLeft, gameIcon, gameIconColor, gameText, gameColor);
+    std::ignore = drawClock(gameLeft, gameIcon, gameIconW, gameText, gameColor);
     if (hovers(gameHoverLeft, box.x + box.width)) {
         ctx().tooltip = ctx().localizeText(isPaused ? GameText::GameTimePaused : GameText::GameTime);
     }
