@@ -17,7 +17,7 @@ import tempfile
 
 from google.protobuf.message import DecodeError
 
-from prefdata import load_protos, open_database
+from prefdata import deal_from_row, load_protos, open_database
 
 
 SUITS = {"♠": "spades", "♣": "clubs", "♦": "diamonds", "♥": "hearts"}
@@ -132,9 +132,10 @@ def replay(deal):
     return "valid"
 
 
-def audit(db, deal_type):
+def audit(db, proto):
     # One snapshot for both tables, including games without deals and orphan deals.
     db.execute("BEGIN")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
     games = {row[0] for row in db.execute("SELECT id FROM games")}
     result = {
         side: {"games": 0, "deals": 0, "contracts": {}, "recorded_decisions": {},
@@ -154,10 +155,9 @@ def audit(db, deal_type):
         side = partition(game_id)
         bucket = result[side]
         bucket["deals"] += 1
-        deal = deal_type()
         try:
-            deal.ParseFromString(blob)
-        except DecodeError:
+            deal = deal_from_row(proto, version, blob)
+        except (DecodeError, ValueError):
             bucket["malformed_protobuf"] += 1
             continue
         # Whitelist all output values: arbitrary stored strings may contain private data.
@@ -189,7 +189,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="preferans-audit-") as generated:
             (proto,) = load_protos(Path(generated), ["pref.proto"])
-            print(json.dumps(audit(db, proto.Deal), ensure_ascii=False, indent=2, sort_keys=True))
+            print(json.dumps(audit(db, proto), ensure_ascii=False, indent=2, sort_keys=True))
     finally:
         db.close()
 

@@ -182,7 +182,7 @@ add_executable(pref-cli src/pref_cli.cpp)
 target_link_libraries(pref-cli serverlib)
 
 if(CMAKE_BUILD_TYPE STREQUAL Debug OR CMAKE_BUILD_TYPE STREQUAL RelWithDebInfo)
-    add_executable(test_server tests/test_admin.cpp tests/test_arena.cpp tests/test_bot.cpp tests/test_lobby.cpp tests/test_server.cpp)
+    add_executable(test_server tests/test_admin.cpp tests/test_arena.cpp tests/test_bot.cpp tests/test_deal_storage.cpp tests/test_lobby.cpp tests/test_server.cpp)
     target_link_libraries(test_server PRIVATE Catch2::Catch2WithMain serverlib)
     # The arena's frozen control, a pinned older bot built beside the current one (opt-in, see tests/frozen_bot.cmake)
     include(${PROJECT_SOURCE_DIR}/tests/frozen_bot.cmake)

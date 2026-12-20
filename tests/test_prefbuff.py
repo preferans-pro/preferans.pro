@@ -21,6 +21,9 @@ import pytest
 
 from conftest import PASSWORD, free_port, pref_pb2, wait_for_port
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import prefdata  # noqa: E402
+
 
 def make_users(cli_path, db, names):
     ids = []
@@ -56,7 +59,7 @@ def prefbuff(project_dir, cli_path, tmp_path, request):
                 conn.execute('INSERT INTO user_games VALUES (?, ?, 1, ?, 600, 0, 0, 0, ?)',
                              (player_id, game_id, 1_700_000_000 + game_id, sign * mmr))
         conn.execute('INSERT INTO games VALUES (1)')
-        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (prefdata.deal_to_row(pref_pb2, deal),))
     port = free_port()
     env = {key: value for key, value in os.environ.items() if key != 'ANTHROPIC_API_KEY'}
     env['TZ'] = getattr(request, 'param', 'UTC')
@@ -194,7 +197,7 @@ def test_practice_games_are_shown_apart(prefbuff):
             conn.execute('INSERT INTO user_games VALUES (?, ?, 2, ?, 600, 3, 2, 1, ?)',
                          (player_id, game_id, 1_000 + game_id, mmr))
         conn.execute('INSERT INTO games VALUES (3)')
-        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (prefdata.deal_to_row(pref_pb2, deal),))
 
     assert json.loads(prefbuff('api/me', as_player=alice)[1])['practice'] is True
     assert json.loads(prefbuff('api/me', as_player=bob)[1])['practice'] is True
@@ -263,12 +266,12 @@ def test_admin_sees_every_player_and_game(prefbuff):
     with sqlite3.connect(prefbuff.db) as conn:
         conn.execute('INSERT INTO user_games VALUES (?, 3, 1, 1700000003, 600, 1, 2, 3, 6)', (carol,))
         conn.execute('INSERT INTO games VALUES (3)')
-        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (ranked_deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (3, 1, ?)', (prefdata.deal_to_row(pref_pb2, ranked_deal),))
         conn.execute('INSERT INTO user_games VALUES (?, 4, 2, 1700000004, 500, 2, 1, 0, 9)', (carol,))
         conn.execute('INSERT INTO games VALUES (4)')
-        conn.execute('INSERT INTO deals VALUES (4, 1, ?)', (practice_deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (4, 1, ?)', (prefdata.deal_to_row(pref_pb2, practice_deal),))
         conn.execute('INSERT INTO games VALUES (5)')
-        conn.execute('INSERT INTO deals VALUES (5, 1, ?)', (orphaned_deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (5, 1, ?)', (prefdata.deal_to_row(pref_pb2, orphaned_deal),))
 
     # Before admin is granted, neither Bob nor Alice can see Carol or her games or the orphaned game.
     assert json.loads(prefbuff('api/me', as_player=bob)[1]) == {
@@ -335,6 +338,7 @@ def test_admin_sees_every_player_and_game(prefbuff):
 
     # Before database version 6, nobody is treated as an admin even if users.admin = 1.
     with sqlite3.connect(prefbuff.db) as conn:
+        conn.execute('UPDATE deals SET data = ? WHERE game_id = 3 AND deal_id = 1', (ranked_deal.SerializeToString(),))
         conn.execute('PRAGMA user_version = 5')
     assert json.loads(prefbuff('api/me', as_player=alice)[1])['admin'] is False
     assert [u['player_name'] for u in json.loads(prefbuff('api/users', as_player=alice)[1])] == ['Alice', 'Bob']

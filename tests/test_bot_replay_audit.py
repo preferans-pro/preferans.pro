@@ -156,3 +156,49 @@ def test_audit_split_privacy_and_readonly(tmp_path):
     assert sides[audit.partition(1)]["replay"]["valid"] == 1
     assert sides[audit.partition(1)]["malformed_protobuf"] == 1
     assert sides[audit.partition(2)]["replay"]["incomplete_history"] == 1
+
+
+def test_audit_version_9_compact_legacy_and_malformed(tmp_path):
+    import prefdata
+
+    path = tmp_path / "input-v9.db"
+    deal = full_deal()
+    deal.decisions["private-b"] = "Whist"
+    legacy_deal = pref_pb2.Deal(contract="11♠")
+    compact_blob = prefdata.deal_to_row(pref_pb2, deal)
+    legacy_blob = prefdata.deal_to_row(pref_pb2, legacy_deal)
+    compact_msg = pref_pb2.StoredDeal()
+    compact_msg.ParseFromString(compact_blob)
+    assert not compact_msg.HasField("legacy")
+    legacy_msg = pref_pb2.StoredDeal()
+    legacy_msg.ParseFromString(legacy_blob)
+    assert legacy_msg.HasField("legacy")
+    malformed_stored = pref_pb2.StoredDeal(declarer=1).SerializeToString()
+
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "PRAGMA user_version=9; CREATE TABLE games(id INTEGER); "
+            "CREATE TABLE deals(game_id INTEGER, deal_id INTEGER, data BLOB);"
+        )
+        db.executemany("INSERT INTO games VALUES (?)", [(i,) for i in range(1, 5)])
+        db.executemany(
+            "INSERT INTO deals VALUES (?, ?, ?)",
+            [
+                (1, 1, compact_blob),
+                (1, 2, b"\xff"),
+                (2, 1, legacy_blob),
+                (3, 1, malformed_stored),
+                (999, 1, b""),
+            ],
+        )
+    before = path.read_bytes()
+    command = [sys.executable, str(ROOT / "tools" / "bot_replay_audit.py"), str(path)]
+    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    assert "private" not in output and str(path) not in output
+    assert path.read_bytes() == before
+    report = json.loads(output)
+    assert report["orphan_deals"] == 1
+    sides = report["partitions"]
+    assert sides[audit.partition(1)]["replay"]["valid"] == 1
+    assert sides[audit.partition(2)]["contracts"]["other_or_missing"] == 1
+    assert sum(s["malformed_protobuf"] for s in sides.values()) == 2

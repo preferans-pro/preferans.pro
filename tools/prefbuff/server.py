@@ -298,12 +298,11 @@ class Database(prefdata.DataView):
 
     def game_deals(self, game_id: int) -> list[Any] | None:
         """The deals of the game, in the order they were added; None when the database has no such game."""
+        version = self.version()
         is_known = self.db.execute("SELECT 1 FROM games WHERE id = ?", (game_id,)).fetchone() is not None
         deals = []
         for (data,) in self.db.execute("SELECT data FROM deals WHERE game_id = ? ORDER BY rowid", (game_id,)):
-            deal = PREF_PB2.Deal()
-            deal.ParseFromString(data)
-            deals.append(deal)
+            deals.append(prefdata.deal_from_row(PREF_PB2, version, data))
         return deals if is_known or deals else None
 
 

@@ -774,6 +774,39 @@ message Deal {
   string server_version = 19; // the server that played the deal: its commit, as the lobby shows it
 }
 
+// A deal as `deals.data` has it since database version 9 (a serialized `Deal` before); the rest of the code has a
+// `Deal`. Packed by server/src/deal_storage.hpp and tools/prefdata.py, byte for byte the same. Players are
+// PlayerRefs (0: no player, n: players[n - 1]), cards CardIds, strings ChoiceIds: see deal_storage.hpp.
+message StoredDeal {
+  repeated bytes players = 1;        // 16 bytes: a UUID; otherwise the ID as text. table_order first, the rest by ID
+  int32 id = 2;
+  repeated bytes hand_cards = 3;     // CardIds of each hand, in order
+  bytes talon = 4;                   // CardIds
+  bytes discarded = 5;               // CardIds
+  uint32 declarer = 6;               // PlayerRef
+  uint32 contract = 7;               // ChoiceId
+  bytes decisions = 8;               // ChoiceIds
+  repeated sint32 trick_counts = 9;  // `tricks`
+  repeated sint32 scores = 10;       // 4 per player: pool, dump, whists, mmr
+  bytes plays = 11;                  // one byte per card played, trick after trick: CardId | PlayerRef << 5
+  bytes trick_winners = 12;          // a PlayerRef per trick; their number is the number of tricks
+  bytes bids = 13;                   // pairs: PlayerRef, ChoiceId, in order
+  bytes whisting = 14;               // pairs: PlayerRef, ChoiceId, in order
+  uint32 forehand = 15;              // PlayerRef
+  uint32 table_order_size = 16;      // table_order is players[0, size)
+  DealEnd end = 17;
+  string server_version = 18;
+  bytes trick_sizes = 19;            // plays per trick; empty: 3 each
+  bytes hand_players = 20;           // PlayerRefs of hand_cards; empty: 1, 2, ...
+  bytes decision_players = 21;
+  bytes trick_count_players = 22;
+  bytes score_players = 23;
+  bytes how_to_play = 24;            // pairs: PlayerRef, ChoiceId
+  uint32 offer_player = 25;          // PlayerRef
+  int32 offer_tricks = 26;
+  bytes legacy = 27;                 // a serialized Deal as it was; set alone when the deal can't be packed exactly
+}
+
 message Game {
   int32 id = 1;
   repeated Deal deals = 2;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/proto.hpp"
+#include "deal_storage.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <common/common.hpp>
@@ -54,7 +55,8 @@
 
 namespace pref {
 
-inline constexpr auto DatabaseVersion = 8; // `PRAGMA user_version`
+inline constexpr auto DatabaseVersion = 9; // `PRAGMA user_version`
+inline constexpr auto CompactDealsDatabaseVersion = 9;
 // The oldest version that is still read as it is (a reader doesn't change the file); whoever opens it to write
 // upgrades it (`openDatabase`). Version 1 has no `users.subscription`: nobody has a subscription there. Versions 1 and
 // 2 have no `users.terms_accepted`: nobody has accepted the terms of use there. Versions 1 to 3 have no
@@ -64,7 +66,8 @@ inline constexpr auto DatabaseVersion = 8; // `PRAGMA user_version`
 // there. Versions 1 to 6 have no `users.hidden_from_ladder`: everyone is in the ladder there. Versions 1 to 7 have no
 // practice games (`user_games.game_type` of `GameType::PRACTICE_GAME`, games against bots, which count for no season):
 // the schema is the same, and the version only keeps a program that doesn't know them from reading the rows as games of
-// the seasons (an older server or tool refuses the database), so the upgrade only sets the version.
+// the seasons (an older server or tool refuses the database), so the upgrade only sets the version. Versions 1 to 8
+// store `deals.data` as a serialized `Deal`; version 9 stores a serialized `StoredDeal` (`deal_storage.hpp`).
 inline constexpr auto OldestReadableDatabaseVersion = 1;
 inline constexpr auto DatabaseBusyTimeout = std::chrono::milliseconds{5000}; // waiting for the lock of another process
 
@@ -126,7 +129,7 @@ CREATE TABLE IF NOT EXISTS games (
 CREATE TABLE IF NOT EXISTS deals (
     game_id INTEGER NOT NULL,
     deal_id INTEGER NOT NULL,
-    data BLOB NOT NULL, -- a serialized Deal
+    data BLOB NOT NULL, -- a serialized StoredDeal (a Deal before version 9)
     UNIQUE (game_id, deal_id)
 );
 )sql";
@@ -456,6 +459,56 @@ inline auto upgradeToVersion6(SQLite::Database& db) -> void
     db.exec(ActivitySchema);
 }
 
+struct CompactDealsUpgrade {
+    std::size_t converted{};
+    std::size_t legacy{};
+};
+
+// Version 9: packs every `deals.data` row from serialized `Deal` into `StoredDeal`, updating by rowid so row order is
+// preserved. Unparseable rows stay as their original bytes wrapped in `StoredDeal.legacy` with a warning.
+[[nodiscard]] inline auto upgradeToVersion9(SQLite::Database& db) -> CompactDealsUpgrade
+{
+    auto stats = CompactDealsUpgrade{};
+    auto select = SQLite::Statement{
+        db, "SELECT rowid, game_id, deal_id, data FROM deals WHERE rowid > ? ORDER BY rowid LIMIT 512"};
+    auto update = SQLite::Statement{db, "UPDATE deals SET data = ? WHERE rowid = ?"};
+    auto lastRowId = std::int64_t{0};
+    auto batch = std::vector<std::pair<std::int64_t, std::string>>{};
+    batch.reserve(512uz);
+    for (;;) {
+        batch.clear();
+        select.tryReset();
+        select.bind(1, lastRowId);
+        while (select.executeStep()) {
+            const auto rowId = select.getColumn(0).getInt64();
+            const auto gameId = select.getColumn(1).getInt();
+            const auto dealId = select.getColumn(2).getInt();
+            const auto raw = select.getColumn(3).getString();
+            lastRowId = rowId;
+            auto deal = Deal{};
+            if (not deal.ParseFromArray(raw.data(), static_cast<int>(raw.size()))) {
+                PREF_W(
+                    "database: game {} deal {} failed to parse during upgrade to version 9, keeping raw bytes as "
+                    "legacy",
+                    gameId,
+                    dealId);
+                batch.emplace_back(rowId, legacyStoredDealBytes(raw));
+                ++stats.converted;
+                ++stats.legacy;
+                continue;
+            }
+            const auto stored = packDeal(deal);
+            if (stored.has_legacy()) { ++stats.legacy; }
+            batch.emplace_back(rowId, stored.SerializeAsString());
+            ++stats.converted;
+        }
+        select.tryReset();
+        if (batch.empty()) { break; }
+        for (const auto& [rowId, packed] : batch) { run(update, Blob{packed}, rowId); }
+    }
+    return stats;
+}
+
 } // namespace detail
 
 // Opens the database for reading and writing, as the server and whoever stores the data do. A missing or an empty file
@@ -480,6 +533,7 @@ inline auto upgradeToVersion6(SQLite::Database& db) -> void
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
         } else if (version >= OldestReadableDatabaseVersion and version < DatabaseVersion) {
+            auto compactUpgrade = std::optional<detail::CompactDealsUpgrade>{};
             auto transaction = SQLite::Transaction{db, SQLite::TransactionBehavior::IMMEDIATE};
             if (version < 2) { db.exec("ALTER TABLE users ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0"); }
             if (version < 3) { db.exec("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0"); }
@@ -489,9 +543,41 @@ inline auto upgradeToVersion6(SQLite::Database& db) -> void
             if (version < 7 and not detail::hasColumn(db, "users", "hidden_from_ladder")) {
                 db.exec("ALTER TABLE users ADD COLUMN hidden_from_ladder INTEGER NOT NULL DEFAULT 0");
             }
+            if (version < CompactDealsDatabaseVersion) { compactUpgrade = detail::upgradeToVersion9(db); }
             db.exec(fmt::format("PRAGMA user_version = {}", DatabaseVersion));
             transaction.commit();
             PREF_I("database: {} is upgraded from version {} to {}", path.string(), version, DatabaseVersion);
+            if (compactUpgrade) {
+                auto ec = std::error_code{};
+                const auto sizeBefore = fs::file_size(path, ec);
+                const auto hasSizeBefore = not ec;
+                try {
+                    db.exec("VACUUM");
+                } catch (const std::exception& error) {
+                    PREF_W("database: VACUUM failed after upgrade of {}: {}", path.string(), error.what());
+                }
+                try {
+                    auto checkpoint = SQLite::Statement{db, "PRAGMA wal_checkpoint(TRUNCATE)"};
+                    if (not checkpoint.executeStep() or checkpoint.getColumn(0).getInt() != 0) {
+                        PREF_W("database: wal_checkpoint(TRUNCATE) was busy after upgrade of {}", path.string());
+                    }
+                } catch (const std::exception& error) {
+                    PREF_W(
+                        "database: wal_checkpoint(TRUNCATE) failed after upgrade of {}: {}",
+                        path.string(),
+                        error.what());
+                }
+                ec = {};
+                const auto sizeAfter = fs::file_size(path, ec);
+                const auto hasSizeAfter = not ec;
+                PREF_I(
+                    "database: {} packed {} deals ({} legacy), file size {} -> {} bytes",
+                    path.string(),
+                    compactUpgrade->converted,
+                    compactUpgrade->legacy,
+                    hasSizeBefore ? fmt::format("{}", sizeBefore) : "unknown",
+                    hasSizeAfter ? fmt::format("{}", sizeAfter) : "unknown");
+            }
         } else if (version != DatabaseVersion) {
             throw std::runtime_error{fmt::format("its version is {}, not {}", version, DatabaseVersion)};
         }
@@ -504,10 +590,19 @@ inline auto upgradeToVersion6(SQLite::Database& db) -> void
 
 namespace detail {
 
-[[nodiscard]] inline auto parseDeal(SQLite::Statement& query, const int column, const std::int32_t gameId) -> Deal
+[[nodiscard]] inline auto parseDeal(
+    SQLite::Statement& query, const int column, const std::int32_t gameId, const int version) -> Deal
 {
+    const auto bytes = query.getColumn(column).getString();
+    if (version >= CompactDealsDatabaseVersion) {
+        try {
+            return dealFromStoredBytes(bytes);
+        } catch (const std::exception&) {
+            throw std::runtime_error{fmt::format("can't parse a deal of the game {}", gameId)};
+        }
+    }
     auto deal = Deal{};
-    if (not deal.ParseFromString(query.getColumn(column).getString())) {
+    if (not deal.ParseFromString(bytes)) {
         throw std::runtime_error{fmt::format("can't parse a deal of the game {}", gameId)};
     }
     return deal;
@@ -529,6 +624,7 @@ namespace detail {
 [[nodiscard]] inline auto readGame(SQLite::Database& db, const std::int32_t gameId) -> std::optional<Game>
 {
     auto transaction = SQLite::Transaction{db};
+    const auto version = db.execAndGet("PRAGMA user_version").getInt();
     auto result = std::optional<Game>{};
     auto known = SQLite::Statement{db, "SELECT 1 FROM games WHERE id = ?"};
     known.bind(1, gameId);
@@ -537,7 +633,7 @@ namespace detail {
     query.bind(1, gameId);
     while (query.executeStep()) {
         if (not result) { result.emplace().set_id(gameId); }
-        *result->add_deals() = detail::parseDeal(query, 0, gameId);
+        *result->add_deals() = detail::parseDeal(query, 0, gameId, version);
     }
     transaction.commit();
     return result;
@@ -678,7 +774,7 @@ using FinishedSeasons = std::vector<std::unordered_map<const User*, std::pair<st
     }
     for (auto query = SQLite::Statement{db, "SELECT game_id, data FROM deals ORDER BY rowid"}; query.executeStep();) {
         const auto gameId = query.getColumn(0).getInt();
-        *gameOf(gameId).add_deals() = parseDeal(query, 1, gameId);
+        *gameOf(gameId).add_deals() = parseDeal(query, 1, gameId, version);
     }
     return result;
 }
@@ -771,7 +867,7 @@ inline auto writeGameData(SQLite::Database& db, const GameData& data, const Game
     for (const auto& game : data.games()) {
         run(addGame, game.id());
         for (const auto& deal : game.deals()) {
-            const auto bytes = deal.SerializeAsString();
+            const auto bytes = storedDealBytes(deal);
             run(addDeal, game.id(), deal.id(), detail::Blob{bytes});
         }
     }
@@ -970,7 +1066,18 @@ private:
         auto apply(const DealChange& change) -> void
         {
             detail::run(addGame, change.gameId);
-            detail::run(upsertDeal, change.gameId, change.dealId, detail::Blob{change.deal});
+            auto deal = Deal{};
+            auto bytes = std::string{};
+            if (deal.ParseFromArray(change.deal.data(), static_cast<int>(change.deal.size()))) {
+                bytes = storedDealBytes(deal);
+            } else {
+                PREF_W(
+                    "database: game {} deal {} failed to parse while writing DealChange, keeping raw bytes as legacy",
+                    change.gameId,
+                    change.dealId);
+                bytes = legacyStoredDealBytes(change.deal);
+            }
+            detail::run(upsertDeal, change.gameId, change.dealId, detail::Blob{bytes});
         }
 
         auto apply(const AuthTokenAdded& change) -> void

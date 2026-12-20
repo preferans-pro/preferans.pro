@@ -8,9 +8,14 @@ import re
 import sqlite3
 import subprocess
 
+from pathlib import Path
+import sys
 import pytest
 
 from conftest import PASSWORD, pref_pb2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import prefdata  # noqa: E402
 
 MISSING = '00000000-0000-0000-0000-000000000000'
 
@@ -166,8 +171,8 @@ def test_show_game_includes_sitting_dealer(cli, users):
     pass_deal.scores[d].mmr = 10
     with sqlite3.connect(cli.db) as conn:
         conn.execute('INSERT INTO games VALUES (1)')
-        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (deal.SerializeToString(),))
-        conn.execute('INSERT INTO deals VALUES (1, 2, ?)', (pass_deal.SerializeToString(),))
+        conn.execute('INSERT INTO deals VALUES (1, 1, ?)', (prefdata.deal_to_row(pref_pb2, deal),))
+        conn.execute('INSERT INTO deals VALUES (1, 2, ?)', (prefdata.deal_to_row(pref_pb2, pass_deal),))
 
     out = cli('show', '--game', '1').stdout
     dealer_lines = [line for line in out.splitlines() if line.strip().startswith('Dave')]

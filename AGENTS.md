@@ -269,6 +269,9 @@ administrators, bans, games and tokens. `pref-cli -h` lists every form; `tests/t
 - **Database**: Prefbuff (`Database`) and Prefadmin (`AdminDatabase`) read the tables of `database.hpp` directly; keep
   them in sync. A schema change needs a new `DatabaseVersion`, its upgrade in `openDatabase`, and the new version in
   `DATABASE_VERSIONS` of `prefdata.py`. Readers accept the older versions as they are and leave upgrades to writers.
+  Since version 9, `deals.data` stores a serialized `StoredDeal` (`server/src/deal_storage.hpp`, mirrored byte-for-byte
+  in `tools/prefdata.py`); any field added to `Deal` must be added to `StoredDeal` and both codecs, and the lookup
+  tables are append-only.
 - **Web pages** (`client/web/`): a new page goes into `sitemap.xml` with its hreflang set, and a change of the rules
   of the game goes into all three rules pages (`ru/rules/`, `ua/rules/`, `en/rules/`); `tests/test_web.py` checks
   them. A sitemap entry has a `<lastmod>`, changed only when what the page says changes; links to the game are
