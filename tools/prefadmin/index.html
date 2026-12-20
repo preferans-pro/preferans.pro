@@ -197,7 +197,7 @@
       display: inline-flex; align-items: center; gap: 3px; border-radius: 999px; padding: 1px 7px; font-size: 10px;
       font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; border: 1px solid; line-height: 1.5;
     }
-    .badge.admin { color: var(--purple); border-color: var(--purple); }
+    .badge.admin, .badge.practice { color: var(--purple); border-color: var(--purple); }
     .badge.sub { color: var(--pink); border-color: var(--pink); }
     .badge.banned { color: var(--red); border-color: var(--red); }
     .badge.terms { color: var(--yellow); border-color: var(--yellow); }
@@ -286,6 +286,7 @@
     .tables { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
     .tcard { border: 1px solid var(--table-border); border-radius: 12px; background: var(--table-bg-alt); padding: 10px; }
     .tcard.game { border-color: rgba(139, 233, 253, 0.6); }
+    .tcard.practice { border-color: rgba(189, 147, 249, 0.6); }
     .tcard.match { border-color: rgba(255, 184, 108, 0.6); }
     .tcard .head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
     .tcard .head .id { font-weight: 700; }
@@ -642,7 +643,7 @@ function lineChart({ labels, series, height = 200, format = fmtNumber, labelForm
   const drawn = series.filter((s) => !s.hidden);
   const all = drawn.flatMap((s) => s.values).filter((v) => v != null);
   const isWhole = all.every((v) => Number.isInteger(v));
-  const hasBars = drawn.some((s) => s.bars);
+  const bars = drawn.filter((s) => s.bars);
   let max = all.length ? Math.max(...all) : 1;
   let min = minZero ? 0 : (all.length ? Math.min(...all) : 0);
   if (min > 0 && minZero) min = 0;
@@ -650,7 +651,7 @@ function lineChart({ labels, series, height = 200, format = fmtNumber, labelForm
   max = min < 0 ? max + (max - min) * 0.08 : niceMax(max);
   const n = labels.length;
   // bars are a step each, centred on their x; lines go from edge to edge
-  const x = hasBars
+  const x = bars.length
     ? (i) => pad.l + ((i + 0.5) * (width - pad.l - pad.r)) / Math.max(n, 1)
     : (i) => pad.l + (n <= 1 ? (width - pad.l - pad.r) / 2 : (i * (width - pad.l - pad.r)) / (n - 1));
   const y = (v) => pad.t + ((max - v) * (height - pad.t - pad.b)) / (max - min || 1);
@@ -669,10 +670,11 @@ function lineChart({ labels, series, height = 200, format = fmtNumber, labelForm
     const color = s.color || PALETTE[index % PALETTE.length];
     if (s.hidden) return; // only in the tooltip
     if (s.bars) {
-      const barW = Math.max(1.5, ((width - pad.l - pad.r) / Math.max(n, 1)) * 0.72);
+      const barW = Math.max(1.5, ((width - pad.l - pad.r) / Math.max(n, 1)) * 0.72 / bars.length);
+      const offset = (bars.indexOf(s) - bars.length / 2) * barW;
       s.values.forEach((v, i) => {
         if (!v) return;
-        svg += `<rect x="${x(i) - barW / 2}" y="${y(Math.max(v, 0))}" width="${barW}" height="${Math.abs(y(v) - y(0))}" rx="1.5" fill="${color}" opacity="0.55"/>`;
+        svg += `<rect x="${x(i) + offset}" y="${y(Math.max(v, 0))}" width="${barW}" height="${Math.abs(y(v) - y(0))}" rx="1.5" fill="${color}" opacity="0.55"/>`;
       });
       return;
     }
@@ -687,6 +689,13 @@ function lineChart({ labels, series, height = 200, format = fmtNumber, labelForm
   charts.set(id, { labels, series, format, labelFormat, x, n, width, pad });
   const legend = drawn.length > 1 ? `<div class="legend">${series.map((s, i) => (s.hidden ? "" : `<span><i style="background:${s.color || PALETTE[i % PALETTE.length]}"></i>${esc(s.name)}</span>`)).join("")}</div>` : "";
   return `<div class="chart" data-chart="${id}"><svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${svg}</svg></div>${legend}`;
+}
+
+function gameBars(rows) {
+  return [
+    { name: "Ranked", values: rows.map((r) => r.games), color: "var(--accent)", bars: true },
+    { name: "Practice", values: rows.map((r) => r.practice_games), color: "var(--purple)", bars: true },
+  ];
 }
 
 document.addEventListener("mousemove", (event) => {
@@ -744,14 +753,14 @@ function calendar(days, now) {
   const values = [];
   for (let d = start; d <= today; d += 1) {
     const key = new Date(d * 86400000).toISOString().slice(0, 10);
-    const value = days[key] || { logins: 0, games: 0, seconds: 0 };
-    values.push([key, value]);
+    const value = days[key] || { logins: 0, games: 0, practice_games: 0, seconds: 0 };
+    const weight = value.seconds || (value.games + value.practice_games) * 900 || value.logins * 300;
+    values.push([key, value, weight]);
   }
-  const max = Math.max(1, ...values.map(([, v]) => v.seconds || v.games * 900 || v.logins * 300));
-  return `<div class="calendar">${values.map(([key, v]) => {
-    const weight = v.seconds || v.games * 900 || v.logins * 300;
+  const max = Math.max(1, ...values.map(([, , weight]) => weight));
+  return `<div class="calendar">${values.map(([key, v, weight]) => {
     const alpha = weight ? 0.2 + (0.8 * weight) / max : 0;
-    const tip = `${key}: <b>${fmtDuration(v.seconds)}</b> online, ${plural(v.logins, "session")}, ${plural(v.games, "game")}`;
+    const tip = `${key}: <b>${fmtDuration(v.seconds)}</b> online, ${plural(v.logins, "session")}, ${plural(v.games, "ranked game")}, ${plural(v.practice_games, "practice game")}`;
     return `<span class="cell" style="${weight ? `background: rgba(80, 250, 123, ${alpha.toFixed(2)})` : ""}" data-tip="${esc(tip)}"></span>`;
   }).join("")}</div>`;
 }
@@ -830,18 +839,28 @@ function livePlayers() {
   }
   return result;
 }
+function activeMode(table) {
+  if (table.phase !== "PHASE_GAME") return "";
+  return table.kind === "PRACTICE" ? "Practice" : "Ranked";
+}
+function gameTableHint(live) {
+  const practice = (live.tables_info || []).filter((t) => activeMode(t) === "Practice").length;
+  return `Tables: ${fmtNumber(live.tables_game - practice)} ranked · ${fmtNumber(practice)} practice`;
+}
 function liveStatus(playerId) {
   const at = livePlayers().get(playerId);
   if (!at) return null;
   const { table, seat } = at;
   if (!seat.connected) return { label: "reconnecting", cls: "away", table, seat };
-  if (table.phase === "PHASE_GAME") return { label: "in game", cls: "game", table, seat };
+  const mode = activeMode(table);
+  if (mode) return { label: `${mode.toLowerCase()} game`, cls: mode === "Practice" ? "practice" : "game", table, seat };
   if (table.kind === "MATCH" && table.phase === "PHASE_LOBBY") return { label: "searching", cls: "online", table, seat };
   return { label: "online", cls: "online", table, seat };
 }
-const PHASES = { PHASE_LOBBY: "Lobby", PHASE_SEATED: "Ready check", PHASE_GAME: "Game", PHASE_CLOSED: "Closed" };
+const PHASES = { PHASE_LOBBY: "Lobby", PHASE_SEATED: "Ready check", PHASE_CLOSED: "Closed" };
 const STAGES = { UNKNOWN: "", BIDDING: "Bidding", TALON_PICKING: "Talon", WITHOUT_TALON: "Without talon", WHISTING: "Whisting", HOW_TO_PLAY: "How to play", PLAYING: "Playing" };
 function tableKind(table) {
+  if (table.kind === "PRACTICE") return activeMode(table) ? "" : '<span class="badge practice">Practice</span>';
   if (table.kind === "MATCH") return '<span class="badge away">Match</span>';
   return table.seats.length > 1 ? '<span class="badge plain">Party</span>' : '<span class="badge plain">Solo</span>';
 }
@@ -995,7 +1014,7 @@ PAGES.overview = {
       `<div class="tile ${cls}" ${href ? `data-href="${href}"` : ""}><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ""}${bar != null ? `<div class="bar"><i style="width:${Math.min(100, bar * 100)}%"></i></div>` : ""}</div>`;
     const liveTiles = live ? [
       kpi("Online now", fmtNumber(live.seated), { cls: "good", hint: `${fmtNumber(live.connected)} connected`, href: "#/live" }),
-      kpi("In game", fmtNumber(live.in_game), { cls: "accent", hint: `${plural(live.tables_game, "table")}`, href: "#/live" }),
+      kpi("In game", fmtNumber(live.in_game), { cls: "accent", hint: gameTableHint(live), href: "#/live" }),
       kpi("Looking for a match", fmtNumber(live.searching), { cls: "warn", hint: `${plural(live.open_match_seats, "open seat")}`, href: "#/live" }),
       kpi("In the lobby", fmtNumber(live.in_lobby), { hint: `${plural(live.parties, "party")}`, href: "#/live" }),
       kpi("Ready check", fmtNumber(live.ready_check), { href: "#/live" }),
@@ -1025,7 +1044,8 @@ PAGES.overview = {
       kpi("Active this week", fmtNumber(o.active.week), { hint: `${plural(o.logins.week, "session")}` }),
       kpi("Active this month", fmtNumber(o.active.month), { hint: o.users ? `${Math.round((o.active.month / o.users) * 100)}% of all` : "" }),
       kpi("Sign-ups today", fmtNumber(o.sign_ups.day), { cls: o.sign_ups.day ? "accent" : "", hint: `${fmtNumber(o.sign_ups.week)} this week · ${fmtNumber(o.sign_ups.month)} this month` }),
-      kpi("Games today", fmtNumber(o.games.day), { cls: "accent", hint: `${fmtNumber(o.games.week)} this week · ${fmtNumber(o.games.month)} this month` }),
+      kpi("Ranked games today", fmtNumber(o.games.day), { cls: "accent", hint: `${fmtNumber(o.games.week)} this week · ${fmtNumber(o.games.month)} this month` }),
+      kpi("Practice games today", fmtNumber(o.practice_games.day), { cls: "purple", hint: `${fmtNumber(o.practice_games.week)} this week · ${fmtNumber(o.practice_games.month)} this month` }),
       kpi("Banned", fmtNumber(o.banned), { cls: o.banned ? "bad" : "", href: "#/moderation" }),
     ].join("") : "";
     const p = live?.process, s = live?.store;
@@ -1059,19 +1079,17 @@ PAGES.live = {
     if (!live) return '<div class="section"><div class="empty">The game server can\'t be reached: nothing is live</div></div>';
     const filter = state.ui.live.filter;
     const tables = live.tables_info || [];
-    const counts = {
-      all: tables.length,
-      game: tables.filter((t) => t.phase === "PHASE_GAME").length,
-      seated: tables.filter((t) => t.phase === "PHASE_SEATED").length,
-      match: tables.filter((t) => t.kind === "MATCH" && t.phase === "PHASE_LOBBY").length,
-      lobby: tables.filter((t) => t.kind !== "MATCH" && t.phase === "PHASE_LOBBY").length,
-      away: tables.filter((t) => t.seats.some((s) => !s.connected)).length,
+    const filters = {
+      all: () => true,
+      game: (t) => t.phase === "PHASE_GAME",
+      ranked: (t) => activeMode(t) === "Ranked",
+      practice: (t) => activeMode(t) === "Practice",
+      seated: (t) => t.phase === "PHASE_SEATED",
+      match: (t) => t.kind === "MATCH" && t.phase === "PHASE_LOBBY",
+      lobby: (t) => t.kind !== "MATCH" && t.phase === "PHASE_LOBBY",
+      away: (t) => t.seats.some((s) => !s.connected),
     };
-    const shown = tables.filter((t) => ({
-      all: true, game: t.phase === "PHASE_GAME", seated: t.phase === "PHASE_SEATED",
-      match: t.kind === "MATCH" && t.phase === "PHASE_LOBBY", lobby: t.kind !== "MATCH" && t.phase === "PHASE_LOBBY",
-      away: t.seats.some((s) => !s.connected),
-    })[filter]).sort((a, b) => b.seats.length - a.seats.length || a.table_id - b.table_id);
+    const shown = tables.filter(filters[filter]).sort((a, b) => b.seats.length - a.seats.length || a.table_id - b.table_id);
     const now = live.now;
     const card = (t) => {
       const seats = t.seats.map((seat) => {
@@ -1084,15 +1102,17 @@ PAGES.live = {
       }).join("");
       const free = Math.max(0, 3 - t.seats.length);
       const freeSeats = free && t.kind === "MATCH" ? `<div class="seat empty-seat">${plural(free, "free seat")}</div>` : "";
-      const gameLine = t.phase === "PHASE_GAME"
+      const mode = activeMode(t);
+      const gameClass = mode === "Practice" ? "practice" : mode ? "game" : "";
+      const gameLine = mode
         ? `<span>game <b>#${t.game_id}</b> · deal ${t.deal_id}</span><span>· ${fmtDuration(now - t.game_started)}</span>`
         : t.kind === "MATCH" ? `<span>searching for ${fmtDuration(now - t.kind_since)}</span>` : `<span>open ${fmtDuration(now - t.created)}</span>`;
-      return `<div class="tcard ${t.phase === "PHASE_GAME" ? "game" : t.kind === "MATCH" ? "match" : ""}">
-        <div class="head"><span class="id">#${t.table_id}</span>${tableKind(t)}<span class="badge ${t.phase === "PHASE_GAME" ? "game" : "plain"}">${PHASES[t.phase] || t.phase}${t.phase === "PHASE_GAME" && STAGES[t.stage] ? ` · ${STAGES[t.stage]}` : ""}</span>${t.is_game_starting ? '<span class="badge game">starting</span>' : ""}</div>
+      return `<div class="tcard ${gameClass || (t.kind === "MATCH" ? "match" : "")}">
+        <div class="head"><span class="id">#${t.table_id}</span>${tableKind(t)}<span class="badge ${gameClass || "plain"}">${mode ? `${mode} game` : PHASES[t.phase] || t.phase}${mode && STAGES[t.stage] ? ` · ${STAGES[t.stage]}` : ""}</span>${t.is_game_starting ? '<span class="badge game">starting</span>' : ""}</div>
         ${seats}${freeSeats}
         <div class="foot">${gameLine}<span class="spacer"></span><button class="btn small danger" data-act="close-table" data-table="${t.table_id}">Close</button></div></div>`;
     };
-    const queue = tables.filter((t) => t.kind === "MATCH" && t.phase === "PHASE_LOBBY").flatMap((t) => t.seats.map((s) => ({ ...s, table: t })));
+    const queue = tables.filter(filters.match).flatMap((t) => t.seats.map((s) => ({ ...s, table: t })));
     const queueHtml = queue.length
       ? dataTable(queue, [
         { key: "player_name", label: "Player", render: (r) => `<span class="who-cell">${avatar(r.player_id, r.player_name, r.avatar_version)}${playerLink(r.player_id, r.player_name)}</span>` },
@@ -1100,11 +1120,11 @@ PAGES.live = {
         { key: "table", label: "Match", num: true, sort: (r) => r.table.table_id, render: (r) => `#${r.table.table_id} (${r.table.seats.length}/3)` },
       ], { sort: "wait", desc: true }, { short: true })
       : '<div class="empty">Nobody looks for a match</div>';
-    const chip = (key, label) => `<span class="chip ${filter === key ? "active" : ""}" data-live-filter="${key}">${label}<span class="n">${counts[key]}</span></span>`;
+    const chip = (key, label) => `<span class="chip ${filter === key ? "active" : ""}" data-live-filter="${key}">${label}<span class="n">${tables.filter(filters[key]).length}</span></span>`;
     return `
       <div class="tiles" style="margin-bottom:14px">
         <div class="tile good"><div class="label">Seated</div><div class="value">${live.seated}</div></div>
-        <div class="tile accent"><div class="label">In game</div><div class="value">${live.in_game}</div></div>
+        <div class="tile accent"><div class="label">In game</div><div class="value">${live.in_game}</div><div class="hint">${gameTableHint(live)}</div></div>
         <div class="tile warn"><div class="label">Searching</div><div class="value">${live.searching}</div></div>
         <div class="tile"><div class="label">Ready check</div><div class="value">${live.ready_check}</div></div>
         <div class="tile ${live.reconnecting ? "warn" : ""}"><div class="label">Reconnecting</div><div class="value">${live.reconnecting}</div></div>
@@ -1112,7 +1132,7 @@ PAGES.live = {
         <div class="tile"><div class="label">Friend lists open</div><div class="value">${live.friend_subscribers}</div></div>
       </div>
       <div class="grid side">
-        <div class="section"><h2>Tables <span class="sub">${plural(tables.length, "table")}</span><span class="right chips">${chip("all", "All")}${chip("game", "In game")}${chip("seated", "Ready check")}${chip("match", "Matches")}${chip("lobby", "Lobby")}${chip("away", "Reconnecting")}</span></h2>
+        <div class="section"><h2>Tables <span class="sub">${plural(tables.length, "table")}</span><span class="right chips">${chip("all", "All")}${chip("game", "In game")}${chip("ranked", "Ranked")}${chip("practice", "Practice")}${chip("seated", "Ready check")}${chip("match", "Matches")}${chip("lobby", "Lobby")}${chip("away", "Reconnecting")}</span></h2>
           ${shown.length ? `<div class="tables">${shown.map(card).join("")}</div>` : '<div class="empty">No table here</div>'}</div>
         <div class="section"><h2>Matchmaking queue <span class="sub">${plural(live.open_match_seats, "open seat")}</span></h2>${queueHtml}</div>
       </div>`;
@@ -1122,14 +1142,19 @@ PAGES.live = {
 const PLAYER_FILTERS = [
   ["all", "All", () => true],
   ["online", "Online", (p) => !!liveStatus(p.player_id)],
-  ["game", "In game", (p) => liveStatus(p.player_id)?.cls === "game"],
+  ["game", "In game", (p) => ["game", "practice"].includes(liveStatus(p.player_id)?.cls)],
   ["banned", "Banned", (p) => p.banned],
   ["admins", "Admins", (p) => p.admin],
   ["subs", "Subscribers", (p) => p.subscription],
   ["new", "New this week", (p) => p.created && dataNow() - p.created < 7 * 86400],
   ["inactive", "Away 30+ days", (p) => !p.last_seen || dataNow() - p.last_seen > 30 * 86400],
-  ["never", "Never played", (p) => !p.games],
+  ["never", "Never played", (p) => !p.games && !p.practice_games],
   ["terms", "Terms pending", (p) => !p.terms_accepted],
+];
+
+const GAME_COLUMNS = [
+  { key: "games", label: "Ranked", num: true, render: (p) => fmtNumber(p.games) },
+  { key: "practice_games", label: "Practice", num: true, render: (p) => fmtNumber(p.practice_games) },
 ];
 
 PAGES.players = {
@@ -1151,7 +1176,7 @@ PAGES.players = {
     const columns = [
       { key: "select", label: `<input type="checkbox" data-select-all ${rows.length && rows.every((r) => ui.selected.has(r.player_id)) ? "checked" : ""}>`, nosort: true, render: (p) => `<input type="checkbox" data-select="${esc(p.player_id)}" ${ui.selected.has(p.player_id) ? "checked" : ""}>` },
       { key: "player_name", label: "Player", render: (p) => `<span class="who-cell">${avatar(p.player_id, p.player_name, p.avatar_version)}${playerLink(p.player_id, p.player_name)} <span class="muted" style="font-family:ui-monospace,monospace;font-size:11px">${shortId(p.player_id)}</span></span>` },
-      { key: "status", label: "Status", sort: (p) => ({ game: 3, online: 2, away: 1 })[liveStatus(p.player_id)?.cls] || (p.banned ? -1 : 0), render: (p) => {
+      { key: "status", label: "Status", sort: (p) => ({ game: 3, practice: 3, online: 2, away: 1 })[liveStatus(p.player_id)?.cls] || (p.banned ? -1 : 0), render: (p) => {
         const live = liveStatus(p.player_id);
         const badges = [];
         if (live) badges.push(`<span class="badge ${live.cls}">${live.label}</span>`);
@@ -1163,8 +1188,8 @@ PAGES.players = {
       } },
       { key: "created", label: "Signed up", num: true, render: (p) => p.created ? ago(p.created) : '<span class="muted">before</span>' },
       { key: "last_seen", label: "Last seen", num: true, sort: (p) => (liveStatus(p.player_id) ? Infinity : p.last_seen), render: (p) => (liveStatus(p.player_id) ? '<span class="pos">now</span>' : ago(p.last_seen)) },
-      { key: "season_games", label: "Season", num: true, render: (p) => fmtNumber(p.season_games) },
-      { key: "games", label: "Games", num: true, render: (p) => fmtNumber(p.games) },
+      ...GAME_COLUMNS,
+      { key: "season_games", label: "This season", num: true, render: (p) => fmtNumber(p.season_games) },
       { key: "season_mmr", label: "MMR", num: true, render: (p) => `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>` },
       { key: "league", label: "League", num: true, sort: (p) => leagueRank(p.league) * 100 + (p.champion_titles || 0), render: (p) => league(p.league, p.champion_titles) },
       { key: "seconds_online", label: "Online", num: true, render: (p) => fmtHours(p.seconds_online) },
@@ -1191,9 +1216,7 @@ PAGES.player = {
     const ui = state.ui.player;
     const live = liveStatus(p.player_id);
     const now = dataNow();
-    const closed = data.sessions.filter((s) => s.duration != null);
-    const avgSession = closed.length ? closed.reduce((sum, s) => sum + s.duration, 0) / closed.length : null;
-    const avgGame = data.games.length ? data.games.reduce((sum, g) => sum + g.duration, 0) / data.games.length : null;
+    const average = (rows) => rows.length ? fmtDuration(rows.reduce((sum, r) => sum + r.duration, 0) / rows.length) : "—";
     const badges = [
       live ? `<span class="badge ${live.cls}">${live.label} · table #${live.table.table_id}</span>` : '<span class="badge plain">offline</span>',
       p.banned ? `<span class="badge banned" title="${esc(p.ban_reason)}">banned ${p.banned_until ? `until ${fmtDateTime(p.banned_until)}` : "for good"}</span>` : "",
@@ -1206,27 +1229,32 @@ PAGES.player = {
       tile("Signed up", p.created ? fmtDate(p.created) : "—", p.created ? `${fmtDuration(now - p.created).split(" ")[0]} ago` : "before the tracking"),
       tile("Last seen", live ? '<span class="pos">now</span>' : ago(p.last_seen), live ? `${live.label}` : ""),
       tile("Time online", fmtHours(p.seconds_online), `${plural(p.logins, "session")}`),
-      tile("Average session", fmtDuration(avgSession)),
-      tile("Games", fmtNumber(p.games), `${fmtNumber(p.season_games)} this season`, "accent"),
-      tile("Season MMR", `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>`, data.season_place ? `place ${data.season_place} of ${data.season_players}` : "no games this season"),
+      tile("Average session", average(data.sessions.filter((s) => s.duration != null))),
+      tile("Ranked games", fmtNumber(p.games), `average ${average(data.games.filter((g) => !g.practice))}`, "accent"),
+      tile("Practice games", fmtNumber(p.practice_games), `average ${average(data.games.filter((g) => g.practice))}`, "purple"),
+      tile("Season MMR", `<span class="${signClass(p.season_mmr)}">${signed(p.season_mmr)}</span>`, data.season_place ? `${plural(p.season_games, "game")} · place ${data.season_place} of ${data.season_players}` : "no ranked games this season"),
       tile("League", league(p.league, p.champion_titles) || "—", data.awards.map((a) => `S${a.season}: ${LEAGUE_NAMES[a.league] || ""} ${a.place}/${a.ranked}`).join(", ") || "not ranked in a finished season"),
-      tile("Season league", league(data.season_league) || "unranked", data.season_league ? `if the season ended now: ${data.season_ranked_place} of ${data.season_ranked}` : "no games this season"),
-      tile("Average game", fmtDuration(avgGame)),
+      tile("Season league", league(data.season_league) || "unranked", data.season_league ? `if the season ended now: ${data.season_ranked_place} of ${data.season_ranked}` : "no ranked games this season"),
       tile("Friends", fmtNumber(p.friends), `${p.requests_received} received · ${p.requests_sent} sent`),
     ].join("");
     const seasons = Object.keys(data.mmr_series).map(Number).sort((a, b) => b - a);
     const season = seasons.includes(ui.season) ? ui.season : seasons[0];
-    const series = data.mmr_series[season] || [];
-    const mmrChart = series.length > 1
-      ? lineChart({ labels: series.map((g) => `#${g[0]} · ${fmtDate(g[2])}`), series: [{ name: `MMR, season ${season}`, values: series.map((g) => g[1]), color: "#bd93f9" }], minZero: false, format: signed, labelFormat: (l) => l.split(" · ")[1] || l, height: 190 })
-      : `<div class="empty">${series.length ? "One game this season" : "No games"}</div>`;
+    const mmrChart = (series, mode, color) => {
+      if (!series.length) return `<div class="empty">No ${mode.toLowerCase()} games</div>`;
+      return lineChart({
+        labels: series.map((g) => fmtDate(g[2])),
+        series: [{ name: `${mode} MMR`, values: series.map((g) => g[1]), color }],
+        minZero: false, format: signed, height: 190,
+      });
+    };
     const weeks = {};
     for (const g of data.games) {
       const week = Math.floor((g.timestamp - 4 * 86400) / (7 * 86400));
-      weeks[week] = (weeks[week] || 0) + 1;
+      weeks[week] ||= { games: 0, practice_games: 0 };
+      weeks[week][g.practice ? "practice_games" : "games"] += 1;
     }
     const weekKeys = Object.keys(weeks).map(Number).sort((a, b) => a - b).slice(-26);
-    const weeksChart = weekKeys.length ? lineChart({ labels: weekKeys.map((w) => fmtDate(w * 7 * 86400 + 4 * 86400)), series: [{ name: "Games", values: weekKeys.map((w) => weeks[w]), bars: true, color: "#8be9fd" }], height: 170 }) : '<div class="empty">No games</div>';
+    const weeksChart = weekKeys.length ? lineChart({ labels: weekKeys.map((w) => fmtDate(w * 7 * 86400 + 4 * 86400)), series: gameBars(weekKeys.map((w) => weeks[w])), height: 170 }) : '<div class="empty">No games</div>';
     const tabs = [
       ["sessions", "Sessions", data.sessions.length],
       ["games", "Games", data.games.length],
@@ -1248,12 +1276,13 @@ PAGES.player = {
     } else if (tab === "games") {
       body = dataTable(data.games, [
         { key: "id", label: "Game", num: true, render: (g) => `#${g.id}` },
-        { key: "season", label: "Season", num: true },
+        { key: "practice", label: "Type", render: (g) => g.practice ? '<span class="badge practice">Practice</span>' : '<span class="badge game">Ranked</span>' },
+        { key: "season", label: "Season", num: true, render: (g) => g.season ?? "—" },
         { key: "timestamp", label: "Date", render: (g) => fmtDateTime(g.timestamp) },
         { key: "duration", label: "Duration", num: true, render: (g) => fmtDuration(g.duration) },
         { key: "pool", label: "Pool", num: true }, { key: "dump", label: "Dump", num: true }, { key: "whists", label: "Whists", num: true },
         { key: "mmr", label: "MMR", num: true, render: (g) => `<span class="${signClass(g.mmr)}">${signed(g.mmr)}</span>` },
-        { key: "actions", label: "", nosort: true, render: (g) => (g.season === data.season ? `<button class="btn small warn" data-act="void-game" data-game="${g.id}">Void</button>` : "") },
+        { key: "actions", label: "", nosort: true, render: (g) => (!g.practice && g.season === data.season ? `<button class="btn small warn" data-act="void-game" data-game="${g.id}">Void</button>` : "") },
       ], ui.gamesSort ||= { sort: "id", desc: true }, { id: "games", empty: "No games" });
     } else if (tab === "friends") {
       const row = (r, kind) => `<tr><td>${playerLink(r.player_id, r.player_name || `${shortId(r.player_id)} (gone)`)}</td><td>${kind}</td><td class="num">${
@@ -1267,7 +1296,11 @@ PAGES.player = {
       ];
       body = `<div class="row" style="margin-bottom:8px"><button class="btn small primary" data-act="befriend">+ Make friends with…</button></div><div class="table-wrap"><table><thead><tr><th>Player</th><th>Relation</th><th></th></tr></thead><tbody>${rows.join("") || '<tr><td colspan="3" class="empty">No friends</td></tr>'}</tbody></table></div>`;
     } else if (tab === "co") {
-      body = barList(data.co_players.map((c) => ({ label: c.player_name || shortId(c.player_id), html: playerLink(c.player_id, c.player_name), value: c.games })), { format: (n) => plural(n, "game") });
+      body = dataTable(data.co_players, [
+        { key: "player_name", label: "Player", render: (c) => playerLink(c.player_id, c.player_name) },
+        ...GAME_COLUMNS,
+        { key: "their_mmr", label: "Their ranked MMR", num: true, render: (c) => c.games ? signed(c.their_mmr) : "—" },
+      ], ui.coSort ||= { sort: "games", desc: true }, { id: "co", empty: "No games with other players" });
     } else if (tab === "timeline") {
       body = eventFeed(data.events, { withPlayer: false });
     } else if (tab === "acted") {
@@ -1286,8 +1319,9 @@ PAGES.player = {
         <div class="section"><h2>When they play <span class="sub">sessions by weekday and hour, the last year</span></h2>${heatmap(data.heatmap, "sessions")}</div>
         <div class="section"><h2>Days played <span class="sub">the last 53 weeks</span></h2>${calendar(data.calendar, now)}</div>
       </div>
-      <div class="grid two">
-        <div class="section"><h2>MMR <span class="right">${seasons.length > 1 ? `<select class="inline" id="mmr-season">${seasons.map((s) => `<option value="${s}" ${s === season ? "selected" : ""}>Season ${s}</option>`).join("")}</select>` : ""}</span></h2>${mmrChart}</div>
+      <div class="grid three">
+        <div class="section"><h2>Ranked MMR <span class="right">${seasons.length > 1 ? `<select class="inline" id="mmr-season">${seasons.map((s) => `<option value="${s}" ${s === season ? "selected" : ""}>Season ${s}</option>`).join("")}</select>` : season != null ? `Season ${season}` : ""}</span></h2>${mmrChart(data.mmr_series[season] || [], "Ranked", "var(--accent)")}</div>
+        <div class="section"><h2>Practice MMR <span class="sub">All time</span></h2>${mmrChart(data.practice_mmr_series, "Practice", "var(--purple)")}</div>
         <div class="section"><h2>Games per week</h2>${weeksChart}</div>
       </div>
       <div class="grid side">
@@ -1324,8 +1358,9 @@ PAGES.analytics = {
       { name: "Daily active", values: a.days.map((d) => d.dau), color: "#50fa7b", area: true },
     ] });
     const games = lineChart({ labels, labelFormat: dayLabel, series: [
-      { name: "Games", values: a.days.map((d) => d.games), color: "#8be9fd", bars: true },
-      { name: "Average minutes", values: a.days.map((d) => d.game_minutes), color: "#ffb86c", hidden: true },
+      ...gameBars(a.days),
+      { name: "Ranked · average minutes", values: a.days.map((d) => d.game_minutes), color: "var(--accent)", hidden: true },
+      { name: "Practice · average minutes", values: a.days.map((d) => d.practice_game_minutes), color: "var(--purple)", hidden: true },
     ] });
     const lengthLabels = ["< 1m", "1–5m", "5–15m", "15–30m", "30–60m", "1–2h", "2–4h", "> 4h"];
     const lengths = barList(a.session_lengths.counts.map((value, i) => ({ label: lengthLabels[i], value })), { format: (n) => plural(n, "session"), color: "var(--green)" });
@@ -1785,7 +1820,7 @@ const CLICKS = {
   },
   csv() {
     const rows = PAGES.players.rows();
-    const keys = ["player_id", "player_name", "created", "last_seen", "admin", "banned", "banned_until", "subscription", "terms_accepted", "games", "season_games", "season_mmr", "league", "champion_titles", "friends", "logins", "seconds_online"];
+    const keys = ["player_id", "player_name", "created", "last_seen", "admin", "banned", "banned_until", "subscription", "terms_accepted", "games", "practice_games", "season_games", "season_mmr", "league", "champion_titles", "friends", "logins", "seconds_online"];
     const quote = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const csv = [keys.join(","), ...rows.map((r) => keys.map((k) => quote(r[k])).join(","))].join("\n");
     const link = document.createElement("a");
@@ -1836,7 +1871,7 @@ document.addEventListener("click", async (event) => {
   if (copy) { await navigator.clipboard?.writeText(copy.dataset.copy).catch(() => {}); toast("The ID is copied", "ok"); return; }
   const sort = target.closest("th[data-sort]");
   if (sort) {
-    const sorts = { players: state.ui.players, sessions: state.ui.player.sessionsSort, games: state.ui.player.gamesSort };
+    const sorts = { players: state.ui.players, sessions: state.ui.player.sessionsSort, games: state.ui.player.gamesSort, co: state.ui.player.coSort };
     const sortState = sorts[sort.dataset.table];
     if (sortState) {
       if (sortState.sort === sort.dataset.sort) sortState.desc = !sortState.desc;

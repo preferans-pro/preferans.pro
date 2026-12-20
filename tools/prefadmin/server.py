@@ -236,6 +236,7 @@ class AdminDatabase(prefdata.DataView):
             "sign_ups": {},
             "active": {},
             "games": {},
+            "practice_games": {},
             "logins": {},
         }
         for name, seconds in windows.items():
@@ -248,10 +249,11 @@ class AdminDatabase(prefdata.DataView):
             ).fetchone()
             result["active"][name] = active
             result["logins"][name] = logins
-            result["games"][name] = self.db.execute(
-                f"SELECT count(DISTINCT game_id) FROM user_games WHERE timestamp >= ? AND {prefdata.RANKED_GAME}",
+            result["games"][name], result["practice_games"][name] = self.db.execute(
+                f"SELECT count(DISTINCT game_id) FILTER (WHERE {prefdata.RANKED_GAME}), "
+                f"count(DISTINCT game_id) FILTER (WHERE {prefdata.PRACTICE_GAME}) FROM user_games WHERE timestamp >= ?",
                 (since,),
-            ).fetchone()[0]
+            ).fetchone()
         result["events"] = self.events(limit=40)
         result["season"] = self.seasons()[-1]["id"]
         return result
@@ -315,12 +317,12 @@ class AdminDatabase(prefdata.DataView):
     def players(self, now: int) -> list[dict[str, Any]]:
         """Every user with what is known of them, in the order they were made"""
         first, last = self._current_games()
+        in_season = f"{prefdata.RANKED_GAME} AND game_id >= ?1 AND game_id < ?2"
         games = {
-            pid: (total, season, mmr, latest)
-            for pid, total, season, mmr, latest in self.db.execute(
-                "SELECT player_id, count(*), sum(game_id >= ?1 AND game_id < ?2), "
-                "coalesce(sum(CASE WHEN game_id >= ?1 AND game_id < ?2 THEN mmr ELSE 0 END), 0), max(timestamp) "
-                f"FROM user_games WHERE {prefdata.RANKED_GAME} GROUP BY player_id",
+            pid: (total, practice, season, mmr, latest)
+            for pid, total, practice, season, mmr, latest in self.db.execute(
+                f"SELECT player_id, sum({prefdata.RANKED_GAME}), sum({prefdata.PRACTICE_GAME}), sum({in_season}), "
+                f"coalesce(sum(mmr) FILTER (WHERE {in_season}), 0), max(timestamp) FROM user_games GROUP BY player_id",
                 (first, last),
             )
         }
@@ -341,7 +343,7 @@ class AdminDatabase(prefdata.DataView):
             "FROM users u LEFT JOIN avatars a ON a.player_id = u.player_id ORDER BY u.id"
         ):
             pid, name, created, last_seen, admin, banned, until, reason, subscription, terms, avatar = row
-            total, season, mmr, latest_game = games.get(pid, (0, 0, 0, None))
+            total, practice, season, mmr, latest_game = games.get(pid, (0, 0, 0, 0, None))
             login_count, seconds = logins.get(pid, (0, 0))
             result.append(
                 {
@@ -357,6 +359,7 @@ class AdminDatabase(prefdata.DataView):
                     "terms_accepted": bool(terms),
                     "avatar_version": avatar,
                     "games": total,
+                    "practice_games": practice,
                     "season_games": season,
                     "season_mmr": mmr,
                     "league": leagues.get(pid, (None, 0))[0],
@@ -402,10 +405,12 @@ class AdminDatabase(prefdata.DataView):
                     "client_version": version,
                 }
             )
+        # Limit each kind separately so practice never shortens the ranked game list.
         games = [
             {
                 "id": game_id,
-                "season": prefdata.season_id_by_game_id(seasons, game_id),
+                "practice": practice,
+                "season": None if practice else prefdata.season_id_by_game_id(seasons, game_id),
                 "timestamp": timestamp,
                 "duration": duration,
                 "pool": pool,
@@ -413,12 +418,14 @@ class AdminDatabase(prefdata.DataView):
                 "whists": whists,
                 "mmr": mmr,
             }
+            for practice, condition in ((False, prefdata.RANKED_GAME), (True, prefdata.PRACTICE_GAME))
             for game_id, timestamp, duration, pool, dump, whists, mmr in self.db.execute(
                 "SELECT game_id, timestamp, duration, pool, dump, whists, mmr FROM user_games WHERE player_id = ? "
-                f"AND {prefdata.RANKED_GAME} ORDER BY game_id DESC LIMIT 2000",
+                f"AND {condition} ORDER BY game_id DESC LIMIT 2000",
                 (player_id,),
             )
         ]
+        games.sort(key=lambda g: g["id"], reverse=True)
         relations = {
             "friends": [r[0] for r in self.db.execute("SELECT friend_id FROM friends WHERE player_id = ?", (player_id,))],
             "requests_sent": [
@@ -429,11 +436,12 @@ class AdminDatabase(prefdata.DataView):
             ],
         }
         co_players = [
-            {"player_id": pid, "games": count, "their_mmr": mmr}
-            for pid, count, mmr in self.db.execute(
-                "SELECT o.player_id, count(*), sum(o.mmr) FROM user_games g "
+            {"player_id": pid, "games": count, "practice_games": practice, "their_mmr": mmr}
+            for pid, count, practice, mmr in self.db.execute(
+                f"SELECT o.player_id, sum(g.{prefdata.RANKED_GAME}), sum(g.{prefdata.PRACTICE_GAME}), "
+                f"coalesce(sum(o.mmr) FILTER (WHERE g.{prefdata.RANKED_GAME}), 0) FROM user_games g "
                 "JOIN user_games o ON o.game_id = g.game_id AND o.player_id <> g.player_id "
-                f"WHERE g.player_id = ? AND g.{prefdata.RANKED_GAME} GROUP BY o.player_id ORDER BY count(*) DESC LIMIT 20",
+                "WHERE g.player_id = ? GROUP BY o.player_id ORDER BY count(*) DESC LIMIT 20",
                 (player_id,),
             )
         ]
@@ -441,7 +449,9 @@ class AdminDatabase(prefdata.DataView):
         names = self.user_names(named)
         # when they play: the starts of the sessions and of the games, by the weekday and the hour; and by the day
         heatmap = [[0] * 24 for _ in range(7)]
-        calendar: dict[str, dict[str, int]] = defaultdict(lambda: {"logins": 0, "games": 0, "seconds": 0})
+        calendar: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"logins": 0, "games": 0, "practice_games": 0, "seconds": 0}
+        )
         year_ago = now - 371 * DAY
         for started, duration in self.db.execute(
             "SELECT started, duration FROM logins WHERE player_id = ? AND started >= ?", (player_id, year_ago)
@@ -453,12 +463,17 @@ class AdminDatabase(prefdata.DataView):
             day["seconds"] += max(duration, 0)
         for game in games:
             if game["timestamp"] >= year_ago:
-                calendar[_day(game["timestamp"])]["games"] += 1
-        # the MMR of every season as it went, game by game
+                calendar[_day(game["timestamp"])]["practice_games" if game["practice"] else "games"] += 1
+        # Use the full history for cumulative MMR. Only ranked MMR resets at a season boundary.
         mmr_series: dict[int, list[list[int]]] = defaultdict(list)
-        for game in sorted(games, key=lambda g: g["id"]):
-            series = mmr_series[game["season"]]
-            series.append([game["id"], (series[-1][1] if series else 0) + game["mmr"], game["timestamp"]])
+        practice_mmr_series: list[list[int]] = []
+        for game_id, timestamp, mmr, practice in self.db.execute(
+            f"SELECT game_id, timestamp, mmr, {prefdata.PRACTICE_GAME} FROM user_games "
+            "WHERE player_id = ? ORDER BY game_id",
+            (player_id,),
+        ):
+            series = practice_mmr_series if practice else mmr_series[prefdata.season_id_by_game_id(seasons, game_id)]
+            series.append([game_id, (series[-1][1] if series else 0) + mmr, timestamp])
         events = self.events(limit=300, player_id=player_id)
         acted = self.events(limit=200, actor_id=player_id, audit=True) if profile["admin"] else []
         return {
@@ -478,6 +493,7 @@ class AdminDatabase(prefdata.DataView):
             "heatmap": heatmap,
             "calendar": dict(calendar),
             "mmr_series": {str(season): series for season, series in mmr_series.items()},
+            "practice_mmr_series": practice_mmr_series,
             "events": events,
             "acted": acted,
         }  # fmt: skip
@@ -500,11 +516,13 @@ class AdminDatabase(prefdata.DataView):
             "SELECT DISTINCT started / 86400, player_id FROM logins WHERE started >= ?", (since - 30 * DAY,)
         ):
             active_days[day].add(pid)
+        # A practice game has one or two human rows. Give each game the same weight in the average.
         games_by_day = {
-            day: (count, avg)
-            for day, count, avg in self.db.execute(
-                "SELECT timestamp / 86400, count(DISTINCT game_id), avg(duration) FROM user_games "
-                f"WHERE timestamp >= ? AND {prefdata.RANKED_GAME} GROUP BY 1",
+            (day, practice): (count, avg)
+            for day, practice, count, avg in self.db.execute(
+                "SELECT day, practice, count(*), avg(duration) FROM ("
+                f"SELECT timestamp / 86400 AS day, {prefdata.PRACTICE_GAME} AS practice, max(duration) AS duration "
+                "FROM user_games WHERE timestamp >= ? GROUP BY day, practice, game_id) GROUP BY day, practice",
                 (since,),
             )
         }
@@ -514,7 +532,8 @@ class AdminDatabase(prefdata.DataView):
             total += sign_ups.get(day, 0)
             week = set().union(*(active_days.get(d, set()) for d in range(day - 6, day + 1)))
             month = set().union(*(active_days.get(d, set()) for d in range(day - 29, day + 1)))
-            count, avg = games_by_day.get(day, (0, 0))
+            count, avg = games_by_day.get((day, False), (0, 0))
+            practice_count, practice_avg = games_by_day.get((day, True), (0, 0))
             series.append(
                 {
                     "day": day_names[index],
@@ -525,6 +544,8 @@ class AdminDatabase(prefdata.DataView):
                     "mau": len(month),
                     "games": count,
                     "game_minutes": round((avg or 0) / 60, 1),
+                    "practice_games": practice_count,
+                    "practice_game_minutes": round((practice_avg or 0) / 60, 1),
                 }
             )
         # weekly cohorts of the sign-ups of 12 weeks, and the share of them seen in each week after

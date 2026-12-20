@@ -198,19 +198,33 @@ def test_login_and_what_is_shown(setup):
 
 
 def test_practice_games_are_not_games_of_the_season(setup):
-    """Games against bots (game_type 2) are in the database for Prefbuff: Prefadmin counts the games of the players."""
+    """Count each game once, including practice with one or two humans, but rank only competitive results."""
     boris, clara = setup.ids['boris'], setup.ids['clara']
     now = int(time.time())
     with sqlite3.connect(setup.db) as conn:
-        for player_id, game_id, game_type, mmr in ((boris, 1, 1, 5), (clara, 1, 1, -5), (boris, 2, 2, 99)):
-            conn.execute('INSERT INTO user_games VALUES (?, ?, ?, ?, 600, 0, 0, 0, ?)',
-                         (player_id, game_id, game_type, now, mmr))
+        for player_id, game_id, game_type, mmr in (
+            (boris, 1, 1, 5), (clara, 1, 1, -5), (boris, 2, 2, 99), (clara, 2, 2, -99), (boris, 3, 2, 42)
+        ):
+            conn.execute('INSERT INTO user_games VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?)',
+                         (player_id, game_id, game_type, now, game_id * 600, mmr))
     client = setup.client()
     assert client.login()[0] == 200
     by_name = {p['player_name']: p for p in client.get('api/players')[1]}
-    assert (by_name['Boris']['games'], by_name['Boris']['season_mmr']) == (1, 5)
-    games = client.get(f'api/players/{boris}')[1]['games']
-    assert [game['id'] for game in games] == [1]
+    profile = by_name['Boris']
+    assert (profile['games'], profile['practice_games'], profile['season_games'], profile['season_mmr']) == (1, 2, 1, 5)
+    overview = client.get('api/overview')[1]
+    assert (overview['games']['day'], overview['practice_games']['day']) == (1, 2)
+    day = next(d for d in client.get('api/analytics')[1]['days'] if d['games'])
+    assert (day['games'], day['practice_games'], day['game_minutes'], day['practice_game_minutes']) == (1, 2, 10, 25)
+    player = client.get(f'api/players/{boris}')[1]
+    assert [(g['id'], g['practice'], g['season'], g['mmr']) for g in player['games']] == [
+        (3, True, None, 42), (2, True, None, 99), (1, False, player['season'], 5)]
+    assert player['mmr_series'] == {str(player['season']): [[1, 5, now]]}
+    assert player['practice_mmr_series'] == [[2, 99, now], [3, 141, now]]
+    activity = player['calendar'][day['day']]
+    assert (activity['games'], activity['practice_games']) == (1, 2)
+    other, = player['co_players']
+    assert (other['player_id'], other['games'], other['practice_games'], other['their_mmr']) == (clara, 1, 1, -5)
     season = client.get('api/seasons')[1][0]
     assert season['games'] == 1 and [row['mmr'] for row in season['standings']] == [5, -5]
 
