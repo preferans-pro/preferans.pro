@@ -5980,6 +5980,117 @@ TEST_CASE("bots join a forming party", "[practice][bot-party]")
         CHECK(friendOfAnna().party_bot_count() == 1);
     }
 
+    // what the party of anna is, once boris has come to it in place of her second bot
+    const auto checkPartyWithOneBot = [&](const Client& newcomer) {
+        REQUIRE(test.tableOf("anna") == table);
+        REQUIRE(test.tableOf("boris") == table);
+        REQUIRE(table->kind == PartyKind::PARTY);
+        CHECK(rng::to<std::vector>(table->players | rv::keys | rv::filter([](const auto& id) {
+                  return id.starts_with("bot-");
+              }))
+              == std::vector<PlayerId>{"bot-1"});
+        CHECK(table->players.size() == 3);
+        CHECK(friendOfAnna().party_size() == 3);
+        CHECK(friendOfAnna().party_bot_count() == 1);
+        const auto state = received<PartyState>(newcomer).back();
+        CHECK(state.players_size() == 3);
+        CHECK(rng::count_if(state.players(), &PPlayer::bot) == 1);
+        // the two play with the bot that is left, once both are ready
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        REQUIRE(table->phase() != TablePhase::Game);
+        test.send(boris, makeReadyCheck(boris.id, ReadyCheckState::ACCEPTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        CHECK(table->kind == PartyKind::PRACTICE);
+    };
+    const auto askAnna = [&] {
+        test.send(boris, makePartyInvite(boris.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        REQUIRE(received<PartyInvite>(anna).back().kind() == PartyInviteKind::JOIN_REQUEST);
+        test.send(anna, makePartyInvite(anna.id, boris.id, PartyInviteKind::JOIN_ACCEPTED));
+        REQUIRE(received<PartyInvite>(boris).back().kind() == PartyInviteKind::JOIN_ACCEPTED);
+        test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+    };
+
+    SECTION("a friend who asks to join a party with two bots takes the place of the second one")
+    {
+        addBot();
+        addBot();
+        REQUIRE(table->players.size() == 3);
+        const auto before = anna.inbox.size();
+        askAnna();
+        // the bot is gone before the friend comes
+        auto told = std::vector<std::string>{};
+        for (const auto& msg : anna.inbox | rv::drop(before)) {
+            if (msg.method() == methodName<PlayerLeft>()) {
+                told.push_back("left " + std::string{makeMethod<PlayerLeft>(msg)->player_id()});
+            } else if (msg.method() == methodName<PlayerJoined>()) {
+                told.push_back("joined " + std::string{makeMethod<PlayerJoined>(msg)->player_id()});
+            }
+        }
+        CHECK(told == std::vector<std::string>{"left bot-2", "joined " + boris.id});
+        CHECK(received<PlayerLeft>(boris).empty());
+        checkPartyWithOneBot(boris);
+    }
+
+    SECTION("a friend invited to a party with two bots takes the place of the second one")
+    {
+        addBot();
+        addBot();
+        test.invite(anna, boris);
+        test.invite(anna, clara); // only one of them comes
+        CHECK(received<PartyInviteReply>(anna).empty());
+        test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+        test.answer(anna, clara, PartyInviteState::INVITE_ACCEPTED);
+        CHECK(received<PartyState>(clara).back().error() == PartyIsFull);
+        REQUIRE(test.tableOf("clara") != table);
+        checkPartyWithOneBot(boris);
+    }
+
+    SECTION("a friend with a bot leaves their party for the one of the other")
+    {
+        const auto borisTable = test.tableOf("boris");
+        addBot();
+        test.send(boris, makeFrom<AddBot>(boris.id));
+        REQUIRE(borisTable->players.size() == 2);
+
+        SECTION("invited") { test.join(anna, boris); }
+        SECTION("having asked") { askAnna(); }
+        SECTION("with two bots each")
+        {
+            addBot();
+            test.send(boris, makeFrom<AddBot>(boris.id));
+            askAnna();
+        }
+        CHECK(borisTable->phase() == TablePhase::Closed);
+        checkPartyWithOneBot(boris);
+    }
+
+    SECTION("a player with another player at the table doesn't ask to join, and the third seat of two takes nobody")
+    {
+        test.join(boris, clara);
+        test.send(boris, makeFrom<AddBot>(boris.id));
+        addBot();
+        test.send(boris, makePartyInvite(boris.id, anna.id, PartyInviteKind::JOIN_REQUEST));
+        CHECK(received<PartyInviteReply>(boris).back().error() == NotSolo);
+        test.send(anna, makePartyInvite(anna.id, boris.id, PartyInviteKind::JOIN_REQUEST));
+        CHECK(received<PartyInviteReply>(anna).back().error() == PartyIsFull);
+        CHECK(table->players.size() == 2);
+    }
+
+    SECTION("a party with bots whose game has started takes nobody")
+    {
+        addBot();
+        addBot();
+        test.invite(anna, boris);
+        test.send(anna, makeReadyCheck(anna.id, ReadyCheckState::REQUESTED));
+        test.run(test.server.deals.on_empty());
+        REQUIRE(table->phase() == TablePhase::Game);
+        test.answer(anna, boris, PartyInviteState::INVITE_ACCEPTED);
+        CHECK(received<PartyState>(boris).back().error() == InvitationExpired);
+        CHECK(rng::count_if(table->players | rv::values, &Player::isBot) == 2);
+        CHECK(test.tableOf("boris") != table);
+    }
+
     SECTION("a human reconnects during a mixed ready check")
     {
         test.join(anna, boris);

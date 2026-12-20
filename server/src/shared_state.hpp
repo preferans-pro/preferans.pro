@@ -79,6 +79,7 @@ struct Moved {
     TablePtr table; // the table they go to; none when they stay where they are, and only its kind has changed
     PartyKind kind = PartyKind::PARTY; // what the table they are at from now on is
     bool isClosed{}; // the table they left is closed: they were the last one there
+    std::size_t botCount{}; // the bots at the table they go to, without the one whose place they have taken
     // the player as the store has them now: an administrator may have changed them since the connection logged in
     PlayerName playerName;
     bool subscription{};
@@ -1037,7 +1038,7 @@ struct SharedState {
         }
         if (lobby->kind != PartyKind::PARTY) { co_return error(NotSolo); }
         if (lobby->inGame) { co_return error(GameIsOn); }
-        if (lobby->isFull()) { co_return error(PartyIsFull); }
+        if (not lobby->hasSeatForPlayer()) { co_return error(PartyIsFull); }
         const auto friendTableId = lobbies->findByPlayer(friendId);
         auto table = friendTableId ? tableById(*friendTableId) : nullptr;
         // a friend whose connection is gone can't answer, and nothing would remind them when they come back
@@ -1054,8 +1055,8 @@ struct SharedState {
         co_return table;
     }
 
-    // The player, who sits alone at the table with that session, asks a friend to be let into the party of the
-    // friend. Returns the table of the friend and a generation for delivery failure cleanup.
+    // The player, who sits at the table with that session alone or with bots only, asks a friend to be let into the
+    // party of the friend. Returns the table of the friend and a generation for delivery failure cleanup.
     [[nodiscard]] auto requestJoin(
         const TableId tableId,
         const PlayerIdView playerId,
@@ -1071,13 +1072,13 @@ struct SharedState {
         if (not areFriends(store, playerId, friendId) or not areFriends(store, friendId, playerId)) {
             co_return error(NotFriends);
         }
-        // who has a party invites, and who looks for a match has stopped looking first
-        if (lobby->kind != PartyKind::PARTY or lobby->size() != 1) { co_return error(NotSolo); }
+        // who has a party with other players invites, and who looks for a match has stopped looking first
+        if (lobby->kind != PartyKind::PARTY or std::size(lobby->players) != 1) { co_return error(NotSolo); }
         const auto partyId = lobbies->findByPlayer(friendId);
         const auto party = partyId ? lobbies->find(*partyId) : std::nullopt;
         if (not party or disconnectedPlayers.contains(friendId)) { co_return error(PlayerIsOffline); }
         if (party->kind != PartyKind::PARTY or party->inGame) { co_return error(PlayerIsBusy); }
-        if (party->isFull()) { co_return error(PartyIsFull); }
+        if (not party->hasSeatForPlayer()) { co_return error(PartyIsFull); }
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         auto table = tableById(*partyId);
         if (not table) { co_return error(PlayerIsOffline); }
@@ -1667,7 +1668,7 @@ private:
             const auto party = lobbies->find(*partyId);
             if (not party or party->kind != PartyKind::PARTY) { return error(InvitationExpired); }
             if (party->inGame) { return error(GameIsOn); }
-            if (party->isFull()) { return error(PartyIsFull); }
+            if (not party->hasSeatForPlayer()) { return error(PartyIsFull); }
             auto moved = changeLobby(tableId, playerId, *partyId);
             notifyFriends(*lobby);
             notifyFriends(*lobbies->find(*partyId));
@@ -1859,6 +1860,7 @@ private:
             .table = tableById(toId),
             .kind = lobby->kind,
             .isClosed = isClosed,
+            .botCount = lobby->botCount,
             .playerName = {},
             .subscription = {},
             .avatarVersion = {}};

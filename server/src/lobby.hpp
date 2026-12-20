@@ -61,6 +61,11 @@ struct LobbyInfo {
     [[nodiscard]] auto isFull() const noexcept -> bool
     { return size() >= maxPlayers(); }
 
+    // Whether a player can come: to a free seat, or to a party of one player and two bots, where they take the place
+    // of the second bot
+    [[nodiscard]] auto hasSeatForPlayer() const noexcept -> bool
+    { return not isFull() or (kind == PartyKind::PARTY and botCount > 1); }
+
     [[nodiscard]] auto canStart() const noexcept -> bool
     { return size() >= MinPlayers and size() <= maxPlayers(); }
 
@@ -81,7 +86,8 @@ public:
 
     [[nodiscard]] virtual auto create() -> TableId = 0;
     virtual auto remove(TableId id) -> void = 0;
-    // Keeps the limit of players per lobby, and a player sits in one lobby at most
+    // Keeps the limit of players per lobby, and a player sits in one lobby at most. A party that is full of bots has
+    // one fewer with the player (`LobbyInfo::hasSeatForPlayer`).
     [[nodiscard]] virtual auto seat(TableId id, PlayerIdView playerId) -> bool = 0;
     virtual auto unseat(PlayerIdView playerId) -> void = 0;
     [[nodiscard]] virtual auto addBot(TableId id) -> bool = 0;
@@ -127,10 +133,11 @@ public:
         const auto it = m_lobbies.find(id);
         if (it == std::end(m_lobbies)
             or it->second.inGame
-            or it->second.isFull()
+            or not it->second.hasSeatForPlayer()
             or m_tableIdByPlayerId.contains(playerId)) {
             return false;
         }
+        if (it->second.isFull()) { --it->second.botCount; }
         it->second.players.emplace_back(playerId);
         m_tableIdByPlayerId.emplace(playerId, id);
         updateOpenMatch(it->second);

@@ -480,6 +480,21 @@ auto addBotSeat(Table& table) -> void
     }
 }
 
+// The bots over `botCount` give up their seats, the last one first: returns who they were
+auto removeSurplusBots(Table& table, const std::size_t botCount) -> std::vector<Player::Id>
+{
+    auto result = std::vector<Player::Id>{};
+    auto surplus = rng::count_if(players(table), &Player::isBot) - static_cast<std::ptrdiff_t>(botCount);
+    for (const auto& [id, _] : BotSeats | rv::reverse) {
+        if (surplus <= 0) { break; }
+        if (table.players.erase(id) == 0) { continue; }
+        result.emplace_back(id);
+        --surplus;
+    }
+    if (not std::empty(result)) { rosterChanged(table); }
+    return result;
+}
+
 [[nodiscard]] auto hasBots(const Table& table) -> bool
 { return rng::any_of(players(table), &Player::isBot); }
 
@@ -1756,6 +1771,7 @@ struct LoggedIn {
 struct Authenticated { };
 struct ChangedTable {
     PartyKind kind = PartyKind::PARTY; // what the table is, as the shared state had it when the player was seated
+    std::size_t botCount{}; // and how many bots it has with the player at it
 };
 using JoinedAs = std::variant<LoggedIn, Authenticated, ChangedTable>;
 
@@ -1811,6 +1827,9 @@ auto joinTable(
         table.readyRoundId = 0;
         for (auto& p : players(table)) { p.readyCheckState = ReadyCheckState::NOT_REQUESTED; }
     }
+    // the player has taken the place of a bot, if the party was full of them
+    const auto replacedBots
+        = changedTable != nullptr ? removeSurplusBots(table, changedTable->botCount) : std::vector<Player::Id>{};
     if (isNew) { takeSeat(table, ch, playerId, session, sessionId); }
     const auto seatGeneration = table.player(playerId).seatGeneration;
     PREF_DD(table.id, session.playerName, playerId);
@@ -1862,6 +1881,9 @@ auto joinTable(
         co_await reconnectPlayer(table, ch, playerId, session, sessionId, practiceBootstrap);
         co_return session;
     }
+    for (const auto& botId : replacedBots) {
+        co_await sendToAllExcept(table, makePlayerLeft(table.id, botId, 0, 0), playerId);
+    }
     co_await sendPlayerJoined(table, session);
     if (const auto current = table.players.find(playerId);
         current != table.players.end() and current->second.seatGeneration == seatGeneration) {
@@ -1908,7 +1930,7 @@ auto changeTable(Server& server, const ChannelPtr& ch, PlayerSession& session, M
             session.subscription,
             session.avatarVersion,
             session.id,
-            ChangedTable{.kind = moved->kind}));
+            ChangedTable{.kind = moved->kind, .botCount = moved->botCount}));
 }
 
 // The player, whose password is checked or who has just signed up, gets a token and a seat

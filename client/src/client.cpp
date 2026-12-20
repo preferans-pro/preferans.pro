@@ -2975,6 +2975,13 @@ struct Context {
     [[nodiscard]] auto isPartyFull() const noexcept -> bool
     { return livePartySize() >= partyMaxPlayers(); }
 
+    // A friend who comes to a party of the player and two bots takes the place of the second bot
+    [[nodiscard]] auto hasSeatForFriend() const noexcept -> bool
+    {
+        return not isPartyFull()
+            or (partyKind == PartyKind::PARTY and rng::count_if(players | rv::values, &Player::isBot) > 1);
+    }
+
     [[nodiscard]] auto areAllPlayersJoined() const noexcept -> bool
     { return canStartGame(); }
 
@@ -13489,14 +13496,14 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
     static constexpr auto fixedHeight = pad * 2.f + addButtonGap + addButtonH;
     static constexpr auto botButtonRoom = addButtonGap + addButtonH;
     static constexpr auto panelW = FriendsPanelW;
-    const auto isSoloParty = ctx().partyKind == PartyKind::PARTY and ctx().livePartySize() == 1;
+    const auto isSoloParty = ctx().partyKind == PartyKind::PARTY and not hasOtherHuman();
     // the party is full, or the player looks for a match: nobody is invited
     const auto canInvite = not ctx().isGameStarted
         and lobbyActionAvailable()
-        and not ctx().isPartyFull()
+        and ctx().hasSeatForFriend()
         and ctx().partyKind == PartyKind::PARTY;
     const auto ownBotCount = static_cast<std::uint32_t>(rng::count_if(players(), &Player::isBot));
-    // only who has no party asks to be let into one
+    // only who has no party with other players asks to be let into one
     const auto isSolo = canInvite and isSoloParty;
     auto decline = std::optional<PlayerId>{};
     auto withdraw = std::optional<PlayerId>{};
@@ -13771,14 +13778,20 @@ auto drawFriendsPanel(const float reservedTop, const float maxHeight) -> void
                 const auto showsAction = isPending or isReachable;
                 if (panel.friendToRemove != f.id and (showsAction or panel.inviteMotion.contains(f.id))) {
                     // Pending uses its original direction even if the friend moves into or out of a party.
-                    // A friend who plays against bots is invited: accepting ends that game.
-                    const auto asksToJoin = isInParty and not f.isInPractice;
+                    // A friend who plays against bots is invited: accepting ends that game. So is one who has only
+                    // bots in the party when the player has a party too, with bots or not.
+                    const auto isWithBotsOnly
+                        = f.partyBotCount > 0 and f.partySize == static_cast<int>(f.partyBotCount) + 1;
+                    const auto hasParty = ctx().livePartySize() > 1;
+                    const auto asksToJoin = isInParty and not f.isInPractice and not(isWithBotsOnly and hasParty);
                     const auto newKind = asksToJoin ? PartyInviteKind::JOIN_REQUEST : PartyInviteKind::INVITE;
                     const auto action = isPending ? pending->second : FriendsPanel::PartyAction{.kind = newKind};
                     const auto friendMax = f.partyBotCount > 0 ? MinPlayers : MaxPlayers;
+                    // the second bot of the friend gives up its place
+                    const auto canJoin = f.partySize < static_cast<int>(friendMax) or f.partyBotCount > 1;
                     const auto canSend = isReachable
                         and action.kind == newKind
-                        and (asksToJoin ? isSolo and f.partySize < static_cast<int>(friendMax) : canInvite);
+                        and (asksToJoin ? isSolo and canJoin : canInvite);
                     const auto pointsAtRow = isHovered and not guiControlExclusiveMode;
                     const auto rowArea = r::Rectangle{bounds.x, rowTop, rowHitRight - bounds.x, rowH};
                     const auto removal = showsRemoval ? std::optional{secondButton} : std::nullopt;
