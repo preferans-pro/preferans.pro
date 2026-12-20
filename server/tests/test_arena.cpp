@@ -216,9 +216,9 @@ inline constexpr auto KindNames = std::array<std::string_view, Kinds>{"bid", "di
     return Kind::Card;
 }
 
-// How long the server lets a bot think: half a second for a card, a second for the other decisions (`decideTurn`)
+// How long the server lets a bot think: half a second for a card, a second and a half for the others (`decideTurn`)
 [[nodiscard]] constexpr auto limitMs(const Kind kind) -> double
-{ return kind == Kind::Card ? 500.0 : 1000.0; }
+{ return kind == Kind::Card ? 500.0 : 1500.0; }
 
 // The latest a decision may end by any deadline it can have. A bid may be given a second more (a misère that isn't
 // certain: `decideTurn` extends its deadline when it estimates one), which the arena can't see from outside, so a bid
@@ -1595,8 +1595,8 @@ auto printArm(const std::string_view name, ArmStats& stats) -> void
     PREF_ARENA_DEALS=8 PREF_ARENA_SAMPLES=8 PREF_ARENA_SCENARIO=forehand \
         ./build-bench-server/bin/test_server "[.arena-compare]"
 */
-// PREF_ARENA_MODE=wall gives each bot the time of the server instead (500 ms for a card, 1 s for the others, so a game
-// takes minutes; run one process at a time on an idle machine, or the latencies mean little). PREF_ARENA_A and
+// PREF_ARENA_MODE=wall gives each bot the time of the server instead (500 ms for a card, 1.5 s for the others, so a
+// game takes minutes; run one process at a time on an idle machine, or the latencies mean little). PREF_ARENA_A and
 // PREF_ARENA_B name the bots ("frozen" or "candidate"), PREF_ARENA_AA=1 makes B the same as A, with the same budgets
 // and seeds (an A/A comparison, the null: nothing differs in fixed work, only the time does in wall mode; unequal
 // budgets are refused; PREF_ARENA_B_SEED_SHIFT=<n> moves B's seeds, which shows how much the deals sampled matter),

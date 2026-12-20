@@ -497,8 +497,9 @@ struct Turn {
         budget.maxSamples = *turn.samples;
         budget.minSamples = *turn.samples;
     } else {
-        // half a second for a card, which a trick has two of; a second for the decisions a deal has one of
-        budget.deadline = turn.asked + (turn.stage == GameStage::PLAYING ? 500ms : 1000ms);
+        // half a second for a card, which a trick has two of; a second and a half for the decisions a deal has few
+        // of (at the speed of the deployment a second cut the sampled deals of the heavy bids and discards short)
+        budget.deadline = turn.asked + (turn.stage == GameStage::PLAYING ? 500ms : 1500ms);
     }
     budget.serial = turn.serial;
     budget.expected = turn.expected;
