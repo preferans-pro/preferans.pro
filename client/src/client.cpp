@@ -8943,12 +8943,13 @@ auto drawSpeechBubbleText(
     const auto fontSize = ctx().fontSizeM();
     const auto textSize = ctx().fontM.MeasureText(text.c_str(), fontSize, FontSpacing);
     const auto padding = textSize.y * 0.5f;
-    const auto bubbleWidth = textSize.x + padding * 2.f;
     const auto bubbleHeight = textSize.y + padding * 2.f;
     const auto tailLength = textSize.y;
-    // a tail down is as wide as one to a side is high, and clear of the rounded corner at the left of the bubble
     const auto tailBase = bubbleHeight * 0.33f;
     const auto cornerRadius = bubbleHeight * roundness * 0.5f;
+    // Keep the entire downward tail base on the straight edge, even for a single narrow glyph.
+    const auto textWidth = textSize.x + padding * 2.f;
+    const auto bubbleWidth = tail == Down ? std::max(textWidth, tailBase + 2.f * cornerRadius) : textWidth;
     const auto pos = std::invoke([&] {
         switch (tail) {
         case Left: return r::Vector2{p3.x + tailLength, p3.y - bubbleHeight * 0.5f};
@@ -8970,7 +8971,10 @@ auto drawSpeechBubbleText(
             return {
                 {rect.x + rect.width, rect.y + bubbleHeight * 0.66f},
                 {rect.x + rect.width, rect.y + bubbleHeight * 0.33f}};
-        case Down: return {{p3.x - tailBase * 0.5f, bottom}, {p3.x + tailBase * 0.5f, bottom}};
+        case Down: {
+            const auto left = rect.x + cornerRadius;
+            return {{left, bottom}, {left + tailBase, bottom}};
+        }
         }
         std::unreachable();
     });
@@ -8989,7 +8993,8 @@ auto drawSpeechBubbleText(
     smooth::fillTriangle(extended(p1), extended(p2), p3, colorBackground);
     smooth::line(p3, p1, thick, colorBorder);
     smooth::line(p3, p2, thick, colorBorder);
-    ctx().fontM.DrawText(text.c_str(), {rect.x + padding, rect.y + padding}, fontSize, FontSpacing, colorText);
+    ctx().fontM.DrawText(
+        text.c_str(), {rect.x + (rect.width - textSize.x) * 0.5f, rect.y + padding}, fontSize, FontSpacing, colorText);
 }
 
 auto drawWelcomeScreen() -> float
